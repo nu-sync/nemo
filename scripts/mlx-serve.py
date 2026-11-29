@@ -41,6 +41,14 @@ WIRED = int(os.environ.get("NEMO_MLX_WIRED", "0") or 0)
 CACHE_LIMIT = int(os.environ.get("NEMO_MLX_CACHE", "0") or 0)
 WARMUP = os.environ.get("NEMO_MLX_WARMUP") == "1"
 COMPILE = os.environ.get("NEMO_MLX_COMPILE") == "1"
+# Profiling only: logs where each request spent its time. The app clears the helper's
+# environment, so only a profiling launcher can turn this on.
+STAGES = os.environ.get("NEMO_MLX_STAGES") == "1"
+
+
+def wired_bytes(requested, recommended):
+    """The helper's wired-memory cap: what was asked for, never above the GPU's recommendation."""
+    return min(requested, recommended) if requested else recommended
 
 
 def weights(argument):
@@ -125,23 +133,58 @@ def resample_capture(path, target_rate):
     # the decimation phase stays continuous across block boundaries.
     step = (FFT_SIZE - overlap) // 3 * 3
     result = np.empty((frames + 2) // 3, dtype=np.float32)
-    for start in range(0, frames, step):
-        block = np.fft.rfft(padded[start:start + FFT_SIZE], n=FFT_SIZE)
-        filtered = np.fft.irfft(block * spectrum)
-        output = result[start // 3:(start + step) // 3]
-        output[:] = filtered[overlap:overlap + 3 * output.size:3]
+
+    def filter_blocks(starts):
+        for start in starts:
+            block = np.fft.rfft(padded[start:start + FFT_SIZE], n=FFT_SIZE)
+            filtered = np.fft.irfft(block * spectrum)
+            output = result[start // 3:(start + step) // 3]
+            output[:] = filtered[overlap:overlap + 3 * output.size:3]
+
+    # The blocks are independent and numpy's FFT releases the GIL, so threads give
+    # identical samples sooner: a 30 s capture took 5.7 ms instead of 14.3 ms.
+    starts = range(0, frames, step)
+    list(resample_pool().map(filter_blocks, [starts[i::RESAMPLE_THREADS] for i in range(RESAMPLE_THREADS)]))
     return result
+
+
+RESAMPLE_THREADS = 4
+
+
+@cache
+def resample_pool():
+    from concurrent.futures import ThreadPoolExecutor
+
+    return ThreadPoolExecutor(RESAMPLE_THREADS, thread_name_prefix="resample")
+
+
+def stage_clock():
+    from nemo_mtp import NO_STAGES, Stages
+
+    return Stages() if STAGES else NO_STAGES
+
+
+def log_stages(request, stages, audio):
+    if stages.ms:
+        seconds = getattr(audio, "size", 0) / Handler.model.sample_rate
+        print("[mlx-serve] stages " + json.dumps({
+            "request": request, "audio_seconds": round(seconds, 3) or None,
+            "total_ms": sum(stages.ms.values()), "ms": stages.ms, "counts": stages.counts}), flush=True)
 
 
 def transcribe(path, max_tokens=2048, hint=()):
     """Return the greedy ASR transcript for one request."""
+    stages = stage_clock() if Handler.draft_head is not None else None
     audio = resample_capture(path, Handler.model.sample_rate)
     if Handler.draft_head is not None:
         from nemo_mtp import transcribe as transcribe_with_shortlist
 
-        return transcribe_with_shortlist(
-            Handler.model, audio, Handler.draft_head, Handler.draft, max_tokens, hint
+        stages.mark("resample")
+        text = transcribe_with_shortlist(
+            Handler.model, audio, Handler.draft_head, Handler.draft, max_tokens, hint, stages
         )
+        log_stages("final", stages, audio)
+        return text
     result = Handler.model.generate(
         audio,
         speculative=Handler.draft > 0,
@@ -192,17 +235,28 @@ class Handler(BaseHTTPRequestHandler):
 
         print("[mlx-serve] preview started", flush=True)
         self.preview_checkpoint()
+        stages = stage_clock()
         audio = resample_capture(path, self.model.sample_rate)
-        self.preview_checkpoint()
+        stages.mark("resample")
         token_limit = 80 if getattr(audio, "size", 0) == 24 * self.model.sample_rate else PREVIEW_TOKENS
         tokens = []
-        for token in audio_tokens(self.model, audio, self.draft_head, self.draft, 2048,
-                                  checkpoint=self.preview_checkpoint):
-            if token in self.model.config.eos_token_id:
-                break
-            tokens.append(token)
-            if len(tokens) == token_limit:
-                break
+        request = "preview failed"
+        try:
+            self.preview_checkpoint()
+            for token in audio_tokens(self.model, audio, self.draft_head, self.draft, 2048,
+                                      checkpoint=self.preview_checkpoint, stages=stages):
+                if token in self.model.config.eos_token_id:
+                    break
+                tokens.append(token)
+                if len(tokens) == token_limit:
+                    break
+            request = "preview"
+        except PreviewInterrupted:
+            request = "preview interrupted"
+            raise
+        finally:
+            stages.count(tokens=len(tokens))
+            log_stages(request, stages, audio)
         return {"tokens": tokens}
 
     def do_POST(self):
@@ -263,8 +317,10 @@ def main():
     from mlx_audio.stt import load
 
     import mlx.core as mx
-    if WIRED:
-        mx.set_wired_limit(WIRED)
+    # One wired limit for the helper's lifetime. Raising and restoring it per request (as
+    # mlx-audio's wired_limit does) resizes MLX's residency sets under the lock its refresh
+    # thread holds, which slowed requests.
+    mx.set_wired_limit(wired_bytes(WIRED, mx.device_info()["max_recommended_working_set_size"]))
     if CACHE_LIMIT:
         mx.set_cache_limit(CACHE_LIMIT)
     if COMPILE:

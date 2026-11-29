@@ -24,6 +24,8 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 """
 # Target layer traversal adapted from mlx-lm's nemotron_h.py, Copyright © 2025 Apple Inc. (MIT).
+import time
+
 import mlx.core as mx
 from mlx import nn
 from mlx_audio.lm.generate import StreamingDetokenizer, generation_stream
@@ -31,7 +33,50 @@ from mlx_audio.lm.models.base import create_attention_mask, create_ssm_mask
 from mlx_audio.lm.models.cache import KVCache
 from mlx_audio.stt.models.nemotron_transcribe.language_model import MambaCache
 from mlx_audio.stt.models.nemotron_transcribe.nemotron_transcribe import resolve_prompt
-from mlx_audio.stt.utils import wired_limit
+
+
+class Stages:
+    """Where one request spends its time, for profiling with `NEMO_MLX_STAGES=1`.
+
+    Each mark charges the time since the previous one to a stage. The marks sit where
+    the decoder already waits for the GPU; mlx-audio's `_prepare_inputs` evaluates the
+    audio embeddings before it returns, so `encoded` adds no wait. Compare builds
+    without this clock all the same: it is a measuring tool, not a configuration.
+    """
+
+    def __init__(self):
+        self.ms, self.counts, self.last = {}, {}, time.perf_counter()
+
+    def mark(self, stage):
+        now = time.perf_counter()
+        self.ms[stage] = self.ms.get(stage, 0.0) + (now - self.last) * 1000
+        self.last = now
+
+    def count(self, **amounts):
+        for name, amount in amounts.items():
+            self.counts[name] = self.counts.get(name, 0) + amount
+
+    def encoded(self, embeddings):
+        self.mark("encode")
+        self.count(prompt_positions=len(embeddings))
+
+
+class NoStages:
+    """The clock every ordinary request gets: it measures and evaluates nothing."""
+
+    ms = counts = {}
+
+    def mark(self, stage):
+        pass
+
+    def count(self, **amounts):
+        pass
+
+    def encoded(self, embeddings):
+        pass
+
+
+NO_STAGES = NoStages()
 
 
 def prepare_draft_head(model):
@@ -81,6 +126,17 @@ def draft_tail(mtp, embeddings, hidden, cache):
 
 PREVIEW_TOKENS = 64
 PREFILL_CHUNK = 512
+# MLX 0.32.4 multiplies sorted MoE rows (positions x experts per token) one expert at a
+# time only from 512 rows; below that each row re-reads its expert's weights. On the M5
+# Max one pass took 113 ms at 85 positions and 61 ms at 86, so a final request shorter
+# than about 1.8 s with no preview hint is verified with filler up to that size.
+SORTED_MOE_ROWS = 512
+
+
+def sorted_padding(lm, positions):
+    """Filler positions that bring a pass up to MLX's batched MoE kernel."""
+    top_k = getattr(getattr(lm, "args", None), "num_experts_per_tok", 0)
+    return max(0, -(-SORTED_MOE_ROWS // top_k) - positions) if top_k else 0
 
 
 def verified_preview(lm, embeddings, hint):
@@ -89,7 +145,9 @@ def verified_preview(lm, embeddings, hint):
         if isinstance(layer, MambaCache):
             layer.recording = True
     inputs = mx.concatenate([embeddings[None], lm.backbone.embeddings(mx.array([hint]))], axis=1)
-    hidden = lm.backbone(input_embeddings=inputs, cache=cache)
+    # Same layers as lm.backbone, but the GPU starts on each 12-layer group while Python
+    # builds the next one (bit-identical; 2-5 ms faster per pass on the M5 Max).
+    hidden = target_hidden(lm.backbone, inputs, cache)
     predictions = mx.argmax(lm.lm_head(hidden[:, -(len(hint) + 1):])[0], axis=-1).tolist()
     accepted = next((i for i, t in enumerate(hint) if t != predictions[i]), len(hint))
     keep = len(embeddings) + accepted
@@ -106,11 +164,9 @@ def prefill(lm, embeddings, checkpoint):
     for start in range(0, len(embeddings), PREFILL_CHUNK):
         end = min(start + PREFILL_CHUNK, len(embeddings))
         inputs = embeddings[None, start:end]
-        if checkpoint is None:
-            hidden = lm.backbone(input_embeddings=inputs, cache=cache)
-        else:
+        if checkpoint is not None:
             checkpoint()
-            hidden = target_hidden(lm.backbone, inputs, cache, checkpoint)
+        hidden = target_hidden(lm.backbone, inputs, cache, checkpoint)
         shifted = embeddings[None, start + 1:end + 1]
         if end == len(embeddings):
             current = mx.argmax(lm.lm_head(hidden[:, -1]), axis=-1).item()
@@ -120,7 +176,8 @@ def prefill(lm, embeddings, checkpoint):
     return cache, draft_cache, tail, current
 
 
-def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkpoint=None):
+def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkpoint=None,
+                    stages=NO_STAGES):
     if max_tokens == 0:
         return
     lm = model.llm
@@ -133,9 +190,17 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
     with mx.stream(generation_stream):
         if hint and len(embeddings) + k <= PREFILL_CHUNK:
             state, hint = verified_preview(lm, embeddings, hint)
+            stages.mark("verify_hint")
+        elif checkpoint is None and 0 < (filler := sorted_padding(lm, len(embeddings))) < max_tokens:
+            # Verification keeps a filler token only where greedy decoding emits it anyway,
+            # and never more of them than the token limit allows.
+            state, hint = verified_preview(lm, embeddings, [model.config.pad_token_id] * filler)
+            stages.mark("prefill")
         if state is None:
             hint = []
             state = prefill(lm, embeddings, checkpoint)
+            stages.mark("prefill")
+    stages.count(hint_offered=k, hint_accepted=len(hint))
     if len(hint) > PREVIEW_TOKENS and checkpoint is None and depth == 8:
         depth = 11
     cache, draft_cache, draft_hidden, current = state
@@ -144,6 +209,8 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
     yield current
     remaining = max_tokens - len(hint) - 1
     while remaining and current not in eos:
+        # The caller handled the tokens yielded so far.
+        stages.mark("emit")
         with mx.stream(generation_stream):
             if checkpoint is not None:
                 checkpoint()
@@ -157,6 +224,7 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
                     embedding = lm.backbone.embeddings(token.reshape(1, 1))
                     draft_hidden = lm.mtp(embedding, draft_hidden[:, -1:], draft_cache)
             proposals = mx.stack(draft_tokens).tolist() if draft_tokens else []
+            stages.mark("draft")
             # Keep the original verification batch shape when a draft hits EOS.
             for i, token in enumerate(proposals):
                 if token in eos:
@@ -169,17 +237,22 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
             inputs = lm.backbone.embeddings(mx.array([[current, *proposals]]))
             hidden = target_hidden(lm.backbone, inputs, cache, checkpoint)
             predictions = mx.argmax(lm.lm_head(hidden)[0], axis=-1).tolist()
+            stages.mark("verify")
             accepted = 0
             for proposal, prediction in zip(proposals, predictions):
                 if proposal != prediction:
                     break
                 accepted += 1
             output = predictions[:accepted + 1]
-            lm.finish_verification(cache, len(output), len(proposals) - accepted)
-            draft_cache[0].trim(draft_cache[0].offset - offset)
-            draft_hidden = draft_tail(lm.mtp, lm.backbone.embeddings(mx.array([output])),
-                                      hidden[:, :len(output)], draft_cache)
-            mx.eval(draft_hidden, [layer.state for layer in cache], draft_cache[0].state)
+            # The round that ends the transcript needs no caches for a next round.
+            if not (len(output) >= remaining or any(token in eos for token in output)):
+                lm.finish_verification(cache, len(output), len(proposals) - accepted)
+                draft_cache[0].trim(draft_cache[0].offset - offset)
+                draft_hidden = draft_tail(lm.mtp, lm.backbone.embeddings(mx.array([output])),
+                                          hidden[:, :len(output)], draft_cache)
+                mx.eval(draft_hidden, [layer.state for layer in cache], draft_cache[0].state)
+            stages.mark("repair")
+            stages.count(passes=1, proposed=len(proposals), accepted=accepted)
         for current in output:
             yield current
             if current in eos:
@@ -187,18 +260,28 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
         remaining -= len(output)
 
 
-def audio_tokens(model, audio, draft, depth, max_tokens, hint=(), checkpoint=None):
+def audio_tokens(model, audio, draft, depth, max_tokens, hint=(), checkpoint=None,
+                 stages=NO_STAGES):
     prompt = resolve_prompt("asr", None, None, None, model.config.audio_locator_tag)
-    with wired_limit(model):
-        _, embeddings = model._prepare_inputs(audio, prompt, None, False)
-        yield from verified_tokens(model, embeddings, draft, depth, max_tokens, hint, checkpoint)
+    # The helper keeps one wired limit for its lifetime (mlx-serve.py main), so requests do
+    # not raise and restore it.
+    _, embeddings = model._prepare_inputs(audio, prompt, None, False)
+    # _prepare_inputs returns a lazy slice made on the default stream, and decoding runs
+    # on generation_stream. An unevaluated input from another stream makes the first
+    # decoder pass wait on a fence in a command buffer MLX commits only after encoding
+    # much of that pass, so the GPU starts late. Evaluating the slice here costs nothing.
+    mx.eval(embeddings)
+    stages.encoded(embeddings)
+    yield from verified_tokens(model, embeddings, draft, depth, max_tokens, hint, checkpoint, stages)
 
 
-def transcribe(model, audio, draft, depth, max_tokens, hint=()):
+def transcribe(model, audio, draft, depth, max_tokens, hint=(), stages=NO_STAGES):
     decoder = StreamingDetokenizer(model._tokenizer, skip_special_tokens=False)
-    for token in audio_tokens(model, audio, draft, depth, max_tokens, hint):
+    for token in audio_tokens(model, audio, draft, depth, max_tokens, hint, stages=stages):
         if token in model.config.eos_token_id:
             break
         decoder.add_token(token)
+        stages.count(tokens=1)
     decoder.finalize()
+    stages.mark("emit")
     return decoder.text.strip()

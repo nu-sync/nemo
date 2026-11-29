@@ -10,8 +10,14 @@
 #    candidate), so anything beyond that is a leak, not work. Failing loudly is better
 #    than silently competing for memory.
 #
-# NEMO_MLX_WIRED pins the weights in wired memory: identical p50, and the intermittent
-# 1.8x tail disappears (30 s p95 1186 -> 655 ms).
+# The helper wires its weights for its whole life: identical p50, and the intermittent
+# 1.8x tail disappears (30 s p95 1186 -> 655 ms). NEMO_MLX_WIRED caps the wired bytes; unset,
+# the cap is the GPU's recommended working set.
+#
+# macOS drops the GPU residency of wired memory about 2 s after the last GPU work, and the
+# next request then spends ~200 ms making it resident again. MLX's refresh thread
+# re-requests residency once a second while the helper idles. A 250 ms interval slowed
+# back-to-back requests: the thread holds the residency lock that allocations need.
 set -eu
 
 CAP="${NEMO_ENGINE_CAP:-2}"
@@ -26,7 +32,7 @@ if [ "$(running)" -ge "$CAP" ]; then
 fi
 
 SCRIPT="${NEMO_MLX_SCRIPT:-$(cd "$(dirname "$0")" && pwd)/mlx-serve.py}"
-export NEMO_MLX_WIRED="${NEMO_MLX_WIRED:-25000000000}"
+export MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS="${MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS:-1000}"
 # NEMO_MLX_CACHE bounds MLX's buffer cache. Unbounded, freed buffers pile up with every new
 # audio length. A 1 GB limit kept the short-recording helper near 26 GB on the M5 Max.
 export NEMO_MLX_CACHE="${NEMO_MLX_CACHE:-1000000000}"

@@ -47,7 +47,8 @@ class DraftTests(unittest.TestCase):
 
     def test_verifier_alone_emits_tokens_after_wrong_drafts_and_at_limit(self):
         import mlx.core as mx
-        from nemo_mtp import verified_tokens
+        import nemo_mtp
+        from nemo_mtp import Stages, verified_tokens
 
         class Backbone:
             layers = ()
@@ -109,14 +110,116 @@ class DraftTests(unittest.TestCase):
             tokens = verified_tokens(model, mx.zeros((511, 1)), None, 8, 12, [1, 2])
             self.assertEqual(list(tokens), [1, 2, 3, 4])
 
+        # The round that ends the transcript skips the cache repair for a next round,
+        # whether it ends at end-of-text or at the token limit.
+        for limit, expected, repairs in ((12, [1, 2, 3, 4], 2), (3, [1, 2, 3], 1)):
+            with self.subTest(limit=limit), \
+                 patch.object(model.llm, "finish_verification", wraps=model.llm.finish_verification) as repair, \
+                 patch("nemo_mtp.propose", return_value=mx.array(7)):
+                self.assertEqual(list(verified_tokens(model, mx.zeros((2, 1)), None, 8, limit)), expected)
+                self.assertEqual(repair.call_count, repairs)
+
+        # A short prompt without a hint is verified with filler up to the batched MoE
+        # kernel's size; the filler is rejected and decoding continues unchanged.
+        model.llm.args = SimpleNamespace(num_experts_per_tok=6)
+        model.config.pad_token_id = 0
+        with patch("nemo_mtp.verified_preview", wraps=nemo_mtp.verified_preview) as verify, \
+             patch("nemo_mtp.propose", return_value=mx.array(7)):
+            self.assertEqual(list(verified_tokens(model, mx.zeros((2, 1)), None, 8, 100)), [1, 2, 3, 4])
+            self.assertEqual(verify.call_args.args[2], [0] * 84)
+            # A token limit at or below the filler length decodes without filler.
+            verify.reset_mock()
+            self.assertEqual(list(verified_tokens(model, mx.zeros((2, 1)), None, 8, 3)), [1, 2, 3])
+            verify.assert_not_called()
+        # Previews keep their interruptible prefill, and a real hint that fits wins over filler.
+        with patch("nemo_mtp.verified_preview", wraps=nemo_mtp.verified_preview) as verify, \
+             patch("nemo_mtp.prefill", wraps=nemo_mtp.prefill) as prefill, \
+             patch("nemo_mtp.propose", return_value=mx.array(7)):
+            tokens = verified_tokens(model, mx.zeros((2, 1)), None, 8, 100, checkpoint=lambda: None)
+            self.assertEqual(list(tokens), [1, 2, 3, 4])
+            verify.assert_not_called()
+            prefill.assert_called_once()
+            self.assertEqual(list(verified_tokens(model, mx.zeros((2, 1)), None, 8, 100, [1, 2])), [1, 2, 3, 4])
+            self.assertEqual(verify.call_args.args[2], [1, 2])
+        # A filler token that greedy decoding emits is kept: it is output, and only the
+        # rest of the filler is rolled back.
+        model.config.pad_token_id = 1
+        with patch("nemo_mtp.verified_preview", wraps=nemo_mtp.verified_preview) as verify, \
+             patch.object(model.llm, "finish_verification", wraps=model.llm.finish_verification) as repair, \
+             patch("nemo_mtp.propose", return_value=mx.array(7)):
+            self.assertEqual(list(verified_tokens(model, mx.zeros((2, 1)), None, 8, 100)), [1, 2, 3, 4])
+            self.assertEqual(verify.call_args.args[2], [1] * 84)
+            self.assertEqual(repair.call_args_list[0].args[1:], (3, 83))
+        model.config.pad_token_id = 0
+        del model.llm.args
+
         # An early draft EOS can be rejected. Later speculative positions must
         # stay out of the target batch even though the GPU computed them.
         model.llm.backbone.verification_batches.clear()
         with patch("nemo_mtp.propose", return_value=mx.array(4)):
             tokens = list(verified_tokens(model, mx.zeros((2, 1)), None, 8, 12))
         self.assertEqual(tokens, [1, 2, 3, 4])
-        self.assertEqual(model.llm.backbone.verification_batches, [[1, 4], [2, 4], [3, 4]])
+        # The prompt pass, then one target batch per round.
+        self.assertEqual(model.llm.backbone.verification_batches, [[0.0, 0.0], [1, 4], [2, 4], [3, 4]])
 
+        # A stage clock observes the same decode and leaves its tokens alone.
+        stages = Stages()
+        with patch("nemo_mtp.propose", return_value=mx.array(7)):
+            tokens = list(verified_tokens(model, mx.zeros((2, 1)), None, 8, 12, [1, 6, 3], stages=stages))
+        self.assertEqual(tokens, [1, 2, 3, 4])
+        self.assertEqual(stages.counts, {"hint_offered": 3, "hint_accepted": 1, "passes": 2,
+                                         "proposed": 16, "accepted": 0})
+        self.assertEqual(set(stages.ms), {"verify_hint", "emit", "draft", "verify", "repair"})
+        self.assertTrue(all(elapsed >= 0 for elapsed in stages.ms.values()))
+        stages = Stages()
+        with patch("nemo_mtp.propose", return_value=mx.array(7)):
+            list(verified_tokens(model, mx.zeros((2, 1)), None, 8, 12, stages=stages))
+        self.assertIn("prefill", stages.ms)
+        self.assertEqual((stages.counts["hint_offered"], stages.counts["passes"]), (0, 3))
+
+
+    def test_stage_clock_charges_each_interval_to_the_stage_that_ends_it(self):
+        import nemo_mtp
+
+        ticks = iter([10.0, 10.25, 10.75, 11.0, 11.5])
+        with patch.object(nemo_mtp, "time", SimpleNamespace(perf_counter=lambda: next(ticks))):
+            stages = nemo_mtp.Stages()
+            for stage in ("draft", "verify", "draft", "verify"):
+                stages.mark(stage)
+        self.assertEqual(stages.ms, {"draft": 500.0, "verify": 1000.0})
+
+    def test_filler_reaches_the_batched_moe_kernel_only_when_a_pass_is_short(self):
+        from nemo_mtp import sorted_padding
+
+        lm = SimpleNamespace(args=SimpleNamespace(num_experts_per_tok=6))
+        self.assertEqual([sorted_padding(lm, n) for n in (77, 85, 86, 439)], [9, 1, 0, 0])
+        self.assertEqual(sorted_padding(SimpleNamespace(), 77), 0)
+
+    def test_decoding_receives_embeddings_already_evaluated_on_the_encoder_stream(self):
+        import mlx.core as mx
+        import nemo_mtp
+
+        # Like mlx-audio's _prepare_inputs: a lazy slice of an evaluated array.
+        embeddings = mx.ones((1, 4, 2))
+        mx.eval(embeddings)
+        embeddings = embeddings[0]
+        model = SimpleNamespace(config=SimpleNamespace(audio_locator_tag="<audio>"),
+                                _prepare_inputs=lambda *args: (None, embeddings))
+        events = []
+        real_eval = mx.eval
+
+        def observed_eval(*arrays):
+            events.append(("eval", any(array is embeddings for array in arrays)))
+            return real_eval(*arrays)
+
+        def decode(model, received, *args):
+            events.append(("decode", received is embeddings))
+            yield 1
+
+        with patch("nemo_mtp.mx.eval", observed_eval), patch("nemo_mtp.verified_tokens", decode), \
+             patch("nemo_mtp.resolve_prompt", return_value="prompt"):
+            self.assertEqual(list(nemo_mtp.audio_tokens(model, None, None, 8, 4)), [1])
+        self.assertEqual(events, [("eval", True), ("decode", True)])
 
     def test_extended_preview_uses_only_space_in_the_existing_prefill_window(self):
         import mlx.core as mx

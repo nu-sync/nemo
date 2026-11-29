@@ -139,6 +139,88 @@ class MlxCaptureTests(unittest.TestCase):
                 server.shutdown()
                 thread.join()
 
+    @unittest.skipUnless(importlib.util.find_spec("mlx_audio"), "requires the MLX helper environment")
+    def test_stage_times_are_logged_only_when_profiling_is_enabled(self):
+        import contextlib
+        import io
+        import json
+
+        def decode(model, audio, draft, depth, max_tokens, hint, stages):
+            stages.mark("verify")
+            stages.count(passes=1)
+            return "text"
+
+        model = type("Model", (), {"sample_rate": 16000})
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]), \
+             patch.object(serve.Handler, "model", model), patch.object(serve.Handler, "draft_head", True), \
+             patch("nemo_mtp.transcribe", decode):
+            path = str(Path(directory) / "recording.wav")
+            write_pcm(path, b"\x00\x00" * 48000)
+            for enabled in (False, True):
+                with self.subTest(enabled=enabled), patch.object(serve, "STAGES", enabled), \
+                     contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(serve.transcribe(path), "text")
+                    lines = output.getvalue().splitlines()
+                    self.assertEqual(len(lines), int(enabled))
+                    if enabled:
+                        logged = json.loads(lines[0].removeprefix("[mlx-serve] stages "))
+                        self.assertEqual((logged["request"], logged["audio_seconds"], logged["counts"]),
+                                         ("final", 1.0, {"passes": 1}))
+                        self.assertEqual(set(logged["ms"]), {"resample", "verify"})
+                        self.assertAlmostEqual(logged["total_ms"], sum(logged["ms"].values()))
+
+    @unittest.skipUnless(importlib.util.find_spec("mlx_audio"), "requires the MLX helper environment")
+    def test_preview_logs_how_it_ended_only_when_profiling_is_enabled(self):
+        import contextlib
+        import io
+        import json
+        from types import SimpleNamespace
+
+        ending = {"value": None}
+
+        def tokens(model, audio, draft, depth, max_tokens, checkpoint=None, stages=None):
+            stages.mark("verify")
+            yield 1
+            if ending["value"] is not None:
+                raise ending["value"]
+            yield 2
+            yield 9
+
+        handler = object.__new__(serve.Handler)
+        handler.preview_checkpoint = lambda: None
+        model = SimpleNamespace(sample_rate=16000, config=SimpleNamespace(eos_token_id=[9]))
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]), \
+             patch.object(serve.Handler, "model", model), patch.object(serve.Handler, "draft_head", True), \
+             patch("nemo_mtp.audio_tokens", tokens):
+            path = str(Path(directory) / "recording.wav")
+            write_pcm(path, b"\x00\x00" * 48000)
+            cases = ((False, None, None, 0), (True, None, "preview", 2),
+                     (True, serve.PreviewInterrupted(), "preview interrupted", 1),
+                     (True, RuntimeError("Metal"), "preview failed", 1))
+            for enabled, error, label, count in cases:
+                ending["value"] = error
+                with self.subTest(enabled=enabled, label=label), patch.object(serve, "STAGES", enabled), \
+                     contextlib.redirect_stdout(io.StringIO()) as output:
+                    if error is None:
+                        self.assertEqual(handler.preview(path), {"tokens": [1, 2]})
+                    else:
+                        with self.assertRaises(type(error)):
+                            handler.preview(path)
+                    lines = [line for line in output.getvalue().splitlines()
+                             if line.startswith("[mlx-serve] stages ")]
+                    self.assertEqual(len(lines), int(label is not None))
+                    if label:
+                        logged = json.loads(lines[0].removeprefix("[mlx-serve] stages "))
+                        self.assertEqual((logged["request"], logged["counts"]["tokens"]), (label, count))
+
+    def test_wired_cap_follows_the_request_but_never_exceeds_the_gpu_recommendation(self):
+        recommended = 115_000_000_000
+        self.assertEqual(serve.wired_bytes(0, recommended), recommended)
+        self.assertEqual(serve.wired_bytes(25_000_000_000, recommended), 25_000_000_000)
+        self.assertEqual(serve.wired_bytes(200_000_000_000, recommended), recommended)
+
     def test_other_audio_and_truncated_capture_use_the_model_reader(self):
         with tempfile.TemporaryDirectory() as directory:
             path = str(Path(directory) / "recording.wav")
