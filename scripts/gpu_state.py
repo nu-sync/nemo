@@ -3,13 +3,16 @@
 Three readings, each `None` or empty where the machine does not offer it:
 
 - `Meter().read()`: since the last read, the share of the GPU's working time spent in its
-  top frequency state, each state's share of the whole interval, and the GPU's energy.
+  fastest frequency state, each state's share of the whole interval, and the GPU's energy.
+  The fastest state is the fastest one this process has seen the GPU settle in, so a
+  machine that is already capped when the first reading is taken looks uncapped.
 - `clients()`: GPU time used so far by each process.
 - `thermal_level()`: macOS's thermal pressure, 0 when nominal.
 
-A GPU that leaves its top state did the same work slower. Sustained load makes macOS cap
-the frequency within about 15 seconds, and an idle GPU climbs back through the states when
-work arrives. Both look like a slower helper unless the states are read.
+A GPU that leaves its fastest state did the same work slower. Sustained load makes macOS
+cap the frequency within about 15 seconds, while its thermal pressure level still reads 0,
+and an idle GPU climbs back through the states when work arrives. Both look like a slower
+helper unless the states are read.
 """
 
 import ctypes
@@ -18,6 +21,8 @@ import re
 import subprocess
 
 UTF8 = 0x08000100
+# A state counts as one the GPU settles in once it holds this share of the working time.
+SETTLED = .2
 
 
 def _libraries():
@@ -51,22 +56,30 @@ def _libraries():
     return core, report
 
 
-def summarize(residency, joules=None):
+def summarize(residency, joules=None, top=None):
     """A reading from each state's residency, in the order the driver lists the states.
 
-    The last state listed is the fastest. `top_share` is its share of the time the GPU was
-    working, and is None when the GPU did not work.
+    The driver lists slower states first, and may list states the GPU never enters. `top`
+    is the position of the fastest state the GPU has been seen to settle in, if any.
+    `fastest` is that position after this reading, and `top_share` is that state's share
+    of the time the GPU was working: None when the GPU did not work.
     """
     whole = sum(time for _name, time in residency)
     working = sum(time for name, time in residency if name != "OFF")
-    top = residency[-1][1] if residency and residency[-1][0] != "OFF" else 0
-    return {"top_share": top / working if working else None,
+    settled = [index for index, (name, time) in enumerate(residency)
+               if name != "OFF" and working and time >= SETTLED * working]
+    fastest = max([*settled, *([] if top is None else [top])], default=None)
+    return {"top_share": residency[fastest][1] / working if working and fastest is not None else None,
+            "fastest": fastest,
             "states": {name: time / whole for name, time in residency if time} if whole else {},
             "joules": joules}
 
 
 class Meter:
     """The GPU's frequency states and energy between one `read` and the next."""
+
+    # The fastest state any meter in this process has seen the GPU settle in.
+    top = None
 
     def __init__(self):
         self.core, self.report = _libraries()
@@ -115,7 +128,9 @@ class Meter:
                 unit = self._string(self.report.IOReportChannelGetUnitLabel(row)).strip()
                 joules = self.report.IOReportSimpleGetIntegerValue(row, 0) * {"mJ": 1e-3, "uJ": 1e-6, "nJ": 1e-9}.get(unit, 1)
         self.core.CFRelease(change)
-        return summarize(residency, joules)
+        reading = summarize(residency, joules, Meter.top)
+        Meter.top = reading["fastest"]
+        return reading
 
 
 def meter():

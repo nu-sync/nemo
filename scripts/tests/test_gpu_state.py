@@ -32,19 +32,29 @@ LISTING = '''
 
 
 class GpuStateTests(unittest.TestCase):
-    def test_the_top_state_is_judged_against_the_time_the_gpu_worked(self):
-        reading = gpu_state.summarize([("OFF", 20), ("P1", 10), ("P12", 0), ("P13", 70)], joules=3.5)
+    def test_the_fastest_state_is_judged_against_the_time_the_gpu_worked(self):
+        # The driver lists two states this GPU never enters.
+        reading = gpu_state.summarize([("OFF", 20), ("P1", 10), ("P12", 0), ("P13", 70), ("P14", 0), ("P15", 0)], joules=3.5)
         self.assertAlmostEqual(reading["top_share"], 70 / 80)
+        self.assertEqual(reading["fastest"], 3)
         self.assertEqual(reading["states"], {"OFF": .2, "P1": .1, "P13": .7})
         self.assertEqual(reading["joules"], 3.5)
 
     def test_a_gpu_that_did_no_work_has_no_top_share(self):
         self.assertIsNone(gpu_state.summarize([("OFF", 50), ("P1", 0), ("P13", 0)])["top_share"])
-        self.assertEqual(gpu_state.summarize([]), {"top_share": None, "states": {}, "joules": None})
+        self.assertEqual(gpu_state.summarize([]), {"top_share": None, "fastest": None, "states": {}, "joules": None})
 
-    def test_a_capped_gpu_shows_as_time_below_the_top_state(self):
-        capped = gpu_state.summarize([("OFF", 2), ("P11", 45), ("P12", 45), ("P13", 8)])
-        self.assertLess(capped["top_share"], .1)
+    def test_a_capped_gpu_shows_as_time_below_the_fastest_state_seen(self):
+        states = ["OFF", "P11", "P12", "P13", "P14"]
+        cool = gpu_state.summarize(list(zip(states, [2, 0, 1, 97, 0])))
+        capped = gpu_state.summarize(list(zip(states, [2, 45, 45, 8, 0])), top=cool["fastest"])
+        self.assertAlmostEqual(capped["top_share"], 8 / 98)
+        self.assertEqual(capped["fastest"], 3, "a capped reading does not lower the fastest state")
+
+    def test_a_brief_visit_to_a_faster_state_does_not_become_the_fastest(self):
+        reading = gpu_state.summarize([("OFF", 0), ("P12", 95), ("P13", 5)], top=None)
+        self.assertEqual(reading["fastest"], 1)
+        self.assertAlmostEqual(reading["top_share"], .95)
 
     def test_gpu_time_is_added_up_for_each_process(self):
         self.assertEqual(gpu_state.parse_clients(LISTING),
@@ -77,7 +87,7 @@ class GpuStateTests(unittest.TestCase):
         if reader is None:
             self.skipTest("this Mac does not report GPU states")
         reading = reader.read()
-        self.assertEqual(set(reading), {"top_share", "states", "joules"})
+        self.assertEqual(set(reading), {"top_share", "fastest", "states", "joules"})
         self.assertAlmostEqual(sum(reading["states"].values()), 1, places=6)
 
 

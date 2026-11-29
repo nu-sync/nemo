@@ -249,6 +249,24 @@ Recordings under two seconds have no preview, so only the hold sent with their f
 
 Evidence is in `artifacts/performance/drift-20261129/` (`gap-1.json`, `hold-2.json` to `hold-4.json`, `hold_power.py`) and `artifacts/performance/hold-20261129/`.
 
+## Sustained load caps the GPU
+
+For days, benchmark runs met a machine that was 8–48% slow for a while with idle processors, and identical code compared as 7–17% apart. The frequency states explain it. Warm passes draw 57–60 W on the GPU. From a cool start the GPU held `P13` for 97% of its working time for about 14 seconds, then macOS moved it to `P12` and `P11`:
+
+| Seconds of back-to-back passes | In `P13` | GPU power | Pass over 24 clips |
+| ---: | ---: | ---: | ---: |
+| 0–14 | 97% | 57–59 W | 3,005–3,033 ms |
+| 17–40 | 18–57% | 55–57 W | 3,088–3,156 ms |
+| 48–127 | 2–13% | 49–51 W | 3,153–3,222 ms |
+
+A 20-second rest did not lift it. A deeper cap followed some rests: passes with 11–12% of their working time in `P13` took 3,677–3,728 ms, 24% over. macOS's thermal pressure level read 0 for the first 48 seconds of capping, and through whole runs of shorter bursts, so it cannot stand in for the states. The Mac was in High Power mode on AC throughout.
+
+Other processes on the GPU cost less: a browser tab that drew 100–250 ms of GPU time during a 3-second pass slowed it 1.5–2.5%. The IORegistry lists each process's accumulated GPU time, so the benchmark can name it.
+
+Dictation does not reach the cap. A request every second with the hold between them, as a recording's previews arrive, kept `P13` for 99–100% of each request over 70 seconds, at 98–99 ms a request.
+
+`benchmark-stop.py` now sets aside a warm pass that left `P13` for more than 10% of its working time or shared the GPU for more than 3% of the pass, rests after a capped pass, and spaces its loads. Two rounds of one helper against a copy of itself then gave +0.2% on total time (−0.1% to +0.5%), with one capped pass set aside. Evidence is in `artifacts/performance/drift-20261129/` (`run-2.json`, `cycles.py`, `long_hold.py`, `same-2` to `same-4`).
+
 ## Sending the recording before the microphone closes
 
 Until November 29, 2026, Stop closed the microphone, then built the recording and sent it. Over 177 warm field dictations of 5–15 seconds, `finalization_ms` was 20.0 ms at the median and 23.9 ms at p95. Across all lengths it fitted 17.6 ms plus 0.28 ms per second of audio. The fixed part was closing the audio stream, which the transcript does not need.
