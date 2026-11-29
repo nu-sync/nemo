@@ -72,7 +72,9 @@ Read a summary in this order:
    before Stop.
 4. `cold_dictations` and `waited_for_load`: how many dictations a model load ran
    in, and how many of those were still waiting for it after Stop. The rest
-   loaded while the person was speaking.
+   loaded while the person was speaking. `warm_start_rate` and
+   `ready_at_stop_rate` are the same two counts as shares of all dictations,
+   and `model_unloads` counts unloads by reason.
 5. `cold` and `warm`: outcomes, cancel rate and delivered timings for each
    group. `load_wait_ms` under `cold` is the wait after Stop.
 6. `model_loads`: loads that `succeeded`, were `canceled` along with their

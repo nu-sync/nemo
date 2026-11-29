@@ -13,6 +13,7 @@ mod network;
 mod output;
 mod permissions;
 mod prerequisite;
+mod presence;
 mod readiness;
 mod replay;
 mod settings;
@@ -197,6 +198,8 @@ enum Event {
     InputsChanged(Instant, Result<audio::Inputs>),
     Finished(u64, Result<Outcome>),
     WorkerUnloaded,
+    /// The person came back and the model is loaded again.
+    WorkerLoaded,
 }
 enum Job {
     DuringRecording(Weak<audio::RecordingPreview>, audio::RecordingWork),
@@ -743,17 +746,31 @@ fn start_recording(
 
 /// The one thread that owns the engine: it runs jobs in order and unloads the model
 /// after `idle_timeout` without one. `report` returns false once the event loop is gone.
+/// `since_input` says how long ago the person last touched the machine, or `None` when
+/// the idle timeout should count from the last dictation alone. With it, the model stays
+/// loaded while they are there, unloads once they have been away for the timeout, and is
+/// loaded again when they return. `stopped` is the flag a stop of the engine sets.
+#[allow(clippy::too_many_arguments)]
 fn worker(
     receiver: mpsc::Receiver<Job>,
     mut backend: engines::Engines,
     mut downloader: Option<download::Downloader>,
     idle_timeout: Duration,
     busy: Arc<AtomicBool>,
+    since_input: impl Fn() -> Option<Duration>,
+    stopped: Arc<AtomicBool>,
     report: impl Fn(Event) -> bool,
 ) {
+    // Unloaded because the person left. Their return loads the model again.
+    let mut left = false;
+    let mut wait = idle_timeout;
     loop {
-        let received = if !idle_timeout.is_zero() && backend.loaded() {
-            receiver.recv_timeout(idle_timeout)
+        let loaded = backend.loaded();
+        left &= !loaded;
+        let received = if !idle_timeout.is_zero() && loaded {
+            receiver.recv_timeout(wait)
+        } else if left {
+            receiver.recv_timeout(presence::RETURN_POLL)
         } else {
             receiver
                 .recv()
@@ -761,6 +778,7 @@ fn worker(
         };
         match received {
             Ok(job) => {
+                wait = idle_timeout;
                 let (id, result) = match job {
                     Job::DuringRecording(session, work) => {
                         if let Some(recording) = session.upgrade() {
@@ -824,9 +842,38 @@ fn worker(
                     break;
                 }
             }
+            Err(mpsc::RecvTimeoutError::Timeout) if left => {
+                if presence::returned(since_input()) {
+                    left = false;
+                    // A stop of the engine during this load must read as a cancel.
+                    stopped.store(false, Ordering::Release);
+                    match backend.ready(&stopped) {
+                        Ok(_) => {
+                            report(Event::WorkerLoaded);
+                        }
+                        Err(error) => {
+                            eprintln!("Model preparation failed: {error:#}");
+                            if backend::at_fault(&error) {
+                                backend.unload();
+                            }
+                        }
+                    }
+                }
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if !busy.load(Ordering::Acquire) && backend.unload() {
-                    report(Event::WorkerUnloaded);
+                match presence::idle_step(idle_timeout, since_input()) {
+                    presence::Idle::Stay(longer) => wait = longer,
+                    presence::Idle::Unload { away } => {
+                        wait = idle_timeout;
+                        if !busy.load(Ordering::Acquire) && backend.unload() {
+                            left = away;
+                            telemetry::emit(
+                                "model_unload",
+                                serde_json::json!({"reason": if away { "away" } else { "idle" }}),
+                            );
+                            report(Event::WorkerUnloaded);
+                        }
+                    }
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -994,6 +1041,7 @@ fn run(mut config: Config) -> Result<()> {
         serde_json::json!({
             "backend": config.backend.label(),
             "idle_unload_seconds": config.idle_seconds(),
+            "stay_loaded_while_present": config.stays_loaded_while_present(),
             "preload_model": config.preload_model,
             "paste": config.paste,
             "max_recording_seconds": config.max_recording_seconds,
@@ -1070,6 +1118,11 @@ fn run(mut config: Config) -> Result<()> {
     // model in the middle of a dictation that outlasts it.
     let busy = Arc::new(AtomicBool::new(false));
     let worker_busy = busy.clone();
+    // Set when the engine is stopped under a load nobody is waiting for: the launch preload
+    // and the load that greets a person's return.
+    let preload_canceled = Arc::new(AtomicBool::new(false));
+    let worker_stopped = preload_canceled.clone();
+    let watch_presence = config.stays_loaded_while_present();
     thread::spawn(move || {
         worker(
             receiver,
@@ -1077,6 +1130,8 @@ fn run(mut config: Config) -> Result<()> {
             downloader,
             idle_timeout,
             worker_busy,
+            move || watch_presence.then(presence::since_input).flatten(),
+            worker_stopped,
             |event| proxy.send_event(event).is_ok(),
         )
     });
@@ -1189,7 +1244,6 @@ fn run(mut config: Config) -> Result<()> {
             }
         };
     let store = model::Store::managed();
-    let preload_canceled = Arc::new(AtomicBool::new(false));
     match startup_action(
         &config,
         bootstrap::bundled(),
@@ -1505,6 +1559,12 @@ fn run(mut config: Config) -> Result<()> {
             TaoEvent::UserEvent(Event::WorkerUnloaded) => {
                 if matches!(state, State::Idle) {
                     set_status("Model unloaded");
+                }
+                None
+            }
+            TaoEvent::UserEvent(Event::WorkerLoaded) => {
+                if matches!(state, State::Idle) {
+                    set_status("Model loaded");
                 }
                 None
             }
@@ -1869,6 +1929,15 @@ mod worker_tests {
 
     /// A worker serving a loaded engine that answers `response` once.
     fn start(response: &'static str, idle_timeout: Duration) -> Running {
+        start_watching(response, idle_timeout, || None)
+    }
+
+    /// The same, told by `since_input` how long ago the person touched the machine.
+    fn start_watching(
+        response: &'static str,
+        idle_timeout: Duration,
+        since_input: impl Fn() -> Option<Duration> + Send + 'static,
+    ) -> Running {
         let (engine, _server) = fake::engine(response);
         let process = engine.process.clone();
         let (jobs, receiver) = mpsc::channel();
@@ -1882,6 +1951,8 @@ mod worker_tests {
                 None,
                 idle_timeout,
                 worker_busy,
+                since_input,
+                flag(false),
                 |event| sender.send(event).is_ok(),
             )
         });
@@ -1959,6 +2030,79 @@ mod worker_tests {
         running.busy.store(false, Ordering::Release);
         assert!(matches!(next(&running), Event::WorkerUnloaded));
         assert!(!running.process.loaded());
+    }
+
+    #[test]
+    fn a_person_at_the_machine_keeps_the_model_past_the_idle_timeout() {
+        let idle = Duration::from_millis(50);
+        let quiet_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let clock = quiet_ms.clone();
+        let running = start_watching(fake::NO_SPEECH, idle, move || {
+            Some(Duration::from_millis(clock.load(Ordering::Acquire)))
+        });
+        assert!(
+            running.events.recv_timeout(idle * 6).is_err(),
+            "they touched the machine a moment ago"
+        );
+        assert!(running.process.loaded());
+        // They leave: no input for longer than the timeout.
+        quiet_ms.store(60_000, Ordering::Release);
+        assert!(matches!(next(&running), Event::WorkerUnloaded));
+        assert!(!running.process.loaded());
+    }
+
+    /// The real engine through a whole absence: unloaded once the person has been away
+    /// for the timeout, and loaded again when they return. Give it a data directory of
+    /// its own, with a `config.toml` that selects `mlx-audio` and a `models` directory:
+    /// the engine writes `inference.log` there.
+    #[test]
+    #[ignore = "loads the provisioned MLX model twice; needs an isolated NEMO_DATA_DIR"]
+    fn the_real_model_unloads_when_the_person_leaves_and_returns_with_them() {
+        let config = config::Config::load().unwrap();
+        assert!(config.stays_loaded_while_present());
+        let process = backend::Process::default();
+        let mut engine =
+            engines::Engines::new(config, process.clone(), engines::Status::default()).unwrap();
+        engine.ready(&AtomicBool::new(false)).unwrap();
+        let quiet_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let clock = quiet_ms.clone();
+        let (_jobs, receiver) = mpsc::channel();
+        let (sender, events) = mpsc::channel();
+        thread::spawn(move || {
+            worker(
+                receiver,
+                engine,
+                None,
+                Duration::from_millis(300),
+                flag(false),
+                move || Some(Duration::from_millis(clock.load(Ordering::Acquire))),
+                flag(false),
+                |event| sender.send(event).is_ok(),
+            )
+        });
+        assert!(
+            events.recv_timeout(Duration::from_secs(3)).is_err(),
+            "the person is at the machine"
+        );
+        assert!(process.loaded());
+        quiet_ms.store(3_600_000, Ordering::Release);
+        let unloaded = events.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(unloaded, Event::WorkerUnloaded));
+        assert!(!process.loaded());
+        assert!(
+            events.recv_timeout(Duration::from_secs(6)).is_err(),
+            "nothing loads while they are away"
+        );
+        quiet_ms.store(200, Ordering::Release);
+        let returned = Instant::now();
+        let loaded = events.recv_timeout(Duration::from_secs(120)).unwrap();
+        assert!(matches!(loaded, Event::WorkerLoaded));
+        assert!(process.loaded());
+        eprintln!(
+            "loaded again {:.1} s after the return",
+            returned.elapsed().as_secs_f64()
+        );
+        process.shutdown();
     }
 
     #[test]

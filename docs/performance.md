@@ -202,6 +202,24 @@ A hint cannot remove the pass that checks it. With one preview ending half a sec
 
 The scripts and results are in `artifacts/performance/pre-stop-20261129/`.
 
+## Staying loaded while the person is at the Mac
+
+From November 22 to 29, 2026, the dictation log holds 449 dictations. In 34 of them (7.6%) the model was not loaded when recording began, and 11 (2.4%) were still waiting for it after Stop, for 137 to 4,705 ms. A load took 2.9 seconds at the median and 5.3 at the 90th percentile, and 20% of recordings are shorter than 3 seconds.
+
+| Why the model was not loaded | Dictations | Waited after Stop |
+| --- | ---: | ---: |
+| The 20-minute idle timeout had passed (20 minutes to 24 hours since the last dictation) | 29 | 8 |
+| The dictation before it was canceled during its load, which stops the load | 4 | 2 |
+| The first dictation after the app started | 1 | 1 |
+
+The timeout counted from the last dictation, so it unloaded the model under someone who was still working. With MLX it now counts from the last keyboard, mouse or trackpad input. The model stays loaded while the person is at the Mac, unloads once they have been away for the timeout, and is loaded again when they return. An unloaded daemon looks for input every 2 seconds. `CGEventSourceSecondsSinceLastEventType` gives the time of the last hardware input without a permission, and Nemo's own paste keystroke does not count. `stay_loaded_while_present = false` restores the old count, and the included engine keeps it.
+
+A worker test drives the real engine through an absence with a clock in place of the person: it stayed loaded while they were present, unloaded when they left, loaded nothing while they were away, and was loaded again 2.3 seconds after their return.
+
+**Cost.** The model holds about 25 GB whenever the person is at the Mac, where it used to hold it for 20 minutes after each dictation. On this Mac an earlier what-if put never unloading at 78 of 79 awake hours loaded, against 35 for a one-hour timeout.
+
+**Not measured.** How many of the 29 this avoids: the log does not record input, so it cannot say how often the hotkey is the first thing a person touches after an absence. Builds with this change write `model_unload` with its reason, and `telemetry-report.py` reports `warm_start_rate` and `ready_at_stop_rate` (92.4% and 97.6% over these 449), so the next week of use answers it. The other five dictations are untouched: a canceled dictation still stops its load.
+
 ## Holding the GPU at speed until Stop
 
 A request sent after idle time was slower than the same request sent back to back, and on November 28 we could only say it "behaves like the GPU's clock ramping up again". On November 29 we read the GPU's frequency states directly. `libIOReport` reports, without root, how long the GPU spent in each state (`OFF`, then `P1` to `P13` on the M5 Max) and the energy it used. `scripts/gpu_state.py` reads them.

@@ -64,6 +64,10 @@ pub struct Config {
     /// Zero keeps a loaded engine resident until shutdown or an explicit unload.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idle_unload_seconds: Option<u64>,
+    /// Count the idle timeout from the last keyboard or mouse input instead of the last
+    /// dictation, and load the engine again when the person returns.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stay_loaded_while_present: Option<bool>,
     #[serde(skip_serializing_if = "is_default")]
     pub preload_model: bool,
     #[serde(skip_serializing_if = "is_default")]
@@ -103,6 +107,7 @@ impl Default for Config {
             mlx_runtime: None,
             mtp_draft_tokens: None,
             idle_unload_seconds: None,
+            stay_loaded_while_present: None,
             preload_model: false,
             model_warmup: false,
             inference_threads: 0,
@@ -161,6 +166,14 @@ impl Config {
             Backend::MlxAudio => 20 * 60,
             Backend::NemoSpeech => 60,
         })
+    }
+
+    /// MLX takes about three seconds to load, long enough to outlast a short recording, so
+    /// it stays loaded while the person is at the machine. The included engine keeps its
+    /// one-minute timeout from the last dictation.
+    pub fn stays_loaded_while_present(&self) -> bool {
+        self.stay_loaded_while_present
+            .unwrap_or(self.backend == Backend::MlxAudio)
     }
 
     pub fn recording_previews(&self) -> bool {
@@ -371,6 +384,19 @@ mod tests {
             assert_eq!(config.idle_seconds(), seconds);
             assert!(!config.recording_previews());
         }
+    }
+
+    #[test]
+    fn only_mlx_stays_loaded_while_the_person_is_present_unless_told_otherwise() {
+        let mlx: Config = toml::from_str("backend = 'mlx-audio'").unwrap();
+        assert!(mlx.stays_loaded_while_present());
+        assert!(!Config::default().stays_loaded_while_present());
+        let off: Config =
+            toml::from_str("backend = 'mlx-audio'\nstay_loaded_while_present = false").unwrap();
+        assert!(!off.stays_loaded_while_present());
+        let on: Config = toml::from_str("stay_loaded_while_present = true").unwrap();
+        assert!(on.stays_loaded_while_present());
+        assert!(!toml::to_string(&mlx).unwrap().contains("stay_loaded"));
     }
 
     #[test]
