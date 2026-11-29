@@ -20,7 +20,7 @@ One JSON object per line. Source: `src/telemetry.rs` and its call sites.
 | `daemon_started` | The app starts | `backend`, `idle_unload_seconds`, `preload_model`, `paste`, `max_recording_seconds` |
 | `model_load` | An engine load finishes or fails | `engine`, `identity`, `load_ms` |
 | `capture_start` | The microphone opened or failed to | `microphone_start_ms`, `recording_started` |
-| `audio_finalized` | Stop closed the stream and built the WAV | `finalization_ms` |
+| `audio_finalized` | Stop closed the stream and built the WAV | `finalization_ms`, `preview_seconds`, `trailing_quiet_ms` |
 | `inference_started` | The worker took the transcription job | `stop_to_inference_ms` |
 | `transcription` | The engine answered or failed | `engine`, `audio_seconds`, `request_ms`, `model_load_ms`, `total_ms`, `reused_model`, `real_time_factor`, `preview_tokens` |
 | `delivery` | The clipboard write and paste dispatch finished | `delivery_ms`, `stop_to_dispatch_ms` |
@@ -48,6 +48,23 @@ the tokens it verifies, and drops a hint that does not fit beside a long
 recording, so the count is tokens offered, not tokens used. Builds older than
 commit `0dcb1a2` (November 23, 2026) do not write the field.
 
+`preview_seconds` is the seconds of audio covered by the recording preview
+whose tokens became the hint: 7 when the hint came from the 7-second preview.
+It is `null` when there was no hint. A build that records the field always
+writes the key, so a missing key means an older build, not a missing hint.
+`audio_seconds` minus `preview_seconds` is the audio the hint does not cover.
+That can be more than the spacing between previews, because a preview that had
+not finished at Stop is not the hint.
+
+`trailing_quiet_ms` is how long the recording was quiet before Stop: the time
+from the end of the last sound to the end of the recording. Sound is a 10 ms
+window with an RMS of 0.01 or more, the level the daemon treats as voice, and
+the windows are counted back from the end. A recording with no sound at that
+level reports its whole length. The field is a duration; it holds no audio and
+no text.
+
+Both fields are `null` when finalization failed. Older builds write neither.
+
 ## A delivered dictation, in order
 
 ```text
@@ -69,14 +86,26 @@ is in the log.
 | `load_ms`, `load_outcome` | From that load. `load_outcome` is `succeeded`, `canceled` or `failed` |
 | `waited_for_load` | The load was logged after `audio_finalized`, so the dictation waited for it after Stop |
 | `load_wait_ms` | `stop_to_inference_ms` minus `finalization_ms`: the wait for the inference worker once the audio was ready. On a cold dictation it is the rest of the load; on a warm one it is about a millisecond |
-| `seconds_past_preview` | `audio_seconds` minus the last preview point the recording reached; `null` under 2 s |
+| `seconds_past_preview` | `audio_seconds` minus `preview_seconds` where the build logged it, and `null` where it logged `null`. On older rows, `audio_seconds` minus the last preview point the recording reached on its build's schedule, and `null` when it reached none |
+| `gap_source` | Where `seconds_past_preview` came from: `recorded`, `derived from 2/4/8/12/18/24 s` or `derived from 3/6/12/24 s` |
 
-`seconds_past_preview` assumes previews at 2, 4, 8, 12, 18 and 24 seconds
-(`PREVIEW_SECONDS` in `src/audio.rs`). The log does not record the schedule.
-Builds older than commit `0dcb1a2` previewed at 3, 6, 12 and 24 seconds, and
-builds from there to `a5a3f12` (November 24, 2026) had no 18-second preview, so
-the field is wrong for those builds wherever the schedules differ. A delivered
-row with no `preview_tokens` comes from a build on the oldest schedule.
+A `recorded` gap runs from the preview that became the hint. A derived gap runs
+from the last preview point the recording reached, whether or not that preview
+finished in time, because older builds did not say which preview hinted a
+recording. The report picks the schedule (`PREVIEW_SECONDS` in `src/audio.rs`
+at the time) from what the row logged:
+
+| The row has | Its build | Schedule used |
+| --- | --- | --- |
+| No `preview_tokens` | Older than commit `0dcb1a2` | 3, 6, 12 and 24 seconds |
+| `preview_tokens`, no `preview_seconds` | From `0dcb1a2` on | 2, 4, 8, 12, 18 and 24 seconds |
+| `preview_seconds` | Records the preview | None: the gap is recorded |
+
+The middle row is wrong for two kinds of build. Builds from `0dcb1a2` to
+`a5a3f12` (November 24, 2026) had no 18-second preview, so their derived gap is
+too short for recordings of 18 to 24 seconds. Builds from commit `635bab7`
+(November 29, 2026) preview every second up to 16 seconds, so one that does not
+log `preview_seconds` gets a derived gap that is too long.
 
 ## What is not recorded
 

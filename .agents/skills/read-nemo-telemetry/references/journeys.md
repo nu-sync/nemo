@@ -9,7 +9,7 @@ Run from the repository root. Every journey except the last only reads the log.
 | Compare builds | `telemetry-report.py --by build` | One group per build; the running build's key matches `nemo identity` |
 | Find when it started | `telemetry-report.py --by day`, then `--since`/`--until` | The window narrows to the first day or minute the outcome or timing changed |
 | Explain the slow tail | `telemetry-report.py --tail` | Every dictation above the p95 `stop_to_dispatch_ms` has its step times and one `label` |
-| Request time after a preview | `telemetry-report.py --previews` | Warm `request_ms` in 1-second bins past the last preview point, for builds on one preview schedule |
+| Request time after a preview | `telemetry-report.py --previews` | Warm `request_ms` in 1-second bins past the last preview, and a `gap_source` that says how many rows recorded the gap |
 | Isolated CLI events | Dev binary, temporary `NEMO_DATA_DIR` | Stamped `model_load` and `transcription` events from a build that is not installed |
 
 ## Health summary
@@ -60,13 +60,16 @@ than 20 delivered dictations has an empty tail, because its p95 is its maximum.
 uv run --no-project scripts/telemetry-report.py --previews --since 2026-11-25
 ```
 
-`seconds_past_preview` is wrong for builds on an older preview schedule. The
-current one dates from commit `a5a3f12` (November 24, 2026), so replace the
-date with the day the first build that includes it was installed; the
-`daemon_started` events in the log give each build's start. Read
-`request_ms_2_to_24_s` across its bins first, then check that the same pattern
-holds inside each band of `request_ms_by_length`. A bin with a handful of
-dictations is a lead only.
+`gap_source` counts the rows whose `seconds_past_preview` is `recorded` and the
+rows where it is derived from an older build's preview schedule. The two are
+not the same measure, and builds on different schedules preview at different
+rates, so do not pool them: replace the date with the day the builds to read
+were installed, or add `--by build`. The `daemon_started` events in the log
+give each build's start, and the
+[event reference](events.md#what-the-report-derives) says which builds a
+derived gap is wrong for. Read `request_ms_2_to_24_s` across its bins first,
+then check that the same pattern holds inside each band of
+`request_ms_by_length`. A bin with a handful of dictations is a lead only.
 
 ## Isolated CLI events
 

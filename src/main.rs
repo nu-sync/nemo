@@ -858,6 +858,20 @@ fn canceled_status(result: &Result<Outcome>) -> &'static str {
     }
 }
 
+/// What `audio_finalized` records. `preview_seconds` is always written: null says no
+/// preview hinted the recording, and only a build older than the field leaves it out.
+fn finalized_fields(
+    recording: &Result<audio::FinishedRecording>,
+    finalization_ms: f64,
+) -> serde_json::Value {
+    let audio = recording.as_ref().ok();
+    serde_json::json!({
+        "finalization_ms": finalization_ms,
+        "preview_seconds": audio.and_then(|audio| audio.preview_seconds),
+        "trailing_quiet_ms": audio.map(|audio| audio.trailing_quiet_ms),
+    })
+}
+
 fn run(mut config: Config) -> Result<()> {
     let server = control::Server::bind()?;
     let store = model::Store::managed();
@@ -1633,9 +1647,9 @@ fn run(mut config: Config) -> Result<()> {
                         let proxy = recording_proxy.clone();
                         thread::spawn(move || {
                             let recording = audio.finish(preview);
-                            telemetry::emit_result("audio_finalized", &recording, serde_json::json!({
-                                "finalization_ms": stopped.elapsed().as_secs_f64() * 1000.0,
-                            }));
+                            let fields = finalized_fields(&recording, stopped.elapsed().as_secs_f64() * 1000.0);
+                            telemetry::emit_result("audio_finalized", &recording, fields);
+                            let recording = recording.map(|audio| (audio.wav, audio.hint));
                             let _ = proxy.send_event(Event::RecordingFinished(id, recording, stopped));
                         });
                         state = State::Working {
@@ -2002,6 +2016,32 @@ mod worker_tests {
         assert_eq!(
             canceled_status(&Err(anyhow::anyhow!("Canceled"))),
             "Canceled"
+        );
+    }
+
+    #[test]
+    fn audio_finalized_says_which_preview_hinted_the_recording_or_that_none_did() {
+        let finished = |preview_seconds| {
+            Ok(audio::FinishedRecording {
+                wav: vec![],
+                hint: vec![],
+                preview_seconds,
+                trailing_quiet_ms: 430.0,
+            })
+        };
+        assert_eq!(
+            finalized_fields(&finished(Some(7)), 21.5),
+            serde_json::json!({"finalization_ms": 21.5, "preview_seconds": 7, "trailing_quiet_ms": 430.0})
+        );
+        let unhinted = finalized_fields(&finished(None), 21.5);
+        assert_eq!(
+            unhinted.get("preview_seconds"),
+            Some(&serde_json::Value::Null)
+        );
+        let failed = finalized_fields(&Err(anyhow::anyhow!("No audio detected")), 3.0);
+        assert_eq!(
+            failed,
+            serde_json::json!({"finalization_ms": 3.0, "preview_seconds": null, "trailing_quiet_ms": null})
         );
     }
 }

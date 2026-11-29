@@ -3,8 +3,8 @@
 
 Reads only stamped events (those with `ts`); older lines are counted and skipped.
 Events carry no audio or transcript text, but `error` can name a microphone or a path.
-A dictation is cold when a model load belongs to it. `seconds_past_preview` is derived from
-the 2/4/8/12/18/24 s preview schedule, which the log does not record.
+A dictation is cold when a model load belongs to it. `seconds_past_preview` is recorded on rows
+whose build logs `preview_seconds`, and derived from that build's preview schedule on older rows.
 """
 
 import argparse
@@ -19,29 +19,40 @@ from speech_corpus import distribution
 # Step event -> the fields a dictation row takes from it.
 STEP_FIELDS = {
     "capture_start": ("microphone_start_ms",),
-    "audio_finalized": ("finalization_ms",),
+    "audio_finalized": ("finalization_ms", "trailing_quiet_ms"),
     "inference_started": ("stop_to_inference_ms",),
     "transcription": ("audio_seconds", "request_ms", "reused_model", "engine", "preview_tokens"),
     "delivery": ("delivery_ms", "stop_to_dispatch_ms"),
 }
 TIMINGS = ("microphone_start_ms", "finalization_ms", "stop_to_inference_ms", "load_wait_ms", "request_ms",
-           "stop_to_dispatch_ms", "duration_ms")
-# Recording lengths at which the daemon asks for a preview (PREVIEW_SECONDS in src/audio.rs).
-# The log does not record the schedule, so what is derived from it holds only for builds on it.
-PREVIEW_SECONDS = (2, 4, 8, 12, 18, 24)
+           "stop_to_dispatch_ms", "duration_ms", "trailing_quiet_ms")
+# Recording lengths at which older builds asked for a preview (PREVIEW_SECONDS in src/audio.rs then).
+# Those builds did not record which preview hinted a recording. The log tells the two apart only by
+# whether the build logged preview_tokens: the schedule changed in the commit that added the field.
+SCHEDULE_WITHOUT_TOKENS = (3, 6, 12, 24)
+SCHEDULE_WITH_TOKENS = (2, 4, 8, 12, 18, 24)
+# Recording length bands. No build previews a recording past the last edge.
+LENGTH_SECONDS = (2, 4, 8, 12, 18, 24)
 GAP_SECONDS = (0, 1, 2, 3, 4)
-# A recording that ends this long after its last preview point has outlived the GPU residency the
-# preview left (about 2 s, docs/performance.md) and holds more audio than its hint covers.
+# A recording that ends this long after the preview its gap is measured from holds more audio than
+# its hint covers. Where the gap is derived from a schedule, it has also outlived the GPU residency
+# that preview left (about 2 s, docs/performance.md).
 LATE_SECONDS = 2
 SCOPE = ("stop_to_dispatch_ms is stop to paste dispatch, NOT visible insertion; timings cover delivered dictations only; "
          "ts is UTC; a cold dictation is one a model load belongs to, and it waited_for_load when that load ended "
-         "after Stop; load_wait_ms is stop_to_inference_ms minus finalization_ms")
-DERIVED = ("seconds_past_preview is derived, not logged: audio_seconds minus the last of the 2/4/8/12/18/24 s "
-           "preview points the recording reached, so it is valid only for builds on that schedule; "
-           "preview_tokens counts hint tokens offered at Stop, not tokens the engine kept")
+         "after Stop; load_wait_ms is stop_to_inference_ms minus finalization_ms; trailing_quiet_ms is how long the "
+         "recording was quiet before Stop, on builds that record it")
+PREVIEW_GAP = ("seconds_past_preview runs from a recording's last preview to its end, and gap_source says where each "
+               "row's value comes from. On `recorded` rows the build logged preview_seconds, the audio covered by the "
+               "preview behind the hint: the gap is audio_seconds minus preview_seconds, and there is none when "
+               "preview_seconds is null, which means no hint. On the other rows it is derived, not logged: "
+               "audio_seconds minus the last preview point the recording reached on the schedule its build used, "
+               "2/4/8/12/18/24 s for rows that log preview_tokens and 3/6/12/24 s for rows that do not. A derived "
+               "gap is too long for a build that previews every second without logging preview_seconds; "
+               "preview_tokens counts hint tokens offered at Stop, not tokens the engine kept")
 TAIL_STEPS = ("finalization_ms", "load_wait_ms", "request_ms", "delivery_ms")
 TAIL_FIELDS = ("dictation", "ts", "build", "audio_seconds", "stop_to_dispatch_ms", *TAIL_STEPS, "cold",
-               "preview_tokens", "seconds_past_preview")
+               "preview_tokens", "seconds_past_preview", "gap_source")
 
 
 def stamped_events(lines):
@@ -86,10 +97,30 @@ def load_dictation(event, rows):
                  if row["dictation"] - 1 <= began <= row["dictation"] + (row.get("duration_ms") or 0)), None)
 
 
-def seconds_past_preview(audio_seconds):
-    """Seconds from the last preview point the recording reached to its end; None if it reached none."""
-    reached = [point for point in PREVIEW_SECONDS if point <= audio_seconds]
-    return round(audio_seconds - reached[-1], 3) if reached else None
+def preview_schedule(row):
+    """The schedule a row's preview gap is derived from; None when its build recorded which preview hinted it."""
+    if "preview_seconds" in row:
+        return None
+    return SCHEDULE_WITH_TOKENS if "preview_tokens" in row else SCHEDULE_WITHOUT_TOKENS
+
+
+def gap_source(row):
+    schedule = preview_schedule(row)
+    return "recorded" if schedule is None else f"derived from {'/'.join(map(str, schedule))} s"
+
+
+def seconds_past_preview(row):
+    """Seconds from the preview behind a recording's hint to its end; None when there was no such preview.
+
+    A build that logs preview_seconds names the preview, or says with null that there was no hint.
+    For an older build, the last point the recording reached on that build's schedule stands in.
+    """
+    schedule = preview_schedule(row)
+    if schedule is None:
+        covered = row["preview_seconds"]
+    else:
+        covered = max((point for point in schedule if point <= row["audio_seconds"]), default=None)
+    return None if covered is None else round(row["audio_seconds"] - covered, 3)
 
 
 def dictation_rows(events):
@@ -112,6 +143,9 @@ def dictation_rows(events):
                        waited_for_load="finalization_ms" in row)
         elif kind in STEP_FIELDS:
             row.update({key: event[key] for key in STEP_FIELDS[kind] if event.get(key) is not None})
+            if kind == "audio_finalized" and "preview_seconds" in event:
+                # Kept when null too: that is a build saying no preview hinted the recording.
+                row["preview_seconds"] = event["preview_seconds"]
         if event.get("success") is False:
             row["failed_steps"].append(f"{kind}: {event.get('error')}")
     for row in rows.values():
@@ -120,7 +154,7 @@ def dictation_rows(events):
             # rest of the model load, on a warm one a millisecond or two.
             row["load_wait_ms"] = round(row["stop_to_inference_ms"] - row["finalization_ms"], 3)
         if "audio_seconds" in row:
-            row["seconds_past_preview"] = seconds_past_preview(row["audio_seconds"])
+            row.update(seconds_past_preview=seconds_past_preview(row), gap_source=gap_source(row))
     return list(rows.values())
 
 
@@ -175,11 +209,12 @@ def band(value, edges):
 
 
 def by_gap(rows):
-    """request_ms spread for each second past the last preview point the recordings ended at."""
+    """request_ms spread for each second past the last preview the recordings ended at, those with none first."""
     bins = {}
-    for row in sorted(rows, key=lambda row: row["seconds_past_preview"] or 0):
-        gap = row["seconds_past_preview"]
-        bins.setdefault("no preview point" if gap is None else band(gap, GAP_SECONDS), []).append(row["request_ms"])
+    gaps = sorted(((row["seconds_past_preview"], row["request_ms"]) for row in rows),
+                  key=lambda pair: -1 if pair[0] is None else pair[0])
+    for gap, request_ms in gaps:
+        bins.setdefault("no preview" if gap is None else band(gap, GAP_SECONDS), []).append(request_ms)
     return {gap: distribution(values) for gap, values in bins.items()}
 
 
@@ -190,16 +225,19 @@ def previews(rows, _events):
     """
     warm = sorted((row for row in rows if row["outcome"] == "delivered" and not row["cold"]
                    and "audio_seconds" in row and "request_ms" in row), key=lambda row: row["audio_seconds"])
-    first, last = PREVIEW_SECONDS[0], PREVIEW_SECONDS[-1]
+    first, last = LENGTH_SECONDS[0], LENGTH_SECONDS[-1]
     lengths = {}
     for row in warm:
-        lengths.setdefault(band(row["audio_seconds"], PREVIEW_SECONDS), []).append(row)
-    hinted = [row for row in warm if row["audio_seconds"] >= first and "preview_tokens" in row]
-    offered = sum(row["preview_tokens"] > 0 for row in hinted)
+        lengths.setdefault(band(row["audio_seconds"], LENGTH_SECONDS), []).append(row)
+    long_enough = [row for row in warm if row["audio_seconds"] >= first]
+    # Only a build that logs preview_tokens says whether a hint was offered.
+    logged = [row for row in long_enough if "preview_tokens" in row]
+    offered = sum(row["preview_tokens"] > 0 for row in logged)
     return {
         "warm_delivered": len(warm),
-        "hint_offered": {f"recordings_of_{first}_s_or_more": len(hinted), "offered": offered,
-                         "rate": round(offered / len(hinted), 4) if hinted else None},
+        "gap_source": dict(Counter(row["gap_source"] for row in warm).most_common()),
+        "hint_offered": {f"recordings_of_{first}_s_or_more": len(long_enough), "logged_preview_tokens": len(logged),
+                         "offered": offered, "rate": round(offered / len(logged), 4) if logged else None},
         f"request_ms_{first}_to_{last}_s": by_gap([row for row in warm if first <= row["audio_seconds"] < last]),
         "request_ms_by_length": {length: by_gap(group) for length, group in lengths.items()},
     }
@@ -212,7 +250,7 @@ def tail_label(row):
         return "cold start"
     if slowest != "request_ms" or "audio_seconds" not in row:
         return "unexplained"
-    if row["audio_seconds"] >= PREVIEW_SECONDS[-1]:
+    if row["audio_seconds"] >= LENGTH_SECONDS[-1]:
         return "long recording"
     if row["seconds_past_preview"] is None or row.get("preview_tokens") == 0:
         return "no hint"
@@ -245,7 +283,7 @@ def report(lines, by="all", since=None, until=None, view=summarize):
     rows = dictation_rows(events)
     keys = sorted({group_key(record, by) for record in rows + events})
     return {
-        "scope": SCOPE if view is summarize else f"{SCOPE}; {DERIVED}",
+        "scope": SCOPE if view is summarize else f"{SCOPE}; {PREVIEW_GAP}",
         "unstamped_events_skipped": unstamped,
         "first_ts": events[0]["ts"] if events else None,
         "last_ts": events[-1]["ts"] if events else None,
@@ -256,7 +294,7 @@ def report(lines, by="all", since=None, until=None, view=summarize):
 
 
 def trace(lines, which):
-    """Every event of one dictation: an ID, `last`, or `slowest` by stop_to_dispatch_ms."""
+    """Every event of one dictation: an ID, `last`, or the delivered one `slowest` by stop_to_dispatch_ms."""
     events, _ = stamped_events(lines)
     rows = dictation_rows(events)
     if not rows:
@@ -264,7 +302,11 @@ def trace(lines, which):
     if which == "last":
         identifier = rows[-1]["dictation"]
     elif which == "slowest":
-        identifier = max(rows, key=lambda row: row.get("stop_to_dispatch_ms") or 0)["dictation"]
+        # A delivery that failed or was canceled logs the field too, and it is not a slow dictation.
+        delivered = [row for row in rows if row["outcome"] == "delivered"]
+        if not delivered:
+            raise ValueError("no delivered dictations in the log")
+        identifier = max(delivered, key=lambda row: row.get("stop_to_dispatch_ms") or 0)["dictation"]
     else:
         identifier = int(which)
     found = [event for event in events if event.get("dictation") == identifier]
@@ -296,7 +338,7 @@ def main():
         result = dictation_rows([event for event in events
                                  if (args.since is None or event["ts"] >= args.since)
                                  and (args.until is None or event["ts"] < args.until)])
-        print(DERIVED, file=sys.stderr)
+        print(PREVIEW_GAP, file=sys.stderr)
     else:
         view = tail if args.tail else previews if args.previews else summarize
         result = report(lines, args.by, args.since, args.until, view)

@@ -67,7 +67,9 @@ Read a summary in this order:
 
 1. `outcomes` and `delivered_rate`: how many dictations reached the user.
 2. `failures` and `failed_steps`: the reasons, most common first.
-3. `delivered_timings`: where a delivered dictation spent its time.
+3. `delivered_timings`: where a delivered dictation spent its time. Its
+   `trailing_quiet_ms` is not a step: it is how long the recording was quiet
+   before Stop.
 4. `cold_dictations` and `waited_for_load`: how many dictations a model load ran
    in, and how many of those were still waiting for it after Stop. The rest
    loaded while the person was speaking.
@@ -91,17 +93,20 @@ those steps:
 | --- | --- |
 | `cold start` | Spent longest waiting for a model load |
 | `long recording` | Ran 24 seconds or more, past the last preview |
-| `no hint` | Was offered no preview tokens: it ended under 2 seconds, or no preview finished in time |
-| `late-ending` | Ended 2 seconds or more after its last preview point |
+| `no hint` | Was offered no preview tokens: it ended before its first preview, or no preview finished in time |
+| `late-ending` | Ended 2 seconds or more after its last preview |
 | `unexplained` | Fits none of these. Trace it with `--dictation <id>` |
 
 `--previews` prints `request_ms` by the seconds between a recording's last
-preview point and its end, in 1-second bins: pooled for recordings of 2 to 24
-seconds, then inside each length band. `hint_offered` is the share of
-recordings of 2 seconds or more that were offered preview tokens. The view
-covers warm delivered dictations only, because a model load holds up the
-previews of a cold one. Pool builds that share a preview schedule with
-`--since` and `--until`, or split them with `--by build`.
+preview and its end, in 1-second bins: pooled for recordings of 2 to 24
+seconds, then inside each length band. `gap_source` counts the rows whose gap
+the build recorded and the rows where the report derived it from an older
+build's preview schedule. `hint_offered` gives the recordings of 2 seconds or
+more, how many of them come from a build that logs `preview_tokens`, and the
+share of those that were offered tokens. The view covers warm delivered
+dictations only, because a model load holds up the previews of a cold one.
+Pool builds that share a `gap_source` with `--since` and `--until`, or split
+them with `--by build`.
 
 ## Turn a reading into an improvement
 
@@ -139,9 +144,14 @@ previews of a cold one. Pool builds that share a preview schedule with
 - `cold`, `load_wait_ms` and `seconds_past_preview` are derived by the report,
   not logged. [The event reference](references/events.md#what-the-report-derives)
   says how.
-- `seconds_past_preview` assumes previews at 2, 4, 8, 12, 18 and 24 seconds. The
-  log does not record the schedule, so the field is only valid for builds on
-  that one.
+- `seconds_past_preview` is exact only where `gap_source` is `recorded`: the
+  build logged `preview_seconds`, the preview its hint came from. Elsewhere the
+  report assumes the schedule the build used, 2, 4, 8, 12, 18 and 24 seconds
+  for rows with `preview_tokens` and 3, 6, 12 and 24 seconds for rows without.
+  That is too long a gap for a build that previews every second and does not
+  log `preview_seconds`.
+- `trailing_quiet_ms` measures level, not speech. Quiet speech under the voice
+  level counts as quiet, and steady noise above it counts as sound.
 - `preview_tokens` counts hint tokens offered at Stop, not tokens the engine
   kept.
 - A recording that ends later after a preview is slower for two reasons: the
