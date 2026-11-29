@@ -90,8 +90,9 @@ probe nor the agreeing passes noticed. That is why a screen needs confirming.
 
 ### Limits
 
-It times the helper's request. Closing the microphone and pasting are outside
-it; `--outside-request-ms` is their measured share of the goal (21 ms). It does
+It times the helper's request. Building the recording and pasting are outside
+it; `--outside-request-ms` is their measured share of the goal (3 ms; it was
+21 ms while the daemon closed the microphone before it sent the recording). It does
 not send the GPU wake the daemon sends at a pause in speech. Running several
 replays at once was measured and rejected: two warm streams made every request
 about six times slower, and parallel real-time replays kept the median but

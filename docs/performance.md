@@ -193,7 +193,7 @@ The cost is GPU work while recording. A typical recording now gets 8.6 previews 
 
 ### What this does not fix
 
-A hint cannot remove the pass that checks it. With one preview ending half a second before Stop, the warm request still took 119 ms at the median, against 151 ms with the old schedule and a budget of about 79 ms. We tested four ways around that pass:
+A hint cannot remove the pass that checks it. With one preview ending half a second before Stop, the warm request still took 119 ms at the median, against 151 ms with the old schedule and a budget of about 79 ms at the time. We tested four ways around that pass:
 
 - **A preview at the last pause in speech.** The daemon already notices a pause after 140 ms of quiet. With a hint from a preview sent then, the warm request fell 24% on typical clips (163 → 125 ms in a run with the stage clock on), the hint was accepted whole on 22 of 24, and no transcript changed. The preview took 243 ms at the median, so it only helps when Stop comes about 0.4 seconds or more after the last word. Not built yet.
 - **Answering with the transcript made at the pause**, so nothing runs at Stop. It matched the transcript of the whole recording on 34 of 38 clips. One of the four differences was a wrong word ("photographed" became "foreground"). It changes transcripts, so it is parked for a decision.
@@ -201,6 +201,25 @@ A hint cannot remove the pass that checks it. With one preview ending half a sec
 - **Reusing the state of those 56 positions.** A 13-second screen showed −1.1% (interval −4.8% to +2.0%). Recordings under 8 seconds gained 3–6% and longer ones nothing. It moved the tie in `typical-13-design-review` to the reading the reference text has. To be measured again with a longer run.
 
 The scripts and results are in `artifacts/performance/pre-stop-20261129/`.
+
+## Sending the recording before the microphone closes
+
+Until November 29, 2026, Stop closed the microphone, then built the recording and sent it. Over 177 warm field dictations of 5–15 seconds, `finalization_ms` was 20.0 ms at the median and 23.9 ms at p95. Across all lengths it fitted 17.6 ms plus 0.28 ms per second of audio. The fixed part was closing the audio stream, which the transcript does not need.
+
+The daemon now builds the recording, sends it, and closes the microphone afterwards. It also writes the WAV in one pass, not sample by sample:
+
+| Recording | Sample-by-sample writer | One pass |
+| --- | --- | --- |
+| 5 s | 0.50 ms | 0.03 ms |
+| 10 s | 0.97 ms | 0.05 ms |
+| 15 s | 1.45 ms | 0.08 ms |
+| 60 s | 6.07 ms | 0.33 ms |
+
+Medians of 200 runs in a release build, 48 kHz mono. The bytes are identical to the old writer's, which a unit test checks. The whole of finalization (the two checks on the samples, the WAV and the count of trailing quiet) took 0.05 ms for 10 seconds and 0.53 ms for 60.
+
+Outside finalization and the request, the same 177 dictations spent 2.1 ms at the median and 4.3 ms at p95 between Stop and paste dispatch. So about 3 ms of the 100 ms goal now lies outside the request, down from 22 ms, and the request's share of the goal rises from 79 ms to 97 ms. `scripts/benchmark-stop.py` uses those figures by default.
+
+Two things follow from the order. The recording ends at Stop, where it used to run on for up to one audio buffer (about 10 ms) while the stream closed. And these are measurements of the parts, not of an installed build: the field value of `finalization_ms` on the first build with this change is the confirmation.
 
 ## Transcripts that turn on a tie
 

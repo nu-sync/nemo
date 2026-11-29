@@ -36,7 +36,7 @@ content-free JSON events cover these boundaries:
 | Event | Field | Boundary |
 | --- | --- | --- |
 | `capture_start` | `microphone_start_ms` | Start request to microphone setup result, including thread scheduling |
-| `audio_finalized` | `finalization_ms` | Stop handling to stream closure and WAV completion |
+| `audio_finalized` | `finalization_ms` | Stop handling to WAV completion. The microphone closes after the recording is sent |
 | `audio_finalized` | `trailing_quiet_ms` | End of the last sound in the recording to the end of the recording |
 | `inference_started` | `stop_to_inference_ms` | Stop handling to model worker beginning the transcription job |
 | `delivery` | `delivery_ms` | Background delivery call, including clipboard writing and paste dispatch |

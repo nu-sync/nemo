@@ -205,6 +205,11 @@ event at each boundary on `daemon.log`, which is what makes the rest measurable:
 stop -> visible  ≈  finalization (21)  +  request_ms  +  insertion (~45)
 ```
 
+These figures are from builds that closed the microphone before they sent the
+recording. Closing it took a fixed 18 ms. The daemon now sends first, so
+finalization is under a millisecond; see
+[the performance history](performance.md#sending-the-recording-before-the-microphone-closes).
+
 The ~45 ms insertion figure is a separate scratch-app measurement of an actual
 NSTextView paste, not a constant invented here. `delivery_ms` is *dispatch*;
 dispatch is not insertion, and the two must not be conflated — recipient app
