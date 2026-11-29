@@ -20,7 +20,7 @@ One JSON object per line. Source: `src/telemetry.rs` and its call sites.
 | `daemon_started` | The app starts | `backend`, `idle_unload_seconds`, `preload_model`, `paste`, `max_recording_seconds` |
 | `model_load` | An engine load finishes or fails | `engine`, `identity`, `load_ms` |
 | `capture_start` | The microphone opened or failed to | `microphone_start_ms`, `recording_started` |
-| `audio_finalized` | Stop closed the stream and built the WAV | `finalization_ms`, `preview_seconds`, `trailing_quiet_ms` |
+| `audio_finalized` | Stop built the WAV | `finalization_ms`, `preview_seconds`, `trailing_quiet_ms` |
 | `inference_started` | The worker took the transcription job | `stop_to_inference_ms` |
 | `transcription` | The engine answered or failed | `engine`, `audio_seconds`, `request_ms`, `model_load_ms`, `total_ms`, `reused_model`, `real_time_factor`, `preview_tokens` |
 | `delivery` | The clipboard write and paste dispatch finished | `delivery_ms`, `stop_to_dispatch_ms` |
@@ -64,6 +64,12 @@ level reports its whole length. The field is a duration; it holds no audio and
 no text.
 
 Both fields are `null` when finalization failed. Older builds write neither.
+
+`finalization_ms` runs from Stop to the finished WAV. Builds up to commit
+`c90654d` (November 29, 2026) closed the microphone first, which added a fixed
+18 ms to every dictation. Later builds close it after the recording is sent, so
+the field is under a millisecond. A step in `finalization_ms` between two builds is that change, not
+a change in the machine.
 
 ## A delivered dictation, in order
 

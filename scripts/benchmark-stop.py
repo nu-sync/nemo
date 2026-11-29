@@ -29,7 +29,7 @@ sample that such work disturbed.
     uv run scripts/benchmark-stop.py --baseline installed                     # both loaded now, 30 s
     uv run scripts/benchmark-stop.py --baseline installed --real-time         # before keeping it
 
-Limits. It times the helper's request, not the whole path: closing the microphone and
+Limits. It times the helper's request, not the whole path: building the recording and
 pasting are outside it, and `--outside-request-ms` is their measured share of the goal.
 It does not send the GPU wake the daemon sends at a pause in speech. A clip whose length
 equals a preview time is replayed without that preview, as `nemo transcribe
@@ -450,7 +450,8 @@ def stop_instant(helper, clip, earlier, finalization_ms):
         thread.start()
     wait_until(started + clip["seconds"] - (last or 0))
     stopped = time.perf_counter()
-    # The daemon chooses the hint at Stop, then closes the microphone before it sends.
+    # The daemon chooses the hint at Stop, builds the recording and sends it. It closes the
+    # microphone afterwards.
     published = dict(earlier)
     ready = "finished" in outcome
     if ready:
@@ -1007,10 +1008,10 @@ def main():
     parser.add_argument("--cache", type=Path, default=ROOT / "artifacts/performance/stop-cache",
                         help="where decoded clips, preview hints and the reference are kept between runs")
     parser.add_argument("--goal-ms", type=float, default=100, help="the Stop-to-paste goal")
-    parser.add_argument("--outside-request-ms", type=float, default=21,
+    parser.add_argument("--outside-request-ms", type=float, default=3,
                         help="median Stop-to-paste time outside the request, from telemetry-report.py")
-    parser.add_argument("--finalization-ms", type=float, default=20,
-                        help="wait between Stop and the final request, as closing the microphone takes")
+    parser.add_argument("--finalization-ms", type=float, default=1,
+                        help="wait between Stop and the final request, as building the recording takes")
     parser.add_argument("--minimum-gain", type=float, default=.01,
                         help="gain a kept change needs: small gains count, once a longer run resolves them")
     parser.add_argument("--clip-slowdown", type=float, default=.20,

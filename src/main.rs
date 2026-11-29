@@ -1646,11 +1646,13 @@ fn run(mut config: Config) -> Result<()> {
                         let id = next_id;
                         let proxy = recording_proxy.clone();
                         thread::spawn(move || {
-                            let recording = audio.finish(preview);
+                            let (recording, microphone) = audio.finish(preview);
                             let fields = finalized_fields(&recording, stopped.elapsed().as_secs_f64() * 1000.0);
                             telemetry::emit_result("audio_finalized", &recording, fields);
                             let recording = recording.map(|audio| (audio.wav, audio.hint));
                             let _ = proxy.send_event(Event::RecordingFinished(id, recording, stopped));
+                            // Closing takes about 18 ms. The recording is already on its way.
+                            drop(microphone);
                         });
                         state = State::Working {
                             id,
