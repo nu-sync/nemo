@@ -43,6 +43,139 @@ three values are the unmodified schedule's six control visits per held-out clip.
 The local `artifacts/performance/overnight-preview-ac-nov25/` run retains the
 protocol, build and model identities, and per-trial timings.
 
+## Where an MLX request spends its time
+
+On November 28, 2026, the MLX helper gained an opt-in stage clock. `scripts/profile-mlx-stages.py` replays frozen 48 kHz recordings through `nemo transcribe --replay-recording` at recording speed, so the helper serves the same previews and final request as live dictation. A launcher in the output directory sets `NEMO_MLX_STAGES=1`, and the helper logs each request's stages to `inference.log`. The app clears the helper's environment, so an installed app cannot enable the clock.
+
+```sh
+uv run --no-project scripts/profile-mlx-stages.py \
+  --output artifacts/performance/mlx-stages-NAME
+```
+
+The table shows medians of the final request on the 128 GB M5 Max on AC, in milliseconds, measured on the morning of November 28 with the helper as committed before the changes in the following sections. Request is the app's `request_ms` with the clock off, over four replays. The stages come from three replays with the clock on. The fourth round's clocked replay was disturbed when another GPU job started, and the run stopped there; the script now waits for such a job and discards the replay it disturbed.
+
+| Recording | Request | Resample | Encode | Verify hint | Prefill | Draft | Verify | Repair | Passes | Hint accepted |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 s confirmation | 170 | 2 | 26 | 0 | 108 | 8 | 17 | 3 | 1 | none offered |
+| 5 s lunch | 144 | 5 | 25 | 75 | 0 | 8 | 15 | 3 | 1 | 15 of 15 |
+| 10 s garden | 183 | 6 | 42 | 84 | 0 | 8 | 21 | 3 | 1 | 27 of 27 |
+| 20 s weekend | 231 | 14 | 45 | 122 | 0 | 8 | 18 | 3 | 1 | 59 of 60 |
+| 30 s project update | 308 | 17 | 47 | 135 | 0 | 22 | 56 | 5 | 2 | 73 of 73 |
+
+With a preview, the final request is mostly one target pass over the audio prompt and the preview's tokens. That pass takes about half of each request: 46–56% of the clocked request from 5 to 30 seconds. One or two decode rounds follow: 26–32 ms up to 20 seconds and 83 ms at 30 seconds. The encode stage is the first GPU work after the gap since the last preview, so it also absorbs the GPU's delay after idle; on a GPU kept busy, encoding took 10–29 ms from 1 to 30 seconds (see the residency section below). Cache repair and time outside the helper's stages are each under 15 ms. A recording under two seconds has no preview, so it paid a 108 ms prefill at 77 positions; the filler change below brings that pass to about 65 ms.
+
+The same profile of the helper after the November 28 changes below (`artifacts/performance/mlx-stages-20261129/`, five rounds, none disturbed):
+
+| Recording | Request | Resample | Encode | Verify hint | Prefill | Draft | Verify | Repair | Passes | Hint accepted |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 s confirmation | 127 | 1 | 19 | 0 | 71 | 8 | 17 | 0 | 1 | none offered |
+| 5 s lunch | 133 | 3 | 24 | 77 | 0 | 8 | 16 | 0 | 1 | 15 of 15 |
+| 10 s garden | 156 | 4 | 30 | 85 | 0 | 8 | 22 | 0 | 1 | 27 of 27 |
+| 20 s weekend | 192 | 8 | 34 | 123 | 0 | 8 | 18 | 0 | 1 | 59 of 60 |
+| 30 s project update | 300 | 8 | 41 | 140 | 0 | 25 | 60 | 4 | 2 | 73 of 73 |
+
+These recordings end soon after a preview, so they show little of the residency gain; the replays of recordings that end later are in "GPU residency after idle".
+
+Decode rounds dominate the previews, which run during recording. The 24-second preview of the project update decoded 80 tokens in nine rounds: 112 ms of prefill, 69 ms of drafting, 231 ms of verification and 18 ms of repair. Its encode stage ranged from 53 to 269 ms across three replays, which is the residency loss after idle described below. The six previews of that recording kept the helper busy for 2.7 seconds in total.
+
+Until November 28 the clock's encode mark also evaluated the embeddings that `_prepare_inputs` returns. That changed scheduling, as the next section explains, so requests with the clock on ran 2–8% faster than those with it off. The stage columns above therefore include that effect and the Request column does not. The clock no longer evaluates anything, and the helper itself now evaluates the embeddings. One clocked 30-second request took 887 ms, with 717 ms in hint verification, and did not recur. All transcripts matched across both modes. Raw responses are in `artifacts/performance/mlx-stages-20261128/`.
+
+### Evaluating the embeddings before decoding
+
+mlx-audio's `_prepare_inputs` returns `embeddings[0]`, a lazy slice recorded on MLX's default stream, and the decoder runs on `generation_stream`. When the decoder's first pass consumes an unevaluated array from another stream, MLX 0.32.4 encodes a fence wait into the decoder's command buffers. The fence is signalled only after the other stream's command buffer is committed, which happens when MLX's active-task guard or the end of the evaluation forces it (`eval_impl` in [`mlx/transforms.cpp`](https://github.com/ml-explore/mlx/blob/v0.32.4/mlx/transforms.cpp)). So the GPU starts the first pass late. `audio_tokens` now evaluates the slice before decoding. This only changes when a view is materialised, so outputs are bit-identical.
+
+| Recording | Replay A/B, 10 clean pairs | In-process A/B, 16 pairs |
+| --- | ---: | ---: |
+| 1 s confirmation | 6.5% faster (0.910–1.020) | 2.1% faster (0.956–1.022) |
+| 5 s lunch | 9.4% faster (0.862–0.960) | 5.6% faster (0.900–1.033) |
+| 10 s garden | 4.1% faster (0.895–0.979) | 4.1% faster (0.914–0.978) |
+| 20 s weekend | 7.0% faster (0.893–1.051) | 4.1% faster (0.924–0.989) |
+| 30 s project update | 4.3% faster (0.940–0.974) | 7.1% faster (0.889–0.970) |
+
+Each cell is the median paired change, with the bootstrap 95% confidence interval of the time ratio in parentheses. The replay A/B ran `nemo transcribe --replay-recording` through two helper copies in 20 alternating pairs. After the run, 10 pairs were excluded because one side ran more than 1.25 times its recording's median. The first eight pairs were checked for the other session's render jobs only between replays, and those renders ran during them; five later exclusions passed the in-replay check, so their cause is unknown (other sessions' builds and this session's own research agents were running). Across all 20 pairs the median paired change was 2.8% at 10 s and 3.3% at 30 s. The in-process A/B loaded the model once and alternated the two decoder copies, with a 0.5 s idle gap before each request. Every transcript matched. On the 30-second recording the two runs average a 5.7% gain. Evidence is in `artifacts/performance/eager-encode-20261128/`.
+
+### Short prompts and MLX's batched MoE kernel
+
+MLX 0.32.4 multiplies the sorted MoE rows (prompt positions times six experts per token) one expert at a time only from 512 rows. Below that, each row reads its expert's weights again. One 52-layer pass took 88 ms at 64 positions and 113 ms at 85, then 61 ms at 86 and 66 ms at 127. The MoE layers account for the whole step: 104 ms at 85 positions and 53 ms at 86. A final request has no preview hint when the recording ends before the first preview at 2 s, so recordings under about 1.8 s (fewer than 86 positions) took the slow path. In the local log that was 27 of 371 delivered dictations, with a median `request_ms` of 248, against 188 for recordings of 1.8–2.5 s.
+
+`verified_tokens` now verifies such a prompt with filler tokens up to 86 positions, the same way it verifies a preview hint. Verification keeps a filler token only where greedy decoding would emit it, and the Mamba rollback discards the rest. The in-process A/B covered 21 short clips: the 1 s fixture and the first 0.6–1.7 s of four others. Sixteen of the 17 clips under 1.7 s were 23–35% faster, and the 1 s fixture went from 160 to 122 ms. The 0.9 s project-update cut, whose transcript changed (below), was 10% faster (ratio 0.897, faster in 8 of 8 pairs). The pooled median ratio was 0.752 (95% CI 0.743–0.761). Clips at 1.7 s already reach 86 positions and were unchanged.
+
+This change is not bit-identical: short prompts now use the kernel MLX already uses for every longer request. Transcripts matched on 20 of 21 clips. On the 0.9 s project-update cut, which ends mid-word ("Here is a quick up|"), the last mark changed from "up." to "up-". Evidence is in `artifacts/performance/pad-short-20261128/` and `artifacts/performance/hillclimb-20261128/bench-layers-1.json`.
+
+### Both changes through the app
+
+`artifacts/performance/qualify-20261128/qualify.py` compared the committed helper with a working-tree snapshot that had both changes (`qualify-20261128/candidate/`, taken before the smaller changes below) through `nemo transcribe`. Both helpers transcribed all twelve frozen fixtures from 1 to 300 seconds, and every raw transcript and word-error count matched. Eight alternating `--replay-recording` pairs then timed Stop to text with previews, waiting out other GPU jobs and builds; four disturbed replays were repeated:
+
+| Recording | Committed | Both changes | Median paired change | 95% CI of the ratio | Faster in |
+| --- | ---: | ---: | ---: | --- | ---: |
+| 1 s confirmation | 168 ms | 121 ms | 26.9% faster | 0.567–0.782 | 8 of 8 |
+| 5 s lunch | 140 ms | 129 ms | 8.2% faster | 0.806–1.080 | 5 of 8 |
+| 10 s garden | 185 ms | 175 ms | 5.5% faster | 0.855–1.061 | 5 of 8 |
+| 20 s weekend | 224 ms | 220 ms | 2.4% faster | 0.940–1.033 | 5 of 8 |
+| 30 s project update | 313 ms | 301 ms | 3.4% faster | 0.878–1.112 | 6 of 8 |
+
+From 5 to 30 seconds the app-path medians are within noise of the in-process results above: larger at 5 and 10 s and smaller at 20 and 30 s, with wider intervals at every length, because each replay also includes recording previews, process scheduling and HTTP. Most of the 1-second gain comes from the filler change.
+
+### Smaller exact changes
+
+Three further changes keep every token identical on all twelve fixtures:
+
+- The 48 kHz to 16 kHz resampler filters its overlap-save blocks on four threads, because numpy's FFT releases the GIL. A 30-second capture took 6.6 ms instead of 13.2 ms, a 5-second one 1.3 ms instead of 2.5 ms and a 60-second one 12.6 ms instead of 24.7 ms, with samples identical on all twelve fixtures (`bench-resample-2.json`).
+- The hint and prefill passes run through `target_hidden`, which starts the GPU on each 12-layer group while Python builds the next.
+- The decode round that ends the transcript skips the cache repair, which only prepares a next round.
+
+Against the previous decoder, the last two changes measured 5.7% faster at 1 s, 1.3% at 5 s, 3.6% at 10 s, 3.0% at 20 s and 0.5% at 30 s over 16 in-process pairs. Each is below the 5% gate on its own. They ship with the larger changes above because they cannot change output. Their token identity comes from that in-process comparison on all twelve fixtures (16 kHz arrays, no hints); they were not rerun through the `nemo transcribe` corpus. Evidence is in `artifacts/performance/hillclimb-20261128/bench-resample-2.json` and `artifacts/performance/bundle-20261128/`.
+
+### GPU residency after idle
+
+The first GPU work after an idle gap paid a penalty that grew with the gap, and all of it landed in the encode stage. In-process, the same request's encode took 10–11 ms back to back, 27–31 ms after 0.5 s of idle, 44–49 ms after 2 s and 231–243 ms after 8 s; the decoder stages did not change. macOS drops the GPU residency of MLX's wired memory about 2 s after the last GPU work ([mlx#4609](https://github.com/ml-explore/mlx/issues/4609)), and the next command buffer makes it resident again. Previews and speech-boundary wakes keep the GPU busy during most recordings, so the cost falls on recordings under 2 s and on recordings that end more than about 2 s after their last preview. The local log shows the pattern: across 281 warm MLX dictations since November 23, the median `request_ms` was 182 ms for 2–6 s recordings but 307 ms for 6–8 s, 305 ms for 10–12 s, 395 ms for 18–24 s and 326 ms under 2 s. About 42% of those dictations fell in the slow lengths.
+
+MLX 0.32.4 can re-request residency from a background thread (`MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS`, off by default). In-process, with 10 samples per cell, requests after 3–8 s of idle took 313–344 ms as committed and 131–152 ms with the refresh. A higher or fixed wired limit alone did not help. A 250 ms interval slowed 8 of 20 back-to-back requests to 126–164 ms, against 97–107 ms without it: the refresh thread holds the residency-set lock while it requests residency, and the per-request wired-limit resize and request-time allocations need the same lock. A 1000 ms interval, or a wired limit that no longer changes per request, avoided that.
+
+`mlx-runner.sh` now exports a 1000 ms refresh, and the helper sets one wired limit at startup (the GPU's recommended working set unless `NEMO_MLX_WIRED` caps it) instead of raising and restoring it around every request. Through the app, eight alternating replay pairs timed Stop to text:
+
+| Recording | Before | After | Median paired change | 95% CI of the ratio | Faster in |
+| --- | ---: | ---: | ---: | --- | ---: |
+| 7 s cut | 331 ms | 187 ms | 45.7% faster | 0.461–0.584 | 8 of 8 |
+| 11 s cut | 315 ms | 202 ms | 34.6% faster | 0.559–0.970 | 7 of 8 |
+| 16 s cut | 399 ms | 253 ms | 37.9% faster | 0.611–0.650 | 8 of 8 |
+| 22 s cut | 474 ms | 331 ms | 28.6% faster | 0.614–0.835 | 8 of 8 |
+| 1 s confirmation | 114 ms | 119 ms | 7.8% slower | 0.774–1.126 | 2 of 8 |
+| 5 s lunch | 128 ms | 123 ms | 4.0% faster | 0.654–1.109 | 5 of 8 |
+| 30 s project update | 293 ms | 293 ms | 2.8% slower | 0.932–1.251 | 3 of 8 |
+
+The cuts are the first 7–22 s of the 40-second fixture, chosen to end more than 2 s after their last preview. The 1, 5 and 30 s recordings end soon after a preview and serve as warm controls. Their app-path point estimates moved by up to 8% in both directions with wide intervals; in-process, warm requests stayed within 2% of the committed helper. Every transcript matched. The refresh wakes the helper once a second while it idles (20 minutes by default); its energy cost on battery is unmeasured. Evidence is in `artifacts/performance/hillclimb-20261128/` (`bench-idle-1.json`, `residency-*.json`, `residency2-*.json`), `artifacts/performance/residency-20261128/` and `artifacts/performance/residency-config-20261128/`.
+
+With the refresh on, a shorter cost remains. After 0.6 or 1.5 s of idle, the next request's encode took 20–23 ms, against 9–10 ms back to back, and GPU pulses from the helper during the gap did not change that: neither a tiny op every 100 or 200 ms nor a 2048-square BF16 matmul every 200 ms (`bench-warm-1.json`). It behaves like the GPU's clock ramping up again, which only sustained load would prevent.
+
+### Ceilings and where a pass goes
+
+With the model loaded, this Mac read memory at 531 GB/s (a sum over 1 GiB) and ran BF16 matrix multiplies at 57–61 TFLOPS (4096 and 8192 square). One full pass reads about 18.7 GB of weights: 16.5 GB of NVFP4 routed experts, about 1.8 GB of Mamba projections that load as BF16, and the shared experts and attention. Reading those weights takes at least about 37 ms. At 374 and 512 positions the matrix multiplies alone would take about 39 and 53 ms even at the BF16 rate, which the NVFP4 kernels do not reach. Passes of 142 to 512 positions took 72–141 ms at best, 1.9–3.1 times the larger of the two floors.
+
+At 142 positions an MoE block took 2.46 ms. Its two expert matmuls took 2.2 ms, about 62% of read bandwidth, and across 23 layers they are roughly 50 ms of a 69 ms pass. A Mamba block took 0.77 ms against about 0.2 ms of weight reads, because it issues about 20 small kernels. Python builds a 52-layer graph in 1–3 ms, so overlapping graph construction with execution cannot save much. Compiling the Mamba gated norm with `mx.compile` was bit-identical but saved under 0.1 ms per layer. Evidence is in `artifacts/performance/hillclimb-20261128/` (`THEORY.md`, `bench-blocks-1.json`, `bench-passes-1.json`).
+
+Reusing resampled audio blocks from the previews produced bit-identical 16 kHz audio and saved about 5 ms on a 30-second recording and under 1 ms on shorter ones. We did not pursue it. The probe is in `artifacts/performance/resample-cache-20261128/`.
+
+### Published speed claims for this model
+
+We compared these numbers with public claims on November 28, 2026.
+
+| Source | Hardware | Claim |
+| --- | --- | --- |
+| [NVIDIA technical report](https://research.nvidia.com/labs/nemotron/files/NVIDIA-Nemotron-3.5-Transcribe-Technical-Report.pdf) | RTX PRO 6000 Blackwell, NVFP4, DFlash2 | A 30-second excerpt in 0.13 s as a single request |
+| Same report | Same GPU | Single-request latency improves 1.4–1.5 times with MTP and 2.0–2.5 times with DFlash2 |
+| [mlx-audio PR 1092](https://github.com/Blaizzy/mlx-audio/pull/1092) | M5 Max | 30 seconds and 80 tokens in 1.04 s with MTP, 1.46 s without |
+| [divergentlabs MLX port](https://huggingface.co/divergentlabs/Nemotron-3.5-Transcribe-30B-A4B-MLX) | M5 Pro, 3-bit experts | 154 tokens per second with a fused Mamba Metal kernel |
+| [REAP64 MLX port](https://huggingface.co/mchen04/Nemotron-3.5-Transcribe-30B-A4B-REAP64-mixed4bit-MLX) | 24 GB M4 | About 31 tokens per second with half the experts pruned and 1.2 points more WER |
+
+We found no faster published result for this model on a Mac. None of these techniques has been tried in Nemo.
+
+- **DFlash2** is a 570M-parameter draft model with [public weights](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-DFlash2). It proposes 15 tokens in one pass, where MTP runs one pass per token. It shortens decode rounds, so it could help recordings beyond the 24-second preview and reduce preview cost. A final request under 30 seconds has only one or two rounds left to shorten. NVIDIA reports 4.8 tokens per round on long recordings, against 7.8 for MTP. It has no MLX port.
+- **A fused Mamba kernel** would shorten every target pass, including hint verification. The claim comes from one model card and has no published method.
+- **[ReplaySSM](https://arxiv.org/abs/2610.13778)** removes cache rollback cost. Here the repair after a decode round costs about 3 ms, and the final round now skips it.
+- **Expert pruning and 3-bit weights** reduce memory at a cost in accuracy. This Mac has memory to spare.
+- **NVIDIA's serving optimizations** target CUDA and are not open source.
+
 ## Warm requests under 30 seconds
 
 On the 128 GB M5 Max, an extra preview at 18 seconds reduced warm final helper time by 17.03% across six recordings ending at 19.1–23.4 seconds. The preview itself cost a median 371 ms during recording. All twelve complete corpus recordings matched. A 23.4-second excerpt exposed a punctuation change on all three helper pairs. Signed recording replay reproduced the extra comma, taking 388 ms versus 415 ms for the installed schedule. This disqualifies the unconditional 18-second preview.
