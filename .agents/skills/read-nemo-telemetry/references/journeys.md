@@ -8,6 +8,8 @@ Run from the repository root. Every journey except the last only reads the log.
 | Trace one dictation | `telemetry-report.py --dictation last` | Every line shares one `dictation`; the last is a `dictation` event unless one is in progress |
 | Compare builds | `telemetry-report.py --by build` | One group per build; the running build's key matches `nemo identity` |
 | Find when it started | `telemetry-report.py --by day`, then `--since`/`--until` | The window narrows to the first day or minute the outcome or timing changed |
+| Explain the slow tail | `telemetry-report.py --tail` | Every dictation above the p95 `stop_to_dispatch_ms` has its step times and one `label` |
+| Request time after a preview | `telemetry-report.py --previews` | Warm `request_ms` in 1-second bins past the last preview point, for builds on one preview schedule |
 | Isolated CLI events | Dev binary, temporary `NEMO_DATA_DIR` | Stamped `model_load` and `transcription` events from a build that is not installed |
 
 ## Health summary
@@ -40,6 +42,32 @@ uv run --no-project scripts/telemetry-report.py --by build
 Compare groups only when each has enough dictations for the number in question.
 A build that never ran as the daemon shows as `no build`.
 
+## Explain the slow tail
+
+```sh
+uv run --no-project scripts/telemetry-report.py --tail
+```
+
+`labels` counts the likely causes and `dictations` lists the slow ones, slowest
+first. For each, compare `finalization_ms`, `load_wait_ms`, `request_ms` and
+`delivery_ms` with `stop_to_dispatch_ms` to see which step the time went to,
+then trace an `unexplained` one with `--dictation <id>`. A group with fewer
+than 20 delivered dictations has an empty tail, because its p95 is its maximum.
+
+## Request time after a preview
+
+```sh
+uv run --no-project scripts/telemetry-report.py --previews --since 2026-11-25
+```
+
+`seconds_past_preview` is wrong for builds on an older preview schedule. The
+current one dates from commit `a5a3f12` (November 24, 2026), so replace the
+date with the day the first build that includes it was installed; the
+`daemon_started` events in the log give each build's start. Read
+`request_ms_2_to_24_s` across its bins first, then check that the same pattern
+holds inside each band of `request_ms_by_length`. A bin with a handful of
+dictations is a lead only.
+
 ## Isolated CLI events
 
 This owns everything it starts: a temporary data directory and a short-lived
@@ -58,8 +86,8 @@ uv run --no-project scripts/telemetry-report.py --log "$work/events.log"
 rm -rf "$work"
 ```
 
-Success: the transcript prints, and the report shows one successful
-`model_loads` entry. CLI events have no `dictation` or `build`, so `dictations`
+Success: the transcript prints, and the report's `model_loads` shows
+`succeeded` 1. CLI events have no `dictation` or `build`, so `dictations`
 is zero; outcome events need the installed app. Copy `events.log` into
 `artifacts/telemetry/` before removing the directory if the proof must outlive
 the run. The model directory is a symlink, so removing `$work` removes only the

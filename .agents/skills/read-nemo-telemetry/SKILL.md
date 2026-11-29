@@ -55,8 +55,11 @@ events had timestamps; `scripts/latency-report.py` still reads those.
 | Did a new build change anything? | `... --by build` |
 | When did something start? | `... --by day`, then narrow with `--since 2026-11-22T01:24 --until ...` (UTC) |
 | What happened in one dictation? | `... --dictation last`, `--dictation slowest`, or `--dictation <id>` |
+| What made the slowest dictations slow? | `... --tail` |
+| Does the request slow down as a recording runs past its last preview? | `... --previews` |
 | I want to analyze it myself | `... --rows` prints one JSON row per dictation |
 
+`--tail` and `--previews` accept `--by`, `--since` and `--until` like the summary.
 Keep proof with `--output artifacts/telemetry/NAME.json`. `artifacts/` is ignored
 by git, and the script refuses to overwrite a file.
 
@@ -65,7 +68,40 @@ Read a summary in this order:
 1. `outcomes` and `delivered_rate`: how many dictations reached the user.
 2. `failures` and `failed_steps`: the reasons, most common first.
 3. `delivered_timings`: where a delivered dictation spent its time.
-4. `cold_dictations` and `model_loads`: how often someone waited for a load.
+4. `cold_dictations` and `waited_for_load`: how many dictations a model load ran
+   in, and how many of those were still waiting for it after Stop. The rest
+   loaded while the person was speaking.
+5. `cold` and `warm`: outcomes, cancel rate and delivered timings for each
+   group. `load_wait_ms` under `cold` is the wait after Stop.
+6. `model_loads`: loads that `succeeded`, were `canceled` along with their
+   dictation, or `failed`.
+
+A dictation is cold when a `model_load` belongs to it. `reused_model` cannot
+tell you that: the load starts at the record request, ahead of the
+transcription request, so the field stays true even when the dictation waited.
+
+## Read the tail and the previews
+
+`--tail` lists each delivered dictation above the p95 `stop_to_dispatch_ms`,
+slowest first, with its `finalization_ms`, `load_wait_ms`, `request_ms` and
+`delivery_ms`. The `label` names one likely cause, taken from the slowest of
+those steps:
+
+| Label | The dictation |
+| --- | --- |
+| `cold start` | Spent longest waiting for a model load |
+| `long recording` | Ran 24 seconds or more, past the last preview |
+| `no hint` | Was offered no preview tokens: it ended under 2 seconds, or no preview finished in time |
+| `late-ending` | Ended 2 seconds or more after its last preview point |
+| `unexplained` | Fits none of these. Trace it with `--dictation <id>` |
+
+`--previews` prints `request_ms` by the seconds between a recording's last
+preview point and its end, in 1-second bins: pooled for recordings of 2 to 24
+seconds, then inside each length band. `hint_offered` is the share of
+recordings of 2 seconds or more that were offered preview tokens. The view
+covers warm delivered dictations only, because a model load holds up the
+previews of a cold one. Pool builds that share a preview schedule with
+`--since` and `--until`, or split them with `--by build`.
 
 ## Turn a reading into an improvement
 
@@ -100,6 +136,20 @@ Read a summary in this order:
   daemon stopped mid-dictation.
 - `version` is the Cargo version and is the same for every development build.
   Compare by `build`.
+- `cold`, `load_wait_ms` and `seconds_past_preview` are derived by the report,
+  not logged. [The event reference](references/events.md#what-the-report-derives)
+  says how.
+- `seconds_past_preview` assumes previews at 2, 4, 8, 12, 18 and 24 seconds. The
+  log does not record the schedule, so the field is only valid for builds on
+  that one.
+- `preview_tokens` counts hint tokens offered at Stop, not tokens the engine
+  kept.
+- A recording that ends later after a preview is slower for two reasons: the
+  GPU loses residency about 2 seconds after its last work, and the hint covers
+  less of the audio. A jump between the `1-2 s` and `2-3 s` bins points to
+  residency; a steady rise points to uncovered audio.
+- A `--tail` label is a lead. Confirm a cause on frozen audio before acting on
+  it.
 
 ## Add an event or a field
 

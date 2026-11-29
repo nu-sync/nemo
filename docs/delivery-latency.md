@@ -61,8 +61,15 @@ The daemon writes one `daemon_started` event with the settings that shape timing
 reasons and timings; the [read-nemo-telemetry](../.agents/skills/read-nemo-telemetry/SKILL.md)
 skill explains how to read it.
 
+The `transcription` event also carries `preview_tokens`: the number of hint tokens the
+last finished recording preview offered with the final request, or 0 for no hint. It
+counts tokens offered, not tokens the engine kept. Builds older than commit `0dcb1a2`
+do not write it.
+
 A record request refused for missing microphone permission is a `failed` dictation at
-`microphone`. A model load outside a dictation has no `dictation` field.
+`microphone`. A model load outside a dictation has no `dictation` field. Neither does a
+load canceled by discarding the recording, because the dictation closes first; the
+report attaches that load to the dictation it began in.
 
 Dispatch completion does not establish text insertion or pixel rendering in another
 app. `stop_to_inference_ms` includes finalization and queueing; backend readiness can
