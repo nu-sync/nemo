@@ -33,6 +33,11 @@ can be tried in one sitting. Run commands from the repository root.
 another launcher path in place of `installed` to compare against a different
 helper. `--env NAME=VALUE` tests a setting instead of a code change.
 
+This is the inner loop. When the change belongs to an idea recorded by
+[push-nemo-frontier](../push-nemo-frontier/SKILL.md), attach each run to it:
+`uv run scripts/frontier.py attach I-NNN RUN_DIRECTORY`. The script reads the
+verdict and says which step comes next.
+
 Make one change per screen, then go by the verdict line:
 
 | Verdict | Do this |
