@@ -63,7 +63,7 @@ from stop_workload import CAPTURE_RATE, SUITES, WORKLOAD, load_workload, prepare
 
 ROOT = Path(__file__).resolve().parents[1]
 # The daemon's recording previews and what it does with them: src/audio.rs, src/backend.rs.
-PREVIEW_SECONDS = (2, 4, 8, 12, 18, 24)
+PREVIEW_SECONDS = (*range(2, 17), 18, 24)
 PREVIEW_TIMEOUT = 3
 # How the daemon starts the helper: src/network.rs.
 HELPER_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -75,7 +75,7 @@ FEWEST_CLIPS = 6  # below this the interval covers far less than 95%
 # A change must exceed this many times the spread between one helper's own rounds. That
 # spread is a single draw of the noise, so a change equal to it is still likely chance.
 NOISE_MARGIN = 2
-NOISE_FLOOR = .01  # two passes can agree by luck, so no run claims to resolve less than this
+NOISE_FLOOR = .005  # two passes can agree by luck, so no run claims to resolve less than twice this
 AGREE = .03  # warm passes within this of a load's fastest are its true speed; slower ones were disturbed
 MACHINE_SHIFT = .25  # the probe repeats within 3% on a free machine and doubles beside sustained GPU work
 STALE_MINUTES = 30  # a saved reference older than this is from a different machine state
@@ -241,12 +241,15 @@ def with_requests(clip, schedule):
     return {**clip, "form": body, "content_type": content_type, "previews": previews}
 
 
-def identity(runner, environment):
+def identity(runner, environment, schedule=PREVIEW_SECONDS):
+    """What is being measured: the helper's files, its environment, and a preview schedule that is not the daemon's."""
     digest = hashlib.sha256()
     for name in IDENTITY_FILES:
         path = runner.parent / name
         digest.update(path.read_bytes() if path.is_file() else b"")
     digest.update(json.dumps(environment, sort_keys=True).encode())
+    if tuple(schedule) != PREVIEW_SECONDS:
+        digest.update(json.dumps(list(schedule)).encode())
     return digest.hexdigest()[:12]
 
 
@@ -327,27 +330,13 @@ def wait_until(deadline):
     time.sleep(max(0.0, deadline - time.perf_counter()))
 
 
-def prime(helper, clips):
-    """The previews that finished long before Stop, per clip, and their durations."""
-    earlier, durations = {}, []
-    for clip in clips:
-        published = {}
-        for seconds in sorted(clip["previews"])[:-1]:
-            started = time.perf_counter()
-            publish(published, seconds, helper.preview(clip["previews"][seconds]))
-            durations.append({"clip": clip["id"], "preview_seconds": seconds,
-                              "preview_ms": (time.perf_counter() - started) * 1000})
-        earlier[clip["id"]] = published
-    return earlier, durations
+def previews_kept(helper, clip, thresholds, known=None):
+    """The previews the daemon would hold among `thresholds`, newest first, and how long each took.
 
-
-def lazy_hint(helper, clip):
-    """One clip's hint at Stop, from as few previews as it takes, and how long each took.
-
-    The last preview counts when the recording outlasts it by more than it took to answer.
-    Earlier previews are requested only while none is kept, or to judge the 18-second one.
+    Older previews are requested only while none is kept, and to judge the 18-second one.
+    `known` holds answers already in hand.
     """
-    thresholds, raw, durations = sorted(clip["previews"], reverse=True), {}, []
+    raw, durations, published = dict(known or {}), [], {}
 
     def tokens_of(seconds):
         if seconds not in raw:
@@ -357,22 +346,43 @@ def lazy_hint(helper, clip):
                               "preview_ms": (time.perf_counter() - started) * 1000})
         return raw[seconds]
 
-    published, last, ready = {}, thresholds[0] if thresholds else None, None
     for seconds in thresholds:
-        tokens = tokens_of(seconds)
-        if seconds == last:
-            ready = clip["seconds"] - last > durations[0]["preview_ms"] / 1000
-            if not ready:
-                continue
         if seconds == 18 and 12 in clip["previews"]:
             publish(published, 12, tokens_of(12))
-        publish(published, seconds, tokens)
+        publish(published, seconds, tokens_of(seconds))
         if seconds in published and seconds != 18:
             break
-    return {"tokens": hint_at_stop(published, clip["seconds"]), "last": last, "ready": ready}, durations
+    return published, durations
 
 
-def warm_hints(helper, clips, saved, fresh, seed):
+def prime(helper, clips):
+    """Per clip, the previews that finished long before Stop and would be held, and their durations."""
+    earlier, durations = {}, []
+    for clip in clips:
+        earlier[clip["id"]], took = previews_kept(helper, clip, sorted(clip["previews"], reverse=True)[1:])
+        durations += took
+    return earlier, durations
+
+
+def lazy_hint(helper, clip):
+    """One clip's hint at Stop, from as few previews as it takes, and how long each took.
+
+    The last preview counts when the recording outlasts it by more than it took to answer.
+    """
+    thresholds = sorted(clip["previews"], reverse=True)
+    if not thresholds:
+        return {"tokens": [], "last": None, "ready": None}, []
+    last = thresholds[0]
+    started = time.perf_counter()
+    tokens = helper.preview(clip["previews"][last])
+    took = time.perf_counter() - started
+    ready = clip["seconds"] - last > took
+    published, durations = previews_kept(helper, clip, thresholds if ready else thresholds[1:], {last: tokens})
+    first = {"clip": clip["id"], "preview_seconds": last, "preview_ms": took * 1000}
+    return {"tokens": hint_at_stop(published, clip["seconds"]), "last": last, "ready": ready}, [first, *durations]
+
+
+def warm_hints(helper, clips, saved, fresh, seed, schedule=PREVIEW_SECONDS):
     """Each clip's hint at Stop, and where it came from: "saved" or "computed".
 
     Hints saved by an earlier run are reused once three of them match what this helper
@@ -381,7 +391,7 @@ def warm_hints(helper, clips, saved, fresh, seed):
     known = {}
     if saved.is_file() and not fresh:
         stored = json.loads(saved.read_text())
-        if stored.get("preview_seconds") == list(PREVIEW_SECONDS):
+        if stored.get("preview_seconds") == list(schedule):
             known = stored["hints"]
     durations, differs = [], False
     if clips and all(clip["capture_sha256"] in known for clip in clips):
@@ -398,7 +408,7 @@ def warm_hints(helper, clips, saved, fresh, seed):
         durations += took
     if not differs:
         saved.parent.mkdir(parents=True, exist_ok=True)
-        saved.write_text(json.dumps({"preview_seconds": list(PREVIEW_SECONDS), "hints": {
+        saved.write_text(json.dumps({"preview_seconds": list(schedule), "hints": {
             **known, **{clip["capture_sha256"]: hints[clip["id"]] for clip in clips}}}) + "\n")
     return hints, durations, "computed"
 
@@ -479,8 +489,10 @@ def visit(args, side, round_index, clips, live, report, save):
                   "machine_ms": [machine_speed(args.probe)]}
         report["visits"].append(record)
         if not args.real_time:
+            named = "" if side["schedule"] == PREVIEW_SECONDS else "-" + "-".join(map(str, side["schedule"]))
             hints, durations, record["hints"] = warm_hints(
-                helper, clips, args.cache / "hints.json", args.fresh_hints, args.seed + round_index)
+                helper, clips, args.cache / f"hints{named}.json", args.fresh_hints, args.seed + round_index,
+                side["schedule"])
         else:
             earlier, durations = prime(helper, clips)
         report["previews"] += [{"side": side["name"], "round": round_index + 1, **row} for row in durations]
@@ -724,7 +736,7 @@ def verdict(comparison, quality, noise, minimum_gain, shift=0.0, same_helper=Fal
     """What a hill-climbing loop needs: is the text intact, and is the candidate faster?
 
     Total time and p95 are judged. One counts only when its whole interval is on one side
-    of 1 and the change is more than twice the run's own noise, or 2%. A clip that is slower or faster
+    of 1 and the change is more than twice the run's own noise, or 1%. A clip that is slower or faster
     in every pair counts too, because a change confined to a few clips moves neither
     interval. Slower on anything is slower. The gate also needs a gain of `minimum_gain`.
     Nothing is judged when the machine-speed probes differ, because a machine that sped up
@@ -803,7 +815,7 @@ def scorecard(report):
                          + (f"{100 * noise[name]:.1f}%" if name in noise else "") + " |")
         judged = verdict.get("slower_on") or verdict.get("faster_on")
         lines += ["", "Noise is how far one helper's own passes lie apart; a change counts when it is "
-                  "more than twice that, and more than 2%. "
+                  "more than twice that, and more than 1%. "
                   f"Verdict: {verdict.get('speed', 'not judged')}"
                   + (f" on {' and '.join(judged)}" if judged else "")
                   + (f" ({verdict['reason']})" if verdict.get("reason") else "")
@@ -973,6 +985,9 @@ def main():
                         help="compare against the saved reference instead of loading a baseline")
     parser.add_argument("--save-reference", action="store_true",
                         help="save this run's candidate as the reference later runs compare against")
+    parser.add_argument("--preview-seconds", type=int, nargs="+", metavar="SECONDS",
+                        help="try another recording-preview schedule for the candidate "
+                             f"(the daemon's is {' '.join(map(str, PREVIEW_SECONDS))})")
     parser.add_argument("--env", type=assignment, action="append", default=[], metavar="NAME=VALUE",
                         help="extra environment for the candidate helper")
     parser.add_argument("--baseline-env", type=assignment, action="append", default=[], metavar="NAME=VALUE")
@@ -996,7 +1011,8 @@ def main():
                         help="median Stop-to-paste time outside the request, from telemetry-report.py")
     parser.add_argument("--finalization-ms", type=float, default=20,
                         help="wait between Stop and the final request, as closing the microphone takes")
-    parser.add_argument("--minimum-gain", type=float, default=.05, help="gain a kept change needs")
+    parser.add_argument("--minimum-gain", type=float, default=.01,
+                        help="gain a kept change needs: small gains count, once a longer run resolves them")
     parser.add_argument("--clip-slowdown", type=float, default=.20,
                         help="a clip counts as slower or faster when every pair differs by more than this share")
     parser.add_argument("--max-processor-busy", type=float, default=.30,
@@ -1040,16 +1056,18 @@ def main():
         runner = launcher(runner, installed)
         if not runner.is_file():
             parser.error(f"no helper launcher at {runner}")
-        sides.append({"name": name, "runner": runner, "environment": dict(environment),
-                      "identity": identity(runner, dict(environment))})
+        schedule = tuple(sorted(set(args.preview_seconds or ()))) if name == "candidate" else ()
+        schedule = schedule or PREVIEW_SECONDS
+        sides.append({"name": name, "runner": runner, "environment": dict(environment), "schedule": schedule,
+                      "identity": identity(runner, dict(environment), schedule)})
     suites = tuple(SUITES) if args.suite == "all" else (args.suite,)
     workload, fixtures = load_workload(args.corpus)
     # Calibration replays the undecoded source through nemo, which the cache does not keep.
-    clips = [with_requests(clip, PREVIEW_SECONDS) for clip in prepare(
-        args.corpus, workload, fixtures, suites, None if args.calibrate else args.cache)]
-    clips.sort(key=lambda clip: clip["seconds"])
-    if args.quick:
-        clips = clips[::2]
+    decoded = sorted(prepare(args.corpus, workload, fixtures, suites, None if args.calibrate else args.cache),
+                     key=lambda clip: clip["seconds"])[::2 if args.quick else 1]
+    for side in sides:
+        side["clips"] = [with_requests(clip, side["schedule"]) for clip in decoded]
+    clips = sides[-1]["clips"]
     args.probe = probe_python()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     calm(live, args, wait=60)
@@ -1067,8 +1085,9 @@ def main():
         "finalization_ms": args.finalization_ms, "minimum_gain": args.minimum_gain,
         "clip_slowdown": args.clip_slowdown, "max_processor_busy": args.max_processor_busy,
         "max_gpu_busy": args.max_gpu_busy, "accept_transcripts": args.accept_transcripts,
-        "preview_seconds": PREVIEW_SECONDS,
-        "sides": [{**side, "runner": str(side["runner"])} for side in sides], "revision": revision(),
+        "preview_seconds": sides[-1]["schedule"],
+        "sides": [{key: str(value) if key == "runner" else value for key, value in side.items() if key != "clips"}
+                  for side in sides], "revision": revision(),
         "chip": subprocess.check_output(["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip(),
         "visits": [], "previews": [], "samples": [], "discarded": []}
     path = args.output / "results.json"
@@ -1097,7 +1116,7 @@ def main():
             for side in (sides if round_index % 2 == 0 else sides[::-1]):
                 if not side.get("reference"):
                     calm(live, args)
-                    visit(args, side, round_index, clips, live, report, save)
+                    visit(args, side, round_index, side["clips"], live, report, save)
         judge()
         report["verdict"] = verdict(
             report["comparison"], report["quality"], report["noise"], args.minimum_gain,

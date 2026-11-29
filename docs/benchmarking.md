@@ -54,7 +54,10 @@ line to `artifacts/performance/stop-ledger.jsonl`.
 The comparison reports the typical clip, total time and p95, each with a 95%
 interval from resampling clips. Total time and p95 are judged, because a change
 confined to the slow tail does not move the typical clip. A change counts when
-its interval excludes zero and it exceeds twice the run's own noise, and 2%.
+its interval excludes zero and it exceeds twice the run's own noise, and 1%.
+A 13-second screen usually resolves about 2%. A gain of 1% needs the longer
+comparison, `--baseline installed --budget 30 --rounds 3`, and is worth keeping
+once that run confirms it.
 Clips slower or faster in every pair by more than 20% count on their own.
 
 - **Go by the verdict line**, not the headline percentage.

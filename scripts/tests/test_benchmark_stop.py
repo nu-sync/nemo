@@ -75,8 +75,9 @@ def limits(**overrides):
 class PreviewRuleTests(unittest.TestCase):
     def test_the_daemon_constants_this_replay_mirrors_have_not_moved(self):
         audio = (ROOT / "src/audio.rs").read_text()
-        seconds = re.search(r"const PREVIEW_SECONDS: \[usize; \d+\] = \[([\d, ]+)\];", audio).group(1)
-        self.assertEqual(tuple(int(value) for value in seconds.split(",")), bench.PREVIEW_SECONDS)
+        seconds = re.search(r"const PREVIEW_SECONDS: \[usize; \d+\] =\s*\[([\d,\s]+)\];", audio).group(1)
+        self.assertEqual(tuple(int(value) for value in seconds.split(",") if value.strip()), bench.PREVIEW_SECONDS)
+        self.assertIn("self.tokens[Self::slot(12)]", audio, "the 18-second preview is judged against the 12-second one")
         self.assertIn("if PREVIEW_SECONDS[index] == 24 { 80 } else { 64 }", audio)
         self.assertEqual((bench.token_limit(24), bench.token_limit(12)), (80, 64))
         backend = (ROOT / "src/backend.rs").read_text()
@@ -182,9 +183,9 @@ class RequestTests(unittest.TestCase):
     def test_a_clip_gets_a_preview_for_each_threshold_it_passed(self):
         pcm = bytes(9 * 48000 * 2)
         ready = bench.with_requests({"id": "walk", "seconds": 9.0, "pcm": pcm}, bench.PREVIEW_SECONDS)
-        self.assertEqual(sorted(ready["previews"]), [2, 4, 8])
+        self.assertEqual(sorted(ready["previews"]), [2, 3, 4, 5, 6, 7, 8])
         self.assertEqual(len(ready["previews"][4]), 44 + 4 * 48000 * 2)
-        exact = bench.with_requests({"id": "walk", "seconds": 8.0, "pcm": pcm[:8 * 96000]}, bench.PREVIEW_SECONDS)
+        exact = bench.with_requests({"id": "walk", "seconds": 8.0, "pcm": pcm[:8 * 96000]}, (2, 4, 8))
         self.assertEqual(sorted(exact["previews"]), [2, 4], "a recording that ends on a threshold sends no preview for it")
 
     def test_a_preview_that_finished_before_stop_becomes_the_hint(self):
@@ -233,8 +234,11 @@ class RequestTests(unittest.TestCase):
     def test_earlier_previews_are_requested_once_and_kept_by_the_daemon_rules(self):
         helper = FakeHelper([7, 8])
         earlier, durations = bench.prime(helper, [clip(9, (2, 4, 8)), clip(3, (2,), "short")])
-        self.assertEqual(earlier, {"walk": {2: [7, 8], 4: [7, 8]}, "short": {}})
-        self.assertEqual([row["preview_seconds"] for row in durations], [2, 4])
+        self.assertEqual(earlier, {"walk": {4: [7, 8]}, "short": {}}, "the newest earlier preview that is kept")
+        self.assertEqual([row["preview_seconds"] for row in durations], [4])
+        items = [clip(9, (2, 4, 8))]
+        empty = CountingHelper(items, {4: []})
+        self.assertEqual(bench.prime(empty, items)[0], {"walk": {2: [0, 1]}}, "an older one when the newer is not kept")
 
     def test_a_hint_takes_one_preview_when_the_last_one_is_kept(self):
         item = clip(9, (2, 4, 8))
@@ -278,6 +282,9 @@ class RequestTests(unittest.TestCase):
             fresh = CountingHelper(clips)
             self.assertEqual(bench.warm_hints(fresh, clips, saved, True, seed=1)[2], "computed")
             self.assertEqual(len(fresh.asked), 5)
+            other = CountingHelper(clips)
+            self.assertEqual(bench.warm_hints(other, clips, saved, False, seed=1, schedule=(2, 4, 6, 8))[2], "computed",
+                             "hints saved for one preview schedule are not used for another")
 
     def test_a_helper_whose_previews_differ_computes_its_own_hints_and_leaves_the_saved_ones(self):
         clips = [clip(9, (2, 4, 8), f"c{index}") for index in range(5)]
@@ -354,7 +361,8 @@ class VisitTests(unittest.TestCase):
              patch.object(bench.guards, "undisturbed", return_value=True), \
              patch("builtins.print"):
             args.probe = "/python"
-            side = {"name": "candidate", "runner": Path("/runner"), "environment": {}}
+            side = {"name": "candidate", "runner": Path("/runner"), "environment": {},
+                    "schedule": bench.PREVIEW_SECONDS}
             bench.visit(args, side, 0, [{"id": name} for name in clips], Path("/live"), report, lambda: None)
         return calls, report
 
@@ -484,6 +492,8 @@ class HelperProcessTests(unittest.TestCase):
             first = bench.identity(runner, {})
             self.assertEqual(first, bench.identity(runner, {}))
             self.assertNotEqual(first, bench.identity(runner, {"NEMO_MLX_CACHE": "1"}))
+            self.assertEqual(first, bench.identity(runner, {}, bench.PREVIEW_SECONDS))
+            self.assertNotEqual(first, bench.identity(runner, {}, (2, 4, 6)), "another preview schedule is another subject")
             (Path(directory) / "nemo_mtp.py").write_text("changed = True\n")
             self.assertNotEqual(first, bench.identity(runner, {}))
 
@@ -608,11 +618,12 @@ class ResultTests(unittest.TestCase):
         close = {**described, "samples": [sample("candidate", "one", 102)]}
         self.assertIs(bench.truer_reference(fast, close), close, "within 3% the newer run is kept")
 
-    def test_no_run_resolves_less_than_two_percent(self):
-        for ratio in (.985, 1.015):
+    def test_no_run_resolves_less_than_one_percent(self):
+        for ratio in (.995, 1.005):
             _comparison, noise, verdict = self.judged(run_of([ratio] * 12))
             self.assertEqual((noise["total"], verdict["speed"]), (0.0, "no measurable difference"))
-        self.assertEqual(self.judged(run_of([.97] * 12), minimum_gain=.02)[2]["speed"], "faster")
+        small = self.judged(run_of([.985] * 12), minimum_gain=.01)[2]
+        self.assertEqual((small["speed"], small["meets_gate"]), ("faster", True), "a 1.5% gain counts")
 
     def test_a_change_inside_the_noise_is_not_called_faster_or_slower(self):
         for ratio in (.97, 1.03, .92, 1.08):  # twice the 5% noise is 10%
@@ -729,8 +740,8 @@ class ResultTests(unittest.TestCase):
         self.assertIn("Verdict: faster on p95 and total. Slower in every pair: no clip. "
                       "Faster in every pair: no clip.", text)
         self.assertIn("| 2 | candidate | 6 | 115 ms | 5% |", text)
-        self.assertIn("| c0 | 6.00 s | 2.00 s | 12 / 30 | 101 ms | 91 ms |", text)
-        self.assertIn("| c1 | 6.00 s | 2.00 s | 12 | 111 ms | 100 ms |", text)
+        self.assertIn("| c0 | 6.00 s | 1.00 s | 12 / 30 | 101 ms | 91 ms |", text)
+        self.assertIn("| c1 | 6.00 s | 1.00 s | 12 | 111 ms | 100 ms |", text)
         self.assertIn("Transcripts: 0 changed, 0 unstable, 0 without an accepted transcript.", text)
         warm = bench.scorecard({**report, "pace": "warm",
                                 "reference": {"saved": "x", "minutes": 44.0, "identity": "abc123"}})
