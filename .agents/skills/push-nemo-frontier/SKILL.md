@@ -11,6 +11,9 @@ This skill is the outer loop that gets there: choose an idea, predict what it
 should save, measure it in seconds, keep it or drop it, write down what you
 learned, and choose again. Run commands from the repository root.
 
+To run a whole session unattended, with what you may ship without asking and
+how to hand back, follow [drive-nemo-frontier](../drive-nemo-frontier/SKILL.md).
+
 Three other skills do the measuring. Use them; do not rebuild them.
 
 | Need | Skill |
