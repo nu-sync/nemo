@@ -1109,7 +1109,7 @@ def main():
     parser.add_argument("--fresh-hints", action="store_true", help="compute the preview hints again and save them")
     parser.add_argument("--cache", type=Path, default=ROOT / "artifacts/performance/stop-cache",
                         help="where decoded clips, preview hints and the reference are kept between runs")
-    parser.add_argument("--goal-ms", type=float, default=100, help="the Stop-to-paste goal")
+    parser.add_argument("--goal-ms", type=float, default=50, help="the Stop-to-paste goal")
     parser.add_argument("--outside-request-ms", type=float, default=3,
                         help="median Stop-to-paste time outside the request, from telemetry-report.py")
     parser.add_argument("--finalization-ms", type=float, default=1,

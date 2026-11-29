@@ -5,7 +5,7 @@ description: Benchmark Nemo transcription and hill-climb latency with the frozen
 # Benchmark and hill-climb Nemo
 
 Improve latency without accepting lost words as a speedup. The product objective
-is in [AGENTS.md](../../../AGENTS.md): text pasted within 100 ms of Stop on 5–15
+is in [AGENTS.md](../../../AGENTS.md): text pasted within 50 ms of Stop on 5–15
 second recordings. This harness measures **HTTP request latency**, not that
 end-to-end objective. For MLX helper changes, start with the faster
 [Stop benchmark](../../../docs/benchmarking.md#hill-climb-the-request-after-stop).

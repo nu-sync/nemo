@@ -1,6 +1,6 @@
 ---
 name: fast-benchmark-nemo
-description: Screen a Nemo MLX helper change in about 15 seconds with the warm Stop benchmark, confirm it, and keep the loop fast. Use for "is this change faster", a quick benchmark, hill-climbing the wait after Stop toward 100 ms, saving or refreshing the reference, a "not judged" or surprising result, or making benchmark runs shorter.
+description: Screen a Nemo MLX helper change in about 15 seconds with the warm Stop benchmark, confirm it, and keep the loop fast. Use for "is this change faster", a quick benchmark, hill-climbing the wait after Stop toward 50 ms, saving or refreshing the reference, a "not judged" or surprising result, or making benchmark runs shorter.
 ---
 
 # Fast-benchmark Nemo
@@ -10,7 +10,7 @@ can be tried in one sitting. Run commands from the repository root.
 
 ## What we are optimising
 
-- **The goal:** text pasted within 100 ms of Stop on 5–15 second recordings, at
+- **The goal:** text pasted within 50 ms of Stop on 5–15 second recordings, at
   p50, p95 and p99, with no loss of transcript quality.
   [Product goal](../../../AGENTS.md#product-goal-instant-dictation)
 - **Warm operation only.** The model is loaded before use, so cold starts and
@@ -115,7 +115,7 @@ preview schedule, and what happens when Stop arrives during a preview.
 Give the command, the verdict line, the total-time and p95 changes with their
 intervals, the noise, the sample count and the pace. Say whether step 3 or
 step 4 confirmed it. State a warm number as a comparison, never as progress
-toward 100 ms.
+toward 50 ms.
 
 [The benchmark guide](../../../docs/benchmarking.md#hill-climb-the-request-after-stop)
 explains how the verdict and the guards work. To find where a request spends
