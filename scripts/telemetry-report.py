@@ -190,6 +190,12 @@ def summarize(rows, events):
         "failed_steps": dict(Counter(step for row in rows for step in row["failed_steps"]).most_common()),
         "cold_dictations": len(cold),
         "waited_for_load": sum(row["waited_for_load"] for row in cold),
+        # The two readiness figures: the model was loaded when recording began, and nobody
+        # waited for a load after Stop.
+        "warm_start_rate": round(1 - len(cold) / len(rows), 4) if rows else None,
+        "ready_at_stop_rate": round(1 - sum(row["waited_for_load"] for row in cold) / len(rows), 4) if rows else None,
+        "model_unloads": dict(Counter(event.get("reason", "unknown") for event in events
+                                      if event["event"] == "model_unload").most_common()),
         "cold": start_summary(cold),
         "warm": start_summary([row for row in rows if not row["cold"]]),
         "audio_seconds": distribution([row["audio_seconds"] for row in delivered if "audio_seconds" in row]),

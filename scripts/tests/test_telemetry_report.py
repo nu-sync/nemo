@@ -182,6 +182,7 @@ class TelemetryReportTests(unittest.TestCase):
     def test_a_dictation_is_cold_when_a_model_load_ran_in_it(self):
         group = telemetry.report(COLD_LOG)["groups"]["all"]
         self.assertEqual((group["dictations"], group["cold_dictations"], group["waited_for_load"]), (6, 5, 2))
+        self.assertEqual((group["warm_start_rate"], group["ready_at_stop_rate"]), (0.1667, 0.6667))
         cold, warm = group["cold"], group["warm"]
         self.assertEqual(cold["outcomes"], {"delivered at delivery": 2, "canceled at recording": 1,
                                             "canceled at transcription": 1, "failed at transcription": 1})
@@ -192,7 +193,14 @@ class TelemetryReportTests(unittest.TestCase):
         self.assertEqual(cold["delivered_timings"]["stop_to_dispatch_ms"]["max"], 1171)
         self.assertEqual(warm["delivered_timings"]["load_wait_ms"]["max"], 0.5)
         self.assertEqual(warm["delivered_timings"]["stop_to_dispatch_ms"]["n"], 1)
-        self.assertEqual(telemetry.report(LOG)["groups"]["all"]["cold_dictations"], 0)
+        always_warm = telemetry.report(LOG)["groups"]["all"]
+        self.assertEqual((always_warm["cold_dictations"], always_warm["warm_start_rate"],
+                          always_warm["ready_at_stop_rate"]), (0, 1.0, 1.0))
+        self.assertEqual(always_warm["model_unloads"], {})
+        unloads = [event("model_unload", "2026-11-22T02:00:00.000Z", reason="away"),
+                   event("model_unload", "2026-11-22T09:00:00.000Z", reason="away"),
+                   event("model_unload", "2026-11-22T12:00:00.000Z", reason="idle")]
+        self.assertEqual(telemetry.report(unloads)["groups"]["all"]["model_unloads"], {"away": 2, "idle": 1})
 
     def test_a_load_canceled_with_its_recording_joins_the_dictation_it_began_in(self):
         rows = {row["dictation"] - DAY: row for row in telemetry.dictation_rows(telemetry.stamped_events(COLD_LOG)[0])}

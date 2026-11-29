@@ -17,8 +17,9 @@ One JSON object per line. Source: `src/telemetry.rs` and its call sites.
 
 | Event | Written when | Fields |
 | --- | --- | --- |
-| `daemon_started` | The app starts | `backend`, `idle_unload_seconds`, `preload_model`, `paste`, `max_recording_seconds` |
+| `daemon_started` | The app starts | `backend`, `idle_unload_seconds`, `stay_loaded_while_present`, `preload_model`, `paste`, `max_recording_seconds` |
 | `model_load` | An engine load finishes or fails | `engine`, `identity`, `load_ms` |
+| `model_unload` | The idle timer unloaded the engine | `reason` |
 | `capture_start` | The microphone opened or failed to | `microphone_start_ms`, `recording_started` |
 | `audio_finalized` | Stop built the WAV | `finalization_ms`, `preview_seconds`, `trailing_quiet_ms` |
 | `inference_started` | The worker took the transcription job | `stop_to_inference_ms` |
@@ -29,6 +30,13 @@ One JSON object per line. Source: `src/telemetry.rs` and its call sites.
 
 `dictation.outcome` is `delivered`, `canceled` or `failed`. `dictation.phase` is how
 far it got: `microphone`, `recording`, `audio`, `transcription` or `delivery`.
+
+`model_unload.reason` is `away` when the person had not touched the keyboard,
+mouse or trackpad for the idle timeout, and `idle` when the timeout counted
+from the last dictation alone (`stay_loaded_while_present` off). After an
+`away` unload, the next `model_load` without a `dictation` is usually the load
+that greets their return. An unload by a cancel, a failure or a settings change
+writes no event.
 
 A `model_load` has a `dictation` only when it finished while one was under way.
 The launch preload has none. Neither does a load that was canceled by discarding
@@ -116,4 +124,5 @@ log `preview_seconds` gets a derived gap that is too long.
 ## What is not recorded
 
 Audio levels, transcript length, how many preview tokens the engine kept, the
-preview schedule, model unloads and engine memory have no event yet.
+preview schedule, unloads other than the idle timer's and engine memory have no
+event yet.
