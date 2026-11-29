@@ -3,25 +3,56 @@
 
 Reads only stamped events (those with `ts`); older lines are counted and skipped.
 Events carry no audio or transcript text, but `error` can name a microphone or a path.
+A dictation is cold when a model load belongs to it. `seconds_past_preview` is recorded on rows
+whose build logs `preview_seconds`, and derived from that build's preview schedule on older rows.
 """
 
 import argparse
 import json
+import sys
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 
 from speech_corpus import distribution
 
-# Step event -> the timing fields a dictation row takes from it.
+# Step event -> the fields a dictation row takes from it.
 STEP_FIELDS = {
     "capture_start": ("microphone_start_ms",),
-    "audio_finalized": ("finalization_ms",),
+    "audio_finalized": ("finalization_ms", "trailing_quiet_ms"),
     "inference_started": ("stop_to_inference_ms",),
-    "transcription": ("audio_seconds", "request_ms", "reused_model", "engine"),
+    "transcription": ("audio_seconds", "request_ms", "reused_model", "engine", "preview_tokens"),
     "delivery": ("delivery_ms", "stop_to_dispatch_ms"),
 }
-TIMINGS = ("microphone_start_ms", "finalization_ms", "stop_to_inference_ms", "request_ms",
-           "stop_to_dispatch_ms", "duration_ms")
+TIMINGS = ("microphone_start_ms", "finalization_ms", "stop_to_inference_ms", "load_wait_ms", "request_ms",
+           "stop_to_dispatch_ms", "duration_ms", "trailing_quiet_ms")
+# Recording lengths at which older builds asked for a preview (PREVIEW_SECONDS in src/audio.rs then).
+# Those builds did not record which preview hinted a recording. The log tells the two apart only by
+# whether the build logged preview_tokens: the schedule changed in the commit that added the field.
+SCHEDULE_WITHOUT_TOKENS = (3, 6, 12, 24)
+SCHEDULE_WITH_TOKENS = (2, 4, 8, 12, 18, 24)
+# Recording length bands. No build previews a recording past the last edge.
+LENGTH_SECONDS = (2, 4, 8, 12, 18, 24)
+GAP_SECONDS = (0, 1, 2, 3, 4)
+# A recording that ends this long after the preview its gap is measured from holds more audio than
+# its hint covers. Where the gap is derived from a schedule, it has also outlived the GPU residency
+# that preview left (about 2 s, docs/performance.md).
+LATE_SECONDS = 2
+SCOPE = ("stop_to_dispatch_ms is stop to paste dispatch, NOT visible insertion; timings cover delivered dictations only; "
+         "ts is UTC; a cold dictation is one a model load belongs to, and it waited_for_load when that load ended "
+         "after Stop; load_wait_ms is stop_to_inference_ms minus finalization_ms; trailing_quiet_ms is how long the "
+         "recording was quiet before Stop, on builds that record it")
+PREVIEW_GAP = ("seconds_past_preview runs from a recording's last preview to its end, and gap_source says where each "
+               "row's value comes from. On `recorded` rows the build logged preview_seconds, the audio covered by the "
+               "preview behind the hint: the gap is audio_seconds minus preview_seconds, and there is none when "
+               "preview_seconds is null, which means no hint. On the other rows it is derived, not logged: "
+               "audio_seconds minus the last preview point the recording reached on the schedule its build used, "
+               "2/4/8/12/18/24 s for rows that log preview_tokens and 3/6/12/24 s for rows that do not. A derived "
+               "gap is too long for a build that previews every second without logging preview_seconds; "
+               "preview_tokens counts hint tokens offered at Stop, not tokens the engine kept")
+TAIL_STEPS = ("finalization_ms", "load_wait_ms", "request_ms", "delivery_ms")
+TAIL_FIELDS = ("dictation", "ts", "build", "audio_seconds", "stop_to_dispatch_ms", *TAIL_STEPS, "cold",
+               "preview_tokens", "seconds_past_preview", "gap_source")
 
 
 def stamped_events(lines):
@@ -41,31 +72,115 @@ def stamped_events(lines):
     return events, unstamped
 
 
+def load_outcome(event):
+    """`canceled` is a load its dictation's cancel stopped; only `failed` is a load that went wrong."""
+    if event.get("success", True):
+        return "succeeded"
+    return "canceled" if event.get("error") == "Canceled" else "failed"
+
+
+def load_dictation(event, rows):
+    """The dictation a model_load belongs to: the one it names, else the one it began in.
+
+    Discarding a recording closes the dictation before the load notices the cancel, so that
+    load's event has no ID. It still began (`ts` minus `load_ms`) inside the dictation, whose
+    ID is its start in Unix milliseconds. `ts` is cut to the millisecond, so the start can read
+    up to 1 ms early.
+    """
+    if "dictation" in event:
+        return event["dictation"]
+    try:
+        began = datetime.fromisoformat(event["ts"].replace("Z", "+00:00")).timestamp() * 1000 - event["load_ms"]
+    except (KeyError, TypeError, ValueError):
+        return None
+    return next((row["dictation"] for row in rows
+                 if row["dictation"] - 1 <= began <= row["dictation"] + (row.get("duration_ms") or 0)), None)
+
+
+def preview_schedule(row):
+    """The schedule a row's preview gap is derived from; None when its build recorded which preview hinted it."""
+    if "preview_seconds" in row:
+        return None
+    return SCHEDULE_WITH_TOKENS if "preview_tokens" in row else SCHEDULE_WITHOUT_TOKENS
+
+
+def gap_source(row):
+    schedule = preview_schedule(row)
+    return "recorded" if schedule is None else f"derived from {'/'.join(map(str, schedule))} s"
+
+
+def seconds_past_preview(row):
+    """Seconds from the preview behind a recording's hint to its end; None when there was no such preview.
+
+    A build that logs preview_seconds names the preview, or says with null that there was no hint.
+    For an older build, the last point the recording reached on that build's schedule stands in.
+    """
+    schedule = preview_schedule(row)
+    if schedule is None:
+        covered = row["preview_seconds"]
+    else:
+        covered = max((point for point in schedule if point <= row["audio_seconds"]), default=None)
+    return None if covered is None else round(row["audio_seconds"] - covered, 3)
+
+
 def dictation_rows(events):
     """One row per dictation ID, in log order. `outcome` is None until the closing event."""
     rows = {}
     for event in events:
-        identifier = event.get("dictation")
+        kind = event["event"]
+        identifier = load_dictation(event, rows.values()) if kind == "model_load" else event.get("dictation")
         if identifier is None:
             continue
         row = rows.setdefault(identifier, {
             "dictation": identifier, "ts": event["ts"], "build": event.get("build"),
             "version": event.get("version"), "outcome": None, "phase": None, "error": None,
-            "failed_steps": []})
-        kind = event["event"]
+            "failed_steps": [], "cold": False})
         if kind == "dictation":
             row.update({key: event.get(key) for key in ("outcome", "phase", "error", "duration_ms")})
-        elif kind in STEP_FIELDS and event.get("success", True):
-            row.update({key: event[key] for key in STEP_FIELDS[kind] if key in event})
-        elif event.get("success") is False:
+        elif kind == "model_load":
+            # A load logged after the audio was final kept the dictation waiting after Stop.
+            row.update(cold=True, load_ms=event.get("load_ms"), load_outcome=load_outcome(event),
+                       waited_for_load="finalization_ms" in row)
+        elif kind in STEP_FIELDS:
+            row.update({key: event[key] for key in STEP_FIELDS[kind] if event.get(key) is not None})
+            if kind == "audio_finalized" and "preview_seconds" in event:
+                # Kept when null too: that is a build saying no preview hinted the recording.
+                row["preview_seconds"] = event["preview_seconds"]
+        if event.get("success") is False:
             row["failed_steps"].append(f"{kind}: {event.get('error')}")
+    for row in rows.values():
+        if "finalization_ms" in row and "stop_to_inference_ms" in row:
+            # The wait for the inference worker once the audio was ready: on a cold dictation the
+            # rest of the model load, on a warm one a millisecond or two.
+            row["load_wait_ms"] = round(row["stop_to_inference_ms"] - row["finalization_ms"], 3)
+        if "audio_seconds" in row:
+            row.update(seconds_past_preview=seconds_past_preview(row), gap_source=gap_source(row))
     return list(rows.values())
+
+
+def timings(delivered):
+    return {field: distribution([row[field] for row in delivered if row.get(field) is not None])
+            for field in TIMINGS}
+
+
+def start_summary(rows):
+    """Outcomes, cancel rate and delivered timings for the dictations that did, or did not, carry a model load."""
+    finished = [row for row in rows if row["outcome"]]
+    canceled = sum(row["outcome"] == "canceled" for row in finished)
+    return {
+        "dictations": len(rows),
+        "outcomes": dict(Counter(f"{row['outcome']} at {row['phase']}" for row in finished).most_common()),
+        "cancel_rate": round(canceled / len(finished), 4) if finished else None,
+        "delivered_timings": timings([row for row in finished if row["outcome"] == "delivered"]),
+    }
 
 
 def summarize(rows, events):
     finished = [row for row in rows if row["outcome"]]
     delivered = [row for row in finished if row["outcome"] == "delivered"]
+    cold = [row for row in rows if row["cold"]]
     loads = [event for event in events if event["event"] == "model_load"]
+    load_outcomes = Counter(load_outcome(event) for event in loads)
     return {
         "dictations": len(rows),
         "unfinished": len(rows) - len(finished),
@@ -73,13 +188,86 @@ def summarize(rows, events):
         "outcomes": dict(Counter(f"{row['outcome']} at {row['phase']}" for row in finished).most_common()),
         "failures": dict(Counter(row["error"] for row in finished if row["outcome"] == "failed").most_common()),
         "failed_steps": dict(Counter(step for row in rows for step in row["failed_steps"]).most_common()),
-        "cold_dictations": sum(row.get("reused_model") is False for row in rows),
+        "cold_dictations": len(cold),
+        "waited_for_load": sum(row["waited_for_load"] for row in cold),
+        "cold": start_summary(cold),
+        "warm": start_summary([row for row in rows if not row["cold"]]),
         "audio_seconds": distribution([row["audio_seconds"] for row in delivered if "audio_seconds" in row]),
-        "delivered_timings": {field: distribution([row[field] for row in delivered if row.get(field) is not None])
-                              for field in TIMINGS},
-        "model_loads": {"n": len(loads), "failed": sum(event.get("success") is False for event in loads),
+        "delivered_timings": timings(delivered),
+        "model_loads": {"n": len(loads), "succeeded": load_outcomes["succeeded"],
+                        "canceled": load_outcomes["canceled"], "failed": load_outcomes["failed"],
                         "load_ms": distribution([event["load_ms"] for event in loads
-                                                 if event.get("success") and "load_ms" in event])},
+                                                 if load_outcome(event) == "succeeded" and "load_ms" in event])},
+    }
+
+
+def band(value, edges):
+    """The half-open band between two edges that holds `value`, as a label such as `4-8 s`."""
+    if value < edges[0]:
+        return f"under {edges[0]} s"
+    return next((f"{low}-{high} s" for low, high in zip(edges, edges[1:]) if value < high), f"{edges[-1]}+ s")
+
+
+def by_gap(rows):
+    """request_ms spread for each second past the last preview the recordings ended at, those with none first."""
+    bins = {}
+    gaps = sorted(((row["seconds_past_preview"], row["request_ms"]) for row in rows),
+                  key=lambda pair: -1 if pair[0] is None else pair[0])
+    for gap, request_ms in gaps:
+        bins.setdefault("no preview" if gap is None else band(gap, GAP_SECONDS), []).append(request_ms)
+    return {gap: distribution(values) for gap, values in bins.items()}
+
+
+def previews(rows, _events):
+    """request_ms of warm delivered dictations by seconds past the last preview point, pooled and per length band.
+
+    Cold dictations are left out: the model load holds up their previews, so the schedule does not describe them.
+    """
+    warm = sorted((row for row in rows if row["outcome"] == "delivered" and not row["cold"]
+                   and "audio_seconds" in row and "request_ms" in row), key=lambda row: row["audio_seconds"])
+    first, last = LENGTH_SECONDS[0], LENGTH_SECONDS[-1]
+    lengths = {}
+    for row in warm:
+        lengths.setdefault(band(row["audio_seconds"], LENGTH_SECONDS), []).append(row)
+    long_enough = [row for row in warm if row["audio_seconds"] >= first]
+    # Only a build that logs preview_tokens says whether a hint was offered.
+    logged = [row for row in long_enough if "preview_tokens" in row]
+    offered = sum(row["preview_tokens"] > 0 for row in logged)
+    return {
+        "warm_delivered": len(warm),
+        "gap_source": dict(Counter(row["gap_source"] for row in warm).most_common()),
+        "hint_offered": {f"recordings_of_{first}_s_or_more": len(long_enough), "logged_preview_tokens": len(logged),
+                         "offered": offered, "rate": round(offered / len(logged), 4) if logged else None},
+        f"request_ms_{first}_to_{last}_s": by_gap([row for row in warm if first <= row["audio_seconds"] < last]),
+        "request_ms_by_length": {length: by_gap(group) for length, group in lengths.items()},
+    }
+
+
+def tail_label(row):
+    """One likely cause, read from the slowest step: a wait for the load, or what the request lacked."""
+    slowest = max(TAIL_STEPS, key=lambda step: row.get(step) or 0)
+    if slowest == "load_wait_ms" and row["cold"]:
+        return "cold start"
+    if slowest != "request_ms" or "audio_seconds" not in row:
+        return "unexplained"
+    if row["audio_seconds"] >= LENGTH_SECONDS[-1]:
+        return "long recording"
+    if row["seconds_past_preview"] is None or row.get("preview_tokens") == 0:
+        return "no hint"
+    return "late-ending" if row["seconds_past_preview"] >= LATE_SECONDS else "unexplained"
+
+
+def tail(rows, _events):
+    """Delivered dictations slower than the p95 stop_to_dispatch_ms, slowest first, each with one label."""
+    delivered = [row for row in rows if row["outcome"] == "delivered" and row.get("stop_to_dispatch_ms") is not None]
+    spread = distribution([row["stop_to_dispatch_ms"] for row in delivered])
+    slow = sorted((row for row in delivered if row["stop_to_dispatch_ms"] > spread["p95"]),
+                  key=lambda row: row["stop_to_dispatch_ms"], reverse=True) if spread else []
+    listed = [{**{key: row.get(key) for key in TAIL_FIELDS}, "label": tail_label(row)} for row in slow]
+    return {
+        "stop_to_dispatch_ms": spread,
+        "labels": dict(Counter(item["label"] for item in listed).most_common()),
+        "dictations": listed,
     }
 
 
@@ -88,25 +276,25 @@ def group_key(record, by):
             "version": record.get("version") or "no version", "day": record["ts"][:10]}[by]
 
 
-def report(lines, by="all", since=None, until=None):
+def report(lines, by="all", since=None, until=None, view=summarize):
     events, unstamped = stamped_events(lines)
     events = [event for event in events
               if (since is None or event["ts"] >= since) and (until is None or event["ts"] < until)]
     rows = dictation_rows(events)
     keys = sorted({group_key(record, by) for record in rows + events})
     return {
-        "scope": "stop_to_dispatch_ms is stop to paste dispatch, NOT visible insertion; timings cover delivered dictations only; ts is UTC",
+        "scope": SCOPE if view is summarize else f"{SCOPE}; {PREVIEW_GAP}",
         "unstamped_events_skipped": unstamped,
         "first_ts": events[0]["ts"] if events else None,
         "last_ts": events[-1]["ts"] if events else None,
-        "groups": {key: summarize([row for row in rows if group_key(row, by) == key],
-                                  [event for event in events if group_key(event, by) == key])
+        "groups": {key: view([row for row in rows if group_key(row, by) == key],
+                             [event for event in events if group_key(event, by) == key])
                    for key in keys},
     }
 
 
 def trace(lines, which):
-    """Every event of one dictation: an ID, `last`, or `slowest` by stop_to_dispatch_ms."""
+    """Every event of one dictation: an ID, `last`, or the delivered one `slowest` by stop_to_dispatch_ms."""
     events, _ = stamped_events(lines)
     rows = dictation_rows(events)
     if not rows:
@@ -114,7 +302,11 @@ def trace(lines, which):
     if which == "last":
         identifier = rows[-1]["dictation"]
     elif which == "slowest":
-        identifier = max(rows, key=lambda row: row.get("stop_to_dispatch_ms") or 0)["dictation"]
+        # A delivery that failed or was canceled logs the field too, and it is not a slow dictation.
+        delivered = [row for row in rows if row["outcome"] == "delivered"]
+        if not delivered:
+            raise ValueError("no delivered dictations in the log")
+        identifier = max(delivered, key=lambda row: row.get("stop_to_dispatch_ms") or 0)["dictation"]
     else:
         identifier = int(which)
     found = [event for event in events if event.get("dictation") == identifier]
@@ -131,6 +323,10 @@ def main():
     parser.add_argument("--until", help="keep events before this UTC timestamp prefix")
     parser.add_argument("--dictation", help="print one dictation's events: an ID, 'last' or 'slowest'")
     parser.add_argument("--rows", action="store_true", help="print one JSON row per dictation instead of a summary")
+    parser.add_argument("--previews", action="store_true",
+                        help="print warm request_ms by recording length and by seconds past the last preview point")
+    parser.add_argument("--tail", action="store_true",
+                        help="list each delivered dictation above the p95 stop_to_dispatch_ms with a likely cause")
     parser.add_argument("--output", type=Path, help="optional new JSON report; refuses to overwrite")
     args = parser.parse_args()
     with args.log.open(errors="replace") as source:
@@ -142,8 +338,10 @@ def main():
         result = dictation_rows([event for event in events
                                  if (args.since is None or event["ts"] >= args.since)
                                  and (args.until is None or event["ts"] < args.until)])
+        print(PREVIEW_GAP, file=sys.stderr)
     else:
-        result = report(lines, args.by, args.since, args.until)
+        view = tail if args.tail else previews if args.previews else summarize
+        result = report(lines, args.by, args.since, args.until, view)
     text = "\n".join(json.dumps(item) for item in result) if isinstance(result, list) else json.dumps(result, indent=2)
     print(text)
     if args.output:

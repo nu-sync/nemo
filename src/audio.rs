@@ -72,6 +72,15 @@ pub struct Recording {
     pub preview: Option<Arc<RecordingPreview>>,
 }
 
+/// What Stop leaves of a recording, and what `audio_finalized` records about it.
+pub struct FinishedRecording {
+    pub wav: Vec<u8>,
+    pub hint: Vec<u32>,
+    /// Seconds of audio covered by the preview the hint came from. `None` without a hint.
+    pub preview_seconds: Option<usize>,
+    pub trailing_quiet_ms: f64,
+}
+
 /// When a recording's opening is previewed. Every second while it is short, so the hint
 /// at Stop is at most a second old: on the M5 Max that cut the final request by 14% on
 /// 5-15 second recordings, against previews at 2, 4, 8 and 12 seconds. Then the 18- and
@@ -83,6 +92,22 @@ pub type RecordingCallback = Arc<dyn Fn(Weak<RecordingPreview>, RecordingWork) +
 pub fn block_rms(samples: &[f32]) -> f32 {
     let power = samples.iter().map(|sample| sample * sample).sum::<f32>();
     (power / samples.len().max(1) as f32).sqrt().clamp(0.0, 1.0)
+}
+
+/// The level at or above which a block counts as voice, about −40 dBFS.
+const VOICE_RMS: f32 = 0.01;
+
+/// Milliseconds from the end of the last sound at the voice level to the end of the
+/// recording, in 10 ms windows counted back from the end. A recording with no such sound
+/// reports its whole length. It reads until the first window with sound and copies nothing.
+fn trailing_quiet_ms(samples: &[f32], sample_rate: u32) -> f64 {
+    let window = (sample_rate as usize / 100).max(1);
+    let quiet: usize = samples
+        .rchunks(window)
+        .take_while(|block| block_rms(block) < VOICE_RMS)
+        .map(<[f32]>::len)
+        .sum();
+    quiet as f64 * 1000.0 / f64::from(sample_rate)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,12 +140,12 @@ impl RecordingTriggers {
         let preview = RecordingPreview::crosses_threshold(start, end, rate);
         let rate = rate as usize;
         // Hysteresis at about −40 / −48 dBFS keeps low-level noise from rearming a pause.
-        let resumed = rms >= 0.01
+        let resumed = rms >= VOICE_RMS
             && !self.heard_speech
             && self
                 .last_voice_frame
                 .is_some_and(|last| start - last >= rate / 2);
-        if rms >= 0.01 {
+        if rms >= VOICE_RMS {
             self.last_voice_frame = Some(end);
             self.heard_speech = true;
             self.quiet_frames = 0;
@@ -157,18 +182,26 @@ pub struct RecordingPreview {
 /// Offers that had finished when the user pressed Stop.
 #[derive(Default)]
 pub struct ReadyPreview {
-    standard: Vec<u32>,
+    standard: Option<(usize, Vec<u32>)>,
     before_24s: Option<(usize, Vec<u32>)>,
 }
 
 impl ReadyPreview {
-    pub fn for_frames(self, frames: usize) -> Vec<u32> {
+    /// The offer that hints a recording of `frames`: the seconds of audio it covers and
+    /// its tokens. `None` when no preview had finished.
+    fn chosen(self, frames: usize) -> Option<(usize, Vec<u32>)> {
         if let Some((limit, tokens)) = self.before_24s
             && frames < limit
         {
-            return tokens;
+            return Some((18, tokens));
         }
         self.standard
+    }
+
+    pub fn for_frames(self, frames: usize) -> Vec<u32> {
+        self.chosen(frames)
+            .map(|(_, tokens)| tokens)
+            .unwrap_or_default()
     }
 }
 
@@ -258,7 +291,7 @@ impl RecordingPreview {
                     // Stream shutdown can append a final buffer past the 24 s boundary.
                     ready.before_24s = Some((24 * self.sample_rate as usize, tokens.clone()));
                 } else {
-                    ready.standard = tokens.clone();
+                    ready.standard = Some((seconds, tokens.clone()));
                     break;
                 }
             }
@@ -354,14 +387,20 @@ impl Recording {
         self.error.lock().unwrap().clone()
     }
 
-    pub fn finish(self, preview: ReadyPreview) -> Result<(Vec<u8>, Vec<u32>)> {
+    pub fn finish(self, preview: ReadyPreview) -> Result<FinishedRecording> {
         drop(self.stream);
         if let Some(error) = self.error.lock().unwrap().take() {
             bail!("Microphone failed: {error}");
         }
         let samples = self.samples.lock().unwrap();
         let wav = finish_samples(&samples, self.sample_rate)?;
-        Ok((wav, preview.for_frames(samples.len())))
+        let (preview_seconds, hint) = preview.chosen(samples.len()).unzip();
+        Ok(FinishedRecording {
+            wav,
+            hint: hint.unwrap_or_default(),
+            preview_seconds,
+            trailing_quiet_ms: trailing_quiet_ms(&samples, self.sample_rate),
+        })
     }
 }
 
@@ -719,6 +758,61 @@ mod tests {
         ready.publish(RecordingPreview::slot(24), vec![9, 8]);
         assert_eq!(at_stop.for_frames(samples.lock().unwrap().len()), [1, 2]);
         assert_eq!(ready.ready().for_frames(48), [9, 8]);
+    }
+
+    #[test]
+    fn the_hint_at_stop_names_the_seconds_of_audio_its_preview_covered() {
+        let samples = Arc::new(Mutex::new(vec![0.0; 47]));
+        let preview = RecordingPreview::new(&samples, 2);
+        assert_eq!(preview.ready().chosen(47), None);
+        preview.publish(RecordingPreview::slot(9), vec![1]);
+        preview.publish(RecordingPreview::slot(12), vec![1, 2]);
+        assert_eq!(preview.ready().chosen(47), Some((12, vec![1, 2])));
+        // An 18-second offer that does not extend the 12-second one is not the hint.
+        preview.publish(RecordingPreview::slot(18), vec![1, 7, 3]);
+        assert_eq!(preview.ready().chosen(47), Some((12, vec![1, 2])));
+        preview.publish(RecordingPreview::slot(18), vec![1, 2, 3]);
+        assert_eq!(preview.ready().chosen(47), Some((18, vec![1, 2, 3])));
+        assert_eq!(preview.ready().for_frames(47), [1, 2, 3]);
+        // At the 24-second boundary the 18-second offer gives way, with its seconds.
+        assert_eq!(preview.ready().chosen(48), Some((12, vec![1, 2])));
+        assert_eq!(preview.ready().for_frames(48), [1, 2]);
+        preview.publish(RecordingPreview::slot(24), vec![9, 8]);
+        assert_eq!(preview.ready().chosen(48), Some((24, vec![9, 8])));
+    }
+
+    #[test]
+    fn trailing_quiet_runs_from_the_last_sound_to_the_end_of_the_recording() {
+        // At 1,000 Hz a sample is a millisecond and a window is 10 samples.
+        let recording = |parts: &[(usize, f32)]| -> Vec<f32> {
+            parts
+                .iter()
+                .flat_map(|(samples, level)| vec![*level; *samples])
+                .collect()
+        };
+        for (parts, expected) in [
+            (&[(300, 0.5)][..], 0.0),
+            (&[(305, 0.0)], 305.0),
+            (&[(300, 0.5), (400, 0.0)], 400.0),
+            // Only the last pause counts, and sound under the voice level is quiet.
+            (&[(100, 0.5), (200, 0.0), (100, 0.5), (30, 0.009)], 30.0),
+            (&[(100, 0.5), (30, 0.011)], 0.0),
+            // The window the sound ends in is not quiet.
+            (&[(95, 0.5), (25, 0.0)], 20.0),
+            (&[], 0.0),
+        ] {
+            assert_eq!(
+                trailing_quiet_ms(&recording(parts), 1_000),
+                expected,
+                "{parts:?}"
+            );
+        }
+        assert_eq!(
+            trailing_quiet_ms(&recording(&[(48_000, 0.0)]), 48_000),
+            1_000.0
+        );
+        let spoken = recording(&[(48_000, 0.5), (19_200, 0.0)]);
+        assert_eq!(trailing_quiet_ms(&spoken, 48_000), 400.0);
     }
 
     #[test]

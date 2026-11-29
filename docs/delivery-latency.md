@@ -37,6 +37,7 @@ content-free JSON events cover these boundaries:
 | --- | --- | --- |
 | `capture_start` | `microphone_start_ms` | Start request to microphone setup result, including thread scheduling |
 | `audio_finalized` | `finalization_ms` | Stop handling to stream closure and WAV completion |
+| `audio_finalized` | `trailing_quiet_ms` | End of the last sound in the recording to the end of the recording |
 | `inference_started` | `stop_to_inference_ms` | Stop handling to model worker beginning the transcription job |
 | `delivery` | `delivery_ms` | Background delivery call, including clipboard writing and paste dispatch |
 | `delivery` | `stop_to_dispatch_ms` | Stop handling to delivery call completion |
@@ -61,8 +62,28 @@ The daemon writes one `daemon_started` event with the settings that shape timing
 reasons and timings; the [read-nemo-telemetry](../.agents/skills/read-nemo-telemetry/SKILL.md)
 skill explains how to read it.
 
+The `transcription` event also carries `preview_tokens`: the number of hint tokens the
+last finished recording preview offered with the final request, or 0 for no hint. It
+counts tokens offered, not tokens the engine kept. Builds older than commit `0dcb1a2`
+do not write it.
+
+The `audio_finalized` event also carries `preview_seconds`: the seconds of audio covered
+by the recording preview whose tokens became the hint, or `null` when there was no hint.
+A build that records the field always writes the key, so a missing key means an older
+build. The report subtracts it from `audio_seconds` to get the audio the hint did not
+cover; for older builds it derives that from the preview schedule the build used.
+
+`trailing_quiet_ms` on the same event is how long the recording was quiet before Stop.
+It is measured in 10 ms windows counted back from the end, and sound is a window with an
+RMS of 0.01 or more, the level the daemon treats as voice. A recording with no sound at
+that level reports its whole length. The pass stops at the first window with sound and
+copies nothing, and its time is part of `finalization_ms`. The field is a duration and
+holds no audio or text.
+
 A record request refused for missing microphone permission is a `failed` dictation at
-`microphone`. A model load outside a dictation has no `dictation` field.
+`microphone`. A model load outside a dictation has no `dictation` field. Neither does a
+load canceled by discarding the recording, because the dictation closes first; the
+report attaches that load to the dictation it began in.
 
 Dispatch completion does not establish text insertion or pixel rendering in another
 app. `stop_to_inference_ms` includes finalization and queueing; backend readiness can
