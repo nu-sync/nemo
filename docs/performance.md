@@ -146,7 +146,7 @@ MLX 0.32.4 can re-request residency from a background thread (`MLX_METAL_RESIDEN
 
 The cuts are the first 7–22 s of the 40-second fixture, chosen to end more than 2 s after their last preview. The 1, 5 and 30 s recordings end soon after a preview and serve as warm controls. Their app-path point estimates moved by up to 8% in both directions with wide intervals; in-process, warm requests stayed within 2% of the committed helper. Every transcript matched. The refresh wakes the helper once a second while it idles (20 minutes by default); its energy cost on battery is unmeasured. Evidence is in `artifacts/performance/hillclimb-20261128/` (`bench-idle-1.json`, `residency-*.json`, `residency2-*.json`), `artifacts/performance/residency-20261128/` and `artifacts/performance/residency-config-20261128/`.
 
-With the refresh on, a shorter cost remains. After 0.6 or 1.5 s of idle, the next request's encode took 20–23 ms, against 9–10 ms back to back, and GPU pulses from the helper during the gap did not change that: neither a tiny op every 100 or 200 ms nor a 2048-square BF16 matmul every 200 ms (`bench-warm-1.json`). It behaves like the GPU's clock ramping up again, which only sustained load would prevent.
+With the refresh on, a shorter cost remains. After 0.6 or 1.5 s of idle, the next request's encode took 20–23 ms, against 9–10 ms back to back, and GPU pulses from the helper during the gap did not change that: neither a tiny op every 100 or 200 ms nor a 2048-square BF16 matmul every 200 ms (`bench-warm-1.json`). It behaves like the GPU's clock ramping up again, which only sustained load would prevent. Reading the frequency states confirmed that, and a hold of sustained small work now prevents it: see [Holding the GPU at speed until Stop](#holding-the-gpu-at-speed-until-stop).
 
 ### Ceilings and where a pass goes
 
@@ -201,6 +201,53 @@ A hint cannot remove the pass that checks it. With one preview ending half a sec
 - **Reusing the state of those 56 positions.** A 13-second screen showed −1.1% (interval −4.8% to +2.0%). Recordings under 8 seconds gained 3–6% and longer ones nothing. It moved the tie in `typical-13-design-review` to the reading the reference text has. To be measured again with a longer run.
 
 The scripts and results are in `artifacts/performance/pre-stop-20261129/`.
+
+## Holding the GPU at speed until Stop
+
+A request sent after idle time was slower than the same request sent back to back, and on November 28 we could only say it "behaves like the GPU's clock ramping up again". On November 29 we read the GPU's frequency states directly. `libIOReport` reports, without root, how long the GPU spent in each state (`OFF`, then `P1` to `P13` on the M5 Max) and the energy it used. `scripts/gpu_state.py` reads them.
+
+The GPU powers down within 50 ms of going idle. When work arrives it starts in `P1` and climbs through `P4`, `P7` and `P10` to `P13` inside the request. Each row is the 24 typical clips, requested after that much idle time:
+
+| Idle before the request | Total, 24 requests | In `P13` | In `P1`–`P10` | `OFF` |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 ms | 3,018–3,030 ms | 92–93% | 1% | 7% |
+| 50 ms | 3,096 ms | 88–89% | 1% | 10% |
+| 200 ms | 3,214–3,225 ms | 83% | 2% | 14% |
+| 500 ms | 3,289–3,326 ms | 76–80% | 5–8% | 13–14% |
+| 1,000 ms | 3,381–3,397 ms | 72–73% | 12–13% | 13% |
+
+One second of idle cost 12%. Later runs of the same gaps split between a quick climb and a slow one (3,193–3,232 ms and 3,352–3,404 ms after 500 ms), so the idle time also made requests less predictable.
+
+Pulses do not prevent it: one evaluation every 100 or 200 ms left the cost unchanged on November 28, and work at half or a fifth of full duty held `P13` for 96% and 67% of the request. Small evaluations sent back to back do. The helper multiplies a 64-square matrix in a loop until the next request is waiting:
+
+| Idle before the request | No hold | Held | Change | In `P13`, held | GPU energy to hold |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 200 ms | 3,200–3,387 ms | 2,988–2,992 ms | −6.5% to −11.8% | 99% | 5.1 J per request |
+| 500 ms | 3,193–3,352 ms | 2,986–2,994 ms | −6.2% to −10.9% | 99% | 12.8 J |
+| 1,000 ms | 3,205–3,329 ms | 2,995–2,997 ms | −6.6% to −10.0% | 99% | 24.8 J |
+
+Those holds multiplied a 1,024-square matrix, which draws 25 W. Squares of 32, 64, 128 and 256 held `P13` for 98–99% of the request at 5.4 W, and the requests took the same time (2,963–3,002 ms). A held request is slightly faster than a back-to-back one, because the GPU no longer powers down between the stages of a request: `OFF` falls from 7% of the request to under 1%.
+
+The daemon asks for the hold with an `X-Nemo-Hold-Ms: 2500` header on three requests: the wake it sends when a recording's first audio arrives, every recording preview, and the wake at a pause in speech after eight seconds. The helper answers first, then holds until another request is waiting or 2.5 seconds have passed. A typical recording is held from its first audio to Stop. A recording that outlasts its previews is held for 2.5 seconds after its last preview or pause.
+
+In real time, against the helper without the hold, two rounds of the 24 typical clips:
+
+| | Without the hold | With it | Change (95% interval) |
+| --- | ---: | ---: | --- |
+| Total request time | 3,330 ms | 3,016 ms | −9.4% (−11.8% to −7.1%) |
+| Median request | 128 ms | 120 ms | |
+| p95 | 202 ms | 180 ms | −11.0% (−18.2% to −5.6%) |
+| Transcripts changed | | 0 of 24 | |
+
+Noise between a helper's own rounds was 0.6% on the total. The real-time replay is now 2.2% faster than the warm pace at the median, where it was 7.8% slower.
+
+Recordings under two seconds have no preview, so only the hold sent with their first audio reaches them. On the 8 short clips the total fell 16.3% (−18.5% to −13.8%), the median from 117 to 100 ms and p95 from 141 to 115 ms, with no transcript changed.
+
+`nemo transcribe --replay-recording` on the 24 typical clips, with the new daemon and helper, gave request times 0.1% below the benchmark's replay at the median, the same hint on 24 of 24 and the same transcript on 24 of 24. The daemon's own path holds the GPU as the benchmark's does.
+
+**Cost.** While it holds, the helper draws about 4 W on the GPU and 5 W on one processor core, against under 1 W idle. A 10-second recording spends about 85 J on the hold (0.02 Wh). Its nine previews spend about as much, by estimate: each is 0.1–0.25 seconds of GPU work at 57 W. A recording left running in silence is held for 2.5 seconds after its last preview or pause, then not at all. The cost on battery over a day of dictation is not measured.
+
+Evidence is in `artifacts/performance/drift-20261129/` (`gap-1.json`, `hold-2.json` to `hold-4.json`, `hold_power.py`) and `artifacts/performance/hold-20261129/`.
 
 ## Sending the recording before the microphone closes
 

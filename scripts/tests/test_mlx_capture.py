@@ -99,6 +99,50 @@ class MlxCaptureTests(unittest.TestCase):
                 server.shutdown()
                 thread.join()
 
+    @unittest.skipUnless(importlib.util.find_spec("mlx"), "requires the MLX helper environment")
+    def test_gpu_hold_works_after_the_reply_and_ends_when_a_request_waits(self):
+        import mlx.core as mx
+
+        class Handler(serve.Handler):
+            model = None
+
+        def wake(server, hold):
+            client = http.client.HTTPConnection(*server.server_address, timeout=3)
+            try:
+                started = time.monotonic()
+                client.request("POST", "/v1/gpu/wake", body=b"", headers={"X-Nemo-Hold-Ms": hold})
+                response = client.getresponse()
+                response.read()
+                return response.status, time.monotonic() - started
+            finally:
+                client.close()
+
+        evaluations = []
+        with patch.object(mx, "eval", side_effect=lambda *arrays: evaluations.append(time.monotonic())):
+            for hold, held in [("300", True), ("0", False), ("-5", False), ("nan", False), ("soon", False)]:
+                with self.subTest(hold=hold), serve.HTTPServer(("127.0.0.1", 0), Handler) as server:
+                    evaluations.clear()
+                    thread = threading.Thread(target=server.serve_forever, daemon=True)
+                    thread.start()
+                    started = time.monotonic()
+                    status, answered = wake(server, hold)
+                    server.shutdown()
+                    thread.join()
+                    self.assertEqual(status, 200)
+                    self.assertLess(answered, .2, "the reply does not wait for the hold")
+                    self.assertEqual(bool(evaluations), held)
+                    if held:
+                        self.assertGreaterEqual(evaluations[-1] - started, .25, "it held for the time asked")
+            with serve.HTTPServer(("127.0.0.1", 0), Handler) as server:
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                started = time.monotonic()
+                wake(server, "60000")
+                wake(server, "0")
+                server.shutdown()
+                thread.join()
+                self.assertLess(time.monotonic() - started, 2, "a waiting request ends the hold, and no hold outlasts its limit")
+
     def test_final_request_interrupts_an_active_preview(self):
         started = threading.Event()
 

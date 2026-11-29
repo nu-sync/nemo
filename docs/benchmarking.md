@@ -39,10 +39,11 @@ line to `artifacts/performance/stop-ledger.jsonl`.
 ### The two paces
 
 - **Warm**, the default, sends each request as the last one returns. A pass over
-  the clips takes about 4 seconds instead of 52. Every clip is 1–16% faster than
-  in real time (median 14%), with the same hints and transcripts, so warm runs
-  compare helpers and are not scored against the goal. A warm run cannot see a
-  change that depends on how long the GPU sat idle.
+  the clips takes about 4 seconds instead of 52. Its request times are within a
+  few percent of real time (2% slower at the median, 9% faster to 11% slower by
+  clip), with the same hints and transcripts, so warm runs compare helpers and
+  are not scored against the goal. A warm run cannot see a change that depends
+  on what the helper did before the request, such as the GPU hold.
 - **`--real-time`** replays what the helper sees from the last recording preview
   to Stop: the preview request, the idle wait, then the final request with
   whichever hint was ready. Against `nemo transcribe --replay-recording` on 12
@@ -92,8 +93,9 @@ probe nor the agreeing passes noticed. That is why a screen needs confirming.
 
 It times the helper's request. Building the recording and pasting are outside
 it; `--outside-request-ms` is their measured share of the goal (3 ms; it was
-21 ms while the daemon closed the microphone before it sent the recording). It does
-not send the GPU wake the daemon sends at a pause in speech. Running several
+21 ms while the daemon closed the microphone before it sent the recording). It
+sends the GPU hold the daemon asks for at the start of a recording and after
+each preview, but not the one at a pause in speech. Running several
 replays at once was measured and rejected: two warm streams made every request
 about six times slower, and parallel real-time replays kept the median but
 corrupted hints and the slow tail.

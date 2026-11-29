@@ -31,7 +31,8 @@ sample that such work disturbed.
 
 Limits. It times the helper's request, not the whole path: building the recording and
 pasting are outside it, and `--outside-request-ms` is their measured share of the goal.
-It does not send the GPU wake the daemon sends at a pause in speech. A clip whose length
+It sends the GPU hold the daemon asks for when a recording starts and after each preview,
+but not the one at a pause in speech. A clip whose length
 equals a preview time is replayed without that preview, as `nemo transcribe
 --replay-recording` does. `--calibrate` checks this replay against that command.
 """
@@ -65,6 +66,9 @@ ROOT = Path(__file__).resolve().parents[1]
 # The daemon's recording previews and what it does with them: src/audio.rs, src/backend.rs.
 PREVIEW_SECONDS = (*range(2, 17), 18, 24)
 PREVIEW_TIMEOUT = 3
+# What the daemon asks of the helper after a preview, a pause and the start of a recording:
+# keep the GPU at speed this long, or until the next request. Mirrors GPU_HOLD_MS.
+HOLD_MS = 2500
 # How the daemon starts the helper: src/network.rs.
 HELPER_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 SANDBOX = ROOT / "scripts/local-only.sb"
@@ -323,7 +327,12 @@ class Helper:
         return json.loads(payload)
 
     def preview(self, wav):
-        return self.post("/v1/audio/preview", wav, {"Content-Type": "audio/wav"}, PREVIEW_TIMEOUT)["tokens"]
+        headers = {"Content-Type": "audio/wav", "X-Nemo-Hold-Ms": str(HOLD_MS)}
+        return self.post("/v1/audio/preview", wav, headers, PREVIEW_TIMEOUT)["tokens"]
+
+    def hold(self):
+        """What the daemon sends when a recording starts: the helper answers, then holds the GPU."""
+        self.post("/v1/gpu/wake", b"", {"X-Nemo-Hold-Ms": str(HOLD_MS)}, PREVIEW_TIMEOUT)
 
 
 def wait_until(deadline):
@@ -448,6 +457,9 @@ def stop_instant(helper, clip, earlier, finalization_ms):
     if last is not None:
         thread = threading.Thread(target=preview, daemon=True)
         thread.start()
+    else:
+        # A recording too short for a preview still has the hold sent when it started.
+        helper.hold()
     wait_until(started + clip["seconds"] - (last or 0))
     stopped = time.perf_counter()
     # The daemon chooses the hint at Stop, builds the recording and sends it. It closes the

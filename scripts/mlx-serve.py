@@ -12,7 +12,9 @@
 
 Speaks the loopback contract Nemo's `Backend` and `scripts/benchmark-corpus.py` drive:
 `GET /health`, `POST /v1/audio/transcriptions` (multipart `file`, `response_format=json`)
-returning {"text": ...}, authorized by the bearer key the launcher passes.
+returning {"text": ...}, authorized by the bearer key the launcher passes. During a
+recording Nemo also posts `/v1/audio/preview` and `/v1/gpu/wake`; with `X-Nemo-Hold-Ms`
+on either, the helper answers and then keeps the GPU at speed until the next request.
 
     uv run --locked scripts/mlx-serve.py serve --port 8080 --api-key k --mtp-draft 8
 
@@ -32,6 +34,7 @@ import os
 import select
 import sys
 import tempfile
+import time
 import wave
 from functools import cache
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -231,6 +234,10 @@ class PreviewInterrupted(Exception):
     pass
 
 
+# The longest the helper keeps the GPU at work for one request, whatever it asks for.
+HOLD_LIMIT_MS = 5000
+
+
 class Handler(BaseHTTPRequestHandler):
     model = None
     key = ""
@@ -261,6 +268,27 @@ class Handler(BaseHTTPRequestHandler):
         # A queued final request or a disconnected preview client takes priority.
         if select.select([self.server.socket, self.connection], [], [], 0)[0]:
             raise PreviewInterrupted
+
+    def hold_gpu(self):
+        """Keep the GPU at speed until another request is waiting, for as long as the daemon asked.
+
+        The GPU powers down within 50 ms of going idle and climbs back through its frequency
+        states inside the next request, which made a request after 0.2 to 1 second of idle
+        6-12% slower on the M5 Max. Small evaluations sent back to back hold the top state for
+        about 5 W. The reply has been sent, so nobody waits for this.
+        """
+        try:
+            seconds = min(float(self.headers.get("X-Nemo-Hold-Ms", "0")), HOLD_LIMIT_MS) / 1000
+        except ValueError:
+            return
+        if not seconds > 0:
+            return
+        import mlx.core as mx
+
+        work = mx.ones((64, 64))
+        deadline = time.perf_counter() + seconds
+        while time.perf_counter() < deadline and not select.select([self.server.socket], [], [], 0)[0]:
+            mx.eval(work @ work)
 
     def preview(self, path):
         from nemo_mtp import PREVIEW_TOKENS, audio_tokens
@@ -306,6 +334,7 @@ class Handler(BaseHTTPRequestHandler):
 
             mx.async_eval(mx.sum(mx.square(mx.arange(32, dtype=mx.float32))))
             self.reply(200, {})
+            self.hold_gpu()
             return
         hint = []
         try:
@@ -334,6 +363,9 @@ class Handler(BaseHTTPRequestHandler):
             with contextlib.nullcontext(wav) if is_capture(wav, rate) else as_file(wav) as source:
                 result = self.preview(source) if preview else {"text": transcribe(source, hint=hint)}
             self.reply(200, result)
+            if preview:
+                # The next request is the next preview or the recording itself.
+                self.hold_gpu()
         except PreviewInterrupted:
             print("[mlx-serve] preview interrupted", flush=True)
             self.reply(200, {"tokens": []})

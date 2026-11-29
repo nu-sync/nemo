@@ -112,12 +112,14 @@ fn trailing_quiet_ms(samples: &[f32], sample_rate: u32) -> f64 {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordingWork {
+    /// The first audio arrived. Nothing has run for this recording yet.
+    Started,
     Preview,
     SpeechBoundary,
 }
 
-/// A likely end of speech can prime Metal for Stop. Count captured frames so
-/// sustained silence and a stopped input stream cannot generate repeat wakes.
+/// The first audio and a likely end of speech can prime Metal for Stop. Count captured
+/// frames so sustained silence and a stopped input stream cannot generate repeat wakes.
 #[derive(Default)]
 pub struct RecordingTriggers {
     heard_speech: bool,
@@ -160,6 +162,8 @@ impl RecordingTriggers {
         }
         let work = if preview {
             RecordingWork::Preview
+        } else if start == 0 {
+            RecordingWork::Started
         } else if (pause || resumed) && end > 8 * rate && end - self.last_job_frame >= rate / 2 {
             RecordingWork::SpeechBoundary
         } else {
@@ -672,10 +676,11 @@ mod tests {
                     .map(|work| (frame + 1, work))
             })
             .collect();
-        use RecordingWork::{Preview, SpeechBoundary};
+        use RecordingWork::{Preview, SpeechBoundary, Started};
         // A boundary within half a second of a preview is not woken for: 1,301, 1,425 and 1,501.
         let mut expected: Vec<_> = (2..=16).map(|second| (second * 100, Preview)).collect();
         expected.extend([
+            (1, Started),
             (1_161, SpeechBoundary),
             (1_365, SpeechBoundary),
             (1_800, Preview),
@@ -694,7 +699,9 @@ mod tests {
                     .step_by(block)
                     .filter_map(|start| triggers.observe(start, start + block, 48_000, rms))
                     .collect();
-                assert_eq!(jobs, [RecordingWork::Preview; PREVIEW_SECONDS.len()]);
+                // The first audio, then nothing but the previews.
+                assert_eq!(jobs[0], RecordingWork::Started);
+                assert_eq!(jobs[1..], [RecordingWork::Preview; PREVIEW_SECONDS.len()]);
             }
         }
     }
