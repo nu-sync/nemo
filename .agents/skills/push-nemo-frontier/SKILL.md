@@ -31,8 +31,9 @@ step that takes 2 ms cannot matter, however clever it is.
    --real-time` gives the same request under controlled conditions.
 3. Write the budget as a table: finalization, wait for the worker, request,
    delivery. The request has 47 ms of the 50.
-4. Read [the ledger](references/ledger.md). It lists what has shipped, what was
-   tried and dropped and why, and the leads still open. Trying a dropped idea
+4. Read [the ledger](references/ledger.md), or run `uv run scripts/frontier.py
+   status`. It lists what has shipped, what was tried and dropped and why, and
+   the ideas still open. Trying a dropped idea
    again is fine when something has changed; say what.
 
 If the field and the benchmark disagree, that disagreement is the first thing
@@ -71,12 +72,40 @@ something new: the GPU's frequency states, and how long ago the person last
 touched the keyboard. `scripts/gpu_state.py` reads states, energy and each
 process's GPU time without root.
 
+## Two loops and the contract between them
+
+The **outer loop** is this skill: choose an idea, decide its fate, choose
+again. The **inner loop** is one benchmark run, which fast-benchmark-nemo
+describes. An idea passes through the inner loop up to three times, as a
+screen, a bracketed confirmation and a real-time run.
+
+`scripts/frontier.py` holds the contract. It keeps one record per idea in
+`references/ideas.jsonl` and renders the ledger from them, so the ledger cannot
+drift from the runs behind it.
+
+| Outer loop step | Command | What the script enforces |
+| --- | --- | --- |
+| Record the idea | `uv run scripts/frontier.py propose "TITLE" --predict-ms N --why "..."` | No idea without a prediction and its reasoning |
+| After each run | `uv run scripts/frontier.py attach I-NNN RUN_DIRECTORY` | Status only moves forward; it says what to run next, and when to stop |
+| Keep it | `uv run scripts/frontier.py close I-NNN kept --result "..." --pr N` | A faster real-time run, and no changed transcript without the maintainer |
+| Drop it | `uv run scripts/frontier.py close I-NNN dropped --why "..."` | A reason, with its numbers |
+| See what is open | `uv run scripts/frontier.py status` | |
+
+`RUN_DIRECTORY` is the directory a benchmark run prints, under
+`artifacts/performance/`. A change the Stop benchmark cannot see, such as the
+daemon or a cold start, is kept with `--evidence "what was measured instead"`.
+After three runs in a row without a gain the script says to drop the idea:
+take that advice unless something has changed, and say what.
+
+A scratch idea can skip the record until it survives a first look. Once it is
+worth a second run, propose it.
+
 ## One idea, one loop
 
 1. **State the idea and predict the saving** in milliseconds, with the
-   reasoning. A prediction makes a surprise visible. When the result is far
-   from it, find out why before going on: that is usually where the next idea
-   is.
+   reasoning, and record it with `frontier.py propose`. A prediction makes a
+   surprise visible. When the result is far from it, find out why before going
+   on: that is usually where the next idea is.
 2. **Measure the ceiling cheaply** if you can. Fake the best case with a
    scratch script before building the real thing. If the best case saves 1 ms,
    stop.
@@ -90,8 +119,8 @@ process's GPU time without root.
 6. **Keep it or drop it, and say which.** Keep a confirmed gain however small:
    1% is worth merging. Drop a change that is not measurably faster, even when
    it ought to be.
-7. **Record it** in the ledger and in `docs/performance.md`, kept or dropped. A
-   dropped idea with its numbers saves the next person the same hour.
+7. **Record it** with `frontier.py close`, and in `docs/performance.md`, kept or
+   dropped. A dropped idea with its numbers saves the next person the same hour.
 
 Keep the loop short. Aim for an answer on each idea within ten minutes, and do
 not start a validation that takes an hour without saying so first. Scratch

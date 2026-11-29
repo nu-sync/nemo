@@ -1,7 +1,12 @@
 # Frontier ledger
 
-What has been tried on the way to 50 ms. Add a row for every idea, kept or
-dropped. Numbers are from the M5 Max; `docs/performance.md` has the detail.
+What has been tried on the way to 50 ms. Numbers are from the M5 Max;
+`docs/performance.md` has the detail.
+
+The tables below the budget are rendered from `ideas.jsonl` by
+`scripts/frontier.py`. Do not edit them by hand: propose, attach runs and close
+ideas with the script, and it rewrites them. Ideas I-001 to I-024 were recorded
+before predictions were kept, so they have none.
 
 ## Where things stand (2026-11-29)
 
@@ -18,41 +23,45 @@ each extra decode round. One pass reads about 18.7 GB of weights, which takes
 at least 37 ms at this Mac's memory bandwidth. Reaching 47 ms means doing less
 than one full pass at Stop, not doing the pass faster.
 
+<!-- ideas:start -->
+
 ## Shipped
 
-| Idea | Result |
-| --- | --- |
-| Previews every second up to 16 s | Request −14.4% in real time |
-| Send the recording before closing the microphone | −19 ms per dictation |
-| WAV written in one pass | 0.97 → 0.05 ms for 10 s |
-| Recording read from memory in the helper | About 0.5 ms |
-| Hold the GPU at top frequency until Stop | Request −9.4%, −16.3% under 2 s |
-| Residency refresh at 1 s, one wired limit | Up to −46% after long idle |
-| Stay loaded while the person is present; reload on return | Targets 29 of 34 cold starts in a week |
-| Discarding a recording keeps the load | Targets 2 of 34 |
+| ID | Idea | Predicted | Result |
+| --- | --- | ---: | --- |
+| I-001 | Previews every second up to 16 s |  | Request -14.4% in real time (median 157 to 133 ms), no transcript changed |
+| I-002 | Send the recording before closing the microphone |  | Finalization 20 ms to under 1 ms: about -19 ms per dictation |
+| I-003 | Write the WAV in one pass |  | 0.97 to 0.05 ms for 10 s of audio, bytes identical |
+| I-004 | Read the recording from memory in the helper |  | About 0.5 ms, up to 2 ms on a slow write |
+| I-005 | Hold the GPU at its top frequency until Stop |  | Request -9.4% in real time (128 to 120 ms), -16.3% under 2 s (cost: about 9 W while a recording is in progress) |
+| I-006 | Residency refresh at 1 s and one wired limit |  | Up to -46% on recordings that end more than 2 s after a preview (cost: the helper wakes once a second while loaded) |
+| I-007 | Stay loaded while the person is present, and reload on their return |  | Targets 29 of 34 cold starts in a week; reloaded 2.3 s after a simulated return (cost: about 25 GB held while the person is at the Mac) |
+| I-008 | Discarding a recording keeps the model load running |  | Targets 2 of 34 cold starts in a week |
 
 ## Tried and dropped
 
-| Idea | Why it was dropped |
-| --- | --- |
-| Cache the state of the 56 opening prompt positions | No measurable gain (+0.7%, −4.5% to +6.1%), and it flipped a tie in one transcript |
-| Skip draft state when the hint ends the transcript | Screen showed −1.8%, bracketed run showed no difference |
-| Reuse a preview's decoder state | The audio encoder is not causal: every embedding changes as audio grows |
-| Two warm streams at once | Each request about six times slower |
-| GPU pulses every 100–200 ms, or half and fifth duty | Do not hold the top frequency; only back-to-back work does |
-| Unconditional GPU wake at Stop | 10% slower: it queued ahead of the request |
-| Pausing previews near Stop | No gain |
-| Longer benchmark budgets | Heat the machine until macOS caps the GPU |
-
-## Open leads
-
-| Lead | What is known | What it needs |
+| ID | Idea | Why it was dropped |
 | --- | --- | --- |
-| A preview at the last pause in speech | −24% when it finishes before Stop; takes about 243 ms | `trailing_quiet_ms` from the field to see how often Stop comes late enough |
-| Answer with the transcript made at the pause | Nothing runs at Stop; matched 34 of 38 clips, one wrong word | The maintainer's decision: it changes transcripts |
-| Verify less at Stop | The pass re-checks audio a preview already checked | A way around the non-causal encoder, such as a bounded-context or chunked encoder |
-| Cancel during transcription stops a load in progress | 2 dictations in a week | A cancel that does not hold the hotkey while the load finishes |
-| First input after an absence is the hotkey | Starts cold; frequency unknown | `warm_start_rate` from a week on the new build |
-| Field requests run slower than the benchmark's | 193 ms against 157 ms on the same build | An explanation: other apps on the GPU, hint quality, or recording mix |
-| Battery cost of the hold and the refresh | About 9 W while recording; a day is unmeasured | A battery-powered series |
-| The Rust test binary crashes about 1 run in 15 | SIGSEGV or SIGABRT, not tied to any change | A reproduction |
+| I-009 | Cache the state of the 56 opening prompt positions | No measurable gain (+0.7%, -4.5% to +6.1%), and it flipped a tie in one transcript |
+| I-010 | Skip draft state when the hint ends the transcript | A screen showed -1.8%; the bracketed run showed no difference |
+| I-011 | Reuse a preview's decoder state | The audio encoder is not causal: every embedding changes as the audio grows |
+| I-012 | Two warm request streams at once | Each request about six times slower |
+| I-013 | GPU pulses every 100-200 ms, or work at half or a fifth of full duty | They do not hold the top frequency; only back-to-back work does |
+| I-014 | An unconditional GPU wake at Stop | 10% slower: it queued ahead of the request |
+| I-015 | Pausing previews near Stop | No gain |
+| I-016 | Longer benchmark budgets for a tighter interval | They heat the machine until macOS caps the GPU; add rounds instead |
+
+## Open
+
+| ID | Idea | Status | What is known | Next |
+| --- | --- | --- | --- | --- |
+| I-017 | A preview at the last pause in speech | proposed | -24% when it finishes before Stop; it takes about 243 ms | trailing_quiet_ms from the field, to see how often Stop comes late enough |
+| I-018 | Answer with the transcript made at the pause | proposed | Nothing runs at Stop; it matched 34 of 38 clips, with one wrong word | the maintainer's decision: it changes transcripts |
+| I-019 | Verify less at Stop | proposed | The pass re-checks audio a preview already checked | a way around the non-causal encoder, such as a bounded-context or chunked encoder |
+| I-020 | Keep a load running through a cancel during transcription | proposed | 2 dictations in a week | a cancel that does not hold the hotkey while the load finishes |
+| I-021 | Warm start when the hotkey is the first input after an absence | proposed | It starts cold; how often is unknown | warm_start_rate from a week on the new build |
+| I-022 | Explain why field requests run slower than the benchmark's | proposed | 193 ms against 157 ms on the same build | other GPU users, hint quality or the recording mix, told apart |
+| I-023 | Measure the battery cost of the hold and the refresh | proposed | About 9 W while recording; a day is unmeasured | a series on battery power |
+| I-024 | Reproduce the Rust test binary's intermittent crash | proposed | SIGSEGV or SIGABRT about 1 run in 15, tied to no change | a reproduction |
+
+<!-- ideas:end -->
