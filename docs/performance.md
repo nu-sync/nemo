@@ -176,6 +176,22 @@ We found no faster published result for this model on a Mac. None of these techn
 - **Expert pruning and 3-bit weights** reduce memory at a cost in accuracy. This Mac has memory to spare.
 - **NVIDIA's serving optimizations** target CUDA and are not open source.
 
+## Transcripts that turn on a tie
+
+On November 29, 2026, a benchmark run that gave one clip a shorter preview hint changed its transcript from "We checked the database" to "We check the database". The hint was not at fault. The decoder's logits are BF16, and at that word the two candidates were 0.5 apart, one or two BF16 steps at that magnitude. Passes of different sizes round slightly differently, so the hint decides which pass evaluates the word, and with it which candidate wins.
+
+We measured how common such decisions are. One pass over each of the 24 typical Stop-benchmark clips and its accepted transcript gave the logits at all 679 decisions. Three were within 0.5 of the runner-up, and two of those were exact ties:
+
+| Clip | Decision | Runner-up | Margin |
+| --- | --- | --- | ---: |
+| `typical-03-incident-handoff` | " checked" | " check" | 0.5 |
+| `typical-13-design-review` | "," | "." | 0.0 |
+| `typical-22-weekend` | end of text | "," | 0.0 |
+
+Every other decision was more than 0.5 clear. For the first clip, prefixes of its usual 13-token hint gave the accepted text at 0 tokens and at 3 or more, and "check" at 1 and 2.
+
+So a change to the preview schedule, the hint or the pass shape can flip these three clips without being wrong elsewhere, and the same holds for any recording with a near-tie. Treat a transcript change on one of them as a tie that moved, and a change anywhere else as a real difference. We left the decoder as it is: a rule that breaks ties the same way in every pass would change accepted transcripts, which is a quality decision. The scripts and per-clip margins are in `artifacts/performance/hint-ties-20261129/`.
+
 ## Using CTC to finish a short recording preview
 
 The downloaded NVFP4 Transcribe checkpoint includes a CTC head that can suggest the last words of a recording from the audio encoder's existing output. We tested using those words as drafts for the full 30B decoder on the 128 GB M5 Max. The experiments used warm requests on AC and frozen 48 kHz mono audio. Each helper comparison timed resampling through raw text. Each signed recording replay timed simulated Stop through formatted text.
