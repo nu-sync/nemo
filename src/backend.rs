@@ -15,6 +15,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// How long the MLX helper keeps the GPU at speed after a recording starts, after each
+/// recording preview and after a pause in speech, unless another request arrives first.
+/// The GPU powers down within 50 ms of going idle and climbs back through its frequency
+/// states inside the next request: on the M5 Max a final request after 0.2 to 1 second of
+/// idle was 6-12% slower. Holding costs about 5 W. 2.5 seconds reaches from the start of a
+/// recording to its first preview, and from one preview to the next.
+const GPU_HOLD_MS: &str = "2500";
+const GPU_HOLD_HEADER: &str = "x-nemo-hold-ms";
+
 /// A request that ended without the engine being at fault: it was canceled before it
 /// reached the engine, or its audio held nothing to transcribe. The engine stays loaded
 /// and stays selected.
@@ -323,12 +332,14 @@ impl Backend {
         self.process.0.lock().unwrap().retire(false)
     }
 
-    pub fn wake_at_speech_boundary(&self) {
+    /// Wake the GPU and have the helper keep it at speed for the request that follows.
+    pub fn hold_gpu(&self) {
         if let Ok(Some(base)) = self.process.endpoint() {
             let _ = self
                 .client
                 .post(format!("{base}/v1/gpu/wake"))
                 .bearer_auth(&self.key)
+                .header(GPU_HOLD_HEADER, GPU_HOLD_MS)
                 .timeout(Duration::from_millis(50))
                 .send();
         }
@@ -358,6 +369,7 @@ impl Backend {
                         .post(format!("{base}/v1/audio/preview"))
                         .bearer_auth(key)
                         .header("content-type", "audio/wav")
+                        .header(GPU_HOLD_HEADER, GPU_HOLD_MS)
                         .timeout(Duration::from_secs(3))
                         .body(wav)
                         .send()

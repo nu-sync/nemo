@@ -43,6 +43,9 @@ class FakeHelper:
         self.finals.append((path, headers))
         return {"text": " lunch at noon "}
 
+    def hold(self):
+        self.held = getattr(self, "held", 0) + 1
+
 
 def clip(seconds, previews, name="walk"):
     return {"id": name, "seconds": seconds, "previews": {second: b"wav" for second in previews},
@@ -83,6 +86,11 @@ class PreviewRuleTests(unittest.TestCase):
         backend = (ROOT / "src/backend.rs").read_text()
         preview = backend[backend.index('"{base}/v1/audio/preview"'):]
         self.assertIn(f".timeout(Duration::from_secs({bench.PREVIEW_TIMEOUT}))", preview[:300])
+        self.assertIn(f'const GPU_HOLD_MS: &str = "{bench.HOLD_MS}";', backend)
+        self.assertIn(".header(GPU_HOLD_HEADER, GPU_HOLD_MS)", preview[:300], "a preview asks for the hold")
+        wake = backend[backend.index('"{base}/v1/gpu/wake"'):]
+        self.assertIn(".header(GPU_HOLD_HEADER, GPU_HOLD_MS)", wake[:200], "so does the wake")
+        self.assertIn('const GPU_HOLD_HEADER: &str = "x-nemo-hold-ms";', backend)
         network = (ROOT / "src/network.rs").read_text()
         self.assertIn(f'const HELPER_PATH: &str = "{bench.HELPER_PATH}";', network)
         self.assertIn('include_str!("../scripts/local-only.sb")', network)
@@ -223,8 +231,23 @@ class RequestTests(unittest.TestCase):
         result = bench.stop_instant(helper, clip(.05, ()), {}, finalization_ms=0)
         self.assertNotIn("X-Nemo-Preview", helper.finals[0][1])
         self.assertEqual((result["hint_tokens"], result["last_preview_seconds"], result["preview_ready"]), (0, None, None))
+        self.assertEqual(helper.held, 1, "the daemon asks for the GPU hold when the recording starts")
 
-    def test_closing_the_microphone_delays_the_request_and_is_not_timed(self):
+    def test_a_recording_with_a_preview_leaves_the_hold_to_the_preview(self):
+        helper = FakeHelper([7, 8])
+        bench.stop_instant(helper, clip(2.05, (2,)), {}, finalization_ms=0)
+        self.assertFalse(hasattr(helper, "held"))
+
+    def test_previews_and_the_start_of_a_recording_ask_the_helper_to_hold_the_gpu(self):
+        sent = []
+        helper = bench.Helper(Path("runner"), Path("model"), {}, Path("log"))
+        helper.post = lambda path, body, headers, timeout: sent.append((path, headers)) or {"tokens": [1]}
+        self.assertEqual(helper.preview(b"wav"), [1])
+        helper.hold()
+        self.assertEqual([(path, headers["X-Nemo-Hold-Ms"]) for path, headers in sent],
+                         [("/v1/audio/preview", str(bench.HOLD_MS)), ("/v1/gpu/wake", str(bench.HOLD_MS))])
+
+    def test_building_the_recording_delays_the_request_and_is_not_timed(self):
         helper = FakeHelper([7])
         started = time.perf_counter()
         result = bench.stop_instant(helper, clip(.01, ()), {}, finalization_ms=80)

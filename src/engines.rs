@@ -68,7 +68,7 @@ impl Engines {
         if self.demoted.is_none() {
             match work {
                 RecordingWork::Preview => self.primary.start_preview(recording),
-                RecordingWork::SpeechBoundary => self.primary.wake_at_speech_boundary(),
+                RecordingWork::Started | RecordingWork::SpeechBoundary => self.primary.hold_gpu(),
             }
         }
     }
