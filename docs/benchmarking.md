@@ -11,8 +11,92 @@ passage, an English synthetic voice, a UTF-8 reference, and pinned audio/text
 hashes. Nothing is recorded through a microphone or played through a speaker.
 
 The goal is to improve transcription latency without accepting missing words as
-a speedup. The product goal of **p95 stop-to-visible-text at or below one second**
-is separate from the HTTP timings measured here.
+a speedup. The product goal is in [AGENTS.md](../AGENTS.md#product-goal-instant-dictation):
+text pasted within 100 ms of Stop on 5–15 second recordings, at p50, p95 and p99.
+The corpus harness below measures HTTP timings, which are separate from that goal.
+To work toward it, start with the Stop benchmark.
+
+## Hill-climb the request after Stop
+
+`scripts/benchmark-stop.py` times the MLX helper's final request on 24 clips sized
+like real dictations, and fails when a transcript differs from the accepted one.
+It uses no microphone, speaker, clipboard or keystroke. The helper under test
+runs in the app's local-only sandbox and is stopped afterwards; the installed
+app keeps running.
+
+| Step | Command | Time | Use it to |
+| --- | --- | ---: | --- |
+| Save a reference | `uv run scripts/benchmark-stop.py --candidate installed --save-reference` | 15 s | Record the helper you are trying to beat, once per session |
+| Screen a change | `uv run scripts/benchmark-stop.py --reference` | 15 s | Reject a change, or mark it as promising |
+| Confirm a difference | `uv run scripts/benchmark-stop.py --baseline installed` | 50 s | Load both helpers, the baseline before and after the candidate |
+| Keep a change | `uv run scripts/benchmark-stop.py --baseline installed --real-time` | 5 min | Replay the wait before Stop; the number that counts against the goal |
+
+`--candidate` defaults to the checkout's `scripts/mlx-runner.sh`. `--env NAME=VALUE`
+sets the candidate helper's environment. Each run writes `results.json` and
+`summary.md` to a new directory under `artifacts/performance/` and appends one
+line to `artifacts/performance/stop-ledger.jsonl`.
+
+### The two paces
+
+- **Warm**, the default, sends each request as the last one returns. A pass over
+  the clips takes about 4 seconds instead of 52. Every clip is 1–16% faster than
+  in real time (median 14%), with the same hints and transcripts, so warm runs
+  compare helpers and are not scored against the goal. A warm run cannot see a
+  change that depends on how long the GPU sat idle.
+- **`--real-time`** replays what the helper sees from the last recording preview
+  to Stop: the preview request, the idle wait, then the final request with
+  whichever hint was ready. Against `nemo transcribe --replay-recording` on 12
+  clips it gave the same hint and transcript on every clip, and request times
+  1.2% higher at the median (`--calibrate` repeats that check).
+
+### Reading a result
+
+The comparison reports the typical clip, total time and p95, each with a 95%
+interval from resampling clips. Total time and p95 are judged, because a change
+confined to the slow tail does not move the typical clip. A change counts when
+its interval excludes zero and it exceeds twice the run's own noise, and 2%.
+Clips slower or faster in every pair by more than 20% count on their own.
+
+- **Go by the verdict line**, not the headline percentage.
+- **Any changed transcript fails the run.** `--accept-transcripts` records new
+  ones, which is a quality decision for the maintainer.
+- **A screen is provisional.** `--reference` compares with a measurement taken
+  earlier, so a machine that changed speed looks like a changed helper. Confirm
+  with `--baseline`.
+- **"Not judged" means the run could not be trusted**: the machine-speed probe
+  moved, no two passes agreed, or the candidate is the reference helper itself.
+  Run it again.
+
+### What keeps a run honest
+
+Other work on the machine is the main source of error, and it only ever makes a
+request slower.
+
+- A run refuses to start on battery power, and waits while Nemo dictates or
+  another process uses the processors or the GPU.
+- A warm load keeps the passes within 3% of its fastest and needs two.
+- A fixed GPU job is timed before and after each load. Nothing is judged when
+  those probes differ by more than 25%.
+- A real-time sample taken while other work ran is set aside and replayed.
+- With `--baseline`, each helper is loaded twice, alternating, so a machine that
+  changes speed shows up as noise instead of as a difference.
+
+These guards do not catch everything. In testing, a reference saved while the
+machine ran about 8% slow made identical code look 8% faster, and neither the
+probe nor the agreeing passes noticed. That is why a screen needs confirming.
+
+### Limits
+
+It times the helper's request. Closing the microphone and pasting are outside
+it; `--outside-request-ms` is their measured share of the goal (21 ms). It does
+not send the GPU wake the daemon sends at a pause in speech. Running several
+replays at once was measured and rejected: two warm streams made every request
+about six times slower, and parallel real-time replays kept the median but
+corrupted hints and the slow tail.
+
+The clips come from `scripts/stop_workload.py`, which cuts them from the frozen
+corpus at pauses. Their lengths are quantiles of real recording lengths:
+24 of 5–15 seconds, and 8 shorter and 6 longer as guards (`--suite all`).
 
 ## What is stored
 

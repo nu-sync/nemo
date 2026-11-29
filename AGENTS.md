@@ -4,6 +4,17 @@
 
 Nemo is heavily inspired by [Handy](https://github.com/cjpais/Handy). Use [research-handy](.agents/skills/research-handy/SKILL.md) to find features in its docs and trace their implementation when building additional features.
 
+## Product Goal: Instant Dictation
+
+Dictation should feel instant. For the typical 5–15 second recording, the transcript is pasted within **100 ms of Stop**, at the median and in the slow tail (p95 and p99), with no loss of transcript quality. Judge every change to the recording, inference and delivery path against this target.
+
+- **Headline metric:** `stop_to_dispatch_ms`, from Stop to paste dispatch. `request_ms` is the inference share of it. Both come from the dictation log; see [read-nemo-telemetry](.agents/skills/read-nemo-telemetry/SKILL.md). The metric ends when the paste keystroke is sent. Visible insertion is not measured yet.
+- **Report the tail with the median.** Give p50, p95 and p99 with the sample size, for recordings whose `audio_seconds` is 5–15. A change that helps the median and hurts p95 or p99 is a regression. Trace slow outliers to a cause; do not average them away.
+- **Quality is a constraint.** Compare exact transcripts on the frozen corpus. A change that alters any transcript needs the maintainer's decision, however much time it saves.
+- **Budget the whole path.** Audio finalization, the wait for the inference worker, the request and delivery all count. Prefer moving work before Stop, while the person is still speaking, to shaving work after it.
+- **Hill-climb with the Stop benchmark.** It replays 24 dictation-sized clips through the MLX helper, silently. Screen each change in about 15 seconds: `uv run scripts/benchmark-stop.py --candidate installed --save-reference` once, then `uv run scripts/benchmark-stop.py --reference` after each edit. Confirm a difference with `--baseline installed` (about 50 seconds), and with `--baseline installed --real-time` (about 5 minutes) before keeping it. Only real-time runs count against the goal. See [the benchmark guide](docs/benchmarking.md#hill-climb-the-request-after-stop).
+- **Baseline (2026-11-29, M5 Max, 11 field dictations of 5–15 s):** Stop to paste took 180 ms at the median and 253 ms at p95. Finalization and delivery took about 21 ms of that, which leaves inference about 75 ms of the budget. [Performance history](docs/performance.md) has the experiments behind these numbers.
+
 ## Project Structure & Module Organization
 
 Nemo is a local dictation app for Apple Silicon Macs running macOS 26+. The Rust 2024 binary is `nemo` (`nemo-dictate` package).

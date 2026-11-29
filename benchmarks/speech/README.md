@@ -53,6 +53,15 @@ noise, microphone processing, and speaker variation. This is a frozen performanc
 and gross-accuracy regression suite. Real acoustic and installed-path tests
 remain necessary before shipping a dictation change.
 
+## Stop workload
+
+[`stop-workload.json`](stop-workload.json) lists 38 clips cut from these recordings
+at pauses, for [the Stop benchmark](../../docs/benchmarking.md#hill-climb-the-request-after-stop).
+Each entry names its recording, its frames, a hash of the audio Nemo would send,
+and the accepted transcript. Clip lengths are quantiles of real recording
+lengths. `uv run scripts/stop_workload.py` verifies the file, and `build` chooses
+the clips again.
+
 ## Known runtime results
 
 The frozen [Nemo smoke check](nemo-check.json) records a real installed-runtime

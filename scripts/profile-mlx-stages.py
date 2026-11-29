@@ -120,13 +120,25 @@ def stage_lines(log):
 def replay(nemo, data, wavs, previews):
     """One `nemo` process: a model load, then every recording on the same warm helper."""
     mode = ["--replay-recording"] if previews else []
-    process = subprocess.run(
-        [str(nemo), "transcribe", "--json", *mode, *map(str, wavs)], capture_output=True, text=True,
-        timeout=1800, env={"HOME": os.environ["HOME"], "PATH": "/usr/bin:/bin", "NEMO_DATA_DIR": str(data)})
+    process = subprocess.Popen(
+        [str(nemo), "transcribe", "--json", *mode, *map(str, wavs)], stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True,
+        env={"HOME": os.environ["HOME"], "PATH": "/usr/bin:/bin", "NEMO_DATA_DIR": str(data)})
+    try:
+        stdout, stderr = process.communicate(timeout=1800)
+    except BaseException:
+        # Killing nemo outright would orphan its helper. Ask it to stop, so it stops the helper.
+        process.terminate()
+        try:
+            process.wait(10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        raise
     if process.returncode:
-        raise RuntimeError(process.stderr.strip()[-400:] or f"nemo exited {process.returncode}")
-    rows = [json.loads(line) for line in process.stdout.splitlines() if line.startswith("{")]
-    events = [json.loads(line) for line in process.stderr.splitlines() if line.startswith("{")]
+        raise RuntimeError(stderr.strip()[-400:] or f"nemo exited {process.returncode}")
+    rows = [json.loads(line) for line in stdout.splitlines() if line.startswith("{")]
+    events = [json.loads(line) for line in stderr.splitlines() if line.startswith("{")]
     if any(event["event"] == "backend_demoted" for event in events):
         raise RuntimeError("The MLX engine was demoted, so another engine served the replay")
     requests = [event for event in events if event["event"] == "transcription"]
