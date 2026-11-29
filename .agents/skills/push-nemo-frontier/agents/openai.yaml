@@ -1,0 +1,4 @@
+interface:
+  display_name: "Push Nemo's frontier"
+  short_description: "Find, test and ship the next latency win toward 50 ms"
+  default_prompt: "Use $push-nemo-frontier to say where Stop-to-paste time goes today, pick the most promising idea from the ledger or a new one, test it with the quick benchmark, and keep or drop it."

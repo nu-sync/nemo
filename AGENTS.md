@@ -52,6 +52,8 @@ Use `cargo fmt` and keep `cargo clippy --workspace --all-targets --locked -- -D 
 
 To read the dictation log for failures, slow steps and regressions, use [read-nemo-telemetry](.agents/skills/read-nemo-telemetry/SKILL.md).
 
+To push toward the 50 ms goal, use [push-nemo-frontier](.agents/skills/push-nemo-frontier/SKILL.md). It is the outer loop: say where the time goes, pick the idea with the most to give, predict its saving, test it in minutes, keep or drop it, and record the result in [its ledger](.agents/skills/push-nemo-frontier/references/ledger.md) of what shipped, what was dropped and what is still open. Read the ledger before trying an idea.
+
 To check in seconds whether a helper change is faster, use [fast-benchmark-nemo](.agents/skills/fast-benchmark-nemo/SKILL.md).
 
 For MacBook inference tuning, use [optimize-nemo-inference](.agents/skills/optimize-nemo-inference/SKILL.md). Replay frozen audio silently and compare exact transcripts on the reference M5 Max.
