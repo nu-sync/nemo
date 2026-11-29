@@ -176,6 +176,32 @@ We found no faster published result for this model on a Mac. None of these techn
 - **Expert pruning and 3-bit weights** reduce memory at a cost in accuracy. This Mac has memory to spare.
 - **NVIDIA's serving optimizations** target CUDA and are not open source.
 
+## Previews every second
+
+On November 29, 2026, we moved the recording previews from 2, 4, 8, 12, 18 and 24 seconds to every second from 2 to 16, then 18 and 24. The hint at Stop is now at most a second old on recordings up to 16 seconds, so the final request has fewer words left to decode. The daemon also sends one preview at a time: the helper drops the preview it is answering when another arrives, so previews slower than their spacing would otherwise never finish.
+
+Measured with `scripts/benchmark-stop.py` on the 24 typical clips (5–15 seconds), same helper on both sides:
+
+| Run | Total request time | Median | p95 | Transcripts changed |
+| --- | ---: | ---: | ---: | ---: |
+| Real time, 48 pairs | −14.4% (interval −21.2% to −8.0%) | 157 → 133 ms | 239 → 203 ms | 0 |
+| Warm screen against a saved reference | −13.9% (interval −20.9% to −7.7%) | 141 → 120 ms | 209 → 176 ms | 0 |
+
+The new binary's own replay (`nemo transcribe --replay-recording`) agreed with the benchmark on 19 clips from all three suites: the same transcript on every clip, the same hint on 18, and request times within 0.3% at the median. The one clip with a different hint stops 0.31 seconds after a preview starts, so that preview is sometimes still running at Stop.
+
+The cost is GPU work while recording. A typical recording now gets 8.6 previews instead of 2.8. The battery cost is not measured.
+
+### What this does not fix
+
+A hint cannot remove the pass that checks it. With one preview ending half a second before Stop, the warm request still took 119 ms at the median, against 151 ms with the old schedule and a budget of about 79 ms. We tested four ways around that pass:
+
+- **A preview at the last pause in speech.** The daemon already notices a pause after 140 ms of quiet. With a hint from a preview sent then, the warm request fell 24% on typical clips (163 → 125 ms in a run with the stage clock on), the hint was accepted whole on 22 of 24, and no transcript changed. The preview took 243 ms at the median, so it only helps when Stop comes about 0.4 seconds or more after the last word. Not built yet.
+- **Answering with the transcript made at the pause**, so nothing runs at Stop. It matched the transcript of the whole recording on 34 of 38 clips. One of the four differences was a wrong word ("photographed" became "foreground"). It changes transcripts, so it is parked for a decision.
+- **Reusing a preview's decoder state.** The audio encoder is not causal: between the first 8 seconds of a recording and the whole of it, every audio embedding differed, by up to 2.6 against a mean magnitude of 0.1. Only the 56 positions of text before the audio are the same in every request.
+- **Reusing the state of those 56 positions.** A 13-second screen showed −1.1% (interval −4.8% to +2.0%). Recordings under 8 seconds gained 3–6% and longer ones nothing. It moved the tie in `typical-13-design-review` to the reading the reference text has. To be measured again with a longer run.
+
+The scripts and results are in `artifacts/performance/pre-stop-20261129/`.
+
 ## Transcripts that turn on a tie
 
 On November 29, 2026, a benchmark run that gave one clip a shorter preview hint changed its transcript from "We checked the database" to "We check the database". The hint was not at fault. The decoder's logits are BF16, and at that word the two candidates were 0.5 apart, one or two BF16 steps at that magnitude. Passes of different sizes round slightly differently, so the hint decides which pass evaluates the word, and with it which candidate wins.

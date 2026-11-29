@@ -17,6 +17,8 @@ can be tried in one sitting. Run commands from the repository root.
   model loads are not what we tune.
 - **Speed of iteration over a perfect measurement.** A screen answers in about
   15 seconds. Minutes are spent only on a change that passed a screen.
+- **Every gain counts.** A 1% gain that a longer run confirms is kept. Small
+  gains add up, and the goal is far enough away to need all of them.
 
 ## The loop
 
@@ -36,7 +38,7 @@ Make one change per screen, then go by the verdict line:
 | Verdict | Do this |
 | --- | --- |
 | slower | Drop the change. |
-| no measurable difference | Drop it. A run does not resolve less than 2%, and the goal needs far larger gains. |
+| no measurable difference | If you expected a small gain, run step 3 with `--budget 30 --rounds 3` (about 3 minutes), which resolves about 1%. Otherwise drop it. |
 | faster | Run step 3. A screen compares with a saved measurement, so it is provisional. |
 | faster in step 3 | Run step 4 before keeping it. |
 | not judged | The run could not be trusted. See [When a result looks wrong](#when-a-result-looks-wrong). |

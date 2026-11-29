@@ -7,7 +7,7 @@ use std::{
     io::Cursor,
     sync::{
         Arc, Mutex, OnceLock, Weak,
-        atomic::{AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
 };
 
@@ -72,7 +72,11 @@ pub struct Recording {
     pub preview: Option<Arc<RecordingPreview>>,
 }
 
-const PREVIEW_SECONDS: [usize; 6] = [2, 4, 8, 12, 18, 24];
+/// When a recording's opening is previewed. Every second while it is short, so the hint
+/// at Stop is at most a second old: on the M5 Max that cut the final request by 14% on
+/// 5-15 second recordings, against previews at 2, 4, 8 and 12 seconds. Then the 18- and
+/// 24-second previews, which have rules of their own.
+const PREVIEW_SECONDS: [usize; 17] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 24];
 
 pub type RecordingCallback = Arc<dyn Fn(Weak<RecordingPreview>, RecordingWork) + Send + Sync>;
 
@@ -146,6 +150,7 @@ pub struct RecordingPreview {
     samples: Weak<Mutex<Vec<f32>>>,
     sample_rate: u32,
     submitted: AtomicUsize,
+    in_flight: AtomicBool,
     tokens: [OnceLock<Vec<u32>>; PREVIEW_SECONDS.len()],
 }
 
@@ -173,6 +178,7 @@ impl RecordingPreview {
             samples: Arc::downgrade(samples),
             sample_rate,
             submitted: AtomicUsize::new(0),
+            in_flight: AtomicBool::new(false),
             tokens: Default::default(),
         })
     }
@@ -194,9 +200,16 @@ impl RecordingPreview {
         let samples = samples.lock().unwrap();
         let rate = self.sample_rate as usize;
         let available = PREVIEW_SECONDS.partition_point(|s| s * rate <= samples.len());
-        if available <= submitted
-            || self.submitted.fetch_max(available, Ordering::Relaxed) >= available
-        {
+        if available <= submitted {
+            return None;
+        }
+        // One at a time: the helper drops the preview it is answering when another arrives,
+        // so previews slower than their spacing would never finish. The next one catches up.
+        if self.in_flight.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        if self.submitted.fetch_max(available, Ordering::Relaxed) >= available {
+            self.in_flight.store(false, Ordering::Release);
             return None;
         }
         let index = available - 1;
@@ -205,6 +218,18 @@ impl RecordingPreview {
             samples[..PREVIEW_SECONDS[index] * rate].to_vec(),
             self.sample_rate,
         ))
+    }
+
+    /// The preview `take_prefix` handed out has been answered, or never will be.
+    pub fn finished(&self) {
+        self.in_flight.store(false, Ordering::Release);
+    }
+
+    fn slot(seconds: usize) -> usize {
+        PREVIEW_SECONDS
+            .iter()
+            .position(|scheduled| *scheduled == seconds)
+            .expect("a scheduled preview")
     }
 
     pub fn token_limit(index: usize) -> usize {
@@ -216,7 +241,7 @@ impl RecordingPreview {
             return;
         }
         if PREVIEW_SECONDS[index] == 18
-            && !self.tokens[index - 1]
+            && !self.tokens[Self::slot(12)]
                 .get()
                 .is_some_and(|previous| tokens.starts_with(previous))
         {
@@ -557,16 +582,19 @@ mod tests {
             .filter(|frame| RecordingPreview::crosses_threshold(*frame, frame + 1, 2))
             .map(|frame| frame + 1)
             .collect();
-        assert_eq!(observed, [4, 8, 16, 24, 36, 48]);
+        let every_second = (2..=16).map(|seconds| seconds * 2);
+        assert_eq!(observed, every_second.chain([36, 48]).collect::<Vec<_>>());
         assert!(!RecordingPreview::crosses_threshold(48, 48, 2));
     }
 
     #[test]
     fn only_the_24_second_preview_accepts_more_than_64_tokens() {
-        assert_eq!(
-            [0, 1, 2, 3, 4, 5].map(RecordingPreview::token_limit),
-            [64, 64, 64, 64, 64, 80]
-        );
+        let limits: Vec<_> = (0..PREVIEW_SECONDS.len())
+            .map(RecordingPreview::token_limit)
+            .collect();
+        let (last, earlier) = limits.split_last().unwrap();
+        assert!(earlier.iter().all(|limit| *limit == 64));
+        assert_eq!(*last, 80);
     }
 
     #[test]
@@ -584,22 +612,16 @@ mod tests {
             })
             .collect();
         use RecordingWork::{Preview, SpeechBoundary};
-        assert_eq!(
-            jobs,
-            [
-                (200, Preview),
-                (400, Preview),
-                (800, Preview),
-                (1_161, SpeechBoundary),
-                (1_200, Preview),
-                (1_301, SpeechBoundary),
-                (1_365, SpeechBoundary),
-                (1_425, SpeechBoundary),
-                (1_501, SpeechBoundary),
-                (1_800, Preview),
-                (2_400, Preview),
-            ]
-        );
+        // A boundary within half a second of a preview is not woken for: 1,301, 1,425 and 1,501.
+        let mut expected: Vec<_> = (2..=16).map(|second| (second * 100, Preview)).collect();
+        expected.extend([
+            (1_161, SpeechBoundary),
+            (1_365, SpeechBoundary),
+            (1_800, Preview),
+            (2_400, Preview),
+        ]);
+        expected.sort_by_key(|(frame, _)| *frame);
+        assert_eq!(jobs, expected);
     }
 
     #[test]
@@ -626,15 +648,22 @@ mod tests {
         assert_eq!((first, prefix.len(), rate), (0, 4, 2));
         assert!(preview.take_prefix().is_none());
         samples.lock().unwrap().resize(26, 2.0);
+        assert!(
+            preview.take_prefix().is_none(),
+            "the first preview is still being answered"
+        );
+        preview.finished();
         let (latest, prefix, _) = preview.take_prefix().unwrap();
-        assert_eq!((latest, prefix.len()), (3, 24));
+        assert_eq!((PREVIEW_SECONDS[latest], prefix.len()), (13, 26));
         preview.publish(latest, vec![3]);
         preview.publish(first, vec![1]);
+        preview.finished();
         assert_eq!(preview.ready().for_frames(26), [3]);
         samples.lock().unwrap().resize(36, 3.0);
         let (middle, prefix, _) = preview.take_prefix().unwrap();
         assert_eq!(prefix.len(), 36);
         assert_eq!(RecordingPreview::token_limit(middle), 64);
+        preview.finished();
         samples.lock().unwrap().resize(50, 3.0);
         let (last, prefix, _) = preview.take_prefix().unwrap();
         assert_eq!(prefix.len(), 48);
@@ -653,29 +682,41 @@ mod tests {
     #[test]
     fn intermediate_preview_requires_a_completed_matching_twelve_second_offer() {
         let samples = Arc::new(Mutex::new(vec![0.0; 40]));
+        let (twelve, sixteen, eighteen) = (
+            RecordingPreview::slot(12),
+            RecordingPreview::slot(16),
+            RecordingPreview::slot(18),
+        );
         let missing = RecordingPreview::new(&samples, 2);
-        missing.publish(4, vec![1, 2, 3]);
-        missing.publish(3, vec![1, 2]);
+        missing.publish(eighteen, vec![1, 2, 3]);
+        missing.publish(twelve, vec![1, 2]);
         assert_eq!(missing.ready().for_frames(40), [1, 2]);
 
         let divergent = RecordingPreview::new(&samples, 2);
-        divergent.publish(3, vec![1, 2]);
-        divergent.publish(4, vec![1, 7, 3]);
+        divergent.publish(twelve, vec![1, 2]);
+        divergent.publish(eighteen, vec![1, 7, 3]);
         assert_eq!(divergent.ready().for_frames(40), [1, 2]);
+
+        // The rule is about the 12-second preview, whatever came between it and 18 seconds.
+        let later = RecordingPreview::new(&samples, 2);
+        later.publish(twelve, vec![1, 2]);
+        later.publish(sixteen, vec![1, 9, 9]);
+        later.publish(eighteen, vec![1, 2, 3]);
+        assert_eq!(later.ready().for_frames(40), [1, 2, 3]);
     }
 
     #[test]
     fn stop_uses_final_frames_and_only_hints_already_published() {
         let samples = Arc::new(Mutex::new(vec![0.0; 47]));
         let ready = RecordingPreview::new(&samples, 2);
-        ready.publish(3, vec![1, 2]);
+        ready.publish(RecordingPreview::slot(12), vec![1, 2]);
         let before_extension = ready.ready();
-        ready.publish(4, vec![1, 2, 3]);
+        ready.publish(RecordingPreview::slot(18), vec![1, 2, 3]);
         assert_eq!(before_extension.for_frames(47), [1, 2]);
         assert_eq!(ready.ready().for_frames(47), [1, 2, 3]);
         let at_stop = ready.ready();
         samples.lock().unwrap().push(0.0);
-        ready.publish(5, vec![9, 8]);
+        ready.publish(RecordingPreview::slot(24), vec![9, 8]);
         assert_eq!(at_stop.for_frames(samples.lock().unwrap().len()), [1, 2]);
         assert_eq!(ready.ready().for_frames(48), [9, 8]);
     }

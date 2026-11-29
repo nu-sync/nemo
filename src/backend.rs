@@ -339,36 +339,41 @@ impl Backend {
             return;
         };
         let Ok(Some(base)) = self.process.endpoint() else {
+            recording.finished();
             return;
         };
         let recording = Arc::downgrade(recording);
         let client = self.client.clone();
         let key = self.key.clone();
         thread::spawn(move || {
-            let Ok(wav) = crate::audio::wav(&samples, rate) else {
-                return;
-            };
-            if recording.strong_count() == 0 {
-                return;
-            }
             #[derive(Deserialize)]
             struct Preview {
                 tokens: Vec<u32>,
             }
-            let response = client
-                .post(format!("{base}/v1/audio/preview"))
-                .bearer_auth(key)
-                .header("content-type", "audio/wav")
-                .timeout(Duration::from_secs(3))
-                .body(wav)
-                .send()
-                .and_then(|r| r.error_for_status())
-                .and_then(|r| r.json::<Preview>());
-            if let Ok(result) = response
-                && result.tokens.len() <= crate::audio::RecordingPreview::token_limit(index)
-                && let Some(recording) = recording.upgrade()
-            {
-                recording.publish(index, result.tokens);
+            let tokens = crate::audio::wav(&samples, rate)
+                .ok()
+                .filter(|_| recording.strong_count() > 0)
+                .and_then(|wav| {
+                    client
+                        .post(format!("{base}/v1/audio/preview"))
+                        .bearer_auth(key)
+                        .header("content-type", "audio/wav")
+                        .timeout(Duration::from_secs(3))
+                        .body(wav)
+                        .send()
+                        .and_then(|r| r.error_for_status())
+                        .and_then(|r| r.json::<Preview>())
+                        .ok()
+                })
+                .map(|preview| preview.tokens);
+            if let Some(recording) = recording.upgrade() {
+                if let Some(tokens) = tokens
+                    && tokens.len() <= crate::audio::RecordingPreview::token_limit(index)
+                {
+                    recording.publish(index, tokens);
+                }
+                // Whatever the answer, the next preview may now be sent.
+                recording.finished();
             }
         });
     }
