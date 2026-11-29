@@ -70,4 +70,6 @@ Recent commits use `feat: ...` and `feat(install): ...`; prefer concise, imperat
 
 ## Configuration & Agent Guidance
 
+Skills live in `.agents/skills/`. `.claude/skills` is a symlink to that directory, so Claude Code and other agents read the same files: add or edit a skill under `.agents/skills/` only.
+
 For isolated installation tests, set both `NEMO_DATA_DIR` and `NEMO_APP_PATH` to temporary absolute paths. Preserve pinned revisions and bundled licenses. Use `$wcygan-mode` for substantive engineering work when available; follow repository conventions and verify actual behavior.

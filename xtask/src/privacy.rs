@@ -1,6 +1,18 @@
 use anyhow::{Context, Result, ensure};
 use std::{collections::BTreeSet, fs, path::Path, process::Command};
 
+/// Claude Code reads skills from `.claude/skills`, and other agents read `.agents/skills`.
+/// The first is a link to the second, so there is one copy. It points inside the checkout
+/// at files this check already scans. Any other symlink still needs a review.
+const REVIEWED_SYMLINKS: [(&str, &str); 1] = [(".claude/skills", "../.agents/skills")];
+
+fn reviewed_symlink(root: &Path, relative: &str) -> bool {
+    REVIEWED_SYMLINKS.iter().any(|(link, target)| {
+        *link == relative
+            && fs::read_link(root.join(relative)).is_ok_and(|to| to == Path::new(target))
+    })
+}
+
 pub fn check(root: &Path, scanner: &Path) -> Result<()> {
     let scanner = if scanner.components().count() > 1 {
         scanner.canonicalize()?
@@ -26,6 +38,9 @@ pub fn check(root: &Path, scanner: &Path) -> Result<()> {
             continue;
         }
         validate_path(Path::new(relative))?;
+        if reviewed_symlink(root, relative) {
+            continue;
+        }
         ensure!(
             !source.is_symlink(),
             "Review source symlink before release: {relative}"
@@ -138,6 +153,24 @@ fn validate_path(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_reviewed_skills_link_passes_as_a_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join(".claude")).unwrap();
+        fs::create_dir_all(root.path().join(".agents/skills")).unwrap();
+        let link = root.path().join(".claude/skills");
+        std::os::unix::fs::symlink("../.agents/skills", &link).unwrap();
+        assert!(validate_path(Path::new(".claude/skills")).is_ok());
+        assert!(reviewed_symlink(root.path(), ".claude/skills"));
+        // The same name pointing anywhere else is not the link that was reviewed.
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("/etc", &link).unwrap();
+        assert!(!reviewed_symlink(root.path(), ".claude/skills"));
+        std::os::unix::fs::symlink("../.agents/skills", root.path().join("other")).unwrap();
+        assert!(!reviewed_symlink(root.path(), "other"));
+        assert!(!reviewed_symlink(root.path(), "missing"));
+    }
 
     #[test]
     fn release_source_rejects_local_data_and_keeps_licensed_audio() {
