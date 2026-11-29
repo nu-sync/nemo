@@ -881,11 +881,19 @@ fn worker(
     }
 }
 
-/// Stop the engine under canceled work. The launch preload may be the job the stop lands
-/// on, so it is canceled too: the worker then sees a cancel, not a broken engine.
+/// Stop the engine under canceled work. A load nobody is waiting for may be the job the
+/// stop lands on, so it is canceled too: the worker then sees a cancel, not a broken engine.
 fn stop_worker(process: &backend::Process, preload_canceled: &AtomicBool) {
     preload_canceled.store(true, Ordering::Release);
     process.stop();
+}
+
+/// The load a recording starts. It belongs to the engine, not to the dictation: discarding
+/// the recording leaves it running, so the next dictation finds the model loaded. Stopping
+/// the engine cancels it, and a stop from an earlier dictation does not.
+fn prepare(stopped: &Arc<AtomicBool>) -> Job {
+    stopped.store(false, Ordering::Release);
+    Job::Prepare(stopped.clone())
 }
 
 /// Report an operation's failure. A failed dictation also ends here; a failed model load
@@ -1371,6 +1379,8 @@ fn run(mut config: Config) -> Result<()> {
                 let idle = matches!(state, State::Idle);
                 let _ = reply.send(idle);
                 if idle {
+                    // A load still under way ends as a cancel, not as a broken engine.
+                    preload_canceled.store(true, Ordering::Release);
                     process.shutdown();
                     *flow = ControlFlow::Exit;
                     return;
@@ -1598,6 +1608,7 @@ fn run(mut config: Config) -> Result<()> {
                     canceled.store(true, Ordering::Release);
                 }
                 telemetry::finish_dictation(telemetry::Ending::Canceled);
+                preload_canceled.store(true, Ordering::Release);
                 process.shutdown();
                 *flow = ControlFlow::Exit;
             }
@@ -1688,7 +1699,7 @@ fn run(mut config: Config) -> Result<()> {
                         next_id += 1;
                         let id = next_id;
                         let canceled = Arc::new(AtomicBool::new(false));
-                        let _ = jobs.send(Job::Prepare(canceled.clone()));
+                        let _ = jobs.send(prepare(&preload_canceled));
                         state = State::Starting { id, canceled };
                         set_status("Opening microphone");
                         let proxy = recording_proxy.clone();
@@ -2132,6 +2143,34 @@ mod worker_tests {
             state.request_cancel();
             assert!(state.busy(), "canceling is not idle yet");
         }
+    }
+
+    #[test]
+    fn a_recording_s_load_outlives_its_dictation_and_ends_when_the_engine_is_stopped() {
+        let (engine, _server) = fake::engine(fake::NO_SPEECH);
+        // An earlier dictation was canceled by stopping the engine.
+        let stopped = flag(true);
+        let Job::Prepare(load) = prepare(&stopped) else {
+            panic!("a recording starts a load");
+        };
+        assert!(
+            !load.load(Ordering::Acquire),
+            "an earlier stop does not cancel this load"
+        );
+        // Canceling the dictation before or during the recording sets its own flag only.
+        let dictation = flag(false);
+        let mut state = State::Starting {
+            id: 1,
+            canceled: dictation.clone(),
+        };
+        assert!(matches!(
+            state.request_cancel(),
+            CancelAction::WaitMicrophone
+        ));
+        assert!(dictation.load(Ordering::Acquire));
+        assert!(!load.load(Ordering::Acquire), "the load goes on");
+        stop_worker(&engine.process, &stopped);
+        assert!(load.load(Ordering::Acquire), "stopping the engine ends it");
     }
 
     #[test]

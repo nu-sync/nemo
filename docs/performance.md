@@ -218,7 +218,7 @@ A worker test drives the real engine through an absence with a clock in place of
 
 **Cost.** The model holds about 25 GB whenever the person is at the Mac, where it used to hold it for 20 minutes after each dictation. On this Mac an earlier what-if put never unloading at 78 of 79 awake hours loaded, against 35 for a one-hour timeout.
 
-**Not measured.** How many of the 29 this avoids: the log does not record input, so it cannot say how often the hotkey is the first thing a person touches after an absence. Builds with this change write `model_unload` with its reason, and `telemetry-report.py` reports `warm_start_rate` and `ready_at_stop_rate` (92.4% and 97.6% over these 449), so the next week of use answers it. The other five dictations are untouched: a canceled dictation still stops its load.
+**Not measured.** How many of the 29 this avoids: the log does not record input, so it cannot say how often the hotkey is the first thing a person touches after an absence. Builds with this change write `model_unload` with its reason, and `telemetry-report.py` reports `warm_start_rate` and `ready_at_stop_rate` (92.4% and 97.6% over these 449), so the next week of use answers it. Of the other five, the two whose earlier dictation was discarded during recording are also addressed: the load a recording starts now belongs to the engine, so discarding the recording leaves it running. Canceling during transcription still stops the engine, load and all.
 
 ## Holding the GPU at speed until Stop
 
