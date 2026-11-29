@@ -301,6 +301,11 @@ class RequestTests(unittest.TestCase):
         bench.warm_request(helper, clip(1, ()), {"tokens": [], "last": None, "ready": None})
         self.assertNotIn("X-Nemo-Preview", helper.finals[1][1])
 
+    def test_either_side_may_name_the_installed_app_s_helper(self):
+        app = Path("/Applications/Nemo.app")
+        self.assertEqual(bench.launcher("installed", app), app / "Contents/Resources/runtime/mlx-runner.sh")
+        self.assertEqual(bench.launcher("scripts/mlx-runner.sh", app), (Path.cwd() / "scripts/mlx-runner.sh").resolve())
+
     def test_environment_names_are_checked(self):
         self.assertEqual(bench.assignment("NEMO_MLX_CACHE=5=6"), ("NEMO_MLX_CACHE", "5=6"))
         for text in ("NEMO_MLX_CACHE", "=5", "A B=1", "A;rm=1"):

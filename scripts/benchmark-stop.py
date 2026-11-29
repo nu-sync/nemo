@@ -948,6 +948,13 @@ def revision():
     return {"commit": git("rev-parse", "--short", "HEAD"), "dirty": bool(git("status", "--porcelain"))}
 
 
+def launcher(value, installed):
+    """The helper launcher a side names: a path, or `installed` for the app bundle's."""
+    if value == "installed":
+        return (installed / "Contents/Resources/runtime/mlx-runner.sh").resolve()
+    return Path(value).resolve()
+
+
 def assignment(text):
     key, separator, value = text.partition("=")
     if not separator or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
@@ -959,8 +966,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--output", type=Path,
                         help="new evidence directory (default: artifacts/performance/stop-DATE-TIME)")
-    parser.add_argument("--candidate", type=Path, default=ROOT / "scripts/mlx-runner.sh",
-                        help="launcher beside the helper to measure (default: this checkout's)")
+    parser.add_argument("--candidate", default=str(ROOT / "scripts/mlx-runner.sh"),
+                        help="launcher beside the helper to measure, or `installed` (default: this checkout's)")
     parser.add_argument("--baseline", help="launcher to load and compare against, or `installed` for the app's")
     parser.add_argument("--reference", action="store_true",
                         help="compare against the saved reference instead of loading a baseline")
@@ -976,7 +983,7 @@ def main():
     parser.add_argument("--quick", action="store_true", help="every other clip, for a first look")
     parser.add_argument("--budget", type=float, default=15,
                         help="seconds a warm helper load may take from launch to last sample (at least two passes)")
-    parser.add_argument("--rounds", type=int, help="helper loads per side (default 1 warm, 2 in real time)")
+    parser.add_argument("--rounds", type=int, help="helper loads per side (default 1; 2 with --baseline or --real-time)")
     parser.add_argument("--passes", type=int,
                         help="passes per load (default: what fits the budget when warm; in real time 1, or 2 alone)")
     parser.add_argument("--warm-up", type=int, default=6, metavar="CLIPS",
@@ -1030,9 +1037,7 @@ def main():
                                       ("candidate", args.candidate, args.env)):
         if runner is None:
             continue
-        if runner == "installed":
-            runner = installed / "Contents/Resources/runtime/mlx-runner.sh"
-        runner = Path(runner).resolve()
+        runner = launcher(runner, installed)
         if not runner.is_file():
             parser.error(f"no helper launcher at {runner}")
         sides.append({"name": name, "runner": runner, "environment": dict(environment),

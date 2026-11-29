@@ -1,0 +1,4 @@
+interface:
+  display_name: "Fast-benchmark Nemo"
+  short_description: "Screen a helper change in 15 seconds with the warm Stop benchmark"
+  default_prompt: "Use $fast-benchmark-nemo to save a reference, screen my current helper change against it, and tell me whether to drop it, confirm it or keep it."
