@@ -176,6 +176,44 @@ We found no faster published result for this model on a Mac. None of these techn
 - **Expert pruning and 3-bit weights** reduce memory at a cost in accuracy. This Mac has memory to spare.
 - **NVIDIA's serving optimizations** target CUDA and are not open source.
 
+## Using CTC to finish a short recording preview
+
+The downloaded NVFP4 Transcribe checkpoint includes a CTC head that can suggest the last words of a recording from the audio encoder's existing output. We tested using those words as drafts for the full 30B decoder on the 128 GB M5 Max. The experiments used warm requests on AC and frozen 48 kHz mono audio. Each helper comparison timed resampling through raw text. Each signed recording replay timed simulated Stop through formatted text.
+
+Appending CTC words after a matching preview ending improved helper time by 5.1% across nine equally weighted passages, with five alternating pairs at each of 18 new cutoffs. Six cutoffs improved by over 5%, and four slowed by over 5%. All 120 timed pairs, including six additional guards, produced identical raw text. The main saving occurred when the extra words eliminated an entire target verification pass.
+
+A second candidate let CTC complete a clipped last word or remove provisional punctuation after three preceding words matched. It averaged 14.5% faster on 18 independent interior excerpts. On the 7.4-second recipe excerpt starting at 20 seconds, it dropped the final period in all five pairs. The signed app reproduced this in both run orders. The joint target verification gave the period and end-of-text equal BF16 scores of 222. The installed decoder gave the period 223 and end-of-text 222. The audio embeddings matched byte for byte. Removing trailing periods in the formatter hid the difference with the default setting. The raw transcript gate rejected this candidate.
+
+The final candidate skipped CTC before encoding if the preview ended in a period, question mark or exclamation mark. It kept the clipped-word repair for open previews. Across 45 short excerpts, all 225 pairs matched in raw and formatted text. The 18 newly selected excerpts averaged 3.46% faster. Nine improved by more than 5%, six slowed by more than 5%, and four avoided a verification pass. The separate reruns of the previous 18 excerpts and nine guards averaged 7.30% and 8.46% faster. The fresh sample missed the predeclared 5% gate.
+
+In a signed-app replay with three alternating pairs per recording, the candidate averaged 12.57% faster from simulated Stop through formatting on six short clips. Lunch fell from 142 to 124 ms, while the 9.25-second river excerpt rose from 173 to 180 ms. The separate 30-second project-update guard measured 315 vs 306 ms. A second signed comparison selected nine interior excerpts, one per source, with equal representation of the 2-, 4- and 8-second preview thresholds. It averaged 1.38% **slower** by the same paired statistic. The mean of the nine source medians was 204 ms for the installed app and 205 ms for the candidate. All 48 signed pairs across the two comparisons matched in raw and formatted text.
+
+For full-corpus accuracy, each signed helper generated previews and transcribed all twelve original recordings through its normal HTTP endpoints, including 200 and 300 seconds. All preview IDs and raw and formatted transcripts matched. Both helpers had 13 word errors in 2,312 reference words (0.56% WER).
+
+A five-pair focused replay revisited the two slowest sources in the broader signed comparison. The 3.4-second customer-feedback excerpt was slower in all five pairs with a median paired slowdown of 9.31%. The original three-pair block measured 59.86% on this excerpt, with wide variation between visits. The 3.3-second project update was 5.34% slower by paired median. All ten pairs returned identical text.
+
+We also tested retrying the original verifier only when the CTC-assisted pass tied on its highest target score. The retry reused the audio embeddings and rebuilt the decoder caches. It recovered all 88 timed transcripts on 22 excerpts, but the two clips that consistently retried added 84 and 87 ms, respectively. That fallback was rejected for its effect on those short requests.
+
+Keep the original preview verifier as the default. CTC can save tens of milliseconds when it finishes the transcript, but the gain did not repeat across the two signed workloads. The tested source patch, protocols, raw responses, and reproduction commands are in `artifacts/performance/ctc-qualification-20261124/REPORT.md`.
+
+## Extending the decoder's eight draft tokens with CTC
+
+NVIDIA's serving engine extends a draft during decoding when six consecutive MTP proposals agree with CTC. On 18 frozen short utterances, the installed decoder proposed end-of-text within the first six tokens in 14 of its 26 verification passes. Replaying those proposals showed that starting every round at six could save at most one net pass under optimistic matching. [NVIDIA's draft design](https://arxiv.org/html/2611.20095v1#S6)
+
+We also measured a variant that keeps Nemo's eight proposals and runs CTC on demand. When all eight agree with a confident CTC sequence, it appends up to seven tokens and lets the full model verify them. The weekend and library excerpts each eliminated a pass and saved 23.2 and 18.9 ms respectively. Eleven of the 18 excerpts invoked CTC. Across all nine sources the warm helper improved by 0.08%, and pooled p95 increased from 186.3 to 194.5 ms. The AC screen used four alternating pairs per excerpt and two additional guards. All 80 paired raw transcripts matched. Keep the installed short-utterance decoder. The local report links the code and per-clip timings and gives replay commands in `artifacts/performance/research-swarm-20261124/REPORT.md`.
+
+On 40, 60 and 90 s recordings the final prompt alone exceeded 512 positions, so the installed decoder could no longer reuse the 24 s preview. CTC reduced the number of continuation passes from 14 to 8, 20 to 14, and 30 to 19 respectively. Warm final requests improved by 15.6%, 6.7% and 11.0% by the median of three alternating AC pairs per recording. All nine pairs finished faster and returned the original raw text.
+
+A full-corpus trial restricted CTC to final requests with multi-chunk prompts. All 49 recording previews and nine of 12 final transcripts matched. The 50 s recipe, 200 s library proposal and 300 s river restoration recordings changed punctuation. Both decoders made 13 normalized word errors across 2,312 words. In each case the first differing token came from a 16-position target pass. For the recipe the unchanged nine-position verifier tied on comma and period and selected comma. The wider verifier scored period one BF16 logit point higher. Disabling the CTC extension while retaining the alignment encoder outputs restored all three installed decisions.
+
+Retrying an ambiguous punctuation decision with the original eight proposals restored the recipe and library transcripts. The river recording still inserted a comma. By that point earlier widened calls had changed the target-cache history. The retry began at token 819, whereas the installed pass for the same disputed word began at token 824. The local traces and reproduction sources are under `artifacts/performance/research-swarm-20261124/ctc-long/`.
+
+Using CTC to supply the next eight guesses after an exact eight-token match kept the original verification width. It matched all 12 full recordings, 49 previews and all 1,040 emitted IDs across six independently selected interior excerpts. The 40, 60 and 90 s timing screen averaged 4.998% faster. The six independent excerpts averaged 4.74% faster, with 15 of 18 pairs improving. The 41.65 s recipe was 5.58% slower and needed 19 target passes where the installed decoder needed 16. Both timing screens fell short of the 5% criterion.
+
+We also used the ready 24 s preview to supply the first eight-token blocks on long files, with either ordinary MTP or CTC afterward. Both variants changed the 200 s library transcript. The first installed MTP round accepted zero proposals, while the ready preview had eight accepted. The different cache history eventually changed punctuation even with equal nine-position verification widths. Keep the installed long-recording decoder.
+
+We also compared Apple's November 20 MLX nightly with the installed 0.32.4 runtime. Warm helper latency improved by 3.2%, 1.6% and 1.8% on the 5, 10 and 30 s clips in five alternating pairs each. A separate sparse Metal projection for the original NVFP4 expert weights improved the 30 s project update by 5.9–6.2% across two visits. On eight other 26.5–30 s recordings it averaged 1.6% faster and required another 8.26 GB of model memory. Both experiments fell below the 5% threshold on the broader comparisons. [Upstream MLX build](https://github.com/ml-explore/mlx/actions/runs/44689659918)
+
 ## Warm requests under 30 seconds
 
 On the 128 GB M5 Max, an extra preview at 18 seconds reduced warm final helper time by 17.03% across six recordings ending at 19.1–23.4 seconds. The preview itself cost a median 371 ms during recording. All twelve complete corpus recordings matched. A 23.4-second excerpt exposed a punctuation change on all three helper pairs. Signed recording replay reproduced the extra comma, taking 388 ms versus 415 ms for the installed schedule. This disqualifies the unconditional 18-second preview.
@@ -189,6 +227,14 @@ The final signed binary replayed the same recipe at 23.99 and 24.00 seconds. The
 Of 222 historical MLX deliveries, 190 ended before the extra preview could start, 11 ended between 18 and 24 seconds, and 21 reached the 24-second fallback. Only 11 of 208 sub-30-second recordings (5.3%) could use the new hint. Four of the eleven slowest short recordings fell in that window. Across all durations, none of the twelve slowest did. These counts describe opportunities on earlier builds. A recording in the window still needs a finished, matching preview.
 
 A speaker-to-microphone test played a 20.75-second reference through the MacBook speakers. The signed candidate captured 22.51 seconds, dispatched paste 343 ms after Stop, and inserted all 55 words with the expected formatting in a focused native editor. The final request reused 37 preview tokens. The live log records the count without identifying the selected checkpoint. The MLX helper exited between 1,199.866 and 1,200.033 seconds after transcription. The daemon stayed ready and reported the model unloaded.
+
+A separate prototype woke the GPU at Stop for recordings under 30 seconds when the helper had completed a job, had no outstanding recording work and had been idle for at least three seconds. The wake could run while the microphone closed. Live telemetry placed capture finalization at a median 19.79 ms on 204 earlier short deliveries. The benchmark used saved audio and varied the finalization interval from 15 to 25 ms. It measured Stop through formatted text. The prototype helper rejected late or duplicate wakes and gave queued final audio priority. Custom helpers had to advertise support before the controller sent this wake.
+
+An unconditional wake made five short sources average 10.26% slower. Requiring the helper to be idle gave a 5.50% improvement on four eligible sources at 20 ms. Four other recordings on the guarded preview schedule averaged 8.30% faster across the three finalization intervals. A signed implementation with a freshness check averaged 6.53% faster across three eligible clips at 7.6, 15.7 and 21.9 seconds. All 18 paired raw and formatted transcripts, including the ordinary replay and 3 ms guards, matched. The last prototype averaged 3.89% faster in a one-pair confirmation. Four further counterbalanced rounds on the same three sources averaged 5.25% faster independently. Including the original confirmation, the three source medians improved by 2.64%, 7.05% and 4.61%, averaging 4.77%. This missed the required 5% pooled gain, so the Stop wake remains a prototype. Historical durations alone ruled out 166 of the 204 recordings. Battery, GPU energy consumption and physical Stop-to-paste speedups remain unmeasured.
+
+Two changes preserved every observed target decision. Keeping the process's configured wired memory limit and checking for end-of-text after the first three speculative proposals saved 3.21% together on nine independently selected recordings of 1.29–7.68 seconds. Five counterbalanced three-way comparisons per source showed a 1.96% gain from wiring alone. The earlier check reduced speculative projections from 88 to 63. The three longer guards averaged within 0.1% of control. The combined change missed the 5% short-request target. [MLX wired memory limit](https://ml-explore.github.io/mlx/build/html/python/_autosummary/mlx.core.set_wired_limit.html)
+
+A separate kernel avoided computing unused Mamba outputs when repairing a rejected preview. All 230 inspected FP32 layer states matched byte for byte. Complete helper latency across 18 short clips was within 0.02% of control, and pooled p95 increased from 183 to 187 ms. The per-source measurements, trial protocols and reproduction scripts are in `artifacts/performance/short-swarm-nov24b/REPORT.md`.
 
 To exercise the updated app's normal saved-recording path with an accepted 18-second hint and a 24-second fallback, run the local signed bundle against the archived test audio.
 
@@ -539,6 +585,8 @@ draft tokens, 25 GB wired limit and 2 GB cache. Input was mono 48 kHz PCM16 on
 AC power. Helper timing includes resampling and detokenization.
 
 ### Where the decoder spent its time
+
+This profile predates recording previews. See [the current stage breakdown](#where-an-mlx-request-spends-its-time).
 
 Seven warm profiles of the original 30-second path had a median of 698 ms.
 The input produced 439 prompt positions and 95 output tokens. Across 11 target
@@ -1009,6 +1057,12 @@ xcrun xctrace record --template 'Metal System Trace' \
 ```
 
 In Instruments, add Performance Limiters counters to investigate memory bandwidth, execution occupancy, and host submission gaps. Full Xcode and Metal System Trace are available on this laptop. See [Apple's Metal profiling guide](https://developer.apple.com/documentation/xcode/analyzing-the-performance-of-your-metal-app). CPU samples alone cannot establish which GPU resource limits throughput.
+
+## MLX 0.32.5 dependency comparison on the M5 Max
+
+On November 25, 2026, we compared MLX 0.32.4 and mlx-audio `7a098628` with MLX 0.32.5 and mlx-audio `93cfb9ff`. Both used the same NVFP4 weights and Nemo decoder on the 128 GB M5 Max on AC. Across five alternating warm HTTP visits with three requests per clip, median paired gains were 1.5%, 0.5%, 0.6% and 0.5% for 5, 10, 20 and 30 seconds. Three pairs through the signed CLI's 48 kHz recording replay measured 315.5 ms before and 314.2 ms after simulated Stop for the 30-second clip. Every short paired transcript matched.
+
+Raw text matched on 10 of the 12 frozen 16 kHz recordings. Reversing the order reproduced the 300-second regression from 0.40% to 215.53% word error rate. In a separate 48 kHz file replay, the 300-second clip stayed at 0.67% WER and the candidate dropped three punctuation marks. The 200-second clip improved from 101.40% to 0.80% WER at 48 kHz and worsened from 90.98% to 95.59% at 16 kHz. We kept MLX at 0.32.4 to avoid the long-file regression and later moved mlx-audio to `93cfb9ff`. The report, raw runs and candidate patch are in `artifacts/performance/mlx-0325-ZzTysy/`. [MLX release](https://github.com/ml-explore/mlx/releases/tag/v0.32.5) · [mlx-audio revision](https://github.com/Neywa-Labs/mlx-audio/commit/93cfb9ff82c10e610ce65570b1c2efc1f0f9411d)
 
 ## Decisions shaped by principles
 
