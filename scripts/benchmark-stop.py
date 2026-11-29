@@ -59,6 +59,7 @@ import sys
 import threading
 import time
 
+import gpu_state
 from speech_corpus import DEFAULT_CORPUS, distribution
 from stop_workload import CAPTURE_RATE, SUITES, WORKLOAD, load_workload, prepare, wav_bytes
 
@@ -81,6 +82,12 @@ FEWEST_CLIPS = 6  # below this the interval covers far less than 95%
 NOISE_MARGIN = 2
 NOISE_FLOOR = .005  # two passes can agree by luck, so no run claims to resolve less than twice this
 AGREE = .03  # warm passes within this of a load's fastest are its true speed; slower ones were disturbed
+# A warm pass counts when the GPU spent this share of its working time in its fastest state.
+# Sustained load makes macOS cap the GPU's frequency after about 15 seconds: a capped pass
+# held the fastest state for 8-57% of the time and ran 3-10% slower, an uncapped one 97-99%.
+TOP_SPEED = .90
+COOL_SECONDS = 15  # the first rest after a capped pass; each later one in a load is twice as long
+REST_LIMIT = 20  # between warm loads the machine rests as long as the last load's passes took, up to this
 MACHINE_SHIFT = .25  # the probe repeats within 3% on a free machine and doubles beside sustained GPU work
 STALE_MINUTES = 30  # a saved reference older than this is from a different machine state
 
@@ -189,11 +196,40 @@ def calm(live, args, wait=600):
                 time.sleep(.1)
                 if (gpu_busy() or 0) > args.max_gpu_busy:
                     reason = "Another process is using the GPU"
+            elif (gpu_state.thermal_level() or 0) > 0:
+                reason = "The machine is hot and macOS is slowing it down"
         if reason is None:
             return before
         if time.monotonic() >= deadline:
             raise RuntimeError(f"{reason}. Run the benchmark again when the machine is free.")
         time.sleep(2)
+
+
+def gpu_trouble(top_share, neighbours, seconds, most_other):
+    """Why the GPU's own readings rule out a warm pass of `seconds`: a kind and a reason, or None.
+
+    "capped" is a GPU that left its fastest state, and resting cures it. "shared" is other
+    processes' GPU time, from `gpu_state.others`, above `most_other` of the pass.
+    """
+    if top_share is not None and top_share < TOP_SPEED:
+        return "capped", f"the GPU spent {100 * (1 - top_share):.0f}% of it below its fastest state"
+    other = sum(ms for _name, ms in neighbours)
+    if other > most_other * seconds * 1000:
+        return "shared", (f"{neighbours[0][0]}{' and others' if len(neighbours) > 1 else ''} "
+                          f"used the GPU for {other:.0f} ms")
+    return None
+
+
+def cool(earlier):
+    """Rest after a capped pass, twice as long for each one this load has already had.
+
+    A short burst of requests does not tell whether the cap has lifted: after a 15-second
+    rest two requests ran at full speed and the pass that followed was capped for 88% of
+    its time. So the rest is a fixed 15, 30 and then 60 seconds, and the next pass is judged.
+    """
+    seconds = COOL_SECONDS * 2 ** earlier
+    time.sleep(seconds)
+    return seconds
 
 
 def token_limit(seconds):
@@ -489,9 +525,12 @@ def visit(args, side, round_index, clips, live, report, save):
     """One helper process: load, prime, warm up, then pass after pass over the clips.
 
     A warm load records passes until `--budget` seconds have gone since it was launched.
-    It keeps the passes within 3% of its fastest, and needs two: other work only ever makes
-    a pass slower, so the passes that agree are the helper's own speed. In real time each clip is replayed `--passes` times, and a sample taken while
-    other work used the machine is set aside and replayed later in the pass.
+    A pass is set aside when other work used the processors or the GPU, or when the GPU left
+    its fastest state, and after that last one the load rests before it goes on. Of the
+    rest it keeps the passes within 3% of its fastest, and needs two: other work only ever
+    makes a pass slower, so the passes that agree are the helper's own speed. In real time
+    each clip is replayed `--passes` times, and a sample taken while other work used the
+    machine is set aside and replayed later in the pass.
     """
     launched = time.perf_counter()
     order = list(clips)
@@ -513,6 +552,8 @@ def visit(args, side, round_index, clips, live, report, save):
             for clip in order[:args.warm_up]:  # unrecorded: the first requests after a load run slow
                 warm_request(helper, clip, hints[clip["id"]])
             passes, took = [], 0.0
+            meter = gpu_state.meter()
+            record.update(capped_passes=0, shared_passes=0, pass_seconds=0.0)
 
             def agreeing():
                 fastest = min(total for total, _rows in passes)
@@ -530,20 +571,40 @@ def visit(args, side, round_index, clips, live, report, save):
                 for attempt in range(1, 5):
                     before = calm(live, args)
                     ticks = processor_ticks()
+                    used = gpu_state.clients()
+                    if meter:
+                        meter.read()
+                    began = time.perf_counter()
                     with guards.CompetitorWatch(args.competitor) as watch:
                         rows = [{"side": side["name"], "round": round_index + 1, "clip": clip["id"],
                                  **warm_request(helper, clip, hints[clip["id"]])} for clip in order]
+                    seconds = time.perf_counter() - began
+                    record["pass_seconds"] += seconds
+                    top_share = meter.read()["top_share"] if meter else None
                     busy = processor_busy(ticks, processor_ticks())
-                    rows = [{**row, "processor_busy": busy} for row in rows]
-                    if not (watch.seen or busy > args.max_processor_busy
+                    neighbours = gpu_state.others(used, gpu_state.clients())
+                    rows = [{**row, "processor_busy": busy, "gpu_top_share": top_share,
+                             "other_gpu_ms": sum(ms for _name, ms in neighbours)} for row in rows]
+                    if (watch.seen or busy > args.max_processor_busy
                             or not guards.undisturbed(live, args.competitor, before)):
+                        trouble = None, f"other work used the machine (processors {100 * busy:.0f}% busy)"
+                    else:
+                        trouble = gpu_trouble(top_share, neighbours, seconds, args.max_other_gpu)
+                    if trouble is None:
                         break
                     report["discarded"] += rows
-                    print(f"{side['name']}: a pass was set aside, other work used the machine "
-                          f"(processors {100 * busy:.0f}% busy)", flush=True)
+                    print(f"{side['name']}: a pass was set aside, {trouble[1]}", flush=True)
                     if attempt == 4:
-                        raise RuntimeError("Four passes in a row were disturbed. "
-                                           "Run the benchmark again when the machine is free.")
+                        raise RuntimeError(
+                            f"Four passes in a row were disturbed, the last because {trouble[1]}. "
+                            + ("macOS is capping the GPU after sustained load: leave the machine idle for a few "
+                               "minutes, and prefer short runs." if trouble[0] == "capped"
+                               else "Run the benchmark again when the machine is free."))
+                    if trouble[0]:
+                        record[f"{trouble[0]}_passes"] += 1
+                    if trouble[0] == "capped":
+                        rested = cool(record["capped_passes"] - 1)
+                        print(f"{side['name']}: rested {rested} s for the GPU to cool", flush=True)
                 passes.append((sum(row["request_ms"] for row in rows), rows))
                 took = time.perf_counter() - started
             kept = agreeing()
@@ -623,9 +684,11 @@ def summarize(samples, clips, budget_ms):
             rounds[round_index] = {
                 "samples": len(rows), "request_ms": median(row["request_ms"] for row in rows),
                 "processor_busy": median(row.get("processor_busy", 0.0) for row in rows)}
+        shares = {(sample["round"], sample.get("pass")): sample["gpu_top_share"]
+                  for sample in mine if sample.get("gpu_top_share") is not None}
         result[side] = {"request_ms": distribution(times),
                         "within_budget": sum(value <= budget_ms for value in times),
-                        "rounds": rounds, "clips": per_clip}
+                        "rounds": rounds, "clips": per_clip, "gpu_top_share": sorted(shares.values())}
     return result
 
 
@@ -837,6 +900,8 @@ def scorecard(report):
     probes = [value for value in report.get("machine_ms", []) if value]
     if probes:
         lines += ["", f"Machine speed probe: {min(probes):.2f} to {max(probes):.2f} ms."]
+    if gpu := gpu_note(report):
+        lines += ["", gpu]
     quality = report["quality"]
     lines += ["", f"Transcripts: {len(quality['changed'])} changed, {len(quality['unstable'])} unstable, "
               f"{len(quality['unaccepted'])} without an accepted transcript.",
@@ -858,6 +923,31 @@ def scorecard(report):
                      + f" | {hints[0] if len(set(hints)) == 1 else ' / '.join(hints)} | "
                      + " | ".join(f"{other['request_ms']:.0f} ms" if other else "" for other in rows) + " |")
     return "\n".join(lines)
+
+
+def rest_between_loads(visits):
+    """Before another warm load, rest as long as the last load's passes took, and return the seconds.
+
+    Warm passes draw about 60 W on the GPU. Loads run one after another kept the machine
+    hot enough for macOS to cap the GPU from the second round on.
+    """
+    seconds = min(REST_LIMIT, visits[-1].get("pass_seconds", 0.0)) if visits else 0.0
+    if seconds:
+        print(f"resting {seconds:.0f} s so the GPU stays cool", flush=True)
+        time.sleep(seconds)
+    return seconds
+
+
+def gpu_note(report):
+    """One line on the GPU's speed in the recorded warm passes and on the passes set aside for it."""
+    shares = sorted(share for side in report["summary"].values() for share in side.get("gpu_top_share", []))
+    capped, shared = (sum(visit.get(key, 0) for visit in report.get("visits", []))
+                      for key in ("capped_passes", "shared_passes"))
+    if not (shares or capped or shared):
+        return None
+    return ((f"GPU: in its fastest state for {100 * shares[0]:.0f}% to {100 * shares[-1]:.0f}% of its working "
+             "time in each recorded pass. " if shares else "GPU: no recorded pass has a reading of its states. ")
+            + f"Set aside: {capped} passes in which macOS had capped its speed, {shared} with other GPU work.")
 
 
 def calibrate(args, side, clips, live, report):
@@ -1030,6 +1120,8 @@ def main():
                         help="a clip counts as slower or faster when every pair differs by more than this share")
     parser.add_argument("--max-processor-busy", type=float, default=.30,
                         help="share of all processor time above which other work is disturbing the run")
+    parser.add_argument("--max-other-gpu", type=float, default=.03,
+                        help="set a warm pass aside when other processes used the GPU for more than this share of it")
     parser.add_argument("--max-gpu-busy", type=float, default=50,
                         help="GPU utilisation percent, between samples, that counts as other GPU work")
     parser.add_argument("--competitor", help="pgrep -f pattern of another GPU workload to wait for")
@@ -1128,6 +1220,7 @@ def main():
         for round_index in range(args.rounds):
             for side in (sides if round_index % 2 == 0 else sides[::-1]):
                 if not side.get("reference"):
+                    rest_between_loads(report["visits"])
                     calm(live, args)
                     visit(args, side, round_index, side["clips"], live, report, save)
         judge()

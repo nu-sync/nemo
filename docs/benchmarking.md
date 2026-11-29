@@ -56,9 +56,10 @@ The comparison reports the typical clip, total time and p95, each with a 95%
 interval from resampling clips. Total time and p95 are judged, because a change
 confined to the slow tail does not move the typical clip. A change counts when
 its interval excludes zero and it exceeds twice the run's own noise, and 1%.
-A 13-second screen usually resolves about 2%. A gain of 1% needs the longer
-comparison, `--baseline installed --budget 30 --rounds 3`, and is worth keeping
-once that run confirms it.
+A 13-second screen usually resolves about 2%. A gain of 1% needs more rounds of
+the bracketed comparison, `--baseline installed --rounds 4`, and is worth
+keeping once that run confirms it. Add rounds, not budget: a longer load heats
+the machine until macOS caps the GPU.
 Clips slower or faster in every pair by more than 20% count on their own.
 
 - **Go by the verdict line**, not the headline percentage.
@@ -78,6 +79,14 @@ request slower.
 
 - A run refuses to start on battery power, and waits while Nemo dictates or
   another process uses the processors or the GPU.
+- A warm pass is set aside when the GPU left its fastest frequency state for
+  more than 10% of its working time, or when other processes used the GPU for
+  more than 3% of the pass. The run names the process. Sustained load makes
+  macOS cap the GPU's frequency, so after a capped pass the load rests 15, 30
+  and then 60 seconds, and warm loads are spaced by the time the last one's
+  passes took. `scripts/gpu_state.py` reads the states, without root.
+- A run waits while macOS reports thermal pressure. That reading lags: the GPU
+  was capped for minutes while it still read 0.
 - A warm load keeps the passes within 3% of its fastest and needs two.
 - A fixed GPU job is timed before and after each load. Nothing is judged when
   those probes differ by more than 25%.
@@ -85,9 +94,13 @@ request slower.
 - With `--baseline`, each helper is loaded twice, alternating, so a machine that
   changes speed shows up as noise instead of as a difference.
 
-These guards do not catch everything. In testing, a reference saved while the
-machine ran about 8% slow made identical code look 8% faster, and neither the
-probe nor the agreeing passes noticed. That is why a screen needs confirming.
+These guards do not catch everything. Before the benchmark read the GPU's
+states, a reference saved while the machine ran about 8% slow made identical
+code look 8% faster, and neither the probe nor the agreeing passes noticed. The
+cause was the cap described above. With the state check, two rounds of one
+helper against a copy of itself gave +0.2% on total time (−0.1% to +0.5%). A
+pass that keeps the fastest state can still run about 1% slow on a warm
+machine, so a screen still needs confirming.
 
 ### Limits
 

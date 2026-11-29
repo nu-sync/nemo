@@ -38,7 +38,7 @@ Make one change per screen, then go by the verdict line:
 | Verdict | Do this |
 | --- | --- |
 | slower | Drop the change. |
-| no measurable difference | If you expected a small gain, run step 3 with `--budget 30 --rounds 3` (about 3 minutes), which resolves about 1%. Otherwise drop it. |
+| no measurable difference | If you expected a small gain, run step 3 with `--rounds 4` (about 4 minutes), which narrows the interval to well under 1%. Otherwise drop it. |
 | faster | Run step 3. A screen compares with a saved measurement, so it is provisional. |
 | faster in step 3 | Run step 4 before keeping it. |
 | not judged | The run could not be trusted. See [When a result looks wrong](#when-a-result-looks-wrong). |
@@ -65,9 +65,14 @@ kept change, and a rejected one worth remembering, in
   other benchmarks or other GPU work during a run, including your own parallel
   work. Other work only ever makes a request slower, and it is the main source
   of wrong answers.
-- **Warm numbers read low.** Every clip is 1–16% faster than in real dictation,
-  because real dictation waits between the last preview and Stop. Compare
-  helpers with warm numbers. Quote only `--real-time` numbers against the goal.
+- **Keep the machine cool.** Warm passes draw about 60 W on the GPU, and after
+  about 15 seconds of that macOS caps the GPU's frequency: requests run 3–24%
+  slower for minutes. The run sets capped passes aside and rests, but each rest
+  costs 15 seconds or more. Prefer short runs with a pause between them to one
+  long run.
+- **Warm numbers are not the goal's numbers.** They are within a few percent of
+  real dictation, faster on some clips and slower on others. Compare helpers
+  with warm numbers. Quote only `--real-time` numbers against the goal.
 
 ## Squeeze the run
 
@@ -77,7 +82,8 @@ hints, 1 second warming up and 7 seconds on two passes.
 - **`--quick`** uses every other clip. Passes take half as long, so more fit
   the budget. Use it for a first look at a risky idea.
 - **`--budget SECONDS`** sets how long each helper load may take (default 15).
-  For a tighter interval, raise it to 30 instead of running a screen twice.
+  Do not raise it for a tighter interval: a longer load heats the machine. Add
+  `--rounds` to a `--baseline` run instead.
 - **`--passes N`** fixes the number of passes instead of filling the budget.
 - **Do not run screens in parallel.** Warm mode already keeps the GPU busy.
   Two warm streams at once made every request about six times slower, and
@@ -91,6 +97,10 @@ hints, 1 second warming up and 7 seconds on two passes.
 | --- | --- | --- |
 | not judged: the machine's own speed differed | The GPU ran faster for one measurement than the other | Run it again. |
 | No two of this load's passes agree within 3% | Other work is using the machine | Find and stop it, or wait, then run again. |
+| a pass was set aside, the GPU spent N% of it below its fastest state | macOS capped the GPU after sustained load | Nothing: the run rests and repeats the pass. If it happens in every run, pause longer between runs. |
+| Four passes in a row were disturbed … macOS is capping the GPU | The machine is too hot to measure | Leave it idle for a few minutes, then run a short screen. |
+| a pass was set aside, NAME used the GPU for N ms | Another process drew on the GPU, often a browser tab | Close or hide what is animating, or run again. `--max-other-gpu` sets the limit. |
+| The machine is hot and macOS is slowing it down | macOS reports thermal pressure | The run waits for it to clear. |
 | not judged: the candidate is the reference helper itself | The checkout matches the reference | Expected before you change anything. |
 | A gain of several percent from a small change | Possibly a reference saved while the machine was slow | Save a fresh reference and screen again, then run step 3. |
 | This helper's previews differ from the saved hints | The change alters how previews decode | Judge it with `--real-time`. |

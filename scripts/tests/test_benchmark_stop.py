@@ -72,7 +72,8 @@ def sample(side, name, request_ms, round_index=1, pass_index=1, text="lunch", bu
 
 
 def limits(**overrides):
-    return argparse.Namespace(**{"competitor": None, "max_processor_busy": .30, "max_gpu_busy": 50, **overrides})
+    return argparse.Namespace(**{"competitor": None, "max_processor_busy": .30, "max_gpu_busy": 50,
+                                 "max_other_gpu": .03, **overrides})
 
 
 class PreviewRuleTests(unittest.TestCase):
@@ -144,15 +145,39 @@ class MachineGuardTests(unittest.TestCase):
         with patch.object(bench.subprocess, "run", return_value=argparse.Namespace(stdout="no accelerator")):
             self.assertIsNone(bench.gpu_busy())
 
-    def calm(self, busy=.05, gpu=(0, 0), quiet=("AC Power", 1), wait=0):
+    def calm(self, busy=.05, gpu=(0, 0), quiet=("AC Power", 1), wait=0, thermal=0):
         readings = iter(gpu)
         with patch.object(bench.guards, "quiet", side_effect=quiet if isinstance(quiet, Exception) else None,
                           return_value=quiet), \
              patch.object(bench, "processor_ticks", return_value=(0, 0)), \
              patch.object(bench, "processor_busy", return_value=busy), \
              patch.object(bench, "gpu_busy", side_effect=lambda: next(readings)), \
+             patch.object(bench.gpu_state, "thermal_level", return_value=thermal), \
              patch.object(bench.time, "sleep"):
             return bench.calm(Path("/live"), limits(), wait=wait)
+
+    def test_a_warm_pass_is_ruled_out_by_a_capped_gpu_or_by_other_gpu_work(self):
+        self.assertIsNone(bench.gpu_trouble(.98, [("WindowServer[418]", 19.0), ("Claude Helper[7]", 18.0)], 3.1, .03))
+        self.assertIsNone(bench.gpu_trouble(None, [], 3.1, .03), "no reading rules nothing out")
+        self.assertEqual(bench.gpu_trouble(.57, [("Chrome[9]", 500.0)], 3.1, .03),
+                         ("capped", "the GPU spent 43% of it below its fastest state"))
+        self.assertEqual(bench.gpu_trouble(.98, [("Chrome[9]", 176.0), ("WindowServer[418]", 47.0)], 3.1, .03),
+                         ("shared", "Chrome[9] and others used the GPU for 223 ms"))
+        self.assertEqual(bench.gpu_trouble(.98, [("Chrome[9]", 176.0)], 3.1, .03),
+                         ("shared", "Chrome[9] used the GPU for 176 ms"))
+
+    def test_warm_loads_are_spaced_by_the_time_the_last_one_s_passes_took(self):
+        with patch.object(bench.time, "sleep") as sleep, patch("builtins.print"):
+            self.assertEqual(bench.rest_between_loads([]), 0.0, "nothing ran before the first load")
+            self.assertEqual(bench.rest_between_loads([{"pass_seconds": 9.4}]), 9.4)
+            self.assertEqual(bench.rest_between_loads([{"pass_seconds": 9.4}, {"pass_seconds": 61.0}]), bench.REST_LIMIT)
+            self.assertEqual(bench.rest_between_loads([{"side": "candidate"}]), 0.0, "a real-time load needs none")
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [9.4, bench.REST_LIMIT])
+
+    def test_each_rest_after_a_capped_pass_is_twice_as_long_as_the_last(self):
+        with patch.object(bench.time, "sleep") as sleep:
+            self.assertEqual([bench.cool(earlier) for earlier in range(3)], [15, 30, 60])
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [15, 30, 60])
 
     def test_the_machine_speed_probe_reads_one_number_and_fails_quietly(self):
         with patch.object(bench.subprocess, "run", return_value=argparse.Namespace(stdout="0.931\n")) as run:
@@ -169,12 +194,15 @@ class MachineGuardTests(unittest.TestCase):
         self.assertEqual(self.calm(), ("AC Power", 1))
         self.assertEqual(self.calm(gpu=(90, 0)), ("AC Power", 1), "one high GPU reading is a redraw")
         self.assertEqual(self.calm(gpu=(None, None)), ("AC Power", 1), "no GPU reading does not block a run")
+        self.assertEqual(self.calm(thermal=None), ("AC Power", 1), "nor does an unknown thermal level")
 
     def test_a_busy_machine_is_refused_with_the_reason(self):
         with self.assertRaisesRegex(RuntimeError, "processors are 62% busy with other work. Run the benchmark again"):
             self.calm(busy=.62)
         with self.assertRaisesRegex(RuntimeError, "Another process is using the GPU"):
             self.calm(gpu=(90, 80))
+        with self.assertRaisesRegex(RuntimeError, "The machine is hot and macOS is slowing it down. Run the benchmark"):
+            self.calm(thermal=1)
         with self.assertRaisesRegex(RuntimeError, r"^Reconnect AC power before timing the laptop\.$"):
             self.calm(quiet=RuntimeError("Reconnect AC power before timing the laptop"), wait=600)
         with self.assertRaisesRegex(RuntimeError, "Nemo is dictating. Run the benchmark again"):
@@ -356,12 +384,25 @@ class VisitTests(unittest.TestCase):
         def health(self):
             return {"memory": {"active": 1}}
 
-    def visit(self, disturbed, clips=("one", "two"), real_time=True, passes=1, slow=()):
+    def visit(self, disturbed, clips=("one", "two"), real_time=True, passes=1, slow=(), capped=(), shared=()):
         """Run one visit in which the guarded samples or passes at the given positions meet other work.
 
         `slow` lists the warm passes, counted from 1 after the warm-up, that take 10% longer.
+        `capped` and `shared` list the warm passes in which the GPU left its fastest state or
+        another process used it.
         """
         calls, report = [], {"visits": [], "previews": [], "samples": [], "discarded": []}
+        self.rests = rests = []
+        position = iter(range(1, 100))
+
+        class Meter:
+            def read(self):
+                # Read before and after each pass: the second reading is the pass's.
+                self.reads = getattr(self, "reads", 0) + 1
+                return {"top_share": .4 if self.reads // 2 in capped and self.reads % 2 == 0 else .98}
+
+        def others(_before, _after):
+            return [("Chrome[9]", 400.0)] if next(position) in shared else []
 
         def instant(helper, clip, *_):
             calls.append(clip["id"])
@@ -381,6 +422,10 @@ class VisitTests(unittest.TestCase):
              patch.object(bench, "processor_ticks", return_value=(0, 0)), \
              patch.object(bench, "processor_busy", side_effect=lambda *_: next(busy)), \
              patch.object(bench, "machine_speed", return_value=.93), \
+             patch.object(bench, "cool", side_effect=lambda earlier: rests.append(earlier) or 15), \
+             patch.object(bench.gpu_state, "meter", return_value=Meter()), \
+             patch.object(bench.gpu_state, "clients", return_value={}), \
+             patch.object(bench.gpu_state, "others", side_effect=others), \
              patch.object(bench.guards, "undisturbed", return_value=True), \
              patch("builtins.print"):
             args.probe = "/python"
@@ -439,8 +484,29 @@ class VisitTests(unittest.TestCase):
         self.assertEqual(len(calls), 1 + 3 * 2)
         self.assertEqual(len(report["discarded"]), 2)
         self.assertEqual(len(report["samples"]), 4)
-        with self.assertRaisesRegex(RuntimeError, "Four passes in a row were disturbed"):
+        with self.assertRaisesRegex(RuntimeError, "Four passes in a row were disturbed, the last because other work "
+                                                  "used the machine"):
             self.visit(disturbed=range(1, 99), real_time=False)
+
+    def test_a_warm_pass_on_a_capped_gpu_is_set_aside_and_the_load_rests(self):
+        calls, report = self.visit(disturbed=(), real_time=False, passes=2, capped=(2,))
+        self.assertEqual(len(calls), 1 + 3 * 2, "the capped pass is run again")
+        self.assertEqual(self.rests, [0])
+        self.assertEqual({row["gpu_top_share"] for row in report["discarded"]}, {.4})
+        self.assertEqual({row["gpu_top_share"] for row in report["samples"]}, {.98})
+        visit = report["visits"][0]
+        self.assertEqual((visit["capped_passes"], visit["shared_passes"], visit["passes"]), (1, 0, 2))
+        with self.assertRaisesRegex(RuntimeError, "the last because the GPU spent 60% of it below its fastest state. "
+                                                  "macOS is capping the GPU after sustained load"):
+            self.visit(disturbed=(), real_time=False, capped=range(1, 99))
+        self.assertEqual(self.rests, [0, 1, 2], "three rests, each longer, before it gives up")
+
+    def test_a_warm_pass_that_shared_the_gpu_is_set_aside_without_a_rest(self):
+        calls, report = self.visit(disturbed=(), real_time=False, passes=2, shared=(1,))
+        self.assertEqual(len(calls), 1 + 3 * 2)
+        self.assertEqual(self.rests, [])
+        self.assertEqual({row["other_gpu_ms"] for row in report["discarded"]}, {400.0})
+        self.assertEqual((report["visits"][0]["capped_passes"], report["visits"][0]["shared_passes"]), (0, 1))
 
 
 class HelperProcessTests(unittest.TestCase):
@@ -776,6 +842,20 @@ class ResultTests(unittest.TestCase):
         self.assertIn("| candidate | 12 | 110 ms | 138 ms | 138 ms | 138 ms |\n", warm)
         self.assertNotIn("Within budget", warm)
         self.assertNotIn("budget 79 ms", warm)
+
+    def test_the_scorecard_says_how_fast_the_gpu_ran_and_what_was_set_aside(self):
+        report = {"summary": {"candidate": {"gpu_top_share": [.97, .99]}, "baseline": {"gpu_top_share": [.98]}},
+                  "visits": [{"capped_passes": 2, "shared_passes": 0}, {"capped_passes": 0, "shared_passes": 1}, {}]}
+        self.assertEqual(bench.gpu_note(report),
+                         "GPU: in its fastest state for 97% to 99% of its working time in each recorded pass. "
+                         "Set aside: 2 passes in which macOS had capped its speed, 1 with other GPU work.")
+        self.assertIsNone(bench.gpu_note({"summary": {"candidate": {}}, "visits": [{}]}),
+                          "a real-time run, or a machine without the readings, says nothing")
+        samples = [{"side": "candidate", "round": 1, "pass": index, "clip": "c0", "request_ms": 100.0, "text": "lunch",
+                    "hint_tokens": 0, "last_preview_seconds": None, "preview_ready": None, "gpu_top_share": share}
+                   for index, share in ((1, .99), (2, .97))]
+        summary = bench.summarize(samples, [{"id": "c0", "seconds": 6.0, "text": "lunch"}], 100)
+        self.assertEqual(summary["candidate"]["gpu_top_share"], [.97, .99])
 
     def test_calibration_compares_medians_hints_and_text_with_nemo_s_replay(self):
         samples = [sample("candidate", "one", 100), sample("candidate", "two", 150)]
