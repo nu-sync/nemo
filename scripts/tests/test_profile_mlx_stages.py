@@ -52,6 +52,28 @@ class StageProfileTests(unittest.TestCase):
         records = [record("stages", 105, stages=stage), record("plain", 100, text="launch")]
         self.assertEqual(profile.summarize(records, ["005s-lunch"])[0]["transcripts"], 2)
 
+    def test_an_interrupted_replay_asks_nemo_to_stop_so_it_can_stop_its_helper(self):
+        import subprocess
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as directory:
+            nemo = Path(directory) / "nemo"
+            nemo.write_text("#!/bin/sh\n"
+                            'trap \'echo asked > "$NEMO_DATA_DIR/stopped"; exit 0\' TERM\n'
+                            'echo ready > "$NEMO_DATA_DIR/started"\n'
+                            "while :; do sleep 0.05; done\n")
+            nemo.chmod(0o755)
+
+            def interrupted(process, timeout=None):
+                while not (Path(directory) / "started").exists():
+                    pass
+                raise KeyboardInterrupt
+
+            with patch.object(subprocess.Popen, "communicate", interrupted), self.assertRaises(KeyboardInterrupt):
+                profile.replay(nemo, Path(directory), [Path("one.wav")], True)
+            self.assertEqual((Path(directory) / "stopped").read_text(), "asked\n",
+                             "nemo was terminated, not killed, so its own shutdown ran")
+
     def test_a_competitor_that_runs_only_inside_a_replay_is_noticed(self):
         import subprocess
         import time
