@@ -221,6 +221,80 @@ class MlxCaptureTests(unittest.TestCase):
         self.assertEqual(serve.wired_bytes(25_000_000_000, recommended), 25_000_000_000)
         self.assertEqual(serve.wired_bytes(200_000_000_000, recommended), recommended)
 
+    def test_the_recording_is_found_in_the_form_whatever_surrounds_it(self):
+        wav = b"RIFF\r\n--almost a boundary\r\n" + bytes(range(256)) + b"\r\n"
+        file_part = b'--x\r\nContent-Disposition: form-data; name="file"; filename="r.wav"\r\n\r\n' + wav + b"\r\n"
+        note = b'--x\r\nContent-Disposition: form-data; name="note"\r\n\r\nname="file" is not this part\r\n'
+        kind = "multipart/form-data; boundary=x"
+        for body in (file_part + b"--x--\r\n", note + file_part + b"--x--\r\n", file_part + note + b"--x--\r\n"):
+            self.assertEqual(serve.extract_file(body, kind), wav)
+        with self.assertRaisesRegex(ValueError, "no file part"):
+            serve.extract_file(note + b"--x--\r\n", kind)
+
+    def test_only_a_whole_capture_recording_skips_the_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "recording.wav")
+            write_pcm(path, b"\x01\x00" * 480)
+            capture = Path(path).read_bytes()
+            self.assertTrue(serve.is_capture(capture, 16000))
+            self.assertFalse(serve.is_capture(capture, 8000), "another model rate is left to the model's reader")
+            self.assertFalse(serve.is_capture(capture[:-2], 16000), "a truncated recording")
+            self.assertFalse(serve.is_capture(b"not a wav", 16000))
+            self.assertFalse(serve.is_capture(capture, None))
+            for rate, channels in ((16000, 1), (48000, 2)):
+                write_pcm(path, b"\x00\x00" * channels * 480, rate, channels)
+                self.assertFalse(serve.is_capture(Path(path).read_bytes(), 16000))
+            with serve.as_file(capture) as copy:
+                self.assertEqual(Path(copy).read_bytes(), capture)
+            self.assertFalse(Path(copy).exists(), "the file is removed afterwards")
+
+    def test_a_capture_recording_reaches_the_decoder_from_memory_and_other_audio_from_a_file(self):
+        received = []
+
+        def decode(source, max_tokens=2048, hint=()):
+            received.append((type(source), os.path.exists(source) if isinstance(source, str) else None, hint))
+            return "text"
+
+        def post(body):
+            with closing(http.client.HTTPConnection(*server.server_address, timeout=3)) as client:
+                form = b'--x\r\nContent-Disposition: form-data; name="file"\r\n\r\n' + body + b"\r\n--x--\r\n"
+                client.request("POST", "/v1/audio/transcriptions", form,
+                               {"Content-Type": "multipart/form-data; boundary=x"})
+                response = client.getresponse()
+                return response.status, response.read()
+
+        class Handler(serve.Handler):
+            model = type("Model", (), {"sample_rate": 16000})
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "recording.wav")
+            write_pcm(path, b"\x01\x00" * 480)
+            capture = Path(path).read_bytes()
+            write_pcm(path, b"\x01\x00" * 480, 16000)
+            other = Path(path).read_bytes()
+        with serve.HTTPServer(("127.0.0.1", 0), Handler) as server, patch.object(serve, "transcribe", decode):
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                self.assertEqual(post(capture), (200, b'{"text": "text"}'))
+                self.assertEqual(post(other), (200, b'{"text": "text"}'))
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual(received, [(bytes, None, []), (str, True, [])])
+
+    @unittest.skipUnless(importlib.util.find_spec("numpy"), "requires numpy")
+    def test_a_recording_resamples_the_same_from_memory_as_from_a_file(self):
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "recording.wav")
+            write_pcm(path, struct.pack("<9000h", *((index * 37) % 20001 - 10000 for index in range(9000))))
+            from_file = serve.resample_capture(path, 16000)
+            from_memory = serve.resample_capture(Path(path).read_bytes(), 16000)
+        self.assertEqual(from_file.shape, (3000,))
+        self.assertTrue(np.array_equal(from_file, from_memory))
+
     def test_other_audio_and_truncated_capture_use_the_model_reader(self):
         with tempfile.TemporaryDirectory() as directory:
             path = str(Path(directory) / "recording.wav")

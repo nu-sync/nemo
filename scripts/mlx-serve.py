@@ -24,7 +24,9 @@ Needs the pinned NVFP4 profile (`nemo backend setup mlx-audio`). Bundled with th
 and selected with `backend = "mlx-audio"`; launch it through `mlx-runner.sh`.
 """
 import argparse
+import contextlib
 import hmac
+import io
 import json
 import os
 import select
@@ -79,16 +81,41 @@ def parse(argv):
 
 
 def extract_file(body: bytes, content_type: str):
+    """The bytes of the form's `file` part, found without copying the body part by part."""
     boundary = content_type.split("boundary=", 1)[1].strip().strip('"').encode()
     marker = b"--" + boundary
-    for part in body.split(marker):
-        if b'name="file"' not in part:
-            continue
-        head, _, rest = part.partition(b"\r\n\r\n")
-        if b'name="file"' not in head:
-            continue
-        return rest[: rest.rfind(b"\r\n")] if rest.endswith(b"\r\n") else rest
+    start = body.find(marker)
+    while start >= 0:
+        head = body.find(b"\r\n\r\n", start)
+        if head < 0:
+            break
+        end = body.find(marker, head + 4)
+        if b'name="file"' in body[start:head]:
+            rest = body[head + 4:end if end >= 0 else len(body)]
+            return rest[:-2] if rest.endswith(b"\r\n") else rest
+        start = end
     raise ValueError("no file part")
+
+
+def is_capture(wav, target_rate):
+    """Whether these WAV bytes are a whole 48 kHz mono PCM16 recording, which needs no file."""
+    try:
+        with wave.open(io.BytesIO(wav), "rb") as audio:
+            shape = (audio.getframerate(), audio.getnchannels(), audio.getsampwidth())
+            return target_rate == 16000 and shape == (48000, 1, 2) and 0 < audio.getnframes() * 2 <= len(wav) - 44
+    except (EOFError, wave.Error):
+        return False
+
+
+@contextlib.contextmanager
+def as_file(wav):
+    """A file for audio the model has to read itself."""
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as handle:
+        handle.write(wav)
+    try:
+        yield handle.name
+    finally:
+        os.unlink(handle.name)
 
 
 # Pinned MLX-Audio Kaiser FIR parameters for 48 kHz to 16 kHz.
@@ -107,15 +134,20 @@ def capture_filter_spectrum():
 
 
 def resample_capture(path, target_rate):
+    """A 48 kHz mono PCM16 recording, as a path or as WAV bytes, resampled for the model.
+
+    Anything else is returned as it came, for the model to read from its file.
+    """
     if target_rate != 16000:
         return path
 
+    in_memory = isinstance(path, (bytes, bytearray))
     try:
-        with wave.open(path, "rb") as audio:
+        with wave.open(io.BytesIO(path) if in_memory else path, "rb") as audio:
             if (audio.getframerate(), audio.getnchannels(), audio.getsampwidth()) != (48000, 1, 2):
                 return path
             frames = audio.getnframes()
-            if not 0 < frames <= os.path.getsize(path) // 2:
+            if not 0 < frames <= (len(path) if in_memory else os.path.getsize(path)) // 2:
                 return path
             pcm = audio.readframes(frames)
     except (EOFError, wave.Error):
@@ -295,19 +327,18 @@ class Handler(BaseHTTPRequestHandler):
         except (IndexError, ValueError) as error:
             self.reply(400, {"error": str(error)})
             return
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as handle:
-            handle.write(wav)
-            path = handle.name
         try:
-            result = self.preview(path) if preview else {"text": transcribe(path, hint=hint)}
+            # A recording from Nemo is resampled from memory. A temporary file cost about
+            # half a millisecond, and up to two on a slow write.
+            rate = getattr(self.model, "sample_rate", None)
+            with contextlib.nullcontext(wav) if is_capture(wav, rate) else as_file(wav) as source:
+                result = self.preview(source) if preview else {"text": transcribe(source, hint=hint)}
             self.reply(200, result)
         except PreviewInterrupted:
             print("[mlx-serve] preview interrupted", flush=True)
             self.reply(200, {"tokens": []})
         except Exception as error:
             self.reply(500, {"error": f"{type(error).__name__}: {error}"})
-        finally:
-            os.unlink(path)
 
 
 def main():
