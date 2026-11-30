@@ -9,7 +9,7 @@ Start with the ready state in Setup & Repair. Its checklist gives each item a re
 
 ## Compose the pane
 
-Use the components and geometry in [window_style.rs](../../../src/window_style.rs). AppKit frames use points from the bottom left. Both panes sit below the same segmented control in a fixed-width window.
+Use the components and geometry in [window_style.rs](../../../src/window_style.rs). AppKit frames use points from the bottom left. Both panes sit below the same segmented control in a centered, top-aligned column. The window supports native minimize, resize, and full screen.
 
 - Use `page_heading` for the waveform and page title. Reserve the line below it for information that changes the next action, such as required setup progress.
 - Use `row_heading` and `row_detail` for a preference or requirement. Align labels and detail to `ROW_TEXT_X`. Align pickers in a trailing column. Give device names and restart or recovery messages room below the control.

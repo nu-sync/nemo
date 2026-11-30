@@ -5,8 +5,8 @@ use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
 };
 use objc2_app_kit::{
-    NSAccessibility, NSSegmentDistribution, NSSegmentStyle, NSSegmentSwitchTracking,
-    NSSegmentedControl, NSView,
+    NSAccessibility, NSAutoresizingMaskOptions as Resize, NSSegmentDistribution, NSSegmentStyle,
+    NSSegmentSwitchTracking, NSSegmentedControl, NSView,
 };
 use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString};
 use std::cell::Cell;
@@ -72,18 +72,29 @@ impl Preferences {
         event_loop: &EventLoopWindowTarget<T>,
         on_select: impl Fn(Pane) + 'static,
     ) -> Result<Self> {
+        let size = LogicalSize::new(WIDTH, setup::HEIGHT + 51.0);
         let window = WindowBuilder::new()
             .with_title("Nemo")
-            .with_inner_size(LogicalSize::new(WIDTH, setup::HEIGHT + 51.0))
-            .with_resizable(false)
-            .with_maximizable(false)
-            .with_minimizable(false)
+            .with_inner_size(size)
+            .with_min_inner_size(size)
             .with_visible(false)
             .with_focused(false)
             .build(event_loop)?;
         let mtm = MainThreadMarker::new().expect("Preferences are created on the main thread");
         let view = unsafe { &*window.ns_view().cast::<NSView>() };
+        // Menu-bar apps opt in to a primary full-screen Space for their preferences window.
+        if let Some(native) = view.window() {
+            native.setCollectionBehavior(
+                native.collectionBehavior()
+                    | objc2_app_kit::NSWindowCollectionBehavior::FullScreenPrimary,
+            );
+        }
         background(view, mtm);
+        let column = NSView::initWithFrame(NSView::alloc(mtm), view.bounds());
+        column.setAutoresizingMask(
+            Resize::ViewMinXMargin | Resize::ViewMaxXMargin | Resize::ViewMinYMargin,
+        );
+        view.addSubview(&column);
         let selected = Pane::Settings;
         let target = Navigation::alloc(mtm).set_ivars(Box::new(on_select));
         let target: Retained<Navigation> = unsafe { msg_send![super(target), init] };
@@ -107,7 +118,7 @@ impl Preferences {
         navigation.setSegmentDistribution(NSSegmentDistribution::FillEqually);
         navigation.setAccessibilityLabel(Some(&NSString::from_str("Nemo sections")));
         navigation.setSelectedSegment(selected as isize);
-        view.addSubview(&navigation);
+        column.addSubview(&navigation);
         let panes = Pane::ALL.map(|pane| {
             let height = pane.height();
             let page = NSView::initWithFrame(
@@ -115,7 +126,7 @@ impl Preferences {
                 frame(0.0, setup::HEIGHT - height, WIDTH, height),
             );
             page.setHidden(pane != selected);
-            view.addSubview(&page);
+            column.addSubview(&page);
             page
         });
         Ok(Self {
@@ -136,7 +147,7 @@ impl Preferences {
     }
 
     pub fn is_visible(&self, pane: Pane) -> bool {
-        self.window.is_visible() && self.selected() == pane
+        self.window.is_visible() && !self.window.is_minimized() && self.selected() == pane
     }
 
     pub fn show(&self, pane: Pane) {
@@ -149,6 +160,9 @@ impl Preferences {
             previous_view.setHidden(true);
             self.panes[pane as usize].setHidden(false);
             self.navigation.setSelectedSegment(pane as isize);
+        }
+        if self.window.is_minimized() {
+            self.window.set_minimized(false);
         }
         self.window.set_visible(true);
         self.window.set_focus();

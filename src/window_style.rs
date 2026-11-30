@@ -1,7 +1,8 @@
 use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained};
 use objc2_app_kit::{
-    NSAccessibility, NSBox, NSBoxType, NSColor, NSFont, NSFontWeightMedium, NSFontWeightRegular,
-    NSFontWeightSemibold, NSImage, NSImageView, NSTextField, NSView,
+    NSAccessibility, NSAutoresizingMaskOptions as Resize, NSBox, NSBoxType, NSColor, NSFont,
+    NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSImage, NSImageView,
+    NSTextField, NSView,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
@@ -24,6 +25,7 @@ pub(crate) fn background(view: &NSView, mtm: MainThreadMarker) {
     let background = NSBox::new(mtm);
     background.setBoxType(NSBoxType::Custom);
     background.setFrame(view.bounds());
+    background.setAutoresizingMask(Resize::ViewWidthSizable | Resize::ViewHeightSizable);
     background.setBorderWidth(0.0);
     background.setFillColor(&NSColor::windowBackgroundColor());
     view.addSubview(&background);
