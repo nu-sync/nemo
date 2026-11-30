@@ -64,6 +64,23 @@ class IdeaTests(unittest.TestCase):
             "speed": "faster", "total_percent": -5.0, "total_interval": [-7.0, -3.0], "p95_percent": -5.0,
             "noise_percent": .6, "transcripts_changed": 0})
 
+    def test_attaching_a_new_report_preserves_each_percentile_change(self):
+        result = run()
+        result["comparison"].update(p50={"ratio": .93}, p99={"ratio": 1.08})
+        summary = frontier.summary_of(result, "out")
+        self.assertEqual([summary[key] for key in ("p50_percent", "p95_percent", "p99_percent")],
+                         [-7.0, -5.0, 8.0])
+
+    def test_a_faster_run_with_unverified_transcripts_needs_a_clean_confirmation(self):
+        for quality in ({"unstable": {"clip": {}}}, {"unaccepted": ["clip"]}):
+            with self.subTest(quality=quality):
+                trial = idea()
+                result = {**REAL, "quality": quality}
+                self.assertIn("Verify exact transcripts", frontier.attach(trial, result, "first"))
+                self.assertIn("exact transcripts", frontier.unmet(trial, None, False))
+                frontier.attach(trial, REAL, "repeat")
+                self.assertIsNone(frontier.unmet(trial, None, False))
+
     def test_the_advice_follows_the_verdict(self):
         advice = lambda **settings: frontier.attach(idea(), run(reference={"saved": "x"}, **settings), "runs/a")
         self.assertIn("Slower. Drop it", advice(speed="slower", total=1.05))

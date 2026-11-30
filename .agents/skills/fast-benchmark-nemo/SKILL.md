@@ -117,7 +117,7 @@ preview schedule, and what happens when Stop arrives during a preview.
 
 ## Report
 
-Give the command, the verdict line, the total-time and p95 changes with their
+Give the command, the verdict line, total-time, p50, p95 and p99 changes with their
 intervals, the noise, the sample count and the pace. Say whether step 3 or
 step 4 confirmed it. State a warm number as a comparison, never as progress
 toward 50 ms.
