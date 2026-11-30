@@ -52,17 +52,35 @@ An "ask first" item does not stop the session. Park the idea as open with
 2. **Close what the field has answered.** Several open ideas wait on field
    data. When the log now holds it, read it and close or advance them before
    starting anything new.
-3. **Pick the idea with the most to give** by the rules in
-   push-nemo-frontier, and record it with a prediction.
+3. **Trace the clips that set the tail.** Use `telemetry-report.py --tail` and
+   `--dictation` for field outliers. Rank replay clips by request time, then
+   profile the clips that set p95 and p99 and a nearby control. Follow the
+   preview from its scheduled or pause-triggered cutoff through publication,
+   hint selection, accepted tokens and extra verification rounds. Confirm
+   which stage could pay back the predicted saving. Search the pinned runtime
+   source and upstream research for that mechanism. If research agents are
+   authorized, have them search independently while you inspect telemetry.
+   Record the source, the idea it suggested and the smallest test that could
+   rule it out. Use the rules in push-nemo-frontier to choose and record the
+   idea with a prediction.
 4. **Run the inner loop yourself**: screen, confirm, real time, attaching each
    run. Follow what `attach` says, including when it says to drop the idea.
 5. **Ship or drop.** A kept idea gets tests, docs, a pull request and a merge,
    then `frontier.py close`. A dropped one gets `close ... dropped --why`.
 6. **Go again** until a stop rule below applies.
 
-Keep the maintainer's pace in mind: an answer on each idea within about ten
-minutes, and no hour-long validation without saying so. Every confirmed gain
-counts, even 1%.
+Use the quick screen or a replay of the affected clips for each edit. After
+a promising screen, aim for a decision in about five minutes when an eligible
+same-session baseline is available. A single paced typical arm can answer
+p95 and p99, and a faster guard replay can check exact text. State the reused
+baseline, replay order, sample sizes and pacing. Run any additional arms the
+maintainer requests, and give the timing estimate before starting them.
+
+Keep a short evidence trail from the observation through the hypothesis, search
+source, probe and decision. Retain the counterexample that changed the design,
+along with result paths and the scope of each check. The
+[pause confirmation case study](../benchmark-nemo/references/evidence.md#how-the-pause-confirmation-baseline-was-found)
+shows what to preserve.
 
 ## When to stop
 
@@ -102,5 +120,6 @@ Merged but not installed: <yes or no; say what installing would change>
 Next: <the idea I would take first next time, and why>
 ```
 
-Lead with the outcome. They were not watching, so write it for someone
-arriving cold.
+Lead with the outcome. Name the finding that changed the implementation and
+link the supporting evidence. Include any pending verification and the
+installed build identity if you installed the candidate.

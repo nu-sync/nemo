@@ -96,3 +96,70 @@ Retain `results.json`, console output/exit code, native logs, corpus check,
 process snapshots, audit JSON, build identity notes, and the decision record.
 Verify those files survive cleanup. End with the installed path unchanged unless
 an explicitly authorized later step intentionally promoted the candidate.
+
+## How the pause confirmation baseline was found
+
+The November 29 hill climb started from local baseline `13285f8`. Field
+telemetry grouped by build established which installed build could have
+Stop-to-dispatch data. The candidate had no field delivery sample. The silent
+replay measured inference requests and supplied the clip IDs for diagnosis.
+The fresh baseline's p95 was 139.8 ms and p99 was 157.2 ms on 24 typical clips.
+
+### From slow requests to testable changes
+
+The investigation ranked individual replay requests, then used MLX stage
+traces to compare offered and accepted hints, the first target token, and
+extra decode rounds. For suspected scheduling failures it inspected the
+level of successive 10 ms audio blocks around preview slots and Stop. The
+external searches ran in parallel with that local work.
+
+| Observation | Probe and finding |
+| --- | --- |
+| Incident handoff had a finished pause hint, but the stability check rejected a small word-ending change. The older hint accepted 3 of 15 tokens and recovery cost about 42 ms. | Allow the short correction only for a completed pause hint surrounded by matching words. Full-audio verification still checks the draft. The focused request fell from about 139 to 92 ms. |
+| River restoration reached its pause just outside the 150 ms lead requirement. The scheduled preview had little time to finish before Stop. | Accept advances with 120 ms of lead. In the endpoint screen the request fell from about 137 to 100 ms. |
+| The library preview at the onset of quiet offered punctuation that differed from the full-audio result. | Sweep the cutoff and silence padding on the saved prefix. A 160 ms preview-only extension gave the verifier a fully matching hint on this clip. The request fell from about 154 to 103 ms in the endpoint screen. The final verifier still receives the original complete capture. |
+| The longest verification passes remained expensive even with accepted hints. | Overlap ASR and speaker work for one window and combine expert outputs in their original FP32 accumulation order. Compare stock and candidate encoder features and target hidden states by bit pattern. The four compared model inputs matched. A focused screen also exposed about 85 ms of first-use Metal compilation, which led to warming the kernels during model load. |
+
+One research branch checked bounded lookahead in streaming ASR as a reason to
+test waiting for acoustic context around a pause. Another investigated recycling
+draft suffixes after a mismatch and proposed a separate experiment for Nemo.
+The runtime branch located the pinned MLX reduction and checked which operation
+order a fused kernel would need to reproduce. The timings and parity decisions
+came from Nemo's own replays. [Selective Lookahead](https://arxiv.org/abs/2609.37611) ·
+[SpecASR](https://arxiv.org/html/2507.18181v1#S4.SS2) ·
+[MLX v0.32.4 reduction kernel](https://github.com/ml-explore/mlx/blob/v0.32.4/mlx/backend/metal/kernels/reduction/reduce_col.h#L4-L93)
+
+### The counterexample that changed the fix
+
+Discarding every pause more than 450 ms before its next slot saved 7.5 ms at p95
+but raised p99 by 11.1 ms. One recipe resumed speaking after 70 ms of quiet.
+Another stayed quiet through Stop and lost a usable preview under the blanket
+cutoff. Waiting for 100 ms of quiet distinguished them, but sending all 100 ms
+to the model changed the draft. Keeping the original 70 ms audio cutoff after
+confirming the pause brought the two remaining slow requests from 120.9 and
+138.6 ms to 91.1 and 93.1 ms with exact text in the two-clip screen.
+
+### What qualified for the baseline
+
+The final candidate ran once at recording speed on AC against the earlier
+same-session `13285f8` arm. Across 24 typical clips it saved 10.5 ms at p50,
+23.0 ms at p95 and 40.0 ms at p99. The 14 short and long guards replayed with
+idle gaps capped at 350 ms for transcript parity. All 38 raw and formatted
+transcripts matched. The two replays took 224 and 66 seconds respectively.
+The maintainer accepted the result and promoted `6446c11` to local main.
+Reverse-order replay and installed Stop-to-paste timing were pending at
+promotion. The [subsequent verifier experiment](../../../../docs/performance.md#the-first-verifier-pass-on-a-correct-preview)
+records the installed-first replay and field samples.
+After installation the live MLX daemon loaded successfully and an isolated
+replay of the recipe reproduced the benchmark text exactly.
+
+The local evidence is under `artifacts/performance/`. These files are ignored
+by Git and may be absent from a fresh checkout.
+
+| Evidence | Local files |
+| --- | --- |
+| Per-request stage trace | `punctuation-p95-5nZP11/profile/stages/inference.log` |
+| Hint, scheduling and cutoff probes | `tail-25ms-ZpOr7u/control-screen/results.json`, `endpoint-screen/results.json`, `seeds-actual.json` and `onset-screen/results.json` within that run |
+| Exact model-output comparisons and cold penalty | `tail-25ms-ZpOr7u/encoder.json`, `model-outputs.json` and `encoder-screen/results.json` within that run |
+| Rejected rule and final qualification | `tail-25ms-ZpOr7u/fast-typical/results.json`, `onset-typical/results.json`, `onset-guards/results.json` and `onset-comparison.json` within that run |
+| Installed MLX parity smoke | `installed-6446c11-retry-YF6pH1/telemetry.jsonl` and `transcripts.json` |
