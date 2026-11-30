@@ -83,7 +83,7 @@ Each `.nvr1` file contains a complete request header and its row-major BF16
 embeddings. The matching JSON records the audio/prompt length, draft,
 MLX greedy IDs, first rejected draft position (zero-based), and target
 time through argmax. For a corrected pass, the payload reconstructs the full
-committed history for NVR1; the JSON also records how many new rows MLX
+committed history for NVR1. The JSON also records how many new rows MLX
 scored against its live rolled-back cache. Keep both timings and references
 when checking corrected-history parity.
 
