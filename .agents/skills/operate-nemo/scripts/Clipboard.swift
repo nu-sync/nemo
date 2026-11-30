@@ -21,11 +21,15 @@ var reference: String?
 let sentinel = UUID().uuidString
 reply("ready")
 while let command = readLine() {
-    switch command {
+    let fields = command.split(separator: " ")
+    switch fields.first {
     case "claim":
         let count = board.changeCount
         guard let text = board.string(forType: .string), words(text) == words(phrase),
               count != initial, count == board.changeCount else { reply("mismatch"); continue }
+        guard fields.count == 1 || (fields.count == 2 && Int(fields[1]) == count) else {
+            reply("clipboard changed after insertion"); continue
+        }
         owned = count
         reference = text
         reply("fixture matched")

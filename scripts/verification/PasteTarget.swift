@@ -9,11 +9,21 @@ final class PasteView: NSTextView {
     override func paste(_ sender: Any?) {
         string = ""
         super.paste(sender)
-        let event: [String: Any] = [
+        var event: [String: Any] = [
             "event": "paste_received",
-            "unix_seconds": Date().timeIntervalSince1970,
-            "text": string
+            "unix_seconds": Date().timeIntervalSince1970
         ]
+        if CommandLine.arguments.count > 2 {
+            let phrase = CommandLine.arguments[2]
+            let words = { (value: String) in value.lowercased().split { !$0.isLetter } }
+            let board = NSPasteboard.general
+            event["focused"] = window?.isKeyWindow == true && window?.firstResponder === self
+            event["fixture_matches"] = words(string) == words(phrase)
+            event["clipboard_matches"] = board.string(forType: .string) == string
+            event["clipboard_generation"] = board.changeCount
+        } else {
+            event["text"] = string
+        }
         if let data = try? JSONSerialization.data(withJSONObject: event) {
             events.write(data)
             events.write(Data([10]))

@@ -34,4 +34,17 @@ uv run --no-project --python 3.13 python .agents/skills/operate-nemo/scripts/ver
 
 The helper checks empty recall, idle Stop, repeated Start/Stop around a real spoken fixture, the matching completion ID, and exact clipboard recovery after inserting a sentinel. It records the build identity and results in `steps.json`. Its pasteboard helper keeps the original representations in RAM and restores them if the test still owns the contents. An unrelated clipboard change makes recovery inconclusive. Review the final cleanup result.
 
-For visible paste into a scratch editor, idle unloading, latency or offline verification, use the corresponding [project journey](../verify-nemo/references/journeys.md), [telemetry guide](../read-nemo-telemetry/SKILL.md), or [offline check](../verify-offline/SKILL.md).
+## Verify Stop-to-paste in a scratch editor
+
+Use this journey when asked to verify visible paste and clipboard recovery. It needs an unlocked graphical session, speaker-to-microphone audio, and the installed app’s Microphone and Accessibility grants. The helper opens and focuses its own temporary native text editor. Leave it in front until it closes.
+
+```sh
+uv run --no-project --python 3.13 python .agents/skills/operate-nemo/scripts/verify.py \
+  --visible-paste --output "artifacts/operate-paste-$(date +%s)"
+```
+
+This mode enables paste in the test daemon’s private config. The helper checks the foreground PID before Start and Stop. After Nemo sends the paste keystroke, the editor checks its focused text view for the spoken fixture and compares the inserted string with the clipboard. The verifier claims that clipboard generation, overwrites it with a sentinel, calls `nemo copy-last`, and checks exact recovery. It closes the scratch editor and restores the original clipboard when it still owns it.
+
+In `steps.json`, check the matching dictation ID, the `scratch paste` receipt, `exact recall matched`, and `clipboard cleanup`. The receipt reports Nemo’s `stop_to_dispatch_ms` from the delivery event and the same-host wall-clock interval from invoking CLI Stop to insertion in the text view. Each run measures one spoken fixture.
+
+For idle unloading, latency analysis or offline verification, use the corresponding [project journey](../verify-nemo/references/journeys.md), [telemetry guide](../read-nemo-telemetry/SKILL.md), or [offline check](../verify-offline/SKILL.md).
