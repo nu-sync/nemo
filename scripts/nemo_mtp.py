@@ -480,7 +480,7 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
     hint = list(hint[:k])
     offered = hint
     long_recording = 15 < audio_seconds <= 30
-    first_pass = [] if checkpoint is None and 5 <= audio_seconds <= 30 else None
+    first_pass = [] if checkpoint is None and depth == 8 and 5 <= audio_seconds <= 30 else None
     state = None
     with mx.stream(generation_stream):
         if hint and len(embeddings) + k <= PREFILL_CHUNK:
