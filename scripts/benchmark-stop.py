@@ -1227,6 +1227,8 @@ def main():
         "chip": subprocess.check_output(["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip(),
         "visits": [], "previews": [], "samples": [], "discarded": []}
     path = args.output / "results.json"
+    if args.workload is not None:
+        report["workload_sha256"] = fingerprint
     saved = args.cache / ("reference-real-time.json" if args.real_time else "reference.json")
     if args.reference:
         if not saved.is_file():
