@@ -10,6 +10,115 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 @unittest.skipUnless(importlib.util.find_spec("mlx_audio"), "requires the MLX helper environment")
 class DraftTests(unittest.TestCase):
+    def test_recording_prepares_registers_once_and_keeps_stock_on_failure(self):
+        import nemo_mtp
+
+        nemo_mtp.start_register_preparation.cache_clear()
+        self.addCleanup(nemo_mtp.start_register_preparation.cache_clear)
+        with patch.object(nemo_mtp.mx, "device_info", return_value={"device_name": "Apple M5 Max"}), \
+             patch.object(nemo_mtp.platform, "mac_ver", return_value=("26.2", (), "")), \
+             patch.object(nemo_mtp, "Thread") as thread:
+            nemo_mtp.start_register_preparation()
+            nemo_mtp.start_register_preparation()
+            thread.assert_called_once_with(target=nemo_mtp._prepare_registers, daemon=True)
+            thread.return_value.start.assert_called_once_with()
+
+        with patch.object(nemo_mtp, "_registers_ready", False), \
+             patch.object(nemo_mtp.nemo_registers, "prepare", side_effect=RuntimeError("headers differ")), \
+             patch("builtins.print") as log:
+            nemo_mtp._prepare_registers()
+            self.assertFalse(nemo_mtp._registers_ready)
+            log.assert_called_once()
+
+    def test_register_layout_requires_the_scaled_nvfp4_weight_format(self):
+        import mlx.core as mx
+        from mlx import nn
+        from mlx_audio.quantization.nvfp4 import ScaledQuantizedSwitchLinear
+        from nemo_mtp import register_layout
+
+        linear = nn.Module()
+        linear.weight = mx.zeros((128, 64, 8), dtype=mx.uint32)
+        linear.scales = mx.zeros((128, 64, 4), dtype=mx.uint8)
+        linear.group_size, linear.bits, linear.mode = 16, 4, "nvfp4"
+        self.assertFalse(register_layout(linear, 64, 64))
+        scaled = ScaledQuantizedSwitchLinear(linear, mx.ones((128,)), "weight_scale_2")
+        self.assertTrue(register_layout(scaled, 64, 64))
+        self.assertFalse(register_layout(scaled, 128, 64))
+        scaled.pre_quant_scale = mx.ones((64,))
+        self.assertFalse(register_layout(scaled, 64, 64))
+
+    def test_register_projections_match_sorted_nvfp4_for_sparse_and_full_tiles(self):
+        import platform
+        import mlx.core as mx
+        import numpy as np
+        import nemo_registers
+
+        if (mx.device_info().get("device_name") != "Apple M5 Max"
+                or tuple(map(int, platform.mac_ver()[0].split(".")[:2])) < (26, 2)):
+            self.skipTest("requires the M5 Max grouped NAX kernel")
+        nemo_registers.prepare()
+        counts = np.zeros(128, dtype=int)
+        counts[1:31:2] = [1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 70, 80]
+        ids = mx.array(np.repeat(np.arange(128, dtype=np.uint32), counts))
+        starts = nemo_registers.offsets(ids, 128)
+        self.assertEqual(starts.tolist(), np.r_[0, np.cumsum(counts)[:-1]].tolist())
+        rng = np.random.default_rng(37)
+        for k, n, name in ((128, 64, "weight_global_scale"), (64, 128, "weight_scale_2")):
+            with self.subTest(scale=name):
+                weight = mx.array(rng.integers(0, 2**32, (128, n, k // 8), dtype=np.uint32))
+                scales = mx.array(rng.integers(20, 96, (128, n, k // 16), dtype=np.uint8))
+                input_rows = mx.array(rng.normal(size=(ids.size, 1, k))).astype(mx.bfloat16)
+                scale = mx.arange(1, 129, dtype=mx.float32) / 19
+                layer = SimpleNamespace(weight=weight, scales=scales, num_experts=128,
+                                        global_scale=scale, _scale_name=name)
+                factor = 2688 / scale if name == "weight_global_scale" else 2688 * scale
+                expected = mx.gather_qmm(input_rows, weight, scales, rhs_indices=ids, transpose=True,
+                                         group_size=16, bits=4, mode="nvfp4", global_scale=factor,
+                                         sorted_indices=True)
+                actual = nemo_registers.project(layer, input_rows, starts)
+                self.assertTrue(mx.array_equal(expected.view(mx.uint16), actual.view(mx.uint16)).item())
+
+    def test_expert_routes_restore_stock_order_and_bfloat16_sum(self):
+        import mlx.core as mx
+        from nemo_mtp import pack_routes, routed_sum
+
+        tokens, width = 17, 128
+        mx.random.seed(37)
+        hidden = mx.random.normal((1, tokens, width)).astype(mx.bfloat16)
+        indices = mx.random.randint(0, 12, shape=(1, tokens, 6)).astype(mx.uint32)
+        order = mx.argsort(indices.flatten())
+        grouped, ids, inverse = pack_routes(hidden, indices)
+        self.assertTrue(mx.array_equal(grouped[:, 0], hidden[0, order // 6]).item())
+        self.assertTrue(mx.array_equal(ids, indices.flatten()[order]).item())
+        self.assertTrue(mx.array_equal(order[inverse], mx.arange(tokens * 6)).item())
+
+        scores = mx.random.uniform(-1, 1, (1, tokens, 6))
+        rows = mx.random.normal((tokens * 6, 1, width)).astype(mx.bfloat16)
+        expected = (rows[inverse].reshape(1, tokens, 6, width) * scores[..., None]).sum(-2)
+        actual = routed_sum(rows, inverse, scores)
+        self.assertTrue(mx.array_equal(actual.view(mx.uint16), expected.astype(mx.bfloat16).view(mx.uint16)).item())
+
+    def test_partial_final_speaker_window_includes_padding(self):
+        import mlx.core as mx
+        from nemo_mtp import SingleWindowEncoder
+
+        class ASR:
+            def pre_encode(self, features, lengths):
+                return mx.zeros((1, 2, 4)), lengths
+
+            def __call__(self, features, lengths):
+                return features
+
+        def speaker(features, lengths):
+            self.assertEqual(lengths.item(), 16)
+            return mx.arange(16).reshape(1, 16, 1)
+
+        encoder = SimpleNamespace(_factor=8, _config={}, asr_encoder=ASR(),
+                                  asr_norm=SimpleNamespace(weight=mx.ones((1,))),
+                                  diarization_model=speaker, fuse=lambda encoded, probs: probs)
+        result = SingleWindowEncoder(encoder)(mx.arange(18).reshape(1, 2, 9).astype(mx.float32))
+        self.assertEqual(result.flatten().tolist(), [3.5, 11.5])
+
     def test_proposals_rescore_original_weights_and_break_ties_by_token_id(self):
         import mlx.core as mx
         from nemo_mtp import propose
@@ -96,6 +205,13 @@ class DraftTests(unittest.TestCase):
                 with self.subTest(hint=hint):
                     tokens = verified_tokens(model, mx.zeros((2, 1)), None, 8, 12, hint)
                     self.assertEqual(list(tokens), [1, 2, 3, 4])
+
+        # The target can emit EOS after a complete hint or instead of a wrong suffix.
+        for hint in ([1, 2, 3], [1, 2, 3, 6]):
+            with self.subTest(hint=hint), patch.object(model.llm, "finish_verification") as repair:
+                self.assertEqual(list(verified_tokens(model, mx.zeros((2, 1)), None, 8, 12, hint)),
+                                 [1, 2, 3, 4])
+                repair.assert_not_called()
 
         # Two prompt positions and the first matching token survive. The remaining
         # two hint tokens must be removed from the recurrent and attention caches.
@@ -247,6 +363,76 @@ class DraftTests(unittest.TestCase):
                         prefill.assert_not_called()
                         verify.assert_called_once()
                         self.assertEqual(verify.call_args.args[2], offered[:expected])
+
+    def test_recovery_suffix_must_have_a_unique_nearby_anchor_and_extend_the_draft(self):
+        from nemo_mtp import reanchor_hint
+
+        offered = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        recovered = [1, 10, 3, 4, 5]
+        self.assertEqual(reanchor_hint(offered, recovered, 2, 10), [6, 7, 8, 9])
+        self.assertEqual(reanchor_hint(offered, recovered, 4, 10), [])
+        self.assertEqual(reanchor_hint(offered, recovered, 2, 3), [])
+        self.assertEqual(reanchor_hint([*offered, 3, 4, 5, 6], recovered, 2, 10), [])
+        self.assertEqual(reanchor_hint(offered, [0] * 6 + recovered, 2, 10), [])
+
+    def test_interrupted_preview_keeps_draft_ids_only_until_verification_finishes(self):
+        import mlx.core as mx
+        from nemo_mtp import verified_tokens
+
+        class Interrupted(Exception):
+            pass
+
+        lm = SimpleNamespace(backbone=SimpleNamespace(embeddings=lambda ids: ids),
+                             mtp=lambda inputs, hidden, cache: hidden,
+                             lm_head=lambda hidden: mx.array([[[0, 0, 1]]]))
+        model = SimpleNamespace(llm=lm, config=SimpleNamespace(eos_token_id=[2]))
+        hidden = mx.zeros((1, 1, 1))
+        state = ([], [SimpleNamespace(offset=0)], hidden, 0)
+        for interrupted in (False, True):
+            pending = []
+
+            def verify(*args):
+                self.assertEqual(pending, [1])
+                if interrupted:
+                    raise Interrupted
+                return hidden
+
+            with self.subTest(interrupted=interrupted), \
+                 patch("nemo_mtp.prefill", return_value=state), \
+                 patch("nemo_mtp.propose", side_effect=[mx.array(1), mx.array(2)]), \
+                 patch("nemo_mtp.target_hidden", side_effect=verify):
+                tokens = verified_tokens(model, hidden[0], None, 2, 8, checkpoint=lambda: None,
+                                         pending=pending)
+                self.assertEqual(next(tokens), 0)
+                if interrupted:
+                    with self.assertRaises(Interrupted):
+                        next(tokens)
+                    self.assertEqual(pending, [1])
+                else:
+                    self.assertEqual(list(tokens), [2])
+                    self.assertEqual(pending, [])
+
+    def test_punctuation_recovery_recases_only_the_first_draft_token(self):
+        from nemo_mtp import punctuation_draft
+
+        class Tokenizer:
+            def convert_tokens_to_ids(self, tokens):
+                return [99, 98]
+
+            def decode(self, tokens, **kwargs):
+                return " show" if tokens == [10] else " Show"
+
+            def encode(self, text, **kwargs):
+                return {" show": [10], " Show": [20]}.get(text, [50, 51])
+
+        tokenizer = Tokenizer()
+        continuation = list(range(30, 42))
+        offered = [1, 98, 10, *continuation]
+        self.assertEqual(punctuation_draft(tokenizer, offered, 1, 99, 25), [20, *continuation])
+        offered = [1, 99, 20, *continuation]
+        self.assertEqual(punctuation_draft(tokenizer, offered, 1, 98, 25), [10, *continuation])
+        self.assertEqual(punctuation_draft(tokenizer, offered, 1, 5, 25), [])
+        self.assertEqual(punctuation_draft(tokenizer, offered, 1, 98, 3), [])
 
     def test_a_deeper_final_draft_requires_an_extended_verified_hint(self):
         import mlx.core as mx

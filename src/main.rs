@@ -194,7 +194,7 @@ enum Event {
     SettingsChanged(settings::Change),
     QuitIfIdle(mpsc::Sender<bool>),
     RecordingStarted(u64, Result<audio::Recording>),
-    RecordingFinished(u64, Result<(Vec<u8>, Vec<u32>)>, Instant),
+    RecordingFinished(u64, Result<(Vec<u8>, audio::RecordingHint)>, Instant),
     InputsChanged(Instant, Result<audio::Inputs>),
     Finished(u64, Result<Outcome>),
     WorkerUnloaded,
@@ -206,7 +206,7 @@ enum Job {
     Prepare(Arc<AtomicBool>),
     Download(u64, Arc<AtomicBool>),
     Warm(u64, Arc<AtomicBool>),
-    Transcribe(u64, Vec<u8>, Arc<AtomicBool>, Instant, Vec<u32>),
+    Transcribe(u64, Vec<u8>, Arc<AtomicBool>, Instant, audio::RecordingHint),
 }
 
 enum Outcome {
@@ -662,7 +662,7 @@ fn execute() -> Result<()> {
                     }
                     continue;
                 }
-                let text = engines.transcribe(fs::read(&file)?, &canceled, &[])?;
+                let text = engines.transcribe(fs::read(&file)?, &canceled, &Default::default())?;
                 let text = output::format_transcript(&text, remove_trailing_period);
                 if copy || paste {
                     output::deliver(text, paste, &AtomicBool::new(false))?;
@@ -1989,7 +1989,13 @@ mod worker_tests {
     #[test]
     fn a_dictation_with_no_speech_reports_the_error_and_keeps_the_model() {
         let running = start(fake::NO_SPEECH, Duration::ZERO);
-        let job = Job::Transcribe(3, fake::wav(), flag(false), Instant::now(), vec![]);
+        let job = Job::Transcribe(
+            3,
+            fake::wav(),
+            flag(false),
+            Instant::now(),
+            Default::default(),
+        );
         running.jobs.send(job).unwrap();
         let Event::Finished(3, Err(error)) = next(&running) else {
             panic!("expected the transcription to fail");
@@ -2004,7 +2010,13 @@ mod worker_tests {
             "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
             Duration::ZERO,
         );
-        let job = Job::Transcribe(1, fake::wav(), flag(false), Instant::now(), vec![]);
+        let job = Job::Transcribe(
+            1,
+            fake::wav(),
+            flag(false),
+            Instant::now(),
+            Default::default(),
+        );
         running.jobs.send(job).unwrap();
         assert!(matches!(next(&running), Event::Finished(1, Err(_))));
         assert!(!running.process.loaded());
@@ -2016,7 +2028,13 @@ mod worker_tests {
         running.jobs.send(Job::Prepare(flag(true))).unwrap();
         running.jobs.send(Job::Warm(1, flag(true))).unwrap();
         assert!(matches!(next(&running), Event::Finished(1, Err(_))));
-        let job = Job::Transcribe(2, fake::wav(), flag(true), Instant::now(), vec![]);
+        let job = Job::Transcribe(
+            2,
+            fake::wav(),
+            flag(true),
+            Instant::now(),
+            Default::default(),
+        );
         running.jobs.send(job).unwrap();
         assert!(matches!(next(&running), Event::Finished(2, Err(_))));
         assert!(running.process.loaded());
@@ -2209,7 +2227,7 @@ mod worker_tests {
         let finished = |preview_seconds| {
             Ok(audio::FinishedRecording {
                 wav: vec![],
-                hint: vec![],
+                hint: Default::default(),
                 preview_seconds,
                 trailing_quiet_ms: 430.0,
             })

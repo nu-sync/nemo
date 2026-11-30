@@ -31,6 +31,7 @@ import hmac
 import io
 import json
 import os
+import re
 import select
 import sys
 import tempfile
@@ -285,12 +286,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         import mlx.core as mx
 
-        work = mx.ones((64, 64))
         deadline = time.perf_counter() + seconds
+        if self.draft_head is not None:
+            from nemo_mtp import start_register_preparation
+            start_register_preparation()
+        work = mx.ones((64, 64))
         while time.perf_counter() < deadline and not select.select([self.server.socket], [], [], 0)[0]:
             mx.eval(work @ work)
 
-    def preview(self, path):
+    def preview(self, path, hint=()):
         from nemo_mtp import PREVIEW_TOKENS, audio_tokens
 
         print("[mlx-serve] preview started", flush=True)
@@ -300,11 +304,13 @@ class Handler(BaseHTTPRequestHandler):
         stages.mark("resample")
         token_limit = 80 if getattr(audio, "size", 0) == 24 * self.model.sample_rate else PREVIEW_TOKENS
         tokens = []
+        label = self.headers.get("X-Nemo-Pause-Preview")
+        pending = [] if label else None
         request = "preview failed"
         try:
             self.preview_checkpoint()
             for token in audio_tokens(self.model, audio, self.draft_head, self.draft, 2048,
-                                      checkpoint=self.preview_checkpoint, stages=stages):
+                                      hint=hint, checkpoint=self.preview_checkpoint, stages=stages, pending=pending):
                 if token in self.model.config.eos_token_id:
                     break
                 tokens.append(token)
@@ -315,9 +321,48 @@ class Handler(BaseHTTPRequestHandler):
             request = "preview interrupted"
             raise
         finally:
+            if request in ("preview", "preview interrupted") and label:
+                finished = request == "preview" and len(tokens) < token_limit
+                self.server.partial_hint = label, tokens, pending[:token_limit - len(tokens)], finished
             stages.count(tokens=len(tokens))
             log_stages(request, stages, audio)
         return {"tokens": tokens}
+
+    def pause_prefix_is_stable(self, older, newer):
+        def letters(tokens):
+            text = self.model._tokenizer.decode(tokens, skip_special_tokens=True)
+            return "".join(char for char in text.casefold() if char.isalnum())
+
+        before, after = letters(older), letters(newer)
+        common = min(len(before), len(after), 48)
+        return before[:common] == after[:common]
+
+    def pause_inflection_matches(self, older, newer):
+        # A completed pause can correct a word ending before several identical words.
+        def words(ids):
+            text = self.model._tokenizer.decode(ids, skip_special_tokens=True)
+            return re.findall(r"[^\W_]+", text.casefold())
+
+        a, b = words(older), words(newer)
+        common = min(len(a), len(b))
+        i = next((i for i, (before, after) in enumerate(zip(a, b)) if before != after), common)
+        if i < 2 or common < i + 4:
+            return False
+        short, long = sorted((a[i], b[i]), key=len)
+        return (len(short) >= 3 and long.startswith(short) and 0 < len(long) - len(short) <= 2
+                and a[i + 1:i + 4] == b[i + 1:i + 4])
+
+    def hint_at_stop(self, hint):
+        label, partial, pending, complete = getattr(self.server, "partial_hint", (None, [], [], False))
+        self.server.partial_hint = None, [], [], False
+        if (label and label == self.headers.get("X-Nemo-Pause-Preview")
+                and len(partial) >= max(8, (2 * len(hint) + 2) // 3)
+                and (self.pause_prefix_is_stable(hint, partial)
+                     or (complete and self.pause_inflection_matches(hint, partial)))):
+            # Only the verified prefix qualifies this preview. The final model verifies
+            # both the prefix and any proposals from the interrupted round.
+            return partial + pending
+        return hint
 
     def do_POST(self):
         wake_gpu = self.path.rstrip("/") == "/v1/gpu/wake"
@@ -351,6 +396,8 @@ class Handler(BaseHTTPRequestHandler):
                         any(type(t) is not int or not 0 <= t < vocab or
                             t in self.model.config.eos_token_id for t in hint)):
                     raise ValueError("invalid preview tokens")
+            if not preview:
+                hint = self.hint_at_stop(hint)
             body = self.rfile.read(size)
             wav = body if preview else extract_file(body, self.headers.get("Content-Type", ""))
         except (IndexError, ValueError) as error:
@@ -361,7 +408,7 @@ class Handler(BaseHTTPRequestHandler):
             # half a millisecond, and up to two on a slow write.
             rate = getattr(self.model, "sample_rate", None)
             with contextlib.nullcontext(wav) if is_capture(wav, rate) else as_file(wav) as source:
-                result = self.preview(source) if preview else {"text": transcribe(source, hint=hint)}
+                result = self.preview(source, hint) if preview else {"text": transcribe(source, hint=hint)}
             self.reply(200, result)
             if preview:
                 # The next request is the next preview or the recording itself.
@@ -392,11 +439,18 @@ def main():
     print(f"[mlx-serve] loading model={path} draft={args.mtp_draft} wired={WIRED} cache={CACHE_LIMIT} warmup={WARMUP} compile={COMPILE}", flush=True)
     Handler.draft = args.mtp_draft
     Handler.key = args.api_key
+    if Handler.draft and mx.metal.is_available():
+        from threading import Thread
+        from nemo_mtp import prepare_routed_kernels
+
+        Thread(target=prepare_routed_kernels, daemon=True).start()
     Handler.model = load(str(path), strict=True)
     if Handler.draft:
-        from nemo_mtp import prepare_draft_head
+        from nemo_mtp import SingleWindowEncoder, prepare_draft_head
 
         Handler.draft_head = prepare_draft_head(Handler.model)
+        if Handler.draft_head is not None:
+            Handler.model.perception.encoder = SingleWindowEncoder(Handler.model.perception.encoder)
     if WARMUP:
         # pay Metal kernel compilation on a throwaway request, not the user's first
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as handle:

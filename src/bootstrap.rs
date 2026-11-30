@@ -39,6 +39,10 @@ const PAYLOAD: &[(&str, &[u8])] = &[
         "scripts/nemo_mtp.py",
         include_bytes!("../scripts/nemo_mtp.py"),
     ),
+    (
+        "scripts/nemo_registers.py",
+        include_bytes!("../scripts/nemo_registers.py"),
+    ),
     ("LICENSE", include_bytes!("../LICENSE")),
     ("models/LICENSE", include_bytes!("../models/LICENSE")),
     (

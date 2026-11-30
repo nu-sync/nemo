@@ -44,6 +44,7 @@ const RUNTIME_FILES: &[&str] = &[
     "mlx-serve.py.lock",
     "mlx-runner.sh",
     "nemo_mtp.py",
+    "nemo_registers.py",
 ];
 
 /// Hash the helper files packaged into `Contents/Resources/runtime`.

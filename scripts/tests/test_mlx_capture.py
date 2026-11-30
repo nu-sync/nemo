@@ -143,13 +143,48 @@ class MlxCaptureTests(unittest.TestCase):
                 thread.join()
                 self.assertLess(time.monotonic() - started, 2, "a waiting request ends the hold, and no hold outlasts its limit")
 
+    def test_stop_consumes_only_a_matching_pause_hint_with_enough_agreement(self):
+        from types import SimpleNamespace
+
+        handler = object.__new__(serve.Handler)
+        handler.headers = {"X-Nemo-Pause-Preview": "recording-1"}
+        old = [1] * 15
+        new = [2] * 10
+        handler.pause_prefix_is_stable = lambda before, after: after[0] == 2
+        for label, tokens, pending, expected in (
+            ("recording-1", new, [], new),
+            ("recording-1", new, [5, 6], new + [5, 6]),
+            ("recording-2", new, [5], old),
+            ("recording-1", new[:-1], [5, 6], old),
+            ("recording-1", [3] * 10, [5], old),
+        ):
+            with self.subTest(label=label, tokens=tokens):
+                handler.server = SimpleNamespace(partial_hint=(label, tokens, pending, False))
+                self.assertEqual(handler.hint_at_stop(old), expected)
+                self.assertEqual(handler.hint_at_stop(old), old)
+
+    def test_only_a_completed_pause_can_correct_an_inflection(self):
+        from types import SimpleNamespace
+
+        handler = object.__new__(serve.Handler)
+        handler.headers = {"X-Nemo-Pause-Preview": "capture"}
+        tokenizer = SimpleNamespace(decode=lambda words, **kwargs: " ".join(words))
+        handler.model = SimpleNamespace(_tokenizer=tokenizer)
+        old = "Failure we checked the database connection pool before changing".split()
+        new = "Failure we check the database connection pool before changing anything".split()
+        for finished, preview, expected in ((True, new, new), (False, new, old),
+                (True, [*new[:3], "our", *new[4:]], old)):
+            with self.subTest(finished=finished, preview=preview):
+                handler.server = SimpleNamespace(partial_hint=("capture", preview, [], finished))
+                self.assertEqual(handler.hint_at_stop(old), expected)
+
     def test_final_request_interrupts_an_active_preview(self):
         started = threading.Event()
 
         class Handler(serve.Handler):
             draft_head = True
 
-            def preview(self, path):
+            def preview(self, path, hint=()):
                 started.set()
                 deadline = time.monotonic() + 5
                 while time.monotonic() < deadline:
@@ -223,7 +258,7 @@ class MlxCaptureTests(unittest.TestCase):
 
         ending = {"value": None}
 
-        def tokens(model, audio, draft, depth, max_tokens, checkpoint=None, stages=None):
+        def tokens(model, audio, draft, depth, max_tokens, hint=(), checkpoint=None, stages=None, pending=None):
             stages.mark("verify")
             yield 1
             if ending["value"] is not None:
@@ -233,6 +268,7 @@ class MlxCaptureTests(unittest.TestCase):
 
         handler = object.__new__(serve.Handler)
         handler.preview_checkpoint = lambda: None
+        handler.headers = {}
         model = SimpleNamespace(sample_rate=16000, config=SimpleNamespace(eos_token_id=[9]))
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]), \
@@ -258,6 +294,26 @@ class MlxCaptureTests(unittest.TestCase):
                     if label:
                         logged = json.loads(lines[0].removeprefix("[mlx-serve] stages "))
                         self.assertEqual((logged["request"], logged["counts"]["tokens"]), (label, count))
+
+    @unittest.skipUnless(importlib.util.find_spec("mlx_audio"), "requires the MLX helper environment")
+    def test_interrupted_pause_draft_fits_the_remaining_preview_budget(self):
+        from types import SimpleNamespace
+
+        def interrupted(*args, pending, **kwargs):
+            yield from [1] * 62
+            pending.extend([3, 4, 5])
+            raise serve.PreviewInterrupted
+
+        handler = object.__new__(serve.Handler)
+        handler.headers = {"X-Nemo-Pause-Preview": "capture"}
+        handler.server = SimpleNamespace()
+        handler.model = SimpleNamespace(sample_rate=16000, config=SimpleNamespace(eos_token_id=[9]))
+        handler.preview_checkpoint = lambda: None
+        with patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]), \
+             patch.object(serve, "resample_capture", return_value=SimpleNamespace(size=16000)), \
+             patch("nemo_mtp.audio_tokens", interrupted), self.assertRaises(serve.PreviewInterrupted):
+            handler.preview(b"")
+        self.assertEqual(handler.server.partial_hint, ("capture", [1] * 62, [3, 4], False))
 
     def test_wired_cap_follows_the_request_but_never_exceeds_the_gpu_recommendation(self):
         recommended = 115_000_000_000

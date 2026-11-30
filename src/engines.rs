@@ -67,7 +67,9 @@ impl Engines {
     pub fn recording_work(&self, recording: &Arc<RecordingPreview>, work: RecordingWork) {
         if self.demoted.is_none() {
             match work {
-                RecordingWork::Preview => self.primary.start_preview(recording),
+                RecordingWork::Preview | RecordingWork::PausePreview { .. } => {
+                    self.primary.start_preview(recording, work);
+                }
                 RecordingWork::Started | RecordingWork::SpeechBoundary => self.primary.hold_gpu(),
             }
         }
@@ -102,10 +104,12 @@ impl Engines {
         &mut self,
         audio: Vec<u8>,
         canceled: &AtomicBool,
-        hint: &[u32],
+        hint: &crate::audio::RecordingHint,
     ) -> Result<String> {
         if self.demoted.is_some() {
-            return self.serve_fallback(|fallback| fallback.transcribe(audio, canceled, &[]));
+            return self.serve_fallback(|fallback| {
+                fallback.transcribe(audio, canceled, &Default::default())
+            });
         }
         // Only copy the audio when a second engine exists to try it on.
         let retry = self.fallback.is_some().then(|| audio.clone());
@@ -114,12 +118,14 @@ impl Engines {
             Err(error) if retry.is_some() && self.can_fall_back(canceled, &error) => {
                 self.demote(&error);
                 let audio = retry.expect("checked above");
-                self.serve_fallback(|fallback| fallback.transcribe(audio, canceled, &[]))
-                    .with_context(|| {
-                        format!(
-                            "The selected engine failed ({error:#}) and the included engine failed too"
-                        )
-                    })
+                self.serve_fallback(|fallback| {
+                    fallback.transcribe(audio, canceled, &Default::default())
+                })
+                .with_context(|| {
+                    format!(
+                        "The selected engine failed ({error:#}) and the included engine failed too"
+                    )
+                })
             }
             Err(error) => Err(error),
         }
@@ -229,7 +235,7 @@ mod tests {
         let (fallback, _unused) = fake::engine(fake::NO_SPEECH);
         let mut engines = Engines::fake(primary, Some(fallback));
         let error = engines
-            .transcribe(fake::wav(), &AtomicBool::new(false), &[])
+            .transcribe(fake::wav(), &AtomicBool::new(false), &Default::default())
             .unwrap_err();
         server.join().unwrap();
         assert_eq!(error.to_string(), "No speech recognized");

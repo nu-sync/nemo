@@ -24,6 +24,9 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 """
 # Target layer traversal adapted from mlx-lm's nemotron_h.py, Copyright © 2025 Apple Inc. (MIT).
+from functools import cache
+import platform
+from threading import Thread
 import time
 
 import mlx.core as mx
@@ -31,8 +34,10 @@ from mlx import nn
 from mlx_audio.lm.generate import StreamingDetokenizer, generation_stream
 from mlx_audio.lm.models.base import create_attention_mask, create_ssm_mask
 from mlx_audio.lm.models.cache import KVCache
+from mlx_audio.quantization.nvfp4 import ScaledQuantizedSwitchLinear
 from mlx_audio.stt.models.nemotron_transcribe.language_model import MambaCache
 from mlx_audio.stt.models.nemotron_transcribe.nemotron_transcribe import resolve_prompt
+import nemo_registers
 
 
 class Stages:
@@ -79,6 +84,35 @@ class NoStages:
 NO_STAGES = NoStages()
 
 
+class SingleWindowEncoder(nn.Module):
+    """Encode one complete acoustic window without constructing future speaker state."""
+
+    def __init__(self, encoder):
+        super().__init__()
+        self.encoder = encoder
+
+    def __call__(self, features, return_alignment=False):
+        from mlx_audio.stt.models.nemotron_transcribe.perception import normalize_features
+
+        encoder = self.encoder
+        frames = features.shape[-1]
+        factor = encoder._factor
+        window = encoder._config.get("online_inference_length", 500) * factor
+        if features.shape[0] != 1 or return_alignment or frames > window:
+            return encoder(features, return_alignment=return_alignment)
+        lengths = mx.array([frames])
+        normalized = normalize_features(features).astype(encoder.asr_norm.weight.dtype)
+        x, length = encoder.asr_encoder.pre_encode(normalized, lengths)
+        encoded = encoder.asr_encoder(x, length)
+        mx.async_eval(encoded)
+
+        count = encoded.shape[1]
+        # The streaming speaker head includes the padded final frame when pooling.
+        high = encoder.diarization_model(features, mx.array([count * factor]))
+        probabilities = high.astype(mx.float32).reshape(1, count, factor, -1).mean(axis=2)
+        return encoder.fuse(encoded, probabilities)
+
+
 def prepare_draft_head(model):
     head = model.llm.lm_head
     if model.llm.mtp is None or type(head) is not nn.Linear or "bias" in head:
@@ -97,14 +131,154 @@ def propose(hidden, draft, head):
     return ids[mx.argmax(hidden @ head.weight[ids].T)]
 
 
-def target_hidden(backbone, hidden, cache, checkpoint=None):
+def routed_sum(sorted_rows, inverse, scores):
+    """Reduce six routed expert outputs in the original router order."""
+    width = sorted_rows.shape[-1]
+    tokens = scores.shape[1]
+    return route_sum_kernel()(
+        inputs=[sorted_rows, inverse, scores], template=[("WIDTH", width), ("OUT", sorted_rows.dtype)],
+        grid=(width, tokens, 1), threadgroup=(128, 1, 1),
+        output_shapes=[(1, tokens, width)], output_dtypes=[sorted_rows.dtype],
+    )[0]
+
+
+# Stock MLX multiplies in FP32, reduces the six products in router order, then
+# rounds once to the activation dtype. Keep the multiply separate from the addition.
+@cache
+def route_sum_kernel():
+    return mx.fast.metal_kernel(
+        name="nemo_sorted_routed_sum",
+        input_names=["rows", "inverse", "scores"],
+        output_names=["out"],
+        compile_options={"math_mode": "safe"},
+        source="""
+            #pragma clang fp contract(off)
+            #pragma clang fp reassociate(off)
+            uint col = thread_position_in_grid.x;
+            uint token = thread_position_in_grid.y;
+            float total = 0;
+            for (uint slot = 0; slot < 6; ++slot) {
+                uint index = token * 6 + slot;
+                volatile float product = float(rows[inverse[index] * WIDTH + col]) * scores[index];
+                total = (product + 0.0f) + total;
+            }
+            out[token * WIDTH + col] = static_cast<OUT>(total);
+        """,
+    )
+
+
+@cache
+def pack_routes_kernel():
+    return mx.fast.metal_kernel(
+        name="nemo_pack_expert_routes",
+        input_names=["hidden", "experts", "order"],
+        output_names=["grouped", "sorted_ids", "inverse"],
+        source="""
+            uint col = thread_position_in_grid.x;
+            uint row = thread_position_in_grid.y;
+            uint slot = order[row];
+            grouped[row * WIDTH + col] = hidden[(slot / 6) * WIDTH + col];
+            if (col == 0) {
+                sorted_ids[row] = experts[slot];
+                inverse[slot] = row;
+            }
+        """,
+    )
+
+
+def pack_routes(hidden, indices):
+    ids = indices.flatten()
+    order = mx.argsort(ids)
+    width = hidden.shape[-1]
+    return pack_routes_kernel()(
+        inputs=[hidden, ids, order], template=[("WIDTH", width)],
+        grid=(width, ids.size, 1), threadgroup=(128, 1, 1),
+        output_shapes=[(ids.size, 1, width), (ids.size,), (ids.size,)],
+        output_dtypes=[hidden.dtype, ids.dtype, order.dtype],
+    )
+
+
+# The helper can use its ordinary MLX layers immediately. Enable the specializations
+# only after Metal has compiled them for this model's activation type and width.
+_routes_ready = False
+_registers_ready = False
+
+
+ROUTED_HIDDEN_SIZE = 2688
+
+
+def prepare_routed_kernels():
+    global _routes_ready
+    try:
+        with mx.stream(mx.new_stream(mx.gpu)):
+            hidden = mx.zeros((1, 1, ROUTED_HIDDEN_SIZE), dtype=mx.bfloat16)
+            indices = mx.arange(6, dtype=mx.uint32).reshape(1, 1, 6)
+            rows, _, inverse = pack_routes(hidden, indices)
+            mx.eval(routed_sum(rows, inverse, mx.ones((1, 1, 6))))
+        _routes_ready = True
+    except RuntimeError as error:
+        print(f"[mlx-serve] using standard expert routing: {error}", flush=True)
+
+
+def _prepare_registers():
+    global _registers_ready
+    try:
+        with mx.stream(mx.new_stream(mx.gpu)):
+            nemo_registers.prepare()
+        _registers_ready = True
+    except (OSError, RuntimeError, ValueError) as error:
+        print(f"[mlx-serve] using standard expert projections: {error}", flush=True)
+
+
+@cache
+def start_register_preparation():
+    # MLX compiles under a device-wide lock. Start once during the recording's
+    # GPU hold, after replying, so a fresh helper can serve a direct final immediately.
+    if (mx.device_info().get("device_name") == "Apple M5 Max"
+            and tuple(map(int, platform.mac_ver()[0].split(".")[:2])) >= (26, 2)):
+        Thread(target=_prepare_registers, daemon=True).start()
+
+
+def register_layout(projection, inputs, outputs):
+    return (type(projection) is ScaledQuantizedSwitchLinear
+            and projection.mode == "nvfp4" and projection.group_size == 16 and projection.bits == 4
+            and projection.weight.shape == (128, outputs, inputs // 8) and projection.weight.dtype == mx.uint32
+            and projection.scales.shape == (128, outputs, inputs // 16) and projection.scales.dtype == mx.uint8
+            and projection.global_scale.size in (1, 128) and "pre_quant_scale" not in projection
+            and "bias" not in projection)
+
+
+def sorted_expert_layer(layer, hidden, register_weights=False):
+    mixer = layer.mixer
+    x = layer.norm(hidden)
+    indices, scores = mixer.gate(x)
+    grouped, sorted_ids, inverse = pack_routes(x, indices)
+    mlp = mixer.switch_mlp
+    if register_weights and register_layout(mlp.fc1, 2688, 1856) and register_layout(mlp.fc2, 1856, 2688):
+        starts = nemo_registers.offsets(sorted_ids, mlp.fc1.num_experts)
+        activated = mlp.activation(nemo_registers.project(mlp.fc1, grouped, starts))
+        rows = nemo_registers.project(mlp.fc2, activated, starts)
+    else:
+        activated = mlp.activation(mlp.fc1(grouped, sorted_ids, sorted_indices=True))
+        rows = mlp.fc2(activated, sorted_ids, sorted_indices=True)
+    routed = routed_sum(rows, inverse, scores)
+    return hidden + (routed + mixer.shared_experts(x))
+
+
+def target_hidden(backbone, hidden, cache, checkpoint=None, register_weights=False):
     attention_mask = create_attention_mask(hidden, cache[backbone.fa_idx])
     recurrent_mask = create_ssm_mask(hidden, cache[backbone.ssm_idx])
     states = iter(cache)
+    packed = (_routes_ready and hidden.dtype == mx.bfloat16 and hidden.shape[0] == 1
+              and hidden.shape[-1] == ROUTED_HIDDEN_SIZE and hidden.shape[1] * 6 >= SORTED_MOE_ROWS)
     for index, layer in enumerate(backbone.layers, 1):
         state = next(states) if layer.block_type in ("M", "*") else None
         mask = attention_mask if layer.block_type == "*" else recurrent_mask
-        hidden = layer(hidden, mask=mask, cache=state)
+        if (packed and layer.block_type == "E" and layer.mixer.num_experts_per_tok == 6
+                and layer.mixer.moe_latent_size is None and layer.mixer.config.n_shared_experts):
+            hidden = sorted_expert_layer(layer, hidden, register_weights)
+        else:
+            hidden = layer(hidden, mask=mask, cache=state)
         if index % 12 == 0:
             if checkpoint is None:
                 mx.async_eval(hidden)
@@ -139,7 +313,7 @@ def sorted_padding(lm, positions):
     return max(0, -(-SORTED_MOE_ROWS // top_k) - positions) if top_k else 0
 
 
-def verified_preview(lm, embeddings, hint):
+def verified_preview(lm, embeddings, hint, checkpoint=None, eos=()):
     cache, draft_cache = lm.make_cache(), [KVCache()]
     for layer in cache:
         if isinstance(layer, MambaCache):
@@ -147,12 +321,15 @@ def verified_preview(lm, embeddings, hint):
     inputs = mx.concatenate([embeddings[None], lm.backbone.embeddings(mx.array([hint]))], axis=1)
     # Same layers as lm.backbone, but the GPU starts on each 12-layer group while Python
     # builds the next one (bit-identical; 2-5 ms faster per pass on the M5 Max).
-    hidden = target_hidden(lm.backbone, inputs, cache)
+    hidden = target_hidden(lm.backbone, inputs, cache, checkpoint, _registers_ready and checkpoint is None)
     predictions = mx.argmax(lm.lm_head(hidden[:, -(len(hint) + 1):])[0], axis=-1).tolist()
     accepted = next((i for i, t in enumerate(hint) if t != predictions[i]), len(hint))
+    current = predictions[accepted]
+    # A terminal target prediction ends the request before any decode cache is read.
+    if current in eos:
+        return (None, None, None, current), hint[:accepted]
     keep = len(embeddings) + accepted
     lm.finish_verification(cache, keep, len(hint) - accepted)
-    current = predictions[accepted]
     shifted = mx.concatenate([inputs[:, 1:keep], lm.backbone.embeddings(mx.array([[current]]))], axis=1)
     tail = draft_tail(lm.mtp, shifted, hidden[:, :keep], draft_cache)
     mx.eval(tail, [layer.state for layer in cache], draft_cache[0].state)
@@ -176,8 +353,42 @@ def prefill(lm, embeddings, checkpoint):
     return cache, draft_cache, tail, current
 
 
+def reanchor_hint(offered, confirmed, depth, remaining):
+    """Find a longer draft after a unique, nearby match to the verified output."""
+    if len(confirmed) < 3:
+        return []
+    suffix = confirmed[-3:]
+    matches = [start + 3 for start in range(len(offered) - 2) if offered[start:start + 3] == suffix]
+    if len(matches) != 1 or abs(matches[0] - len(confirmed)) > 4:
+        return []
+    draft = offered[matches[0]:matches[0] + min(24, remaining - 1)]
+    return draft if len(draft) > depth else []
+
+
+def punctuation_draft(tokenizer, offered, accepted, actual, remaining):
+    """Offer the old suffix with the first word recased for the new punctuation."""
+    period, comma = tokenizer.convert_tokens_to_ids([".", ","])
+    previous = offered[accepted]
+    if (previous, actual) not in ((comma, period), (period, comma)):
+        return []
+    proposals = offered[accepted + 1:accepted + min(25, remaining)]
+    if len(proposals) <= 8:
+        return []
+    leading = tokenizer.decode(proposals[:1], clean_up_tokenization_spaces=False)
+    stripped = leading.lstrip()
+    if not stripped or not stripped[0].isalpha():
+        return []
+    letter = stripped[0].upper() if actual == period else stripped[0].lower()
+    indent = leading[:len(leading) - len(stripped)]
+    recased = indent + letter + stripped[1:]
+    replacement = tokenizer.encode(recased, add_special_tokens=False)
+    if len(replacement) != 1:
+        return []
+    return [replacement[0], *proposals[1:]]
+
+
 def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkpoint=None,
-                    stages=NO_STAGES):
+                    stages=NO_STAGES, recover_hint=False, pending=None):
     if max_tokens == 0:
         return
     lm = model.llm
@@ -186,10 +397,11 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
     limit = max(PREVIEW_TOKENS, min(80, fit))
     k = min(len(hint), limit, max_tokens - 1)
     hint = list(hint[:k])
+    offered = hint
     state = None
     with mx.stream(generation_stream):
         if hint and len(embeddings) + k <= PREFILL_CHUNK:
-            state, hint = verified_preview(lm, embeddings, hint)
+            state, hint = verified_preview(lm, embeddings, hint, checkpoint=checkpoint, eos=eos if checkpoint is None else ())
             stages.mark("verify_hint")
         elif checkpoint is None and 0 < (filler := sorted_padding(lm, len(embeddings))) < max_tokens:
             # Verification keeps a filler token only where greedy decoding emits it anyway,
@@ -201,13 +413,22 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
             state = prefill(lm, embeddings, checkpoint)
             stages.mark("prefill")
     stages.count(hint_offered=k, hint_accepted=len(hint))
+    rejected = k - len(hint)
+    recover_hint = recover_hint and checkpoint is None and 3 <= len(hint) <= k <= PREVIEW_TOKENS and rejected >= 8
+    widened = recover_hint and depth == 8 and rejected <= 16
     if len(hint) > PREVIEW_TOKENS and checkpoint is None and depth == 8:
         depth = 11
+    elif widened:
+        depth = 12
     cache, draft_cache, draft_hidden, current = state
     del state
     yield from hint
     yield current
     remaining = max_tokens - len(hint) - 1
+    confirmed = [*hint, current] if recover_hint else []
+    initial_draft = (punctuation_draft(model._tokenizer, offered, len(hint), current, remaining)
+                     if recover_hint else [])
+    first_recovery = True
     while remaining and current not in eos:
         # The caller handled the tokens yielded so far.
         stages.mark("emit")
@@ -215,7 +436,15 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
             if checkpoint is not None:
                 checkpoint()
             offset = draft_cache[0].offset
-            count = min(depth, remaining - 1)
+            proposals = []
+            if first_recovery:
+                proposals = initial_draft
+            elif recover_hint:
+                proposals = reanchor_hint(offered, confirmed, depth, remaining)
+            first_recovery = False
+            if proposals:
+                recover_hint = False
+            count = 0 if proposals else min(depth, remaining - 1)
             draft_tokens = []
             for index in range(count):
                 token = propose(draft_hidden[:, -1], draft, lm.lm_head)
@@ -223,7 +452,8 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
                 if index + 1 < count:
                     embedding = lm.backbone.embeddings(token.reshape(1, 1))
                     draft_hidden = lm.mtp(embedding, draft_hidden[:, -1:], draft_cache)
-            proposals = mx.stack(draft_tokens).tolist() if draft_tokens else []
+            if draft_tokens:
+                proposals = mx.stack(draft_tokens).tolist()
             stages.mark("draft")
             # Keep the original verification batch shape when a draft hits EOS.
             for i, token in enumerate(proposals):
@@ -235,7 +465,13 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
                 if isinstance(layer, MambaCache):
                     layer.recording = True
             inputs = lm.backbone.embeddings(mx.array([[current, *proposals]]))
+            # Stop may interrupt target verification after the preview has already drafted
+            # a continuation. The final request can verify those IDs against its own audio.
+            if pending is not None:
+                pending[:] = proposals[:-1] if proposals and proposals[-1] in eos else proposals
             hidden = target_hidden(lm.backbone, inputs, cache, checkpoint)
+            if pending is not None:
+                pending.clear()
             predictions = mx.argmax(lm.lm_head(hidden)[0], axis=-1).tolist()
             stages.mark("verify")
             accepted = 0
@@ -244,6 +480,11 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
                     break
                 accepted += 1
             output = predictions[:accepted + 1]
+            if widened and accepted < 8:
+                depth = 8
+                widened = False
+            if recover_hint:
+                confirmed.extend(output)
             # The round that ends the transcript needs no caches for a next round.
             if not (len(output) >= remaining or any(token in eos for token in output)):
                 lm.finish_verification(cache, len(output), len(proposals) - accepted)
@@ -261,7 +502,7 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
 
 
 def audio_tokens(model, audio, draft, depth, max_tokens, hint=(), checkpoint=None,
-                 stages=NO_STAGES):
+                 stages=NO_STAGES, pending=None):
     prompt = resolve_prompt("asr", None, None, None, model.config.audio_locator_tag)
     # The helper keeps one wired limit for its lifetime (mlx-serve.py main), so requests do
     # not raise and restore it.
@@ -272,7 +513,10 @@ def audio_tokens(model, audio, draft, depth, max_tokens, hint=(), checkpoint=Non
     # much of that pass, so the GPU starts late. Evaluating the slice here costs nothing.
     mx.eval(embeddings)
     stages.encoded(embeddings)
-    yield from verified_tokens(model, embeddings, draft, depth, max_tokens, hint, checkpoint, stages)
+    frames = getattr(audio, "size", 0)
+    recover_hint = (bool(hint) and checkpoint is None
+                    and 5 * model.sample_rate <= frames <= 15 * model.sample_rate)
+    yield from verified_tokens(model, embeddings, draft, depth, max_tokens, hint, checkpoint, stages, recover_hint, pending)
 
 
 def transcribe(model, audio, draft, depth, max_tokens, hint=(), stages=NO_STAGES):

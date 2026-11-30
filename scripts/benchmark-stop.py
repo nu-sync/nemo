@@ -73,7 +73,7 @@ HOLD_MS = 2500
 # How the daemon starts the helper: src/network.rs.
 HELPER_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 SANDBOX = ROOT / "scripts/local-only.sb"
-IDENTITY_FILES = ("mlx-runner.sh", "mlx-serve.py", "mlx-serve.py.lock", "nemo_mtp.py")
+IDENTITY_FILES = ("mlx-runner.sh", "mlx-serve.py", "mlx-serve.py.lock", "nemo_mtp.py", "nemo_registers.py")
 MEASURES = (("typical", "Typical clip"), ("total", "Total time"), ("p95", "p95"))
 JUDGED = ("total", "p95")  # the typical clip cannot see a change that misses most clips
 FEWEST_CLIPS = 6  # below this the interval covers far less than 95%

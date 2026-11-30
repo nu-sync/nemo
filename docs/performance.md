@@ -202,6 +202,27 @@ A hint cannot remove the pass that checks it. With one preview ending half a sec
 
 The scripts and results are in `artifacts/performance/pre-stop-20261129/`.
 
+## Seeded previews at speech pauses
+
+A 70 ms pause can advance the next preview through the 16-second slot.
+Each early preview uses the latest completed scheduled hint as a seed.
+An interrupted pause preview can still contribute tokens at Stop. The
+helper keeps the older hint if the new one is too short or changes the
+opening words. A per-recording preview identifier prevents tokens from a
+discarded or earlier recording from reaching the next request. The
+18- and 24-second previews keep their scheduled times, and the final
+decoder verifies all offered tokens against the full recording.
+
+In the continuous 24-clip prototype replay, p50/p95/p99 request time
+fell from 120/172/252 ms to 105/148/170 ms, with exact transcripts and
+7.8% lower measured GPU energy on AC. The integrated controller's
+silent `nemo transcribe --replay-recording` comparison measured
+123/210/283 ms on the installed baseline and 106/158/211 ms on the
+candidate for the same 24 typical clips. These distributions time the
+inference request. Controller replay does not operate the microphone or
+paste text. Evidence and the replay driver are in
+`artifacts/performance/controller-baseline-lMBzJv/`.
+
 ## Staying loaded while the person is at the Mac
 
 From November 22 to 29, 2026, the dictation log holds 449 dictations. In 34 of them (7.6%) the model was not loaded when recording began, and 11 (2.4%) were still waiting for it after Stop, for 137 to 4,705 ms. A load took 2.9 seconds at the median and 5.3 at the 90th percentile, and 20% of recordings are shorter than 3 seconds.
@@ -1217,3 +1238,344 @@ Raw text matched on 10 of the 12 frozen 16 kHz recordings. Reversing the order r
 - **Laziness Protocol:** used existing JSON/stderr and flat configuration, without another telemetry service or dependency.
 - **Foundational Thinking / Model the Domain:** one model worker owns preparation and transcription; a shared cancellation token follows the recording into preparation and transcription, preventing a late-spawned loader from delaying cancellation.
 - **Boundary Discipline:** kept tuning bounds in configuration validation and preserved existing configuration defaults.
+
+## Recovering rejected preview suffixes
+
+For 5–15 second captures, the final decoder can reuse part of a rejected
+hint after a normal recovery round. Three verified tokens must identify
+one nearby location in the old hint. The remainder is offered once as
+a draft and goes through the full target verifier. For a shorter rejected
+suffix, a 12-token draft can eliminate a round. The decoder returns to
+eight drafts after a weak round.
+
+A release-controller replay against `9b2f736` measured 106/158/211 ms
+at p50/p95/p99 for 24 typical clips with the baseline and 106/144/181 ms
+with this change. All 38 raw and formatted transcripts matched.
+Short and long guard request times were comparable. The isolated run is
+in `artifacts/performance/goal-60min-wyiNDE/reanchor-full/`.
+
+## Reusing a draft interrupted at Stop
+
+The field-report clip set p95 in both orders of the first punctuation
+experiment. Stop interrupted a pause preview after it had emitted 21
+tokens. The final model accepted all 21, then spent another 8.6 ms
+drafting and 24.4 ms verifying the ending. The comma/period recovery
+path was inactive on this clip.
+
+A pause preview now retains the draft IDs it already computed when Stop
+interrupts verification. Only the verified prefix can qualify the hint
+for that recording. The final model checks the entire hint against the
+full audio, and a proposed end token is excluded. A second field-report
+trace showed eight pending IDs. The final model accepted 28 of the 29
+hint tokens, emitted its own end token and finished in the initial pass.
+On the library clip,
+the model can reuse the original suffix after a comma/period mismatch
+by recasing its first token and verifying the result.
+
+Two silent, real-time AC replays compared the same release controller
+against `f8bc645`. Each cell shows baseline → candidate request latency
+in milliseconds for 24 clips of 5–15 seconds.
+
+| Replay order | p50 | p95 | p99 |
+| --- | ---: | ---: | ---: |
+| Baseline first | 106.4 → 106.3 | 148.0 → 139.2 | 181.3 → 154.1 |
+| Candidate first | 105.7 → 105.6 | 142.7 → 139.0 | 180.6 → 154.3 |
+
+Raw and formatted output matched across all four arms on all 38 clips.
+The field-report request saved 28.2 and 26.6 ms. The library request
+saved 27.2 and 26.3 ms. The eight short guard clips' maxima moved by
+−0.3 and +4.1 ms. The six long guard clips' maxima fell in both orders.
+At this sample size the typical p99 is the slowest clip. Per-clip
+results and paired bootstrap intervals are in
+`artifacts/performance/punctuation-p95-5nZP11/`.
+
+## Confirming pauses before Stop
+
+On AC power, a silent release-controller run on the M5 Max compared a fresh
+measurement of `13285f8` with the candidate on the same 24 recordings of
+5–15 seconds. Previews and Stop ran at recording speed. Each percentile uses
+the nearest rank. With 24 clips, p95 is the second-slowest clip and p99 is
+the slowest.
+
+| Inference after Stop | Baseline | Candidate | Saved |
+| --- | ---: | ---: | ---: |
+| p50 | 106.9 ms | 96.4 ms | 10.5 ms |
+| p95 | 139.8 ms | 116.8 ms | 23.0 ms |
+| p99 | 157.2 ms | 117.2 ms | 40.0 ms |
+
+The candidate waits for 100 ms of quiet when the next preview slot is more
+than 450 ms away. Its preview uses the first 70 ms of that quiet. A brief
+speech gap on one recipe clip ended after 70 ms, whereas another recipe
+stayed quiet through Stop. Simply discarding early pauses raised p99 from
+157.2 to 168.3 ms. Extending the model's audio to the confirmation time took
+138.6 ms on the second recipe. Preserving its original acoustic cutoff took
+93.1 ms in the focused replay.
+
+A scheduled preview can append 160 ms of silence when it lands near the
+start of a pause. That duration was selected on a frozen library recording.
+The final request always uses the full captured waveform. The decoder also
+uses completed hints with a small, locally bounded word-ending correction and
+skips cache repair when the final verifier has already predicted EOS.
+
+For single-window audio the helper submits ASR before evaluating the speaker
+encoder and retains the padded last speaker frame. The target verifier packs
+sorted expert rows and accumulates the six FP32 products in their original
+order. Four model-input comparisons matched the stock encoder and target
+hidden states bit for bit.
+
+Raw and formatted transcripts matched for all 38 clips. The 24 typical clips
+used ordinary real-time replay. The eight short and six long guard clips used
+the same inference and formatter with idle gaps capped at 350 ms. Only the
+typical clips contribute latency numbers. The paced arm took 3 minutes 44
+seconds. The run used one candidate arm against the session's earlier baseline.
+The two slowest clips were river restoration (116.8 ms) and design review
+(117.2 ms). The result cleared the 25 ms saving at p99 and fell 2.0 ms
+short at p95. The later installed-first replay and field dispatch readings
+are recorded below.
+
+The per-clip results and paired bootstrap estimates are in
+`artifacts/performance/tail-25ms-ZpOr7u/onset-comparison.json`.
+
+The maintainer promoted this candidate as local baseline `6446c11` and
+reinstalled Nemo. The installed daemon loaded MLX successfully, and the
+installed helper reproduced the raw and formatted recipe transcript exactly.
+The [evidence trail](../.agents/skills/benchmark-nemo/references/evidence.md#how-the-pause-confirmation-baseline-was-found)
+records the telemetry, source research and failed probes that led to the fix.
+
+## The first verifier pass on a correct preview
+
+On the M5 Max, the installed `6446c11` controller replayed three frozen
+recordings on AC. The target accepted every offered token and predicted the
+end of the transcript in the same full-audio pass. Stage times below come
+from a quiet repeat. Both visits offered identical hint IDs and predicted
+the same end token. The projection columns give median elapsed time for
+all 23 expert layers together on the same inputs, over six alternating runs.
+
+| Recording | Accepted / offered | Prompt + hint positions | Audio encoding | First verifier | Recovery rounds | FC1 | FC2 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| River restoration, 12.36 s | 42 / 42 | 219 + 42 | 16.3 ms | 91.7 ms | 0 | 25.2 ms | 24.4 ms |
+| Project update, 13.31 s | 44 / 44 | 231 + 44 | 16.6 ms | 93.3 ms | 0 | 27.5 ms | 27.1 ms |
+| Design review, 14.55 s | 43 / 43 | 246 + 43 | 17.5 ms | 95.6 ms | 0 | 28.2 ms | 27.7 ms |
+
+Six routes per position produced 1,566, 1,650 and 1,734 sorted rows per
+layer. FC1 projects 2,688 inputs to 1,856 outputs. FC2 projects them back to
+2,688. The probe replayed the controller's PCM conversion and recorded hint
+IDs, then reproduced every target token prediction before timing either
+projection. Reusing a second draft after rejection had no round to save
+on these three recordings.
+
+MLX 0.32.4 already loads a shared weight tile for up to 32 rows assigned to
+one expert. Widening the tile to 64 rows reduced tile counts by 7.0–8.9%.
+It also increased elapsed time on both projections. On twelve selected
+expert inputs with 44–63 assigned rows, switching from two weight tiles to
+one took 5.8% longer for FC1 and 8.1% longer for FC2 at the median. Narrowing
+the tile to 16 rows also slowed both projections. Each tile width reproduced
+all 517,334,400 baseline BF16 outputs across the three recordings. The
+NAX kernels used the same per-expert NVFP4 scale and accumulation order.
+[MLX grouped dispatch](https://github.com/ml-explore/mlx/blob/36969c094354086e15d2a327a9c50feb20b9cf11/mlx/backend/metal/quantized.cpp#L1581-L1655) ·
+[MLX NAX weight loading and accumulation](https://github.com/ml-explore/mlx/blob/36969c094354086e15d2a327a9c50feb20b9cf11/mlx/backend/metal/kernels/fp_quantized_nax.h#L844-L1000)
+
+Reusing the same sorted expert offsets for FC1 and FC2 kept the 32-row
+tile and removed one offset calculation per expert layer. A warm screen
+cut total request time by 1.45% (95% paired interval 1.08–1.86%). The
+bracketed warm run discarded four passes for competing GPU use or clock
+capping. After cooling, the installed and candidate controllers each ran
+the same 24 typical clips at recording speed on quiet AC.
+
+| Full-audio request | Installed | Shared offsets | Candidate minus installed, paired 95% bootstrap interval |
+| --- | ---: | ---: | ---: |
+| p50 | 95.0 ms | 94.1 ms | −0.9 ms [−1.9, +3.0] |
+| p95 | 115.8 ms | 115.4 ms | −0.4 ms [−2.3, +4.1] |
+| p99 | 117.7 ms | 119.8 ms | +2.1 ms [−2.3, +4.1] |
+
+Design review improved from 117.7 to 115.4 ms, while weekend rose from
+115.8 to 119.8 ms and became the slowest clip. All 24 raw and formatted
+outputs matched. A separate staged replay reproduced both directions.
+Weekend's first verifier went from 92.5 to 94.2 ms. Both builds accepted
+the same 38-token pause draft and finished immediately. Design review's
+first verifier went from 95.6 to 94.4 ms with the same 43-token draft.
+The candidate took 224.3 seconds after the fresh installed
+arm. Its first 5.23-second recording took 93.6 ms after Stop, compared with
+86.3 ms installed. Both had run recording previews before Stop.
+Peak sampled helper footprint was 26.48 GB versus 26.25 GB installed.
+Device-wide GPU power averaged 11.52 W versus 11.29 W over these two arms.
+Each resource reading comes from one complete arm.
+
+The same session confirmed the installed baseline in reverse arm order.
+`6446c11` ran first, the shared-offset experiment ran second, and
+`13285f8` ran third. Each arm replayed the same 24 clips in their original
+order at recording speed, used MLX throughout and passed the quiet-machine
+check. The older build measured 106.6 / 140.7 / 156.6 ms at p50/p95/p99.
+The installed build measured 95.0 / 115.8 / 117.7 ms. The paired savings
+were 11.6 ms [8.0, 22.9], 24.9 ms [6.3, 45.4] and 38.9 ms [6.3, 45.4]
+respectively (95% bootstrap intervals). All 24 raw and formatted outputs
+matched. A separate installed arm that overlapped live dictation was
+excluded from this comparison.
+
+The paced short and long recordings also matched all 14 frozen raw and
+formatted transcripts. The last long recording was repeated on quiet AC
+after the installed app unloaded its model during the original run.
+
+| Paced inference request | Clips | Installed p50 / p95 / p99 | Shared offsets p50 / p95 / p99 |
+| --- | ---: | ---: | ---: |
+| Short, 1–5 s | 8 | 101.0 / 119.4 / 119.4 ms | 100.4 / 122.3 / 122.3 ms |
+| Long, 15–27 s | 6 | 167.2 / 364.6 / 364.6 ms | 165.8 / 368.0 / 368.0 ms |
+
+Both tail percentiles select the maximum in each group.
+
+The installed daemon reported four delivered 5–15 second dictations on
+build `f5c6d3e0b153` during this session. All four had a warm model.
+Several coincided with benchmark activity. The time between the end of
+the selected preview and Stop was 1.41 seconds on the slowest recording.
+That request offered 13 tokens and spent 202.7 ms in inference, with
+2.1 ms elsewhere before paste dispatch. Field telemetry does not count
+accepted tokens or recovery rounds.
+
+| Field stage, 5–15 s | p50 | p95 | p99 |
+| --- | ---: | ---: | ---: |
+| Audio finalization | 0.10 ms | 0.18 ms | 0.18 ms |
+| Worker wait | 0.51 ms | 0.65 ms | 0.65 ms |
+| Inference request | 131.53 ms | 202.65 ms | 202.65 ms |
+| Delivery | 0.66 ms | 0.79 ms | 0.79 ms |
+| Remaining coordination | 0.46 ms | 0.54 ms | 0.54 ms |
+| **Stop to paste dispatch** | **133.28 ms** | **204.71 ms** | **204.71 ms** |
+
+Each percentile uses the nearest rank. At four samples, both tail
+percentiles select the longest wait. The measured time outside inference
+was 1.75 ms at p50 and 2.05 ms at p95/p99, leaving about 48 ms for the
+request within the 50 ms dispatch target.
+
+A separate 38-clip screen held the audio and draft IDs fixed and waited
+250 ms between warm requests. All three experimental helpers matched the
+installed helper and the frozen controller's raw and formatted transcripts
+on every clip. On the 24 typical clips, the installed request measured
+128.0 / 170.7 / 288.7 ms. Widening to 64 rows raised those percentiles to
+131.6 / 175.1 / 294.8 ms. Narrowing to 16 raised them to
+132.3 / 175.4 / 296.4 ms. These are fixed-draft screens. The paced
+controller measurements above include preview scheduling during recording.
+
+The first request also exposed a cost hidden by warm measurements.
+In two fresh helper visits, with a new Metal function name each time to
+exercise compilation, shared offsets took 597.0 and 521.0 ms for the
+first project-update request after model readiness. The installed helper
+took 130.2 and 132.3 ms. The second requests in the same processes took
+108.4–108.7 ms for shared offsets and 112.3–112.7 ms installed. Both
+visits used the same full audio and 44-token draft and returned exact text.
+
+The three experiments were dropped. A structural follow-up is to test
+decoding NVFP4 weights directly into registers on tiles with at most
+16 live rows. These make up 68–73% of the 32-row weight tiles on the
+three traced inputs. One SIMD group per output-column range uses those
+rows. A first probe can bypass the shared-memory write, read and barriers
+for one captured FC1 and FC2 while retaining the existing BF16 conversion
+and NAX accumulation. Compare every output bit before timing. [MLX NAX register layout](https://github.com/ml-explore/mlx/blob/36969c094354086e15d2a327a9c50feb20b9cf11/mlx/backend/metal/kernels/steel/gemm/nax.h#L25-L98)
+
+Local evidence is under `artifacts/performance/expert-frontier-DM7cLc/`.
+`results.json` holds the installed-first comparison, guard timings and
+field budget. `repeat-clean/score-shared.json` holds the paced candidate
+decision. `focus-installed/stage-summary.json`, `focus-shared/stage-summary.json`,
+`projection-results.json`, `fixed-results.json` and `cold.json` contain
+the stage, numerical parity and first-use evidence.
+
+## Sparse expert projections and work before Stop
+
+On the M5 Max, verifying a correct recording preview still read both sets of
+expert weights in 23 decoder layers. The three traced final inputs had 261,
+275 and 289 positions, with six expert routes per position. Most 32-row
+tiles had at most 16 live rows. On those tiles, only one SIMD group per
+output-column range used the weights. Decoding them directly into matrix
+registers avoids staging a second copy in threadgroup memory. Larger tiles
+use MLX's existing loader. The two projections matched stock in all
+517,334,400 BF16 outputs on river restoration, project update and design
+review. This covers the projection outputs on those three full-audio inputs.
+[MLX matrix fragments](https://github.com/ml-explore/mlx/blob/36969c094354086e15d2a327a9c50feb20b9cf11/mlx/backend/metal/kernels/steel/gemm/nax.h#L25-L98)
+
+Each arm below replayed the same 24 recordings of 5–15 seconds at their
+original speed through the Rust controller on AC. Times are final inference
+requests. The first pair used the prototype and the second used the
+packaged helper code with the same projection kernel.
+
+| Order | Helper | p50 | p95 | p99 |
+| --- | --- | ---: | ---: | ---: |
+| Installed first | Installed `6446c11` | 96.1 ms | 113.8 ms | 117.7 ms |
+| Installed first | Register prototype | 90.3 ms | 109.6 ms | 111.8 ms |
+| Candidate first | Register candidate | 90.7 ms | 111.3 ms | 113.1 ms |
+| Candidate first | Installed `6446c11` | 95.2 ms | 114.5 ms | 115.9 ms |
+
+In the candidate-first pair, the savings were 4.6 ms at p50, 3.2 ms at p95
+and 2.8 ms at p99. The paired 95% bootstrap intervals were 4.2–5.7 ms,
+1.7–4.2 ms and 2.6–3.2 ms respectively. Both orders matched the frozen raw
+and formatted transcripts. Device GPU power averaged 11.2 W for the
+candidate and 11.6–11.7 W installed. Median helper physical footprint was
+26.03–26.04 GB. Sampled maxima varied from 26.32 to 26.78 GB, with the
+candidate higher in both pairs. In the fresh-request check both helpers
+held 24.623 GB of active MLX allocations.
+
+A fresh locked Python environment made *either* helper take about 5.1–5.3 s
+to become ready. Once the environment had been used, compiling the new
+shader during startup still added about 0.2 s in the forced-cold test.
+The helper now starts preparation after replying to a recording's first
+GPU hold. MLX holds a device-wide lock while compiling a Metal library.
+In four alternating visits sharing the same Python environment, both
+helpers became ready in about 2.4 s. One second after the wake request,
+the first project-update verification took 117.7 ms in each candidate visit
+and 121.6–125.3 ms installed. Every visit returned the same transcript.
+[MLX Metal library cache](https://github.com/ml-explore/mlx/blob/36969c094354086e15d2a327a9c50feb20b9cf11/mlx/backend/metal/device.cpp#L826-L843)
+
+The revised preparation timing then passed a complete 38-clip replay.
+The installed comparison for typical clips came from the preceding
+candidate-first pair. The short and long controls came from an earlier
+quiet installed replay. Every raw and formatted result matched the frozen
+controller output. No field dictation overlapped these samples.
+
+| Recording range | Clips | Installed request p50 / p95 / p99 | Revised request p50 / p95 / p99 |
+| --- | ---: | --- | --- |
+| Under 5 s | 8 | 101.0 / 119.4 / 119.4 ms | 97.6 / 102.3 / 102.3 ms |
+| 5–15 s | 24 | 95.2 / 114.5 / 115.9 ms | 91.6 / 111.6 / 112.8 ms |
+| Over 15 s | 6 | 167.2 / 364.6 / 364.6 ms | 162.5 / 361.0 / 361.0 ms |
+
+For typical recordings, the paired 95% bootstrap intervals for the
+savings were 2.3–5.3 ms at p50, 0.3–3.4 ms at p95 and 2.3–3.4 ms at p99.
+At this sample size, p95 selects the second-slowest request and p99 selects
+the slowest. See `shipping/audited.json` for each comparison.
+
+The standard Stop benchmark tested the packaged helper twice per side in
+opposite orders. It replays the interval from the scheduled preview to Stop,
+so its hints differ from the Rust controller's pause-aware schedule. Across
+48 requests per side (24 distinct clips), p50 / p95 / p99 went from
+112.9 / 164.2 / 245.9 ms to 109.4 / 158.6 / 244.4 ms. The total request
+time fell 3.2% (95% interval 2.1–4.3%, repeat spread 0.21%). The p95
+interval crossed zero. Both builds took longest on the same field-report
+fixture. All 96 samples were accepted, with exact text and no samples
+discarded. The benchmark returned `faster` and passed its gate. See
+`official-paced/results.json`.
+
+### What can be reused from a recording preview
+
+- Giving a forecast the exact Stop time and filling the final 100 ms with
+  silence reproduced all decoder input bits on 9 of 24 typical clips.
+  Even with free hits, the earlier installed replay's p95 and p99 stayed
+  at 115.8 and 117.7 ms. At 160 ms, only seven typical inputs matched.
+- The 56 fixed prompt rows depended on the verifier's dispatch length.
+  At their native lengths, design review and project update matched at
+  350 of 1,288 position-and-layer inputs. At the same length of 289 or
+  320 positions, all 1,288 inputs and outputs matched across all three
+  clips. All three produced the same target token decisions after padding.
+  Giving each layer the correct cached prefix for free saved 3.6–4.0 ms
+  in isolated expert work. A second probe ran all 38 captures with fixed
+  drafts at their native lengths. Hashing all 56 inputs and outputs at
+  each of the 23 layers produced just six distinct patterns across 37
+  lengths. One pattern covered 18 typical clips from 165 to 270 positions.
+  Those measurements leave gaps between tested lengths. Keeping every
+  pattern's BF16 outputs would take 39.6 MiB before lookup data. The next
+  test can retain just the most common pattern (6.6 MiB), verify equality
+  across the untested lengths and charge the lookup to each request.
+- Rebuilding log-mel features from cached preview frames changed 136 of
+  965,760 FP32 values across six recordings. Even the isolated timing
+  saved only 0.06–0.32 ms on the typical clips.
+
+Local measurements are in
+`artifacts/performance/register-frontier-MsWoEN/`. The two run orders are
+in `paced/audited.json` and `reverse/audited.json`. The numerical checks
+are in `production-bits.json`, `embeddings.json`, `shape-prefix.json`,
+`prefix.json`, `native-prefix.json` and `mel.json`.
