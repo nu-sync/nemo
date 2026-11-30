@@ -1958,3 +1958,46 @@ was 206 and 209 MB lower in the two orders. Device GPU power was
 11.60, 11.46, 11.35 and 11.28 W across the four visits. This change is
 kept for ordinary dictation memory. See
 `artifacts/performance/overnight-nov30/native-timestamp-{all,bracket}`.
+
+## How much of the fixed prompt can the verifier reuse?
+
+On three recordings whose previews already had the complete text, the
+encoder took 15.5–17.0 ms and the first full-audio verifier took 86.1–90.2 ms.
+The two expert projections account for about 44–45 ms of that pass. Two
+other typical recordings set the tail on the merged recovery build.
+Incident handoff and design review each rejected 13 draft tokens. Their
+original stage traces spent another 42.2 and 30.5 ms on one recovery round.
+
+Saving the fixed prompt state during a pause helped one of 16 final
+requests. Nine captures ran across eight recordings. In a comparison
+using the same native executable, p50 / p95 / p99 rose from
+116.94 / 228.12 / 228.12 to 121.65 / 231.61 / 231.61 ms. Whole-recording
+GPU energy rose 58.13 J (3.46%) across the same 153 seconds of recordings.
+Every raw and formatted output matched. The recording-scoped bank was dropped.
+
+A static bank contains 129 tensors from the first 56 prompt positions.
+Opening and authenticating the 15.65 MB file after Stop saved 12–13 ms
+inside the target but took almost as long as it saved. On three paired
+recipe requests the complete helper moved +2.73, +0.24 and −1.37 ms.
+Prevalidating the file before Stop saved 11.48, 12.18 and 12.54 ms across
+three more pairs. Preparation took 121.66 ms. All 955 clean file-backed
+pages stayed resident after the OS reclamation hint. That memory cost
+and first touch after actual eviction remain open.
+
+The same bank matched every tensor on three further native shapes,
+including river restoration and project update. Design review at 289
+positions differed in 4,051,696 words across 97 tensors. A matching
+preview at 279 positions would have admitted it. The final-length guard
+selected the original verifier and all raw, formatted and rollback checks
+passed. The measurements are in
+`artifacts/performance/overnight-nov30/normal-prefix-integration/evidence.md`.
+
+The two-channel state-space scan passed the 38-clip original-audio replay.
+The 24 typical requests measured 92.3 / 128.5 / 129.8 ms on the preceding
+loader and 90.8 / 127.8 / 129.5 ms with the scan. A separate real-time
+helper bracket measured 0.9% less total time on 48 pairs (95% interval
+0.3–1.6%), within the benchmark's pass variation. An earlier bracket
+measured 1.4% less total time (0.8–2.3%). The matched 26.59 s river
+requests held identical active MLX bytes between finals. Their true
+request peaks differed by 11–16 KiB. The scan remains an experiment.
+See `scan-load-paced` and `mtp-compact-gemv/river-scan-memory` in the same directory.
