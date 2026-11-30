@@ -259,6 +259,65 @@ class DraftTests(unittest.TestCase):
         self.assertEqual(reanchor_hint([*offered, 3, 4, 5, 6], recovered, 2, 10), [])
         self.assertEqual(reanchor_hint(offered, [0] * 6 + recovered, 2, 10), [])
 
+    def test_interrupted_preview_keeps_draft_ids_only_until_verification_finishes(self):
+        import mlx.core as mx
+        from nemo_mtp import verified_tokens
+
+        class Interrupted(Exception):
+            pass
+
+        lm = SimpleNamespace(backbone=SimpleNamespace(embeddings=lambda ids: ids),
+                             mtp=lambda inputs, hidden, cache: hidden,
+                             lm_head=lambda hidden: mx.array([[[0, 0, 1]]]))
+        model = SimpleNamespace(llm=lm, config=SimpleNamespace(eos_token_id=[2]))
+        hidden = mx.zeros((1, 1, 1))
+        state = ([], [SimpleNamespace(offset=0)], hidden, 0)
+        for interrupted in (False, True):
+            pending = []
+
+            def verify(*args):
+                self.assertEqual(pending, [1])
+                if interrupted:
+                    raise Interrupted
+                return hidden
+
+            with self.subTest(interrupted=interrupted), \
+                 patch("nemo_mtp.prefill", return_value=state), \
+                 patch("nemo_mtp.propose", side_effect=[mx.array(1), mx.array(2)]), \
+                 patch("nemo_mtp.target_hidden", side_effect=verify):
+                tokens = verified_tokens(model, hidden[0], None, 2, 8, checkpoint=lambda: None,
+                                         pending=pending)
+                self.assertEqual(next(tokens), 0)
+                if interrupted:
+                    with self.assertRaises(Interrupted):
+                        next(tokens)
+                    self.assertEqual(pending, [1])
+                else:
+                    self.assertEqual(list(tokens), [2])
+                    self.assertEqual(pending, [])
+
+    def test_punctuation_recovery_recases_only_the_first_draft_token(self):
+        from nemo_mtp import punctuation_draft
+
+        class Tokenizer:
+            def convert_tokens_to_ids(self, tokens):
+                return [99, 98]
+
+            def decode(self, tokens, **kwargs):
+                return " show" if tokens == [10] else " Show"
+
+            def encode(self, text, **kwargs):
+                return {" show": [10], " Show": [20]}.get(text, [50, 51])
+
+        tokenizer = Tokenizer()
+        continuation = list(range(30, 42))
+        offered = [1, 98, 10, *continuation]
+        self.assertEqual(punctuation_draft(tokenizer, offered, 1, 99, 25), [20, *continuation])
+        offered = [1, 99, 20, *continuation]
+        self.assertEqual(punctuation_draft(tokenizer, offered, 1, 98, 25), [10, *continuation])
+        self.assertEqual(punctuation_draft(tokenizer, offered, 1, 5, 25), [])
+        self.assertEqual(punctuation_draft(tokenizer, offered, 1, 98, 3), [])
+
     def test_a_deeper_final_draft_requires_an_extended_verified_hint(self):
         import mlx.core as mx
         from nemo_mtp import verified_tokens

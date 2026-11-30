@@ -1253,3 +1253,38 @@ at p50/p95/p99 for 24 typical clips with the baseline and 106/144/181 ms
 with this change. All 38 raw and formatted transcripts matched.
 Short and long guard request times were comparable. The isolated run is
 in `artifacts/performance/goal-60min-wyiNDE/reanchor-full/`.
+
+## Reusing a draft interrupted at Stop
+
+The field-report clip set p95 in both orders of the first punctuation
+experiment. Stop interrupted a pause preview after it had emitted 21
+tokens. The final model accepted all 21, then spent another 8.6 ms
+drafting and 24.4 ms verifying the ending. The comma/period recovery
+path was inactive on this clip.
+
+A pause preview now retains the draft IDs it already computed when Stop
+interrupts verification. Only the verified prefix can qualify the hint
+for that recording. The final model checks the entire hint against the
+full audio, and a proposed end token is excluded. A second field-report
+trace showed eight pending IDs. The final model accepted 28 of the 29
+hint tokens, emitted its own end token and finished in the initial pass.
+On the library clip,
+the model can reuse the original suffix after a comma/period mismatch
+by recasing its first token and verifying the result.
+
+Two silent, real-time AC replays compared the same release controller
+against `f8bc645`. Each cell shows baseline → candidate request latency
+in milliseconds for 24 clips of 5–15 seconds.
+
+| Replay order | p50 | p95 | p99 |
+| --- | ---: | ---: | ---: |
+| Baseline first | 106.4 → 106.3 | 148.0 → 139.2 | 181.3 → 154.1 |
+| Candidate first | 105.7 → 105.6 | 142.7 → 139.0 | 180.6 → 154.3 |
+
+Raw and formatted output matched across all four arms on all 38 clips.
+The field-report request saved 28.2 and 26.6 ms. The library request
+saved 27.2 and 26.3 ms. The eight short guard clips' maxima moved by
+−0.3 and +4.1 ms. The six long guard clips' maxima fell in both orders.
+At this sample size the typical p99 is the slowest clip. Per-clip
+results and paired bootstrap intervals are in
+`artifacts/performance/punctuation-p95-5nZP11/`.

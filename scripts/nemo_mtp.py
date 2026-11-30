@@ -188,8 +188,30 @@ def reanchor_hint(offered, confirmed, depth, remaining):
     return draft if len(draft) > depth else []
 
 
+def punctuation_draft(tokenizer, offered, accepted, actual, remaining):
+    """Offer the old suffix with the first word recased for the new punctuation."""
+    period, comma = tokenizer.convert_tokens_to_ids([".", ","])
+    previous = offered[accepted]
+    if (previous, actual) not in ((comma, period), (period, comma)):
+        return []
+    proposals = offered[accepted + 1:accepted + min(25, remaining)]
+    if len(proposals) <= 8:
+        return []
+    leading = tokenizer.decode(proposals[:1], clean_up_tokenization_spaces=False)
+    stripped = leading.lstrip()
+    if not stripped or not stripped[0].isalpha():
+        return []
+    letter = stripped[0].upper() if actual == period else stripped[0].lower()
+    indent = leading[:len(leading) - len(stripped)]
+    recased = indent + letter + stripped[1:]
+    replacement = tokenizer.encode(recased, add_special_tokens=False)
+    if len(replacement) != 1:
+        return []
+    return [replacement[0], *proposals[1:]]
+
+
 def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkpoint=None,
-                    stages=NO_STAGES, recover_hint=False):
+                    stages=NO_STAGES, recover_hint=False, pending=None):
     if max_tokens == 0:
         return
     lm = model.llm
@@ -227,6 +249,8 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
     yield current
     remaining = max_tokens - len(hint) - 1
     confirmed = [*hint, current] if recover_hint else []
+    initial_draft = (punctuation_draft(model._tokenizer, offered, len(hint), current, remaining)
+                     if recover_hint else [])
     first_recovery = True
     while remaining and current not in eos:
         # The caller handled the tokens yielded so far.
@@ -235,8 +259,11 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
             if checkpoint is not None:
                 checkpoint()
             offset = draft_cache[0].offset
-            proposals = (reanchor_hint(offered, confirmed, depth, remaining)
-                         if recover_hint and not first_recovery else [])
+            proposals = []
+            if first_recovery:
+                proposals = initial_draft
+            elif recover_hint:
+                proposals = reanchor_hint(offered, confirmed, depth, remaining)
             first_recovery = False
             if proposals:
                 recover_hint = False
@@ -261,7 +288,13 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
                 if isinstance(layer, MambaCache):
                     layer.recording = True
             inputs = lm.backbone.embeddings(mx.array([[current, *proposals]]))
+            # Stop may interrupt target verification after the preview has already drafted
+            # a continuation. The final request can verify those IDs against its own audio.
+            if pending is not None:
+                pending[:] = proposals[:-1] if proposals and proposals[-1] in eos else proposals
             hidden = target_hidden(lm.backbone, inputs, cache, checkpoint)
+            if pending is not None:
+                pending.clear()
             predictions = mx.argmax(lm.lm_head(hidden)[0], axis=-1).tolist()
             stages.mark("verify")
             accepted = 0
@@ -292,7 +325,7 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
 
 
 def audio_tokens(model, audio, draft, depth, max_tokens, hint=(), checkpoint=None,
-                 stages=NO_STAGES):
+                 stages=NO_STAGES, pending=None):
     prompt = resolve_prompt("asr", None, None, None, model.config.audio_locator_tag)
     # The helper keeps one wired limit for its lifetime (mlx-serve.py main), so requests do
     # not raise and restore it.
@@ -306,7 +339,7 @@ def audio_tokens(model, audio, draft, depth, max_tokens, hint=(), checkpoint=Non
     frames = getattr(audio, "size", 0)
     recover_hint = (bool(hint) and checkpoint is None
                     and 5 * model.sample_rate <= frames <= 15 * model.sample_rate)
-    yield from verified_tokens(model, embeddings, draft, depth, max_tokens, hint, checkpoint, stages, recover_hint)
+    yield from verified_tokens(model, embeddings, draft, depth, max_tokens, hint, checkpoint, stages, recover_hint, pending)
 
 
 def transcribe(model, audio, draft, depth, max_tokens, hint=(), stages=NO_STAGES):

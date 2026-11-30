@@ -300,11 +300,13 @@ class Handler(BaseHTTPRequestHandler):
         stages.mark("resample")
         token_limit = 80 if getattr(audio, "size", 0) == 24 * self.model.sample_rate else PREVIEW_TOKENS
         tokens = []
+        label = self.headers.get("X-Nemo-Pause-Preview")
+        pending = [] if label else None
         request = "preview failed"
         try:
             self.preview_checkpoint()
             for token in audio_tokens(self.model, audio, self.draft_head, self.draft, 2048,
-                                      hint=hint, checkpoint=self.preview_checkpoint, stages=stages):
+                                      hint=hint, checkpoint=self.preview_checkpoint, stages=stages, pending=pending):
                 if token in self.model.config.eos_token_id:
                     break
                 tokens.append(token)
@@ -315,8 +317,8 @@ class Handler(BaseHTTPRequestHandler):
             request = "preview interrupted"
             raise
         finally:
-            if request in ("preview", "preview interrupted") and (label := self.headers.get("X-Nemo-Pause-Preview")):
-                self.server.partial_hint = label, tokens
+            if request in ("preview", "preview interrupted") and label:
+                self.server.partial_hint = label, tokens, pending[:token_limit - len(tokens)]
             stages.count(tokens=len(tokens))
             log_stages(request, stages, audio)
         return {"tokens": tokens}
@@ -331,12 +333,14 @@ class Handler(BaseHTTPRequestHandler):
         return before[:common] == after[:common]
 
     def hint_at_stop(self, hint):
-        label, partial = getattr(self.server, "partial_hint", (None, []))
-        self.server.partial_hint = None, []
+        label, partial, pending = getattr(self.server, "partial_hint", (None, [], []))
+        self.server.partial_hint = None, [], []
         if (label and label == self.headers.get("X-Nemo-Pause-Preview")
                 and len(partial) >= max(8, (2 * len(hint) + 2) // 3)
                 and self.pause_prefix_is_stable(hint, partial)):
-            return partial
+            # Only the verified prefix qualifies this preview. The final model verifies
+            # both the prefix and any proposals from the interrupted round.
+            return partial + pending
         return hint
 
     def do_POST(self):
