@@ -208,7 +208,7 @@ def log_stages(request, stages, audio):
             "total_ms": sum(stages.ms.values()), "ms": stages.ms, "counts": stages.counts}), flush=True)
 
 
-def transcribe(path, max_tokens=2048, hint=()):
+def transcribe(path, max_tokens=2048, hint=(), alternates=()):
     """Return the greedy ASR transcript for one request."""
     stages = stage_clock() if Handler.draft_head is not None else None
     audio = resample_capture(path, Handler.model.sample_rate)
@@ -217,7 +217,7 @@ def transcribe(path, max_tokens=2048, hint=()):
 
         stages.mark("resample")
         text = transcribe_with_shortlist(
-            Handler.model, audio, Handler.draft_head, Handler.draft, max_tokens, hint, stages
+            Handler.model, audio, Handler.draft_head, Handler.draft, max_tokens, hint, stages, alternates
         )
         log_stages("final", stages, audio)
         return text
@@ -364,6 +364,13 @@ class Handler(BaseHTTPRequestHandler):
             return partial + pending
         return hint
 
+    def validate_preview(self, tokens):
+        vocab = self.model.llm.lm_head.weight.shape[0]
+        eos = self.model.config.eos_token_id
+        if (not isinstance(tokens, list) or len(tokens) > 80 or
+                any(type(t) is not int or not 0 <= t < vocab or t in eos for t in tokens)):
+            raise ValueError("invalid preview tokens")
+
     def do_POST(self):
         wake_gpu = self.path.rstrip("/") == "/v1/gpu/wake"
         preview = self.path.rstrip("/") == "/v1/audio/preview"
@@ -382,6 +389,7 @@ class Handler(BaseHTTPRequestHandler):
             self.hold_gpu()
             return
         hint = []
+        alternates = ()
         try:
             size = int(self.headers.get("Content-Length", "0"))
             if not 0 < size <= 65 * 1024 * 1024:
@@ -391,12 +399,14 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.draft_head is not None and self.headers.get("X-Nemo-Preview"):
                 hint = json.loads(self.headers["X-Nemo-Preview"])
-                vocab = self.model.llm.lm_head.weight.shape[0]
-                if (not isinstance(hint, list) or len(hint) > 80 or
-                        any(type(t) is not int or not 0 <= t < vocab or
-                            t in self.model.config.eos_token_id for t in hint)):
-                    raise ValueError("invalid preview tokens")
+                self.validate_preview(hint)
             if not preview:
+                if self.draft_head is not None and self.headers.get("X-Nemo-Alternate-Previews"):
+                    alternates = json.loads(self.headers["X-Nemo-Alternate-Previews"])
+                    if not isinstance(alternates, list) or len(alternates) > 4:
+                        raise ValueError("invalid alternate previews")
+                    for older in alternates:
+                        self.validate_preview(older)
                 hint = self.hint_at_stop(hint)
             body = self.rfile.read(size)
             wav = body if preview else extract_file(body, self.headers.get("Content-Type", ""))
@@ -408,7 +418,10 @@ class Handler(BaseHTTPRequestHandler):
             # half a millisecond, and up to two on a slow write.
             rate = getattr(self.model, "sample_rate", None)
             with contextlib.nullcontext(wav) if is_capture(wav, rate) else as_file(wav) as source:
-                result = self.preview(source, hint) if preview else {"text": transcribe(source, hint=hint)}
+                if preview:
+                    result = self.preview(source, hint)
+                else:
+                    result = {"text": transcribe(source, hint=hint, alternates=alternates)}
             self.reply(200, result)
             if preview:
                 # The next request is the next preview or the recording itself.

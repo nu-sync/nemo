@@ -318,6 +318,29 @@ class DraftTests(unittest.TestCase):
                 self.assertEqual(list(tokens), list(range(1, 18)))
                 reanchor.assert_not_called()
 
+            # An older preview contains the correction. Its splice still proposes a
+            # wrong token later in the primary suffix; the ordinary target repairs it.
+            offered = [1, 29, *range(3, 8), 22, *range(9, 17)]
+            older = list(range(1, 8))
+            for seconds, checkpoint, uses_older in ((15, None, False), (15.1, None, True),
+                                                    (30, None, True), (30.1, None, False),
+                                                    (21, lambda: None, False)):
+                with self.subTest(alternate_seconds=seconds, preview=checkpoint is not None):
+                    stages = Stages()
+                    model.llm.backbone.verification_batches.clear()
+                    tokens = verified_tokens(model, mx.zeros((2, 1)), None, 3, 24, offered,
+                                             checkpoint=checkpoint, stages=stages, audio_seconds=seconds,
+                                             alternates=[older])
+                    self.assertEqual(list(tokens), list(range(1, 18)))
+                    self.assertEqual("alternate_proposals" in stages.counts, uses_older)
+                    self.assertEqual([2, *offered[2:]] in model.llm.backbone.verification_batches, uses_older)
+
+            with patch("nemo_mtp.alternate_draft", side_effect=AssertionError("no verified long rejection")):
+                for prompt, primary in ((511, offered), (2, [*range(1, 10), 29, *range(11, 17)])):
+                    tokens = verified_tokens(model, mx.zeros((prompt, 1)), None, 3, 24, primary,
+                                             audio_seconds=21, alternates=[older])
+                    self.assertEqual(list(tokens), list(range(1, 18)))
+
     def test_stage_clock_charges_each_interval_to_the_stage_that_ends_it(self):
         import nemo_mtp
 
@@ -398,6 +421,30 @@ class DraftTests(unittest.TestCase):
         self.assertEqual(reanchor_hint(offered, recovered, 2, 3), [])
         self.assertEqual(reanchor_hint([*offered, 3, 4, 5, 6], recovered, 2, 10), [])
         self.assertEqual(reanchor_hint(offered, [0] * 6 + recovered, 2, 10), [])
+
+    def test_older_preview_must_match_the_correction_and_rejoin_unambiguously(self):
+        from nemo_mtp import alternate_draft
+
+        offered = [1, 2, 90, *range(4, 80)]
+        corrected = [1, 2, 3]
+        seven = list(range(1, 8))
+        eight = list(range(1, 9))
+        self.assertEqual(alternate_draft(offered, [seven, eight], corrected, 8, 100), list(range(4, 52)))
+        self.assertEqual(alternate_draft(offered, [seven], corrected, 3, 6), [4, 5, 6, 7, 8])
+        self.assertEqual(alternate_draft(offered, [seven], corrected, 8, 9), [])
+        self.assertEqual(alternate_draft(offered, [seven], [1, 30, 3], 3, 16), [])
+        self.assertEqual(alternate_draft(offered, [[1, 2, 3, 88, 89, 91, 92]], corrected, 3, 16), [])
+        # Both offers contain the proven correction and a unique rejoin, but disagree on the continuation.
+        self.assertEqual(alternate_draft(offered, [seven, [1, 2, 3, 77, 5, 6, 7]], corrected, 3, 16), [])
+        six = [1, 2, 3, 4, 5, 6]
+        for primary, older in (
+            ([*offered, 4, 5, 6], six),
+            (offered, [*six, 4, 5, 6]),
+            ([*offered[:3], *[99] * 5, *offered[3:]], six),
+            (offered[:6], six),
+        ):
+            with self.subTest(primary=primary, older=older):
+                self.assertEqual(alternate_draft(primary, [older], corrected, 2, 20), [])
 
     def test_interrupted_preview_keeps_draft_ids_only_until_verification_finishes(self):
         import mlx.core as mx

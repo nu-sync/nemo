@@ -353,16 +353,48 @@ def prefill(lm, embeddings, checkpoint):
     return cache, draft_cache, tail, current
 
 
+def unique_anchor(tokens, suffix, expected_end):
+    matches = [start + 3 for start in range(len(tokens) - 2) if tokens[start:start + 3] == suffix]
+    if len(matches) == 1 and abs(matches[0] - expected_end) <= 4:
+        return matches[0]
+    return None
+
+
 def reanchor_hint(offered, confirmed, depth, remaining):
     """Find a longer draft after a unique, nearby match to the verified output."""
     if len(confirmed) < 3:
         return []
-    suffix = confirmed[-3:]
-    matches = [start + 3 for start in range(len(offered) - 2) if offered[start:start + 3] == suffix]
-    if len(matches) != 1 or abs(matches[0] - len(confirmed)) > 4:
+    end = unique_anchor(offered, confirmed[-3:], len(confirmed))
+    if end is None:
         return []
-    draft = offered[matches[0]:matches[0] + min(24, remaining - 1)]
+    draft = offered[end:end + min(24, remaining - 1)]
     return draft if len(draft) > depth else []
+
+
+def alternate_draft(offered, alternates, confirmed, depth, remaining):
+    """Join an older draft that contains the target's correction to the offered suffix."""
+    position = len(confirmed)
+    limit = min(48, remaining - 1)
+    if limit <= depth:
+        return []
+    chosen = []
+    for older in alternates:
+        if older[:position] != confirmed:
+            continue
+        # Follow the older draft as far as possible before a unique, nearby rejoin.
+        # The anchor must lie entirely after the correcting token.
+        for end in range(len(older), position + 2, -1):
+            anchor = older[end - 3:end]
+            join = unique_anchor(offered, anchor, end)
+            if join is None or join == len(offered) or unique_anchor(older, anchor, end) != end:
+                continue
+            proposals = (older[position:end] + offered[join:])[:limit]
+            if len(proposals) > depth:
+                if chosen and proposals != chosen:
+                    return []
+                chosen = proposals
+                break
+    return chosen
 
 
 def punctuation_draft(tokenizer, offered, accepted, actual, remaining):
@@ -388,7 +420,7 @@ def punctuation_draft(tokenizer, offered, accepted, actual, remaining):
 
 
 def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkpoint=None,
-                    stages=NO_STAGES, audio_seconds=0.0, pending=None):
+                    stages=NO_STAGES, audio_seconds=0.0, pending=None, alternates=()):
     if max_tokens == 0:
         return
     lm = model.llm
@@ -415,9 +447,10 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
     stages.count(hint_offered=k, hint_accepted=len(hint))
     rejected = k - len(hint)
     typical = 5 <= audio_seconds <= 15 and 3 <= len(hint) <= k <= PREVIEW_TOKENS
+    long_recording = 15 < audio_seconds <= 30
     # A long draft can disagree at the first word and still contain the rest.
     # Reanchor only after an ordinary target round verifies a unique three-token match.
-    recover_hint = checkpoint is None and k <= fit and rejected >= 8 and (typical or 15 < audio_seconds <= 30)
+    recover_hint = checkpoint is None and k <= fit and rejected >= 8 and (typical or long_recording)
     widened = recover_hint and typical and depth == 8 and rejected <= 16
     if len(hint) > PREVIEW_TOKENS and checkpoint is None and depth == 8:
         depth = 11
@@ -431,6 +464,10 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
     confirmed = [*hint, current] if recover_hint else []
     initial_draft = (punctuation_draft(model._tokenizer, offered, len(hint), current, remaining)
                      if recover_hint and typical else [])
+    if alternates and recover_hint and long_recording:
+        initial_draft = alternate_draft(offered, alternates, confirmed, depth, remaining)
+        if initial_draft:
+            stages.count(alternate_proposals=len(initial_draft))
     first_recovery = True
     while remaining and current not in eos:
         # The caller handled the tokens yielded so far.
@@ -505,7 +542,7 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
 
 
 def audio_tokens(model, audio, draft, depth, max_tokens, hint=(), checkpoint=None,
-                 stages=NO_STAGES, pending=None):
+                 stages=NO_STAGES, pending=None, alternates=()):
     prompt = resolve_prompt("asr", None, None, None, model.config.audio_locator_tag)
     # The helper keeps one wired limit for its lifetime (mlx-serve.py main), so requests do
     # not raise and restore it.
@@ -517,12 +554,13 @@ def audio_tokens(model, audio, draft, depth, max_tokens, hint=(), checkpoint=Non
     mx.eval(embeddings)
     stages.encoded(embeddings)
     seconds = getattr(audio, "size", 0) / model.sample_rate if hint and checkpoint is None else 0.0
-    yield from verified_tokens(model, embeddings, draft, depth, max_tokens, hint, checkpoint, stages, seconds, pending)
+    yield from verified_tokens(model, embeddings, draft, depth, max_tokens, hint, checkpoint, stages,
+                               seconds, pending, alternates)
 
 
-def transcribe(model, audio, draft, depth, max_tokens, hint=(), stages=NO_STAGES):
+def transcribe(model, audio, draft, depth, max_tokens, hint=(), stages=NO_STAGES, alternates=()):
     decoder = StreamingDetokenizer(model._tokenizer, skip_special_tokens=False)
-    for token in audio_tokens(model, audio, draft, depth, max_tokens, hint, stages=stages):
+    for token in audio_tokens(model, audio, draft, depth, max_tokens, hint, stages=stages, alternates=alternates):
         if token in model.config.eos_token_id:
             break
         decoder.add_token(token)
