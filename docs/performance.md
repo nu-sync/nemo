@@ -2125,3 +2125,120 @@ The measured ranks and resource samples are under
 `artifacts/performance/overnight-nov30/`, in `followup-ranks.json`,
 `followup-085550`, `followup-short-reverse`, `followup-first-use`,
 `followup-long-native` and `followup-field-report-reverse`.
+
+## Keep the Nemotron 3.5 Transcribe checkpoint
+
+I-067 and its dependent overlap experiment, I-072, were dropped before
+benchmarking because both require a separate streaming checkpoint. I-019
+remains open for reducing verification work within the Transcribe path.
+
+## Draft selection versus preview coalescing
+
+The I-069 and I-071 screen used 63 saved recording replays with 61 distinct
+input WAVs. The scheduler simulation matched all 709 logged preview
+endpoints to reconstructed triggers. It predicted one extra launch less
+than 1 ms before Stop. No busy-worker skip could supply a fresher completed
+draft at Stop, including when each simulated request cost an extra 15 or
+35 ms. Adding 200 ms caused one deferral and still produced zero fresher
+completed drafts. The logs have helper durations and audio cutoffs. They do not have
+timestamps for the native preview request and reply, so the screen estimates
+the scheduler's opportunity on these recordings.
+
+Selecting a whole draft that was already available had more upside. On
+incident handoff, the scheduled draft matched 14 initial target tokens and
+the chosen pause draft matched three. A tagged pause on an extended river
+clip improved the prefix by three tokens. The scratch I-069 selector offered
+the existing scheduled draft when its seed corroborated the disputed
+inflection and the following three tokens. The model still verified the
+full recording. See `artifacts/performance/preview-choice-coalescing/`.
+
+The reverse-order paced comparison with installed build `a156f01c8146`
+reduced incident handoff from 117.95 to 111.42 ms. The two unchanged
+controls moved from 128.30 to 129.66 ms and from 94.48 to 93.95 ms. The
+full candidate visit preserved raw and formatted text on all 38 frozen
+clips and selected the alternative once. Its 24 typical clips measured
+93.33 / 113.88 / 130.68 ms at p50 / p95 / p99. Two live dictations
+overlapped three typical replay windows, so these percentiles are
+descriptive. The two saved visits with the same stock helper and a different
+recorder binary measured 92.22 / 118.73 / 128.95 ms and
+93.31 / 118.21 / 129.12 ms. The three-clip reverse comparison measured
+10.43 W stock and 10.73 W candidate on the device GPU, 25.86 GB and
+25.84 GB median helper footprint, and 1.99 s and 1.89 s cold loads.
+
+On an archived capture-derived variant of incident handoff, the same
+selector increased request time from 82.50 to 129.14 ms. Reversing the
+visit order with stage logging reproduced the regression, 81.3 to 130.2 ms.
+The first verifier went from accepting all 16 hint IDs to accepting three
+and requiring one recovery round. Both arms kept the exact raw and
+formatted text. Drop this selector. Revisit draft selection
+if a signal available before Stop distinguishes the two cases. Revisit
+coalescing when native or field traces record busy preview skips with time
+for the missed draft to complete before Stop.
+
+## Wider verified recovery and faster late previews
+
+With the installed helper and the recorded earlier offers, I-066 reduced
+the 28.1-second river request from 350.02 to 335.50 ms in six fixed final
+replays per arm. The target went from four recovery rounds to three. Both
+controls held their round count and moved by less than 0.7 ms. Without
+the earlier offers, the rule never ran. All distinct raw and formatted
+results matched their archived references. The previous paced 24-clip
+comparison lowered p99 from 354.17 to 347.47 ms and raised p95 from
+254.39 to 261.23 ms. The earlier p95 guard, field report, was within 0.5 ms
+in a new two-clip native comparison whose candidate arm overlapped live
+dictation. This does not establish the full long-suite effect on the
+current build. Evidence is in `transcribe-frontier-nov30/wider-eligible`.
+
+Widening the first recovery rollout after only one rejected draft token
+cost 4.12 ms on the 24.15-second river guard. All runs still needed three
+target rounds. All text matched. This separate rule was dropped as I-073.
+
+In the new paced I-042 bracket, 48 paired requests across 24 typical
+clips measured 109 / 165 / 254 ms for stock and 107 / 164 / 237 ms for
+the paired scan. Total time fell 2.1% with a paired interval of 1.0–3.0%
+faster. Stock and candidate pass variation was as large as the measured
+gain, so the benchmark returned `no measurable difference`. All 24
+accepted raw transcripts matched. The initial warm run was interrupted
+by GPU frequency capping. Evidence is in `transcribe-frontier-nov30/scan-paced`.
+
+The four-round warm I-042 check used 96 matched requests on 12 clips.
+Total time fell 0.8% against 2.4% pass variation, while p50 rose 0.8%.
+All raw text matched. This was the third successive comparison below the
+benchmark's gate. The paired scan was dropped.
+
+I-043's 24-second-only seed reduced median preview time from 495.9 to
+366.8 ms on field report and from 393.6 to 257.0 ms on river restoration.
+Field report's 74 preview IDs matched. River's preview changed from 63
+to 64 IDs, but raw final text matched on both source clips at every tested
+Stop cutoff. When Stop came 325 ms after the river preview launched,
+the two helper comparisons cut final response time by 113.3 and 112.7 ms.
+At that cutoff the seeded preview was ready and the unseeded one was still
+running. These fixed-window tests supplied captured scheduled offers to
+the same Transcribe helper. Over 850 ms, field report used about 4.4 J
+less device GPU energy with similar CPU energy. River used about 5.1 J
+less GPU energy and 7.3 J more CPU energy by the median of two visits.
+
+The original-source recorder changed the decision. At 24.431 s, field
+report fell from 318.20 to 186.12 ms after the selected draft grew from
+45 to 71 IDs. Its raw and formatted final text changed a word. At
+24.325 s, river restoration fell from 239.85 to 162.91 ms with exact
+text. Both visits passed the machine guard. Across these two recordings,
+device GPU energy fell from 629.5 to 593.2 J and CPU energy rose from
+318.3 to 338.2 J. I-043 was dropped because of the field report transcript.
+See `transcribe-frontier-nov30/seed24-native-first`.
+
+The current I-066 helper matched both transcript forms on all 24 original
+15–30 second inputs. Against the saved combined-recovery recorder visits,
+request p50 / p95 / p99 moved from 192.59 / 254.39 / 354.17 ms to
+193.28 / 255.03 / 340.72 ms. Paired clip resampling gave intervals of
+[−0.38, +3.13], [−13.46, +4.09] and [−13.46, +4.09] ms. One live
+dictation overlapped a library clip. Excluding it left all three reported
+ranks unchanged. A four-clip run of the current stock build also overlapped
+live dictation, including the final river clip. The maintainer accepted
+I-066 on the strength of the repeatable single-clip saving and exact text
+across the long cohort. The full-cohort latency comparison remains
+provisional. The 24-clip candidate visit averaged
+11.57 W device GPU power, held a median 26.06 GB physical footprint and
+loaded in 2.05 s. These absolute values have no matched stock resource
+window in this visit. See `transcribe-frontier-nov30/wider-long-24` and
+`transcribe-frontier-nov30/wider-rank-stock`.

@@ -547,6 +547,7 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
     if witness and require_scores and supported_suffix_length(offered, first_pass, len(hint) + 1, depth, eos) != depth:
         witness = []
     first_recovery = True
+    widen_next = False
     splice_start = None
     while remaining and current not in eos:
         # The caller handled the tokens yielded so far.
@@ -568,7 +569,10 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
                 recover_hint = False
             if witness:
                 proposals, witness = witness, []
-            count = 0 if proposals else min(depth, remaining - 1)
+            count = 0 if proposals else min(12 if widen_next else depth, remaining - 1)
+            if widen_next and count > depth:
+                stages.count(widened_after_splice=1)
+            widen_next = False
             draft_tokens = []
             for index in range(count):
                 token = propose(draft_hidden[:, -1], draft, lm.lm_head)
@@ -578,10 +582,12 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
                     draft_hidden = lm.mtp(embedding, draft_hidden[:, -1:], draft_cache)
             if draft_tokens:
                 proposals = mx.stack(draft_tokens).tolist()
+            resumed_width = 0
             if splice_start is not None:
                 extended = extend_verified_splice(proposals, offered, splice_start, remaining, first_pass)
                 if extended is not proposals:
                     stages.count(resumed_splice_extra=len(extended) - len(proposals))
+                    resumed_width = len(extended)
                     proposals = extended
                 splice_start = None
             stages.mark("draft")
@@ -617,6 +623,9 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
                     break
                 accepted += 1
             output = predictions[:accepted + 1]
+            if depth == 8 and resumed_width >= 16 and accepted == resumed_width:
+                # One wider rollout after the target proves the resumed suffix.
+                widen_next = True
             if widened and accepted < 8:
                 depth = 8
                 widened = False
