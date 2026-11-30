@@ -411,6 +411,59 @@ class DraftTests(unittest.TestCase):
                         verify.assert_called_once()
                         self.assertEqual(verify.call_args.args[2], offered[:expected])
 
+    def test_agreed_mtp_suffix_preserves_the_original_draft_and_respects_both_limits(self):
+        from nemo_mtp import extend_recovery_draft
+
+        natural = list(range(10, 18))
+        offered = [2, 99, *range(10, 70)]
+        for limit, remaining, width in ((24, 100, 24), (48, 100, 48), (48, 18, 17)):
+            with self.subTest(limit=limit, remaining=remaining):
+                result = extend_recovery_draft(natural, offered, 1, 8, remaining, limit, {1})
+                self.assertEqual(result, offered[2:2 + width])
+                self.assertEqual(result[:8], natural)
+
+    def test_an_eos_shifted_suffix_or_insufficient_extra_depth_keeps_the_ordinary_proposal(self):
+        from nemo_mtp import extend_recovery_draft
+
+        natural = list(range(10, 18))
+        offered = [2, 99, *range(10, 70)]
+        shifted = offered.copy()
+        shifted[7] = 200
+        for draft, old, remaining in ((natural, shifted, 100), ([*natural[:-1], 1], offered, 100),
+                                      (natural, offered[:17], 100), (natural, offered, 16), ([], offered, 100)):
+            with self.subTest(draft=draft, remaining=remaining):
+                self.assertIs(extend_recovery_draft(draft, old, 1, 8, remaining, 24, {1}), draft)
+        widened = offered[2:14]
+        self.assertIs(extend_recovery_draft(widened, offered[:24], 1, 12, 100, 24, {1}), widened)
+        self.assertEqual(extend_recovery_draft(widened, offered[:26], 1, 12, 100, 24, {1}), offered[2:26])
+
+    def test_old_target_ids_only_gate_additional_mtp_positions(self):
+        from nemo_mtp import supported_recovery_draft
+
+        natural = list(range(10, 18))
+        offered = [4, 99, *range(10, 70)]
+        old_target = offered.copy()
+        old_target[1:10] = [200] * 9
+        self.assertEqual(supported_recovery_draft(natural, offered, 1, 8, 100, 24, {1}, old_target), offered[2:26])
+        for predictions in (None, old_target[:6]):
+            self.assertIs(supported_recovery_draft(natural, offered, 1, 8, 100, 24, {1}, predictions), natural)
+
+    def test_old_target_disagreement_vetoes_or_clips_at_the_first_unconfirmed_extra_id(self):
+        from nemo_mtp import supported_recovery_draft
+
+        natural = list(range(10, 18))
+        offered = [4, 99, *range(10, 70)]
+        for supported_extra in (0, 4, 7, 8, 17):
+            with self.subTest(supported_extra=supported_extra):
+                old_target = offered.copy()
+                first_wrong = 2 + len(natural) + supported_extra
+                old_target[first_wrong] = 999
+                result = supported_recovery_draft(natural, offered, 1, 8, 100, 48, {1}, old_target)
+                if supported_extra < 8:
+                    self.assertIs(result, natural)
+                else:
+                    self.assertEqual(result, offered[2:first_wrong])
+
     def test_recovery_suffix_must_have_a_unique_nearby_anchor_and_extend_the_draft(self):
         from nemo_mtp import reanchor_hint
 
