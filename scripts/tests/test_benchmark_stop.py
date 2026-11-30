@@ -654,7 +654,7 @@ class ResultTests(unittest.TestCase):
         self.assertAlmostEqual(comparison["p95"]["ratio"], 230 / 200)
         self.assertEqual(comparison["slower_clips"], ["two"], "three was slower in one pair only")
         self.assertEqual(comparison["faster_clips"], [], "one is faster by 10%, which is not more than 10%")
-        for name in ("typical", "total", "p95"):
+        for name in ("typical", "total", "p50", "p95", "p99"):
             low, high = comparison[name]["interval"]
             self.assertLessEqual(low, high)
         self.assertEqual(bench.compare(samples, "baseline", "candidate", seed=1)["slower_clips"], [],
@@ -673,7 +673,7 @@ class ResultTests(unittest.TestCase):
         comparison, noise, verdict = self.judged(run_of([.90] * 12, wobble=1.02))
         self.assertAlmostEqual(noise["total"], .02)
         self.assertEqual((verdict["speed"], verdict["meets_gate"]), ("faster", True))
-        self.assertEqual(verdict["faster_on"], ["p95", "total"])
+        self.assertEqual(verdict["faster_on"], ["p50", "p95", "p99", "total"])
         self.assertEqual(comparison["faster_clips"], [], "a clip must be more than 20% faster to count alone")
         self.assertAlmostEqual(verdict["change_percent"]["total"], -10)
         self.assertFalse(self.judged(run_of([.90] * 12), minimum_gain=.15)[2]["meets_gate"])
@@ -728,7 +728,7 @@ class ResultTests(unittest.TestCase):
         self.assertAlmostEqual(comparison["typical"]["ratio"], 1.0)
         self.assertGreater(comparison["p95"]["ratio"], 1.5)
         self.assertEqual((verdict["speed"], verdict["meets_gate"]), ("slower", False))
-        self.assertEqual(verdict["slower_on"], ["total", "p95", "5 clips"])
+        self.assertEqual(verdict["slower_on"], ["total", "p95", "p99", "5 clips"])
         _mirrored, _noise, improved = self.judged(run_of([1.0] * 7 + [.5] * 5))
         self.assertEqual((improved["speed"], improved["meets_gate"]), ("faster", True),
                          "removing a tail slowdown is a gain even when the typical clip is unchanged")
@@ -738,7 +738,7 @@ class ResultTests(unittest.TestCase):
         self.assertLessEqual(comparison["total"]["interval"][0], 1, "resampling clips cannot see it")
         self.assertEqual(comparison["slower_clips"], ["c10", "c11"])
         self.assertEqual((verdict["speed"], verdict["slower_on"], verdict["meets_gate"]),
-                         ("slower", ["2 clips"], False))
+                         ("slower", ["p95", "p99", "2 clips"], False))
         comparison, _noise, verdict = self.judged(run_of([1.0] * 10 + [.5] * 2))
         self.assertEqual(comparison["faster_clips"], ["c10", "c11"])
         self.assertEqual((verdict["speed"], verdict["faster_on"], verdict["meets_gate"]),
@@ -750,7 +750,23 @@ class ResultTests(unittest.TestCase):
         comparison, _noise, verdict = self.judged(run_of([.85] * 11 + [1.25]))
         self.assertEqual(comparison["slower_clips"], ["c11"])
         self.assertEqual((verdict["speed"], verdict["slower_on"], verdict["meets_gate"]),
-                         ("slower", ["1 clips"], False))
+                         ("slower", ["p95", "p99", "1 clips"], False))
+
+    def test_a_reproducibly_slower_p99_blocks_a_faster_median_and_p95(self):
+        comparison, _noise, verdict = self.judged(run_of([.90] * 23 + [1.08]))
+        self.assertAlmostEqual(comparison["p50"]["ratio"], .90)
+        self.assertAlmostEqual(comparison["p95"]["ratio"], .90)
+        self.assertAlmostEqual(comparison["p99"]["ratio"], 1.08)
+        self.assertLess(comparison["p99"]["interval"][0], 1)
+        self.assertEqual(comparison["slower_clips"], [])
+        self.assertEqual((verdict["speed"], verdict["slower_on"], verdict["meets_gate"]),
+                         ("slower", ["p99"], False))
+
+    def test_a_partial_second_pass_cannot_establish_a_repeated_tail_slowdown(self):
+        samples = [row for row in run_of([.90] * 23 + [1.08])
+                   if not (row["round"] == 2 and row["clip"] == "c0" and row["side"] == "candidate")]
+        comparison = bench.compare(samples, "baseline", "candidate", seed=1)
+        self.assertNotIn("smallest_pass_ratio", comparison["p99"])
 
     def test_too_few_clips_or_a_single_round_are_not_judged(self):
         _comparison, _noise, few = self.judged(run_of([.5] * 5))
@@ -829,7 +845,7 @@ class ResultTests(unittest.TestCase):
         self.assertIn("| candidate | 12 | 110 ms | 138 ms | 138 ms | 138 ms | 3 of 12 |", text)
         self.assertIn("Of 12 samples, p95 is the slowest and p99 is the slowest.", text)
         self.assertIn("| Total time | -10.0% | -10.0% to -10.0% | 2.0% |", text)
-        self.assertIn("Verdict: faster on p95 and total. Slower in every pair: no clip. "
+        self.assertIn("Verdict: faster on p50 and p95 and p99 and total. Slower in every pair: no clip. "
                       "Faster in every pair: no clip.", text)
         self.assertIn("| 2 | candidate | 6 | 115 ms | 5% |", text)
         self.assertIn("| c0 | 6.00 s | 1.00 s | 12 / 30 | 101 ms | 91 ms |", text)

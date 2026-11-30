@@ -52,10 +52,13 @@ line to `artifacts/performance/stop-ledger.jsonl`.
 
 ### Reading a result
 
-The comparison reports the typical clip, total time and p95, each with a 95%
-interval from resampling clips. Total time and p95 are judged, because a change
-confined to the slow tail does not move the typical clip. A change counts when
-its interval excludes zero and it exceeds twice the run's own noise, and 1%.
+The comparison reports total request time, p50, p95 and p99 with 95%
+intervals from resampling clips. It also reports the median per-clip ratio.
+A change counts when its interval excludes zero and it exceeds both 1% and
+twice the repeat spread for that measure. A slowdown at a goal percentile
+also counts when it exceeds those thresholds on every complete paired
+pass across at least two passes. This catches a rare slow clip that can
+disappear when resampling the corpus.
 A 13-second screen usually resolves about 2%. A gain of 1% needs more rounds of
 the bracketed comparison, `--baseline installed --rounds 4`, and is worth
 keeping once that run confirms it. Add rounds, not budget: a longer load heats

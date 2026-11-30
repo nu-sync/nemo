@@ -40,6 +40,7 @@ equals a preview time is replayed without that preview, as `nemo transcribe
 import argparse
 import ctypes
 from datetime import datetime, timezone
+from functools import partial
 import hashlib
 import http.client
 import importlib.util
@@ -74,8 +75,9 @@ HOLD_MS = 2500
 HELPER_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 SANDBOX = ROOT / "scripts/local-only.sb"
 IDENTITY_FILES = ("mlx-runner.sh", "mlx-serve.py", "mlx-serve.py.lock", "nemo_mtp.py", "nemo_registers.py")
-MEASURES = (("typical", "Typical clip"), ("total", "Total time"), ("p95", "p95"))
-JUDGED = ("total", "p95")  # the typical clip cannot see a change that misses most clips
+PERCENTILES = ("p50", "p95", "p99")
+JUDGED = ("total", *PERCENTILES)
+MEASURES = (("typical", "Typical clip"), ("total", "Total time"), *((name, name) for name in PERCENTILES))
 FEWEST_CLIPS = 6  # below this the interval covers far less than 95%
 # A change must exceed this many times the spread between one helper's own rounds. That
 # spread is a single draw of the noise, so a change equal to it is still likely chance.
@@ -708,8 +710,10 @@ def repeat_spread(samples):
         shared = set.intersection(*(set(times) for times in repeats.values()))
         if len(repeats) < 2 or not shared:
             return None
-        values = {"total": [sum(times[clip] for clip in shared) for times in repeats.values()],
-                  "p95": [distribution([times[clip] for clip in shared])["p95"] for times in repeats.values()]}
+        observations = [[times[clip] for clip in shared] for times in repeats.values()]
+        percentiles = [distribution(times) for times in observations]
+        values = {name: [row[name] for row in percentiles] for name in PERCENTILES}
+        values["total"] = [sum(times) for times in observations]
         for name, per_repeat in values.items():
             worst[name] = max(worst.get(name, 0.0), max(per_repeat) / min(per_repeat) - 1)
     return worst or None
@@ -718,18 +722,19 @@ def repeat_spread(samples):
 def compare(samples, baseline, candidate, seed, noise=None, clip_slowdown=.20):
     """Candidate against baseline on the same clip in the same round and pass.
 
-    Every ratio is candidate / baseline, so below 1 is faster. Three measures, because a
-    change can move the slow tail without moving the typical clip: the median of the clips'
-    ratios, the ratio of total time, and the ratio of the p95s. Each interval resamples
-    clips, because a clip's samples are not independent of each other.
+    Every ratio is candidate / baseline, so below 1 is faster. The typical clip is
+    the median of per-clip ratios. Each percentile compares the corresponding ranks
+    of the paired request times. Bootstrap entire clips to keep their repeats together.
     """
     paired = {}
     for sample in samples:
         paired.setdefault((sample["clip"], sample["round"], sample["pass"]), {})[sample["side"]] = sample["request_ms"]
-    pairs = {}
-    for (clip, _round, _pass), pair in sorted(paired.items()):
+    pairs, passes = {}, {}
+    for (clip, round_index, pass_index), pair in sorted(paired.items()):
         if baseline in pair and candidate in pair:
-            pairs.setdefault(clip, []).append((pair[baseline], pair[candidate]))
+            row = pair[baseline], pair[candidate]
+            pairs.setdefault(clip, []).append(row)
+            passes.setdefault((round_index, pass_index), []).append(row)
     if not pairs:
         return None
     per_clip = {clip: median(after / before for before, after in rows) for clip, rows in pairs.items()}
@@ -741,13 +746,25 @@ def compare(samples, baseline, candidate, seed, noise=None, clip_slowdown=.20):
         return (sum(after for clip in clips for _before, after in pairs[clip])
                 / sum(before for clip in clips for before, _after in pairs[clip]))
 
-    def tail(clips):
-        return (distribution([after for clip in clips for _before, after in pairs[clip]])["p95"]
-                / distribution([before for clip in clips for before, _after in pairs[clip]])["p95"])
+    def percentile(clips, rank):
+        before, after = zip(*(row for clip in clips for row in pairs[clip]))
+        return distribution(after)[rank] / distribution(before)[rank]
 
     clips = sorted(pairs)
+    statistics = {"typical": typical, "total": total}
+    statistics.update({rank: partial(percentile, rank=rank) for rank in PERCENTILES})
     measures = {name: {"ratio": statistic(clips), "interval": list(bootstrap(clips, statistic, seed))}
-                for name, statistic in (("typical", typical), ("total", total), ("p95", tail))}
+                for name, statistic in statistics.items()}
+    # A rare slow clip can disappear from a bootstrap draw. It still belongs to
+    # every complete visit to this fixed workload. Compare the same clips on both sides.
+    full_passes = []
+    for rows in passes.values():
+        if len(rows) == len(clips):
+            before, after = zip(*rows)
+            full_passes.append((distribution(before), distribution(after)))
+    if len(full_passes) >= 2:
+        for rank in PERCENTILES:
+            measures[rank]["smallest_pass_ratio"] = min(after[rank] / before[rank] for before, after in full_passes)
     # Resampling clips cannot show a change confined to two or three of them, so clips are
     # also judged one by one: every pair must agree, by more than the run's noise.
     margin = max(clip_slowdown, NOISE_MARGIN * (noise or {}).get("total", 0.0))  # per clip
@@ -811,8 +828,9 @@ def machine_shift(readings):
 def verdict(comparison, quality, noise, minimum_gain, shift=0.0, same_helper=False):
     """What a hill-climbing loop needs: is the text intact, and is the candidate faster?
 
-    Total time and p95 are judged. One counts only when its whole interval is on one side
-    of 1 and the change is more than twice the run's own noise, or 1%. A clip that is slower or faster
+    Judge total time and all three goal percentiles against their repeat noise.
+    A repeated slowdown on the complete frozen cohort also counts when a bootstrap
+    sample can omit its slowest clip. A clip that is slower or faster
     in every pair counts too, because a change confined to a few clips moves neither
     interval. Slower on anything is slower. The gate also needs a gain of `minimum_gain`.
     Nothing is judged when the machine-speed probes differ, because a machine that sped up
@@ -830,8 +848,9 @@ def verdict(comparison, quality, noise, minimum_gain, shift=0.0, same_helper=Fal
                 else f"fewer than {FEWEST_CLIPS} clips" if comparison["clips"] < FEWEST_CLIPS
                 else f"the machine's own speed differed by {100 * shift:.0f}% between the measurements; run it again"}
     margin = {name: NOISE_MARGIN * max(noise[name], NOISE_FLOOR) for name in JUDGED}
-    slower = [name for name in JUDGED if comparison[name]["interval"][0] > 1
-              and comparison[name]["ratio"] - 1 > margin[name]]
+    slower = [name for name in JUDGED if comparison[name]["ratio"] - 1 > margin[name]
+              and (comparison[name]["interval"][0] > 1
+                   or comparison[name].get("smallest_pass_ratio", 1) - 1 > margin[name])]
     gains = {name: 1 - comparison[name]["ratio"] for name in JUDGED
              if comparison[name]["interval"][1] < 1 and 1 - comparison[name]["ratio"] > margin[name]}
     if comparison["slower_clips"]:
@@ -885,13 +904,16 @@ def scorecard(report):
                   "| Measure | Change | 95% interval | Noise |", "| --- | ---: | ---: | ---: |"]
         noise = report.get("noise") or {}
         for name, label in MEASURES:
+            if name not in comparison:  # Reports saved before all three ranks were compared.
+                continue
             low, high = comparison[name]["interval"]
             lines.append(f"| {label} | {100 * (comparison[name]['ratio'] - 1):+.1f}% | "
                          f"{100 * (low - 1):+.1f}% to {100 * (high - 1):+.1f}% | "
                          + (f"{100 * noise[name]:.1f}%" if name in noise else "") + " |")
         judged = verdict.get("slower_on") or verdict.get("faster_on")
         lines += ["", "Noise is how far one helper's own passes lie apart; a change counts when it is "
-                  "more than twice that, and more than 1%. "
+                  "more than twice that, and more than 1%. A percentile that slows by that margin "
+                  "on every complete paired pass also counts. "
                   f"Verdict: {verdict.get('speed', 'not judged')}"
                   + (f" on {' and '.join(judged)}" if judged else "")
                   + (f" ({verdict['reason']})" if verdict.get("reason") else "")

@@ -94,7 +94,8 @@ def summary_of(results, output):
             "speed": verdict.get("speed", "not judged"),
             "total_percent": round(100 * (comparison["total"]["ratio"] - 1), 1),
             "total_interval": [round(100 * (low - 1), 1), round(100 * (high - 1), 1)],
-            "p95_percent": round(100 * (comparison["p95"]["ratio"] - 1), 1),
+            **{f"{rank}_percent": round(100 * (comparison[rank]["ratio"] - 1), 1)
+               for rank in ("p50", "p95", "p99") if rank in comparison},
             "noise_percent": round(100 * (results.get("noise") or {}).get("total", 0), 1),
             "transcripts_changed": len((results.get("quality") or {}).get("changed") or {})}
 
