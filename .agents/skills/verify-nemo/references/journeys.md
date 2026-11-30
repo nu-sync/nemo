@@ -99,9 +99,10 @@ uv run --no-project --python 3.13 python scripts/verify-installed.py \
 ```
 
 It starts through the installed CLI's `toggle`, which drives the actual daemon's
-normal recording state machine. It uses `say -v Samantha`, waits for speech and
-model preparation, then toggles stop. It verifies normalized words, not a broad
-accuracy score. The installed app's real paste preference is used.
+normal recording state machine. It uses `/usr/bin/say` with the macOS default
+voice, waits for speech and model preparation, then toggles stop. It checks the
+transcript against the normalized reference words and uses the installed app's
+paste preference.
 `--roundtrip-only` finishes after those acoustic/transcription checks without an
 idle wait. `--warm` requires it and one already-ready runtime; the same PID must
 survive recording and transcription without another model-load event. The default

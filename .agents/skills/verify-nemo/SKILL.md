@@ -44,7 +44,7 @@ being copied into this skill.
 
 ## Run and retain proof
 
-Requires Python 3.11+, the installed model/runtime, macOS `say` with Samantha, and
+Requires Python 3.11+, the installed model/runtime, macOS `say`, and
 an unused output directory. Read the relevant journey before running:
 
 ```sh

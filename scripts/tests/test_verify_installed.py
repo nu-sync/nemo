@@ -83,7 +83,7 @@ class InstalledVerifierCleanupTests(unittest.TestCase):
             return b'private clipboard not persisted'
 
         def speech(command, **_kwargs):
-            self.assertEqual(command[:3], ['/usr/bin/say', '-v', 'Samantha'])
+            self.assertEqual(command, ['/usr/bin/say', verifier.PHRASE])
             with self.log.open('a') as stream:
                 for event in pipeline_events:
                     stream.write(json.dumps(event) + '\n')

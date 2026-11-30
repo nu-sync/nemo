@@ -348,7 +348,7 @@ def main():
               "; speaking reference phrase.", flush=True)
         # Leave the start sound outside the spoken words.
         time.sleep(.6)
-        speech = subprocess.Popen(["/usr/bin/say", "-v", "Samantha", args.expected],
+        speech = subprocess.Popen(["/usr/bin/say", args.expected],
                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         deadline = time.monotonic() + 80
         load = None
