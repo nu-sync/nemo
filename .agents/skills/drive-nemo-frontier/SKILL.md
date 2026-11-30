@@ -20,11 +20,11 @@ unattended. Run commands from the repository root.
 ## Never hand the maintainer a command
 
 If a step can be done with the tools you have, do it and report what it showed.
-A reply that says "run this and tell me what you see" has given them the job
-back. The exceptions are real: something only a person can do (dictate into the
-microphone, grant a macOS permission), and the decisions listed below. For
-those, say exactly what you need and carry on with everything that does not
-depend on it.
+For a live recording check, the agent can speak a fixture, drive the CLI,
+focus a scratch editor, verify insertion and restore the clipboard. Use
+[operate-nemo](../operate-nemo/SKILL.md) when the requested session covers
+those effects. Ask the maintainer only for a missing grant or a decision they
+own. Reuse authorization already given for the current work.
 
 ## What you may do without asking
 
@@ -33,15 +33,16 @@ unless they say otherwise in the conversation.
 
 | Do it | Ask first |
 | --- | --- |
-| Read the dictation log through `telemetry-report.py` | Install the app, or quit, restart or reconfigure the installed one |
+| Inspect daemon identity, activity and field telemetry | Install the app, or quit, restart or reconfigure the installed one |
 | Run the silent benchmarks and scratch experiments | Keep any change that alters a transcript |
 | Propose, attach and close ideas with `frontier.py` | Keep a change that costs the person something new: memory held, power drawn, a changed default |
 | Edit code, tests and docs on a branch | Download or install tools |
-| Open a pull request for each kept idea, and merge it once `cargo xtask check` and the Python tests pass | Anything that uses the microphone, speaker, clipboard or keystrokes |
+| Open a pull request for each kept idea, and merge it once `cargo xtask check` and the Python tests pass | An acoustic or visible-paste check whose microphone, speaker, clipboard or foreground use is outside the agreed scope |
 | Record dropped ideas with their numbers | Delete data, or touch another session's processes |
 
-An "ask first" item does not stop the session. Park the idea as open with
-`--needs`, say so in the report, and take the next one.
+When a check needs additional access, record the pending check and continue
+independent work. Park the idea only if the missing evidence blocks its
+decision. Group outstanding decisions in the hand-back.
 
 ## A session
 
@@ -65,9 +66,10 @@ An "ask first" item does not stop the session. Park the idea as open with
    idea with a prediction.
 4. **Run the inner loop yourself**: screen, confirm, real time, attaching each
    run. Follow what `attach` says, including when it says to drop the idea.
-5. **Ship or drop.** A kept idea gets tests, docs, a pull request and a merge,
+5. **Verify the affected behavior** using the route below.
+6. **Ship or drop.** A kept idea gets tests, docs, a pull request and a merge,
    then `frontier.py close`. A dropped one gets `close ... dropped --why`.
-6. **Go again** until a stop rule below applies.
+7. **Go again** until a stop rule below applies.
 
 Use the quick screen or a replay of the affected clips for each edit. After
 a promising screen, aim for a decision in about five minutes when an eligible
@@ -118,6 +120,43 @@ along with result paths and the scope of each check. The
 [pause confirmation case study](../benchmark-nemo/references/evidence.md#how-the-pause-confirmation-baseline-was-found)
 shows what to preserve.
 
+## Verify the affected behavior
+
+Start unattended sessions with a read-only check of the normal daemon. From
+the repo root, in the usual install location:
+
+```sh
+app="$HOME/Applications/Nemo.app"
+"$app/Contents/MacOS/nemo" identity
+"$app/Contents/MacOS/nemo" status --json
+```
+
+Record the executable, SHA-256 and activity. If the app is busy, leave the
+person’s recording alone and defer checks that compete for the Mac. If the
+daemon is stopped or lacks structured status, continue with offline work.
+Use `assist --dry-run` to identify a readiness blocker.
+
+| Change under test | Evidence to collect |
+| --- | --- |
+| Inference, previews or formatting | Run the silent frozen-corpus loop. Compare raw and formatted transcripts and report paced p50/p95/p99 with sample size. |
+| Recording lifecycle or clipboard delivery | When acoustic testing is authorized, run the [operate-nemo acoustic check](../operate-nemo/SKILL.md#run-the-acoustic-acceptance-check). It exercises repeated Start and Stop, matches the completed ID, and verifies recall after a clipboard overwrite. |
+| Paste dispatch or visible insertion | When foreground paste is authorized, run the [scratch-editor journey](../operate-nemo/SKILL.md#verify-stop-to-paste-in-a-scratch-editor). It also covers recording and recall, so one run serves both checks. |
+
+For a live candidate check, pass `--app` with the exact staged bundle. For
+an installed-build check, select the installed bundle. Match the executable
+and hash in `steps.json` to the intended artifact. The helper owns its test
+daemon, private config and scratch editor. It drives the commands and cleanup
+itself. If focus, clipboard ownership or permissions change, inspect the
+failed step, recheck readiness and retry in a fresh output directory once the
+condition clears. Leave OS grants and other sessions with their owners.
+
+For visible paste, require the matching dictation ID, a focused editor receipt
+with matching fixture and clipboard, exact recall, and clipboard restoration.
+Report the evidence path and build. Label the single fixture’s daemon
+Stop-to-dispatch and CLI Stop-to-insertion separately. Use the paired paced
+runs for performance decisions and ordinary 5–15 second dictations for field
+percentiles.
+
 ## When to stop
 
 - Three ideas in a row dropped with no measurable gain: the cheap ideas are
@@ -144,7 +183,8 @@ running at the end of a turn, and never stop the app's own.
 End every session with this, and nothing they have to act on to understand it:
 
 ```
-Stop to paste today: <field p50 / p95 / p99, n> on build <id>; benchmark <p50 / p95>
+Stop to paste today: <field p50 / p95 / p99, n> on build <id>; benchmark <metric, p50 / p95 / p99, n>
+Verification: <artifact, journey, result and evidence path; any pending check>
 Budget: <table: finalization, worker wait, request, delivery, against 50 ms>
 
 Kept:    <idea, measured change with interval, PR link>
