@@ -1799,6 +1799,15 @@ The field report took 270.8, 268.8, 272.1 and 269.5 ms. Every visit
 returned the same two raw and formatted transcripts. See
 `native-cold-tail-bracket/results.json`.
 
+A closing original-source register visit confirmed the comparison in the
+opposite order. The installed request took 96.7 / 134.8 / 135.1 ms on the
+24 typical clips. The first sparse-kernel visit took 92.7 / 129.0 / 129.5
+ms and the closing visit took 91.9 / 128.8 / 130.4 ms. Other experiments
+ran between these visits. All 24 raw and formatted results matched.
+The paired 95% intervals on the closing differences were −4.9 to −3.3 ms
+at p50, −6.9 to −4.4 ms at p95 and −6.7 to −4.4 ms at p99.
+See `artifacts/performance/overnight-nov30/native-register-reverse.json`.
+
 ## Verify a longer recovery draft after the first rejected token
 
 The full verifier already computes one greedy prediction at every offered
@@ -1850,6 +1859,13 @@ contained the correction. In a traced visit, reusing one of them verified
 all 48 proposed tokens in the next round. Local evidence is in
 `artifacts/performance/overnight-nov30/native-additional-{start,suffix}`
 and `native-extended-tail-trace`.
+
+On another complete visit to these 18 original excerpts, the shipped older
+preview splice (`0b5ac7f`) took 203.9 / 374.2 / 374.2 ms. It removed a
+further 43 ms on the slowest recording and all 18 transcripts still
+matched. The interval for the tail difference across excerpts was −43.0 to
++1.2 ms. The six-clip frozen set and this set measure different recordings.
+See `artifacts/performance/overnight-nov30/native-extended-builds.json`.
 
 A separate probe preserved the original eight-bit codes for dense ASR
 and Mamba projections and decoded them during the multiplication.
