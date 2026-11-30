@@ -1828,3 +1828,29 @@ A wrong first suffix token added a target round and about 35 ms. Both
 experiments were dropped. The fixed inputs and counterexamples are in
 `structural-research/` and `native-recovery-research/replacement/` in
 the same evidence directory.
+
+## Keep the optional timestamp decoder lazy during dictation
+
+The managed checkpoint contains 39 FP32 timestamp decoder weights totaling
+201,011,936 bytes. The ordinary HTTP transcription and preview handlers use
+the acoustic encoder and language model. The strict loader assigns all the
+weights and validates both tokenizers. Evaluating only the dictation
+parameters lets the optional head keep its MLX file-backed arrays until a
+caller requests alignment.
+
+In eight visits across two orders, ordinary requests held 201,028,100 fewer
+active MLX bytes. Measured process footprint after transcription and a preview
+was 205–219 MB lower across comparable visits. A separate run with speculative
+decoding disabled confirmed the same lazy state. Eight fresh-process
+recording-start visits returned the same text, with median time from launch
+to first text of 2.968 s eager and 2.992 s lazy. The CPU and GPU counters
+through first text and worker completion summed to 47.3 and 45.8 J.
+
+An instrumented alignment request materialized all 39 tensors and returned
+identical words and speaker segments in both orders. After the first
+compiler visit, eager first alignment took 899–903 ms and lazy first
+alignment took 902–1,026 ms. Repeats took 549–564 ms. Nemo's dictation
+interface returns text only. Changing the checkpoint's shape, removing a
+required tensor, truncating its file or corrupting the tokenizer still
+failed strict startup. Local evidence is in
+`artifacts/performance/overnight-nov30/lazy-timestamp-research/`.
