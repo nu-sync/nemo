@@ -543,6 +543,10 @@ def main():
         Handler.draft_head = prepare_draft_head(Handler.model)
         if Handler.draft_head is not None:
             Handler.model.perception.encoder = SingleWindowEncoder(Handler.model.perception.encoder)
+    if os.environ.get("NEMO_RUST_VERIFIER"):
+        import nemo_mtp
+        from nemo_native_verifier import configured
+        nemo_mtp._native_verifier = configured(path)
     directory = os.environ.get("NEMO_MLX_PREFIX_BANK_DIR")
     if directory and not COMPILE and Handler.draft == 8 and Handler.draft_head is not None:
         try:

@@ -103,7 +103,7 @@ _REGISTER_TILE = """
 
 
 @cache
-def _projection_kernel():
+def projection_source(fixed_shape=None):
     root = Path(mx.__file__).parent / "include/mlx/backend/metal/kernels"
     try:
         files = {name: (root / name).read_bytes() for name in (*_FRAGMENTS, _GROUPED, "utils.h")}
@@ -127,21 +127,34 @@ def _projection_kernel():
     body = grouped[start:].rstrip().removesuffix("}")
     swap = body.index("  // Prepare threadgroup loading operations")
     body = body[:swap] + _REGISTER_TILE + body[swap:] + "\n}"
-    preamble = """
+    name = "nemo_grouped_nvfp4_registers"
+    dimensions = "int K = x_shape[2], N = w_shape[1], num_groups = w_shape[0];"
+    if fixed_shape is not None:
+        experts, inputs, outputs = fixed_shape
+        name += f"_{experts}_{inputs}_{outputs}"
+        dimensions = f"constexpr int K = {inputs}, N = {outputs}, num_groups = {experts};"
+    preamble = f"""
         using T = bfloat;
         using Wtype = bfloat;
         constexpr bool align_N = true, align_K = true, has_global_scale = true;
         constexpr bool transpose = true;
         constexpr int group_size = 16, bits = 4;
-        int M = x_shape[0], K = x_shape[2], N = w_shape[1], num_groups = w_shape[0];
+        int M = x_shape[0];
+        {dimensions}
         uint3 tid = threadgroup_position_in_grid;
         uint simd_group_id = simdgroup_index_in_threadgroup;
         uint simd_lane_id = thread_index_in_simdgroup;
     """
+    return name, header, preamble + body
+
+
+@cache
+def _projection_kernel(fixed_shape=None):
+    name, header, source = projection_source(fixed_shape)
     return mx.fast.metal_kernel(
-        name="nemo_grouped_nvfp4_registers",
+        name=name,
         input_names=["x", "w", "scales", "global_scale", "offsets"],
-        output_names=["y"], header=header, source=preamble + body,
+        output_names=["y"], header=header, source=source,
     )
 
 
@@ -173,12 +186,13 @@ def offsets(sorted_ids, experts):
     )[0]
 
 
-def _multiply(x, weight, scales, factor, starts):
+def _multiply(x, weight, scales, factor, starts, *, specialize=False):
     experts, width, _ = weight.shape
     rows = x.shape[0]
     # MLX bounds the number of 32-row tiles without synchronizing on router counts.
     row_tiles = min(rows, (rows + 31) // 32 + experts - 1)
-    return _projection_kernel()(
+    fixed_shape = (experts, x.shape[-1], width) if specialize else None
+    return _projection_kernel(fixed_shape)(
         inputs=[x, weight, scales, factor, starts],
         template=[("BM", 32), ("BN", 64), ("BK", 64), ("WM", 2), ("WN", 2)],
         grid=(width // 64 * 32, row_tiles * 2, 2), threadgroup=(32, 2, 2),
@@ -208,3 +222,18 @@ def prepare():
     expected = (64 * (ids + 1)).astype(mx.bfloat16).reshape(18, 1, 1)
     if not mx.all(projected == expected).item():
         raise RuntimeError("The MLX register projection failed its startup check")
+
+
+def standalone_source(inputs, width):
+    _, header, body = projection_source((128, inputs, width))
+    includes = Path(mx.__file__).parent / "include"
+    utils = (includes / "mlx/backend/metal/kernels/utils.h").read_text()
+    scheduler = utils[utils.index("template <int BM>\nMETAL_FUNC bool schedule_row_tile"):]
+    return ("#include <metal_stdlib>\nusing namespace metal;\ntypedef half float16_t; typedef bfloat bfloat16_t;\n" + header + scheduler + """
+kernel void project(device const bfloat *x, device const uint *w, device const uchar *scales,
+                    device const float *global_scale, device const int *offsets, device bfloat *y,
+                    constant int *x_shape, uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+                    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]],
+                    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {
+    constexpr int BM=32, BN=64, BK=64, WM=2, WN=2;
+""" + body + "\n}\n")

@@ -1,0 +1,454 @@
+//! Experimental first-pass Nemotron target scorer. The helper supplies final
+//! prompt + draft embeddings and consumes greedy next-token IDs over pipes.
+use anyhow::{Context, Result, bail, ensure};
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::ProtocolObject;
+use objc2_foundation::NSString;
+use objc2_metal::*;
+use std::{
+    collections::HashMap,
+    fs,
+    io::{self, Read, Write},
+    path::Path,
+    ptr::NonNull,
+};
+
+type Metal<T> = Retained<ProtocolObject<T>>;
+type Buffer = Metal<dyn MTLBuffer>;
+type Encoder = Metal<dyn MTLComputeCommandEncoder>;
+
+struct Verifier {
+    device: Metal<dyn MTLDevice>,
+    queue: Metal<dyn MTLCommandQueue>,
+    pipelines: HashMap<String, Metal<dyn MTLComputePipelineState>>,
+    weights: HashMap<String, Buffer>,
+    blocks: Vec<u8>,
+}
+fn size(x: usize, y: usize, z: usize) -> MTLSize {
+    MTLSize {
+        width: x,
+        height: y,
+        depth: z,
+    }
+}
+impl Verifier {
+    fn buffer(&self, bytes: &[u8]) -> Result<Buffer> {
+        ensure!(!bytes.is_empty(), "empty input buffer");
+        // Metal copies this byte slice while it is borrowed.
+        unsafe {
+            self.device.newBufferWithBytes_length_options(
+                NonNull::new(bytes.as_ptr().cast_mut().cast()).unwrap(),
+                bytes.len(),
+                MTLResourceOptions::StorageModeShared,
+            )
+        }
+        .context("Metal input allocation")
+    }
+    fn scratch(&self, bytes: usize) -> Result<Buffer> {
+        self.device
+            .newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared)
+            .context("Metal scratch allocation")
+    }
+    fn new(dir: &Path) -> Result<Self> {
+        let device = MTLCreateSystemDefaultDevice().context("Metal unavailable")?;
+        ensure!(
+            device.name().to_string() == "Apple M5 Max",
+            "requires Apple M5 Max"
+        );
+        let queue = device.newCommandQueue().context("Metal queue")?;
+        let blocks = fs::read(dir.join("blocks"))?;
+        ensure!(
+            blocks == b"MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME",
+            "unsupported block layout"
+        );
+        let mut this = Self {
+            device,
+            queue,
+            pipelines: HashMap::new(),
+            weights: HashMap::new(),
+            blocks,
+        };
+        let options = MTLCompileOptions::new();
+        options.setLanguageVersion(MTLLanguageVersion::Version4_0);
+        options.setMathMode(MTLMathMode::Safe);
+        for (source, names, key) in [
+            (
+                include_str!("verify.metal").to_owned(),
+                "linear norm convolution scan gate_norm attention route bucket pack combine relu2 residual greedy copy_tail",
+                "",
+            ),
+            (
+                fs::read_to_string(dir.join("1856.metal"))?,
+                "project",
+                "fc1",
+            ),
+            (
+                fs::read_to_string(dir.join("2688.metal"))?,
+                "project",
+                "fc2",
+            ),
+        ] {
+            let lib = this
+                .device
+                .newLibraryWithSource_options_error(&NSString::from_str(&source), Some(&options))
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            for name in names.split_whitespace() {
+                let f = lib
+                    .newFunctionWithName(&NSString::from_str(name))
+                    .context("missing Metal function")?;
+                let p = this
+                    .device
+                    .newComputePipelineStateWithFunction_error(&f)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                this.pipelines
+                    .insert(if key.is_empty() { name } else { key }.into(), p);
+            }
+        }
+        // Validate each expected buffer size before it can enter a GPU dispatch.
+        let mut entries = vec![
+            ("final_norm".into(), 2688 * 2),
+            ("head".into(), 131072 * 2688 * 2),
+        ];
+        for (i, kind) in this.blocks.iter().enumerate() {
+            let mut add = |key: &str, n| entries.push((format!("{i}.{key}"), n));
+            add("norm", 2688 * 2);
+            match kind {
+                b'M' => {
+                    for (key, n) in [
+                        ("conv", 6144 * 4),
+                        ("bias", 6144),
+                        ("dt", 64),
+                        ("a", 64),
+                        ("skip", 64),
+                        ("gate_norm", 4096),
+                        ("in", 10304 * 2688),
+                        ("out", 2688 * 4096),
+                    ] {
+                        add(key, n * 2);
+                    }
+                }
+                b'*' => {
+                    for (key, n) in [
+                        ("q", 4096 * 2688),
+                        ("k", 256 * 2688),
+                        ("v", 256 * 2688),
+                        ("o", 2688 * 4096),
+                    ] {
+                        add(key, n * 4);
+                        add(&format!("{key}.scale"), 4);
+                    }
+                }
+                b'E' => {
+                    add("router", 128 * 2688 * 4);
+                    add("correction", 128 * 4);
+                    for key in ["up", "down"] {
+                        add(key, 3712 * 2688 * 4);
+                        add(&format!("{key}.scale"), 4);
+                    }
+                    for key in ["fc1", "fc2"] {
+                        add(key, 128 * 2688 * 1856 / 2);
+                        add(&format!("{key}.scales"), 128 * 2688 * 1856 / 16);
+                        add(&format!("{key}.factor"), 128 * 4);
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        for (key, len) in entries {
+            let path = dir.join(&key);
+            ensure!(
+                fs::metadata(&path).with_context(|| key.clone())?.len() == len as u64,
+                "invalid weight {key}"
+            );
+            this.weights.insert(key, this.buffer(&fs::read(path)?)?);
+        }
+        this.weights
+            .insert("one".into(), this.buffer(&1f32.to_le_bytes())?);
+        Ok(this)
+    }
+    fn run(
+        &self,
+        enc: &Encoder,
+        name: &str,
+        bufs: &[&Buffer],
+        params: &[u32],
+        grid: MTLSize,
+        group: MTLSize,
+    ) {
+        enc.setComputePipelineState(&self.pipelines[name]);
+        for (i, b) in bufs.iter().enumerate() {
+            unsafe { enc.setBuffer_offset_atIndex(Some(b), 0, i) }
+        }
+        if !params.is_empty() {
+            unsafe {
+                enc.setBytes_length_atIndex(
+                    NonNull::new(params.as_ptr().cast_mut().cast()).unwrap(),
+                    std::mem::size_of_val(params),
+                    bufs.len(),
+                )
+            }
+        }
+        enc.dispatchThreads_threadsPerThreadgroup(grid, group);
+    }
+    fn linear(
+        &self,
+        e: &Encoder,
+        x: &Buffer,
+        key: &str,
+        r: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<Buffer> {
+        let out = self.scratch(r * n * 2)?;
+        let scale = self.weights.get(&format!("{key}.scale"));
+        e.setComputePipelineState(&self.pipelines["linear"]);
+        let params = [r as u32, k as u32, n as u32, scale.is_some() as u32];
+        unsafe {
+            for (i, b) in [
+                (0, x),
+                (1, &self.weights[key]),
+                (2, &out),
+                (4, scale.unwrap_or(&self.weights["one"])),
+            ] {
+                e.setBuffer_offset_atIndex(Some(b), 0, i);
+            }
+            e.setBytes_length_atIndex(NonNull::from(&params).cast(), 16, 3);
+        }
+        e.dispatchThreadgroups_threadsPerThreadgroup(size(n / 8, r.div_ceil(8), 1), size(32, 1, 1));
+        Ok(out)
+    }
+    fn command<T>(&self, work: impl FnOnce(&Encoder) -> Result<T>) -> Result<T> {
+        autoreleasepool(|_| {
+            let cmd = self.queue.commandBuffer().context("command buffer")?;
+            let enc = cmd.computeCommandEncoder().context("encoder")?;
+            let value = work(&enc)?;
+            enc.endEncoding();
+            cmd.commit();
+            cmd.waitUntilCompleted();
+            if let Some(e) = cmd.error() {
+                bail!("Metal command failed: {e}")
+            }
+            Ok(value)
+        })
+    }
+    fn forward(&self, bytes: &[u8], r: usize, heads: usize) -> Result<Vec<u8>> {
+        let mut hidden = self.buffer(bytes)?;
+        for (i, kind) in self.blocks.iter().enumerate() {
+            hidden = self.command(|e| {
+                let w = |key: &str| &self.weights[&format!("{i}.{key}")];
+                let linear =
+                    |x: &Buffer, key: &str, k, n| self.linear(e, x, &format!("{i}.{key}"), r, k, n);
+                let x = self.scratch(r * 2688 * 2)?;
+                self.run(
+                    e,
+                    "norm",
+                    &[&hidden, w("norm"), &x],
+                    &[2688],
+                    size(r * 672, 1, 1),
+                    size(672, 1, 1),
+                );
+                let y = match kind {
+                    b'M' => {
+                        let projected = linear(&x, "in", 2688, 10304)?;
+                        let conv = self.scratch(r * 6144 * 2)?;
+                        self.run(
+                            e,
+                            "convolution",
+                            &[&projected, w("conv"), w("bias"), &conv],
+                            &[],
+                            size(6144, r, 1),
+                            size(64, 1, 1),
+                        );
+                        let scan = self.scratch(r * 4096 * 2)?;
+                        self.run(
+                            e,
+                            "scan",
+                            &[&conv, &projected, w("a"), w("dt"), w("skip"), &scan],
+                            &[r as u32],
+                            size(32, 64, 64),
+                            size(32, 8, 1),
+                        );
+                        let gate = self.scratch(r * 4096 * 2)?;
+                        self.run(
+                            e,
+                            "gate_norm",
+                            &[&scan, &projected, w("gate_norm"), &gate],
+                            &[],
+                            size(8 * 32, r, 1),
+                            size(32, 1, 1),
+                        );
+                        linear(&gate, "out", 4096, 2688)?
+                    }
+                    b'*' => {
+                        let q = linear(&x, "q", 2688, 4096)?;
+                        let k = linear(&x, "k", 2688, 256)?;
+                        let v = linear(&x, "v", 2688, 256)?;
+                        let att = self.scratch(r * 4096 * 2)?;
+                        self.run(
+                            e,
+                            "attention",
+                            &[&q, &k, &v, &att],
+                            &[],
+                            size(32 * 32, r, 1),
+                            size(32, 1, 1),
+                        );
+                        linear(&att, "o", 4096, 2688)?
+                    }
+                    b'E' => {
+                        let rows = r * 6;
+                        let ids = self.scratch(rows * 4)?;
+                        let scores = self.scratch(rows * 4)?;
+                        let offsets = self.scratch(512)?;
+                        let inverse = self.scratch(rows * 4)?;
+                        self.run(
+                            e,
+                            "route",
+                            &[&x, w("router"), w("correction"), &ids, &scores],
+                            &[],
+                            size(r * 128, 1, 1),
+                            size(128, 1, 1),
+                        );
+                        self.run(
+                            e,
+                            "bucket",
+                            &[&ids, &offsets, &inverse],
+                            &[rows as u32],
+                            size(128, 1, 1),
+                            size(32, 1, 1),
+                        );
+                        let packed = self.scratch(rows * 2688 * 2)?;
+                        self.run(
+                            e,
+                            "pack",
+                            &[&x, &inverse, &packed],
+                            &[],
+                            size(2688, rows, 1),
+                            size(64, 1, 1),
+                        );
+                        let project = |key: &str, inp: &Buffer, n: usize| -> Result<Buffer> {
+                            let out = self.scratch(rows * n * 2)?;
+                            self.run(
+                                e,
+                                key,
+                                &[
+                                    inp,
+                                    w(key),
+                                    w(&format!("{key}.scales")),
+                                    w(&format!("{key}.factor")),
+                                    &offsets,
+                                    &out,
+                                ],
+                                &[rows as u32],
+                                size(n / 64 * 32, rows.min(rows.div_ceil(32) + 127) * 2, 2),
+                                size(32, 2, 2),
+                            );
+                            Ok(out)
+                        };
+                        let up = project("fc1", &packed, 1856)?;
+                        self.run(
+                            e,
+                            "relu2",
+                            &[&up],
+                            &[],
+                            size(rows * 1856, 1, 1),
+                            size(128, 1, 1),
+                        );
+                        let down = project("fc2", &up, 2688)?;
+                        let shared = linear(&x, "up", 2688, 3712)?;
+                        self.run(
+                            e,
+                            "relu2",
+                            &[&shared],
+                            &[],
+                            size(r * 3712, 1, 1),
+                            size(128, 1, 1),
+                        );
+                        let shared = linear(&shared, "down", 3712, 2688)?;
+                        let out = self.scratch(r * 2688 * 2)?;
+                        self.run(
+                            e,
+                            "combine",
+                            &[&down, &inverse, &scores, &shared, &hidden, &out],
+                            &[],
+                            size(2688, r, 1),
+                            size(64, 1, 1),
+                        );
+                        return Ok(out);
+                    }
+                    _ => unreachable!(),
+                };
+                self.run(
+                    e,
+                    "residual",
+                    &[&y, &hidden],
+                    &[],
+                    size(r * 2688, 1, 1),
+                    size(128, 1, 1),
+                );
+                Ok(y)
+            })?;
+        }
+        let ids = self.command(|e| {
+            let norm = self.scratch(r * 2688 * 2)?;
+            self.run(
+                e,
+                "norm",
+                &[&hidden, &self.weights["final_norm"], &norm],
+                &[2688],
+                size(r * 672, 1, 1),
+                size(672, 1, 1),
+            );
+            // Output head consumes only the last draft length + 1 positions.
+            let tail = self.scratch(heads * 2688 * 2)?;
+            e.setComputePipelineState(&self.pipelines["copy_tail"]);
+            unsafe {
+                e.setBuffer_offset_atIndex(Some(&norm), (r - heads) * 2688 * 2, 0);
+                e.setBuffer_offset_atIndex(Some(&tail), 0, 1);
+            }
+            e.dispatchThreads_threadsPerThreadgroup(size(heads * 2688, 1, 1), size(64, 1, 1));
+            let logits = self.linear(e, &tail, "head", heads, 2688, 131072)?;
+            let ids = self.scratch(heads * 4)?;
+            self.run(
+                e,
+                "greedy",
+                &[&logits, &ids],
+                &[],
+                size(heads, 1, 1),
+                size(1, 1, 1),
+            );
+            Ok(ids)
+        })?;
+        // GPU writes are complete; storage is shared on this device.
+        Ok(
+            unsafe { std::slice::from_raw_parts(ids.contents().as_ptr().cast(), heads * 4) }
+                .to_vec(),
+        )
+    }
+}
+fn main() -> Result<()> {
+    let path = std::env::args_os()
+        .nth(1)
+        .context("expected prepared target weights")?;
+    let engine = Verifier::new(Path::new(&path))?;
+    let (mut rx, mut tx) = (io::stdin().lock(), io::stdout().lock());
+    tx.write_all(b"NVR1")?;
+    tx.flush()?;
+    loop {
+        let mut header = [0u8; 8];
+        if rx.read(&mut header[..1])? == 0 {
+            return Ok(());
+        }
+        rx.read_exact(&mut header[1..])?;
+        let rows = u32::from_le_bytes(header[..4].try_into()?) as usize;
+        let heads = u32::from_le_bytes(header[4..].try_into()?) as usize;
+        ensure!(
+            (1..=512).contains(&rows) && (1..=rows).contains(&heads),
+            "invalid verifier request"
+        );
+        let mut x = vec![0; rows * 2688 * 2];
+        rx.read_exact(&mut x)?;
+        let ids = engine.forward(&x, rows, heads)?;
+        tx.write_all(&ids)?;
+        tx.flush()?;
+    }
+}

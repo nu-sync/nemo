@@ -315,6 +315,7 @@ def sorted_padding(lm, positions):
 
 # A helper owns one loaded model. Configuring this only after sidecar authentication
 # keeps ordinary and preview requests independent of the optional numerical path.
+_native_verifier = None
 _prefix_model = None
 _prefix_provider = None
 
@@ -543,6 +544,11 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
                     stages=NO_STAGES, audio_seconds=0.0, pending=None, alternates=(), scheduled=()):
     if max_tokens == 0:
         return
+    if _native_verifier is not None and checkpoint is None and hint and len(embeddings) < 512:
+        result = _native_verifier.decode(model, embeddings, hint, max_tokens)
+        if result is not None:
+            yield from result
+            return
     lm = model.llm
     eos = model.config.eos_token_id
     fit = PREFILL_CHUNK - len(embeddings)

@@ -40,6 +40,10 @@ const PAYLOAD: &[(&str, &[u8])] = &[
         include_bytes!("../scripts/nemo_mtp.py"),
     ),
     (
+        "scripts/nemo_native_verifier.py",
+        include_bytes!("../scripts/nemo_native_verifier.py"),
+    ),
+    (
         "scripts/nemo_registers.py",
         include_bytes!("../scripts/nemo_registers.py"),
     ),

@@ -60,6 +60,8 @@ To read the dictation log for failures, slow steps and regressions, use [read-ne
 
 To run a performance session end to end without the maintainer operating anything, use [drive-nemo-frontier](.agents/skills/drive-nemo-frontier/SKILL.md).
 
+For the experimental Rust/Metal port, use [drive-mlx-rust-port](.agents/skills/drive-mlx-rust-port/SKILL.md) and the [port specification](RUST-MLX-SPEC.mc).
+
 To push toward the 50 ms goal, use [push-nemo-frontier](.agents/skills/push-nemo-frontier/SKILL.md), the outer loop: say where the time goes, pick the idea with the most to give, predict its saving, test it in minutes, and keep or drop it. Read the ledger, or run `uv run scripts/frontier.py status`, before trying an idea.
 
 To check in seconds whether a helper change is faster, use [fast-benchmark-nemo](.agents/skills/fast-benchmark-nemo/SKILL.md), the inner loop.

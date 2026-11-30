@@ -1,0 +1,4 @@
+interface:
+  display_name: "Drive Nemo's Rust inference port"
+  short_description: "Close Nemo’s Rust verifier gap with upstream MLX"
+  default_prompt: "Use $drive-mlx-rust-port to trace Nemo's Rust verifier against upstream MLX, port the largest measured difference, and report the parity and speed evidence."

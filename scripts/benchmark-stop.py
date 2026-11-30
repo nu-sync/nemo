@@ -74,7 +74,7 @@ HOLD_MS = 2500
 # How the daemon starts the helper: src/network.rs.
 HELPER_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 SANDBOX = ROOT / "scripts/local-only.sb"
-IDENTITY_FILES = ("mlx-runner.sh", "mlx-serve.py", "mlx-serve.py.lock", "nemo_mtp.py", "nemo_registers.py",
+IDENTITY_FILES = ("mlx-runner.sh", "mlx-serve.py", "mlx-serve.py.lock", "nemo_mtp.py", "nemo_registers.py", "nemo_native_verifier.py",
                   "nemo_prefix.py", "nemo_prefix_storage.py", "nemo_prepare_prompt_banks.py")
 PERCENTILES = ("p50", "p95", "p99")
 JUDGED = ("total", *PERCENTILES)
@@ -290,6 +290,11 @@ def identity(runner, environment, schedule=PREVIEW_SECONDS):
     for name in IDENTITY_FILES:
         path = runner.parent / name
         digest.update(path.read_bytes() if path.is_file() else b"")
+    if executable := environment.get("NEMO_RUST_VERIFIER"):
+        digest.update(Path(executable).read_bytes())
+        bank = Path(environment["NEMO_RUST_VERIFIER_WEIGHTS"])
+        for name in ("source.json", "1856.metal", "2688.metal", "blocks"):
+            digest.update((bank / name).read_bytes())
     digest.update(json.dumps(environment, sort_keys=True).encode())
     if tuple(schedule) != PREVIEW_SECONDS:
         digest.update(json.dumps(list(schedule)).encode())

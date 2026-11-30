@@ -583,12 +583,23 @@ class HelperProcessTests(unittest.TestCase):
             self.assertNotEqual(first, bench.identity(runner, {"NEMO_MLX_CACHE": "1"}))
             self.assertEqual(first, bench.identity(runner, {}, bench.PREVIEW_SECONDS))
             self.assertNotEqual(first, bench.identity(runner, {}, (2, 4, 6)), "another preview schedule is another subject")
-            for name in ("nemo_mtp.py", "nemo_registers.py", "nemo_prefix.py", "nemo_prefix_storage.py",
+            for name in ("nemo_mtp.py", "nemo_registers.py", "nemo_native_verifier.py", "nemo_prefix.py", "nemo_prefix_storage.py",
                          "nemo_prepare_prompt_banks.py"):
                 with self.subTest(module=name):
                     previous = bench.identity(runner, {})
                     (runner.parent / name).write_text("changed = True\n")
                     self.assertNotEqual(previous, bench.identity(runner, {}))
+
+    def test_rebuilding_native_worker_changes_reference_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bank = Path(directory)
+            worker = bank / "worker"
+            env = {"NEMO_RUST_VERIFIER": str(worker), "NEMO_RUST_VERIFIER_WEIGHTS": str(bank)}
+            for name in ("worker", "source.json", "1856.metal", "2688.metal", "blocks"):
+                (bank / name).write_bytes(b"first")
+            before = bench.identity(bank / "mlx-runner.sh", env)
+            worker.write_bytes(b"rebuilt")
+            self.assertNotEqual(before, bench.identity(bank / "mlx-runner.sh", env))
 
 
 def run_of(ratios, rounds=2, base=100.0, wobble=1.0):

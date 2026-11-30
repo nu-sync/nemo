@@ -327,7 +327,7 @@ def main():
     runtime = args.nemo.parent.parent / "Resources/runtime"
     payload = [args.nemo, runtime / "nemo-speech", runtime / "mlx-serve.py",
                runtime / "mlx-serve.py.lock", runtime / "mlx-runner.sh"]
-    for name in ("nemo_mtp.py", "nemo_registers.py", "nemo_prefix.py", "nemo_prefix_storage.py",
+    for name in ("nemo_mtp.py", "nemo_registers.py", "nemo_native_verifier.py", "nemo_prefix.py", "nemo_prefix_storage.py",
                  "nemo_prepare_prompt_banks.py"):
         module = runtime / name
         if module.is_file():

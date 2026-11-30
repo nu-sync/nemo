@@ -45,6 +45,7 @@ const RUNTIME_FILES: &[&str] = &[
     "mlx-runner.sh",
     "nemo_mtp.py",
     "nemo_registers.py",
+    "nemo_native_verifier.py",
     "nemo_prefix.py",
     "nemo_prefix_storage.py",
     "nemo_prepare_prompt_banks.py",
