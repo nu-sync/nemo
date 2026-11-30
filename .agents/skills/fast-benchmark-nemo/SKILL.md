@@ -33,7 +33,12 @@ can be tried in one sitting. Run commands from the repository root.
 another launcher path in place of `installed` to compare against a different
 helper. `--env NAME=VALUE` tests a setting instead of a code change.
 
-This is the inner loop. When the change belongs to an idea recorded by
+This is the inner loop. A paced comparison in both arm orders can qualify a total request saving
+strictly above 1% when its paired 95% interval excludes zero, p50/p95/p99
+hold or improve, and text is exact. Read repeat spread alongside the
+interval. A warm screen still needs a live paired confirmation.
+
+When the change belongs to an idea recorded by
 [push-nemo-frontier](../push-nemo-frontier/SKILL.md), attach each run to it:
 `uv run scripts/frontier.py attach I-NNN RUN_DIRECTORY`. The script reads the
 verdict and says which step comes next.

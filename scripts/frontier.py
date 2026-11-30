@@ -80,9 +80,9 @@ def stage_of(results):
         raise ValueError("the run did not finish, so it shows nothing")
     if not results.get("comparison"):
         raise ValueError("the run compared nothing. Use --reference, --baseline, or --baseline with --real-time")
-    if results.get("pace") == "real-time":
-        return "real-time"
-    return "screened" if results.get("reference") else "confirmed"
+    if results.get("reference"):
+        return "screened"
+    return "real-time" if results.get("pace") == "real-time" else "confirmed"
 
 
 def summary_of(results, output):
@@ -90,10 +90,15 @@ def summary_of(results, output):
     comparison, verdict = results["comparison"], results.get("verdict") or {}
     low, high = comparison["total"]["interval"]
     quality = results.get("quality") or {}
+    speed_gate = verdict.get("meets_speed_gate")
+    if speed_gate is None and verdict.get("quality") == "pass":
+        speed_gate = verdict.get("meets_gate")
     unverified = set(quality.get("unstable") or []) | set(quality.get("unaccepted") or [])
     return {"stage": stage_of(results), "started": results.get("started"), "output": output,
             "commit": (results.get("revision") or {}).get("commit"),
             "speed": verdict.get("speed", "not judged"),
+            **({"meets_speed_gate": speed_gate} if speed_gate is not None else {}),
+            **({"gate_reason": verdict["reason"]} if verdict.get("reason") else {}),
             "total_percent": round(100 * (comparison["total"]["ratio"] - 1), 1),
             "total_interval": [round(100 * (low - 1), 1), round(100 * (high - 1), 1)],
             **{f"{rank}_percent": round(100 * (comparison[rank]["ratio"] - 1), 1)
@@ -126,6 +131,8 @@ def attach(idea, results, output):
     if run["speed"] != "faster":
         return ("No measurable difference. For an expected small gain, confirm with `--baseline installed "
                 "--rounds 4`; otherwise drop it.")
+    if run["stage"] == "real-time" and not run.get("meets_speed_gate", True):
+        return run.get("gate_reason") or "The paced gain did not meet the keep threshold."
     return {"screened": "Faster in a screen, which is provisional. Next: `--baseline installed`.",
             "confirmed": "Faster against a live baseline. Next: `--baseline installed --real-time`.",
             "real-time": "Faster in real time. It can be kept: `frontier.py close ID kept --result ...`."}[run["stage"]]
@@ -138,12 +145,15 @@ def unmet(idea, evidence, accepted):
         return ("a run changed transcripts. Keeping it needs the maintainer's decision: pass "
                 "--maintainer-accepted once they have given it")
     real = [run for run in idea["runs"] if run["stage"] == "real-time"]
-    if any(run["speed"] == "faster" and not run.get("unverified_transcripts") for run in real):
+    if any(run["speed"] == "faster" and run.get("meets_speed_gate", True)
+           and not run.get("unverified_transcripts") for run in real):
         return None
     if (evidence or "").strip():
         return None
     if real and real[-1].get("unverified_transcripts"):
         return "its real-time run needs exact transcripts from a stable, accepted reference"
+    if real and real[-1]["speed"] == "faster" and not real[-1].get("meets_speed_gate", True):
+        return real[-1].get("gate_reason") or "the paced gain did not meet the keep threshold"
     if real:
         return f"its real-time run was {real[-1]['speed']}, not faster"
     return ("no real-time run is attached, and only real-time runs count against the goal. For a change "

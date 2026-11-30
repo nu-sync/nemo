@@ -825,10 +825,12 @@ def machine_shift(readings):
     return max(readings) / min(readings) - 1 if len(readings) > 1 else 0.0
 
 
-def verdict(comparison, quality, noise, minimum_gain, shift=0.0, same_helper=False):
+def verdict(comparison, quality, noise, minimum_gain, shift=0.0, same_helper=False, paired_paced=False):
     """What a hill-climbing loop needs: is the text intact, and is the candidate faster?
 
-    Judge total time and all three goal percentiles against their repeat noise.
+    A balanced paced replay can resolve a total saving above the required gain
+    with its paired confidence interval. Each goal percentile must hold for release.
+    Other comparisons use the reported repeat spread to screen for changes.
     A repeated slowdown on the complete frozen cohort also counts when a bootstrap
     sample can omit its slowest clip. A clip that is slower or faster
     in every pair counts too, because a change confined to a few clips moves neither
@@ -851,16 +853,77 @@ def verdict(comparison, quality, noise, minimum_gain, shift=0.0, same_helper=Fal
     slower = [name for name in JUDGED if comparison[name]["ratio"] - 1 > margin[name]
               and (comparison[name]["interval"][0] > 1
                    or comparison[name].get("smallest_pass_ratio", 1) - 1 > margin[name])]
-    gains = {name: 1 - comparison[name]["ratio"] for name in JUDGED
+    gains = {name: comparison[name]["ratio"] for name in JUDGED
              if comparison[name]["interval"][1] < 1 and 1 - comparison[name]["ratio"] > margin[name]}
+    total = comparison["total"]
+    if paired_paced and total["ratio"] < 1 - minimum_gain and total["interval"][1] < 1:
+        gains["total"] = total["ratio"]
     if comparison["slower_clips"]:
         slower.append(f"{len(comparison['slower_clips'])} clips")
     if comparison["faster_clips"]:
-        gains[f"{len(comparison['faster_clips'])} clips"] = 1 - comparison["total"]["ratio"]
+        gains[f"{len(comparison['faster_clips'])} clips"] = total["ratio"]
+    speed_gate = not slower and any(1 - ratio >= minimum_gain for ratio in gains.values())
+    if paired_paced:
+        # Compare ratios directly so an exact 1% gain at .99 is not rounded above the threshold.
+        speed_gate = not slower and any(ratio < 1 - minimum_gain for ratio in gains.values())
+        increases = [rank for rank in PERCENTILES if comparison[rank]["ratio"] > 1]
+        if increases:
+            speed_gate = False
+            result["reason"] = f"paced {', '.join(increases)} increased"
     return {**result, "speed": "slower" if slower else "faster" if gains else "no measurable difference",
-            "slower_on": slower, "faster_on": sorted(gains),
-            "meets_gate": bool(not slower and gains and max(gains.values()) >= minimum_gain
-                               and result["quality"] == "pass")}
+            "slower_on": slower, "faster_on": sorted(gains), "meets_speed_gate": speed_gate,
+            "meets_gate": speed_gate and result["quality"] == "pass"}
+
+
+def paired_paced_run(report):
+    """Every scored clip must have a pair in every pass, with both live visit orders represented."""
+    if report["pace"] != "real-time" or report.get("reference") or not report.get("comparison"):
+        return False
+    rounds = range(1, report["rounds"] + 1)
+    visits = report["visits"]
+    if [v["round"] for v in visits] != [r for r in rounds for _ in range(2)]:
+        return False
+    orders = {(a["side"], b["side"]) for a, b in zip(visits[::2], visits[1::2])}
+    if orders != {("baseline", "candidate"), ("candidate", "baseline")}:
+        return False
+    expected = {(side, clip, r, p) for side in ("baseline", "candidate") for clip in report["clip_ids"]
+                for r in rounds for p in range(1, report["passes"] + 1)}
+    samples = report["samples"]
+    actual = {(s["side"], s["clip"], s["round"], s["pass"]) for s in samples}
+    return actual == expected and len(samples) == len(expected) == 2 * report["comparison"]["pairs"]
+
+
+def run_verdict(report):
+    """Apply the same policy to a live run and to its saved measurements."""
+    sides, comparison = report["sides"], report["comparison"]
+    paired = paired_paced_run(report)
+    same = len(sides) == 2 and sides[0]["identity"] == sides[1]["identity"]
+    result = verdict(comparison, report["quality"], report["noise"], report["minimum_gain"],
+                     machine_shift(report["machine_ms"]), same, paired_paced=paired)
+    if report["pace"] == "real-time" and comparison and not paired and result.get("speed") != "not judged":
+        result.update(meets_gate=False, meets_speed_gate=False,
+                      reason="confirm against a live baseline in both visit orders")
+    return result
+
+
+def reevaluate(run, output):
+    """Read a completed comparison and optionally save the new verdict in a fresh directory."""
+    source = run / "results.json"
+    data = source.read_bytes()
+    report = json.loads(data)
+    if report.get("state") != "complete" or not report.get("comparison"):
+        raise ValueError("reevaluation needs a complete comparison")
+    if any(rank not in report["comparison"] for rank in PERCENTILES):
+        raise ValueError("the saved comparison is missing a goal percentile")
+    previous = report["verdict"]
+    report["verdict"] = run_verdict(report)
+    provenance = {"source": str(source.resolve()), "sha256": hashlib.sha256(data).hexdigest(), "previous": previous}
+    if output:
+        output.mkdir(parents=True, exist_ok=False)
+        report["reevaluated_from"] = provenance
+        (output / "results.json").write_text(json.dumps(report, indent=2) + "\n")
+        (output / "summary.md").write_text(scorecard(report) + "\n")
+    return {**provenance, "current": report["verdict"]}
 
 
 def rank_note(count):
@@ -911,9 +974,9 @@ def scorecard(report):
                          f"{100 * (low - 1):+.1f}% to {100 * (high - 1):+.1f}% | "
                          + (f"{100 * noise[name]:.1f}%" if name in noise else "") + " |")
         judged = verdict.get("slower_on") or verdict.get("faster_on")
-        lines += ["", "Noise is how far one helper's own passes lie apart; a change counts when it is "
-                  "more than twice that, and more than 1%. A percentile that slows by that margin "
-                  "on every complete paired pass also counts. "
+        lines += ["", "Noise shows the repeat spread. In a complete paced comparison in both visit orders, "
+                  f"a total gain above {100 * report.get('minimum_gain', .01):g}% with a 95% interval excluding zero "
+                  "can qualify if p50, p95 and p99 hold. Screens use twice the spread and the 1% floor. "
                   f"Verdict: {verdict.get('speed', 'not judged')}"
                   + (f" on {' and '.join(judged)}" if judged else "")
                   + (f" ({verdict['reason']})" if verdict.get("reason") else "")
@@ -1103,6 +1166,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--output", type=Path,
                         help="new evidence directory (default: artifacts/performance/stop-DATE-TIME)")
+    parser.add_argument("--reevaluate", type=Path, metavar="RUN",
+                        help="reevaluate a saved comparison without running the model; --output saves a new copy")
     parser.add_argument("--candidate", default=str(ROOT / "scripts/mlx-runner.sh"),
                         help="launcher beside the helper to measure, or `installed` (default: this checkout's)")
     parser.add_argument("--baseline", help="launcher to load and compare against, or `installed` for the app's")
@@ -1157,6 +1222,15 @@ def main():
     parser.add_argument("--ledger", type=Path, default=ROOT / "artifacts/performance/stop-ledger.jsonl")
     parser.add_argument("--seed", type=int, default=1729)
     args = parser.parse_args()
+    if args.reevaluate:
+        try:
+            result = reevaluate(args.reevaluate, args.output)
+        except (ValueError, OSError, KeyError) as error:
+            parser.error(f"could not reevaluate saved run: {error}")
+        print(json.dumps(result, indent=2))
+        return
+    if not 0 <= args.minimum_gain < 1:
+        parser.error("--minimum-gain must be a fraction from 0 up to (but excluding) 1")
     if any(value is not None and value < 1 for value in (args.rounds, args.passes)) or args.calibrate < 0:
         parser.error("--rounds and --passes must be positive")
     if args.reference and (args.baseline or args.save_reference):
@@ -1257,10 +1331,7 @@ def main():
                     calm(live, args)
                     visit(args, side, round_index, side["clips"], live, report, save)
         judge()
-        report["verdict"] = verdict(
-            report["comparison"], report["quality"], report["noise"], args.minimum_gain,
-            machine_shift(report["machine_ms"]),
-            bool(args.reference) and sides[-1]["identity"] == report["reference"]["identity"])
+        report["verdict"] = run_verdict(report)
         report["state"] = "complete"
     except BaseException as error:
         report.update(state="incomplete", reason=str(error) or type(error).__name__)
