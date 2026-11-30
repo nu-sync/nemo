@@ -2262,4 +2262,15 @@ Stock/candidate visit order reversed each round. Total time fell 2.74% (95% pair
 
 A synchronous copy took 6.99% longer in a paired paced replay. Starting the read after Stop during encoding saved 3.56% and 2.83% in two prototype runs. One native prototype window produced a 195.08 ms river request with 0.01 ms exposed waiting for the bank. The signed candidate took 156.22 and 156.78 ms on that clip.
 
-Explicit preparation generated 46.94 MB of files in 11.7 s from 21.58 GB of authenticated local weights. Four helper loads per arm had medians of 1,586 ms installed and 1,939 ms enabled. Two pairs of whole-recording visits changed mean CPU power by −0.19 and +0.22 W, GPU power by +0.11 and −0.27 W, and the sampled median helper footprint by +6.45 and −10.57 MiB. Each admitted final allocated a temporary 15.65 MB buffer. The feature requires explicit preparation and an opt-in launcher. [Preparation and benchmark commands](benchmarking.md#benchmark-the-opt-in-prompt-prefix)
+Explicit preparation generated 46.94 MB of files in 11.7 s from 21.58 GB of authenticated local weights. Four helper loads per arm had medians of 1,586 ms installed and 1,939 ms enabled. Two pairs of whole-recording visits changed mean CPU power by −0.19 and +0.22 W, GPU power by +0.11 and −0.27 W, and the sampled median helper footprint by +6.45 and −10.57 MiB. Each admitted final allocated a temporary 15.65 MB buffer. The feature requires explicit preparation and an opt-in launcher. [Opt-in implementation and reproduction commands](https://github.com/nu-sync/nemo/pull/53)
+
+## Recheck the paired Mamba scan on current main
+
+The corrected paired scan shares B and C input loads across two Mamba channels and prepares the matching BF16 Metal variant when the model loads. Earlier paced runs reported 1.43% and 2.08% savings. A new signed candidate repeated the comparison against the current helper, after the benchmark-rule change in [PR #52](https://github.com/nu-sync/nemo/pull/52).
+
+| Typical 5–15 s final inference, 24 clips | Stock p50 / p95 / p99 | Paired scan p50 / p95 / p99 | Total saving |
+| --- | ---: | ---: | ---: |
+| Two paced rounds, n=48 per arm | 109.67 / 159.18 / 241.99 ms | 107.79 / 158.60 / 238.92 ms | 0.95% |
+| Four independent paced rounds, n=96 per arm | 109.67 / 159.07 / 239.83 ms | 108.05 / 158.08 / 240.01 ms | 0.61% |
+
+The 95% paired interval for the larger run was 0.26–0.95% faster. All 24 raw reference strings matched. The 10.87 s field report set both p99 values in the same visit order, with a 0.18 ms increase. The scan missed the requested total-time and tail gates on current main. Its new code was left out of the runtime.
