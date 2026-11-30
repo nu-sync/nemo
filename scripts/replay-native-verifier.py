@@ -64,8 +64,8 @@ def mlx_arm(model_dir):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--worker", action="append", type=Path, required=True)
-    parser.add_argument("--weights", type=Path, required=True)
+    parser.add_argument("--worker", action="append", type=Path, default=[])
+    parser.add_argument("--weights", type=Path)
     parser.add_argument("--mlx", type=Path, help="provisioned MLX profile for a matched full pass")
     parser.add_argument("--repeats", type=int, default=6)
     parser.add_argument("--output", type=Path, required=True)
@@ -73,15 +73,17 @@ def main():
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be positive")
+    if bool(args.worker) != bool(args.weights) or not (args.worker or args.mlx):
+        parser.error("provide --worker with --weights, --mlx, or both")
     paths = [path.resolve() for path in args.worker]
     if len(set(paths)) != len(paths):
         parser.error("provide distinct worker paths")
-    bank = args.weights.resolve()
+    bank = args.weights.resolve() if args.weights else None
     captures = [fixture(path) for path in args.captures]
     result = {
         "workers": {str(path): digest(path) for path in paths},
-        "weights": str(bank),
-        "source": json.loads((bank / "source.json").read_text()),
+        "weights": str(bank) if bank else None,
+        "source": json.loads((bank / "source.json").read_text()) if bank else None,
         "mlx": str(args.mlx) if args.mlx is not None else None,
         "captures": {},
     }
