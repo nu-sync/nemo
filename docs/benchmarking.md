@@ -178,16 +178,25 @@ line to `artifacts/performance/stop-ledger.jsonl`.
 
 The comparison reports total request time, p50, p95 and p99 with 95%
 intervals from resampling clips. It also reports the median per-clip ratio.
-A change counts when its interval excludes zero and it exceeds both 1% and
-twice the repeat spread for that measure. A slowdown at a goal percentile
-also counts when it exceeds those thresholds on every complete paired
-pass across at least two passes. This catches a rare slow clip that can
-disappear when resampling the corpus.
-A 13-second screen usually resolves about 2%. A gain of 1% needs more rounds of
-the bracketed comparison, `--baseline installed --rounds 4`, and is worth
-keeping once that run confirms it. Add rounds, not budget: a longer load heats
-the machine until macOS caps the GPU.
+A completed paced comparison against a live baseline in both visit orders
+qualifies on total request time when its measured saving exceeds 1%, its
+paired 95% interval excludes zero, and p50, p95 and p99 each hold or
+improve. `--minimum-gain` sets the required saving. For example, a 2%
+saving with a 95% interval of 0.4–3.6% can qualify when all three percentiles
+hold. Repeat spread remains visible alongside the interval.
+
+Warm and saved-reference screens use a 1% floor and twice the repeat
+spread for each measure. An increase at a goal percentile can also count
+as a slowdown when it exceeds those thresholds on every complete paired
+pass. This catches a rare slow clip that can disappear when resampling the
+corpus. Use `--baseline installed --real-time --rounds 4` to confirm a
+small gain. Longer warm loads heat the machine and can cap GPU frequency.
 Clips slower or faster in every pair by more than 20% count on their own.
+
+Use `uv run --no-project scripts/benchmark-stop.py --reevaluate RUN` to
+show a completed comparison's original and current verdicts. Add
+`--output NEW_DIRECTORY` to save the reevaluated report for `frontier.py attach`.
+The new report records the source path, its SHA-256 and the original verdict.
 
 - **Go by the verdict line**, not the headline percentage.
 - **Any changed transcript fails the run.** `--accept-transcripts` records new

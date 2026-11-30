@@ -97,6 +97,19 @@ class IdeaTests(unittest.TestCase):
         frontier.attach(mine, SCREEN, "runs/d")
         self.assertNotIn("in a row", frontier.attach(mine, flat, "runs/e"), "a gain among the last three resets it")
 
+    def test_real_time_reference_and_failed_speed_gate_cannot_release_an_idea(self):
+        mine = idea()
+        screen = run(pace="real-time", reference={"saved": "earlier"})
+        self.assertIn("provisional", frontier.attach(mine, screen, "screen"))
+        self.assertIsNotNone(frontier.unmet(mine, None, False))
+        trial = {**REAL, "verdict": {"speed": "faster", "meets_speed_gate": False,
+                                      "meets_gate": False, "reason": "paced p99 increased"}}
+        self.assertIn("paced p99 increased", frontier.attach(mine, trial, "paced"))
+        self.assertIn("paced p99 increased", frontier.unmet(mine, None, False))
+        trial["verdict"] = {"speed": "faster", "meets_speed_gate": True, "meets_gate": True}
+        self.assertIn("can be kept", frontier.attach(mine, trial, "confirmed"))
+        self.assertIsNone(frontier.unmet(mine, None, False))
+
     def test_an_idea_is_kept_only_with_a_faster_real_time_run_or_stated_evidence(self):
         mine = idea()
         with self.assertRaisesRegex(ValueError, "no real-time run is attached"):

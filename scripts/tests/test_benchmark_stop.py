@@ -717,6 +717,58 @@ class ResultTests(unittest.TestCase):
         small = self.judged(run_of([.985] * 12), minimum_gain=.01)[2]
         self.assertEqual((small["speed"], small["meets_gate"]), ("faster", True), "a 1.5% gain counts")
 
+    def test_repeated_live_paced_gains_use_paired_evidence_and_hold_each_goal_percentile(self):
+        samples = run_of([.98] * 12, wobble=1.05)
+        comparison, noise, _ = self.judged(samples)
+        report = {"state": "complete", "pace": "real-time", "samples": samples, "rounds": 2, "passes": 1,
+                  "clip_ids": sorted({s["clip"] for s in samples}), "comparison": comparison,
+                  "noise": noise, "quality": {"changed": {}, "unstable": {}, "unaccepted": []},
+                  "minimum_gain": .01, "machine_ms": [1, 1],
+                  "sides": [{"identity": "stock"}, {"identity": "candidate"}],
+                  "visits": [{"round": r, "side": side} for r, sides in
+                             [(1, ("baseline", "candidate")), (2, ("candidate", "baseline"))] for side in sides]}
+        # A positive interval may include savings below the 1% point-estimate threshold.
+        comparison["total"] = {"ratio": .98, "interval": [.97, .996]}
+        self.assertTrue(bench.run_verdict(report)["meets_gate"])
+        for ratio, high, minimum in ((.99, .996, .01), (.98, 1., .01), (.98, .996, .025)):
+            with self.subTest(ratio=ratio, high=high, minimum=minimum):
+                uncertain = {**comparison, "total": {"ratio": ratio, "interval": [.97, high]}}
+                self.assertFalse(bench.run_verdict({**report, "comparison": uncertain,
+                                                   "minimum_gain": minimum})["meets_gate"])
+        for key, value in (("pace", "warm"), ("reference", {"saved": "earlier"}),
+                           ("sides", [{"identity": "same"}] * 2), ("visits", report["visits"][:2]),
+                           ("visits", [*report["visits"][:3], report["visits"][0]]),
+                           ("samples", [*samples[:-1], samples[0]]), ("machine_ms", [1., 1.5])):
+            with self.subTest(key=key):
+                self.assertFalse(bench.run_verdict({**report, key: value})["meets_gate"])
+        four_rounds = {**report, "rounds": 4, "samples": run_of([.98] * 12, rounds=4),
+                       "visits": report["visits"] + [{**v, "round": v["round"] + 2} for v in report["visits"]],
+                       "comparison": {**comparison, "pairs": comparison["pairs"] * 2}}
+        self.assertTrue(bench.run_verdict(four_rounds)["meets_gate"])
+        self.assertFalse(bench.run_verdict({**four_rounds, "visits": report["visits"]})["meets_gate"])
+        # Warm confirmations retain their inclusive configurable minimum once a gain clears the noise.
+        boundary = {**comparison, "total": {"ratio": .75, "interval": [.74, .76]}}
+        self.assertTrue(bench.run_verdict({**report, "pace": "warm", "minimum_gain": .25,
+                                          "comparison": boundary})["meets_gate"])
+        self.assertFalse(bench.run_verdict({**report, "minimum_gain": .25, "comparison": boundary})["meets_gate"])
+        for key in ("changed", "unstable", "unaccepted"):
+            quality = {**report["quality"], key: ["c0"]}
+            self.assertFalse(bench.run_verdict({**report, "quality": quality})["meets_gate"])
+        for rank in bench.PERCENTILES:
+            regressed = {**comparison, rank: {**comparison[rank], "ratio": 1.001}}
+            v = bench.run_verdict({**report, "comparison": regressed})
+            self.assertFalse(v["meets_gate"])
+            self.assertFalse(v["meets_speed_gate"])
+            self.assertIn(rank, v["reason"])
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "results.json"
+            saved = json.dumps({**report, "verdict": {"speed": "no measurable difference"}})
+            source.write_text(saved)
+            evaluation = bench.reevaluate(source.parent, None)
+            self.assertTrue(evaluation["current"]["meets_gate"])
+            self.assertEqual(evaluation["previous"]["speed"], "no measurable difference")
+            self.assertEqual(source.read_text(), saved)
+
     def test_a_change_inside_the_noise_is_not_called_faster_or_slower(self):
         for ratio in (.97, 1.03, .92, 1.08):  # twice the 5% noise is 10%
             _comparison, noise, verdict = self.judged(run_of([ratio] * 12, wobble=1.05))
