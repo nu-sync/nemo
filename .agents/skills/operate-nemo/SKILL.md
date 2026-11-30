@@ -45,6 +45,8 @@ uv run --no-project --python 3.13 python .agents/skills/operate-nemo/scripts/ver
 
 This mode enables paste in the test daemon’s private config. The helper checks the foreground PID before Start and Stop. After Nemo sends the paste keystroke, the editor checks its focused text view for the spoken fixture and compares the inserted string with the clipboard. The verifier claims that clipboard generation, overwrites it with a sentinel, calls `nemo copy-last`, and checks exact recovery. It closes the scratch editor and restores the original clipboard when it still owns it.
 
+[View the contact sheet from a live run](../../../docs/images/scratch-editor-contact-sheet.png) to see the pasted text, the replacement clipboard value, and the exact text recovered by `nemo copy-last`.
+
 In `steps.json`, check the matching dictation ID, the `scratch paste` receipt, `exact recall matched`, and `clipboard cleanup`. The receipt reports Nemo’s `stop_to_dispatch_ms` from the delivery event and the same-host wall-clock interval from invoking CLI Stop to insertion in the text view. Each run measures one spoken fixture.
 
 For idle unloading, latency analysis or offline verification, use the corresponding [project journey](../verify-nemo/references/journeys.md), [telemetry guide](../read-nemo-telemetry/SKILL.md), or [offline check](../verify-offline/SKILL.md).
