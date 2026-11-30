@@ -1828,3 +1828,44 @@ A wrong first suffix token added a target round and about 35 ms. Both
 experiments were dropped. The fixed inputs and counterexamples are in
 `structural-research/` and `native-recovery-research/replacement/` in
 the same evidence directory.
+
+## Keep the optional timestamp decoder lazy during dictation
+
+The managed checkpoint contains 39 FP32 timestamp decoder weights totaling
+201,011,936 bytes. The ordinary HTTP transcription and preview handlers use
+the acoustic encoder and language model. The strict loader assigns all the
+weights and validates both tokenizers. Evaluating only the dictation
+parameters lets the optional head keep its MLX file-backed arrays until a
+caller requests alignment.
+
+In eight visits across two orders, ordinary requests held 201,028,100 fewer
+active MLX bytes. Measured process footprint after transcription and a preview
+was 205–214 MB lower across order-matched visits. A separate run with speculative
+decoding disabled confirmed the same lazy state. Eight fresh-process
+recording-start visits returned the same text, with median time from launch
+to first text of 2.968 s eager and 2.992 s lazy. The CPU and GPU counters
+through first text and worker completion summed to 47.3 and 45.8 J.
+
+An instrumented alignment request materialized all 39 tensors and returned
+identical words and speaker segments in both orders. After the first
+compiler visit, eager first alignment took 899–903 ms and lazy first
+alignment took 902–1,026 ms. Repeats took 549–564 ms. Nemo's dictation
+interface returns text only. Changing the checkpoint's shape, removing a
+required tensor, truncating its file or corrupting the tokenizer still
+failed strict startup. Local evidence is in
+`artifacts/performance/overnight-nov30/lazy-timestamp-research/`.
+
+On a normal recording-speed visit, all 38 original WAVs matched both
+forms of their frozen transcripts. The 24 typical requests measured
+92.3 / 128.5 / 129.8 ms eager and 92.6 / 129.5 / 132.3 ms lazy.
+In a second four-clip comparison, the visit order was lazy, eager, eager,
+lazy. The typical p99 recording took 131.2, 133.0, 130.8 and 129.6 ms.
+The typical p95 recording took 129.6, 129.4, 129.0 and 129.6 ms. The long
+median recording took 182.5, 179.7, 181.6 and 179.6 ms. All 16 responses
+matched. The higher p99 from the full visit reversed in both pairs.
+
+In that four-clip comparison the lazy helper's median physical footprint
+was 206 and 209 MB lower in the two orders. Device GPU power was
+11.60, 11.46, 11.35 and 11.28 W across the four visits. This change is
+kept for ordinary dictation memory. See
+`artifacts/performance/overnight-nov30/native-timestamp-{all,bracket}`.

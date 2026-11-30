@@ -85,6 +85,12 @@ actually launched and its helper identity. A shared target directory can give
 both arms the same binary. Match the formatter setting and check raw and
 formatted outputs independently.
 
+Compare whole-recording joules and average watts on the same clips with
+matched observation windows and balanced visit orders. A larger saved visit
+can supply per-clip latencies and transcript references. Its energy reading
+covers every recording in that visit. Report GPU, CPU and memory counters
+with their own units and identify overlapping channels.
+
 For a 15–30 s change, screen the affected recording and a nearby control.
 Use `benchmark-stop.py --suite long` for a helper change. Use the Rust
 recorder when the proposed saving depends on which preview completes or
