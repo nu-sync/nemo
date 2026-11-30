@@ -341,6 +341,30 @@ class DraftTests(unittest.TestCase):
                                              audio_seconds=21, alternates=[older])
                     self.assertEqual(list(tokens), list(range(1, 18)))
 
+        # An inserted old token puts the verified 48-token splice's bonus at old
+        # position 56. The next normal draft must rejoin at 57 and keep all eight IDs.
+        model.config.eos_token_id = [87]
+        older = list(range(1, 16))
+        with patch.object(model.llm, "lm_head", side_effect=lambda h: ((h + 1) == mx.arange(128)).astype(mx.float32)), \
+             patch("nemo_mtp.propose", next_token):
+            for wrong_at, depth, width in ((None, 8, 17), (57, 8, 8), (65, 8, 8), (35, 8, None), (None, 3, None)):
+                with self.subTest(splice_error=wrong_at, draft_depth=depth):
+                    offered = [*range(1, 7), 111, *range(7, 74)]
+                    if wrong_at is not None:
+                        offered[wrong_at] = 111
+                    model.llm.backbone.verification_batches.clear()
+                    with patch("nemo_mtp.extend_verified_splice", wraps=nemo_mtp.extend_verified_splice) as resume:
+                        result = verified_tokens(model, mx.zeros((2, 1)), None, depth, 100,
+                                                 offered, audio_seconds=28.1, alternates=[older])
+                        self.assertEqual(list(result), list(range(1, 88)))
+                    if width is None:
+                        resume.assert_not_called()
+                    else:
+                        resume.assert_called_once()
+                        self.assertEqual(resume.call_args.args[:3], (list(range(57, 65)), offered, 57))
+                        self.assertIn(list(range(56, 57 + width)), model.llm.backbone.verification_batches)
+
+
     def test_stage_clock_charges_each_interval_to_the_stage_that_ends_it(self):
         import nemo_mtp
 
@@ -500,6 +524,27 @@ class DraftTests(unittest.TestCase):
                     self.assertIs(result, natural)
                 else:
                     self.assertEqual(result, offered[2:first_wrong])
+
+    def test_verified_splice_retains_the_full_mtp_draft_when_either_witness_disagrees(self):
+        from nemo_mtp import extend_verified_splice
+
+        offered = list(range(100, 176))
+        start = 57
+        draft = offered[start:start + 8]
+        for mismatch in (start, start + 7, start + 8):
+            old_scores = [*offered, 11]
+            old_scores[mismatch] = 99
+            self.assertIs(extend_verified_splice(draft, offered, start, 100, old_scores), draft)
+        wrong_mtp = [99, *draft[1:]]
+        self.assertIs(extend_verified_splice(wrong_mtp, offered, start, 100, [*offered, 11]), wrong_mtp)
+        for absent in (None, [], offered[:-1]):
+            self.assertIs(extend_verified_splice(draft, offered, start, 100, absent), draft)
+        old_scores = [*offered, 11]
+        old_scores[start + 9] = 99
+        self.assertEqual(extend_verified_splice(draft, offered, start, 100, old_scores), offered[start:start + 9])
+        self.assertIs(extend_verified_splice(draft, offered, start, 9, [*offered, 11]), draft)
+        self.assertEqual(extend_verified_splice(draft, offered, start, 11, [*offered, 11]), offered[start:start + 10])
+
 
     def test_recovery_suffix_must_have_a_unique_nearby_anchor_and_extend_the_draft(self):
         from nemo_mtp import reanchor_hint

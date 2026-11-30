@@ -424,6 +424,16 @@ def supported_suffix_length(offered, first_pass, start, limit, eos):
     return position - start
 
 
+def extend_verified_splice(proposals, offered, start, remaining, first_pass):
+    """Extend the ordinary MTP draft from the original offer after a fully verified splice."""
+    if (not proposals or len(first_pass or ()) != len(offered) + 1
+            or offered[start:start + len(proposals)] != proposals):
+        return proposals
+    # Keep a supported EOS eligible. The verifier trims the combined draft at its first EOS.
+    width = supported_suffix_length(offered, first_pass, start, min(24, remaining - 1), ())
+    return offered[start:start + width] if width > len(proposals) else proposals
+
+
 def supported_recovery_draft(proposals, offered, accepted, depth, remaining, limit, eos, first_pass, allow_shift=False):
     """Keep the full MTP proposal and append a suffix corroborated by its original target positions."""
     if not first_pass:
@@ -521,6 +531,7 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
         if initial_draft:
             stages.count(alternate_proposals=len(initial_draft))
     first_recovery = True
+    splice_start = None
     while remaining and current not in eos:
         # The caller handled the tokens yielded so far.
         stages.mark("emit")
@@ -535,6 +546,7 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
                 proposals = reanchor_hint(offered, confirmed, depth, remaining)
             extend = (first_recovery and recover_hint and not proposals
                       and (long_recording or rejected - 1 >= 2 * depth))
+            full_older_splice = first_recovery and long_recording and len(proposals) == 48 and bool(first_pass)
             first_recovery = False
             if proposals:
                 recover_hint = False
@@ -548,6 +560,12 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
                     draft_hidden = lm.mtp(embedding, draft_hidden[:, -1:], draft_cache)
             if draft_tokens:
                 proposals = mx.stack(draft_tokens).tolist()
+            if splice_start is not None:
+                extended = extend_verified_splice(proposals, offered, splice_start, remaining, first_pass)
+                if extended is not proposals:
+                    stages.count(resumed_splice_extra=len(extended) - len(proposals))
+                    proposals = extended
+                splice_start = None
             stages.mark("draft")
             # Keep the original verification batch shape when a draft hits EOS.
             for i, token in enumerate(proposals):
@@ -584,6 +602,9 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
             if widened and accepted < 8:
                 depth = 8
                 widened = False
+            if full_older_splice and accepted == 48:
+                # The fully verified splice and its bonus locate the next old position.
+                splice_start = unique_anchor(offered, output[-3:], len(confirmed) + len(output))
             if recover_hint:
                 confirmed.extend(output)
             # The round that ends the transcript needs no caches for a next round.
