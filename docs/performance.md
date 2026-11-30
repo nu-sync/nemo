@@ -2001,3 +2001,33 @@ measured 1.4% less total time (0.8–2.3%). The matched 26.59 s river
 requests held identical active MLX bytes between finals. Their true
 request peaks differed by 11–16 KiB. The scan remains an experiment.
 See `scan-load-paced` and `mtp-compact-gemv/river-scan-memory` in the same directory.
+
+## The earlier word on the 5.83 second incident recording
+
+The scheduled preview said “checked” and the later pause said “check”.
+The next ten tokens matched across both offers. Using the earlier word
+with the later ending let the full target accept all 16 tokens on the
+first pass. Four alternating requests on the original recording averaged
+79.5 ms with this draft and 129.9 ms with the normal selection.
+
+Reversing which offer held the correct word added 46.5 ms. A real
+superseded preview on a different recording supplied “catalog” where
+the newer draft correctly said “catalogue”. Promoting that earlier
+preview cost 55.8 ms. Trying a comma in the design-review hint saved
+38.5 ms, but the same rule misplaced a comma on six of seven eligible
+original offers. One such request took 35.7 ms longer. All 38 requests
+across the six test cases returned the same raw and formatted text,
+and all 13 instrumented responses matched the greedy token sequence.
+These are fixed-header experiments on the merged helper. They measure
+the cost of choosing the wrong branch before the first target pass.
+See `artifacts/performance/overnight-nov30/canonical-prepass/`.
+
+On a library recording with a short pause before Stop, an early end-of-text
+check seemed to save another recovery pass. The condition never ran on that
+recording. Four visits in candidate, stock, stock, candidate order took
+211.90, 227.26, 227.20 and 227.78 ms. Time outside the final helper was
+2.64, 22.08, 22.09 and 22.30 ms. The first candidate visit spent longer
+inside the final helper than the two stock visits. Every visit verified
+the same IDs and used 24 draft heads and three recovery rounds. Earlier
+traces put Stop inside an in-flight preview layer group. See
+`artifacts/performance/overnight-nov30/native-early4-tail-trace/`.

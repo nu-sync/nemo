@@ -101,6 +101,17 @@ extended set of 24 clips gives p95 and p99 different ranks. Run it with
 Report the source count and whether the same recording supplies both
 tails. The six original clips also appear in the extended set.
 
+If a recording gets faster even though the proposed change never ran on
+it, repeat that recording in both orders. Compare time from Stop to the
+final handler with time inside it. In one library recording, all four
+visits used the same 24 draft heads and three recovery rounds, while
+time outside the final handler ranged from about 3 to 22 ms.
+
+When an earlier draft supplies a correction, keep the original offer and
+the first rejected token in the evidence. Try the same rule on a recording
+where the newer word was correct. An earlier spelling can save a full
+target pass or add one, even when both final transcripts match.
+
 Keep a short evidence trail from the observation through the hypothesis, search
 source, probe and decision. Retain the counterexample that changed the design,
 along with result paths and the scope of each check. The
