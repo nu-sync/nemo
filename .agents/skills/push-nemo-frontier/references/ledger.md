@@ -8,12 +8,14 @@ The tables below the budget are rendered from `ideas.jsonl` by
 ideas with the script, and it rewrites them. Ideas I-001 to I-024 were recorded
 before predictions were kept, so they have none.
 
-## Where things stand (2026-11-29)
+## Where things stand (2026-11-30)
 
 | Step, typical 5–15 s recording | p50 | p95 | p99 |
 | --- | ---: | ---: | ---: |
 | Request, original paced replay on `6446c11` (24 clips) | 96.4 ms | 116.8 ms | 117.2 ms |
 | Request, installed-first paced replay (24 clips) | 95.0 ms | 115.8 ms | 117.7 ms |
+| Request, installed control for the register kernel (24 clips) | 95.2 ms | 114.5 ms | 115.9 ms |
+| Request, register kernel prepared during recording (24 clips) | 91.6 ms | 111.6 ms | 112.8 ms |
 | Request, installed field build `f5c6d3e0b153` (4 dictations) | 131.5 ms | 202.7 ms | 202.7 ms |
 | Time outside inference in those dictations | 1.75 ms | 2.05 ms | 2.05 ms |
 | Stop to paste dispatch in those dictations | 133.3 ms | 204.7 ms | 204.7 ms |
@@ -56,6 +58,7 @@ and final transcript checks.
 | I-031 | Finish a single acoustic window without advancing speaker state | 3 ms | Encoder outputs matched bit for bit on four model inputs. Shipped in 6446c11. |
 | I-032 | Combine sorted expert outputs in their original route order | 2 ms | Target hidden states matched bit for bit on four model inputs. Warming kernels removed the observed 85 ms first-use penalty. Shipped in 6446c11. |
 | I-033 | Confirm sustained quiet while preserving the preview audio cutoff | 0 ms | Focused requests fell from 121/139 to 91/93 ms. Combined p95 fell from 139.8 to 116.8 ms and p99 from 157.2 to 117.2 ms. Shipped in 6446c11. |
+| I-037 | Decode sparsely used expert weights directly into NAX registers | 4 ms | The 24-clip Rust recording replay moved p50/p95/p99 from 95.2/114.5/115.9 to 91.6/111.6/112.8 ms. All 38 raw and formatted transcripts matched. The packaged helper reduced total request time by 3.2% (95% interval 2.1–4.3%) in the independent paced benchmark. |
 
 ## Tried and dropped
 
@@ -86,7 +89,6 @@ and final transcript checks.
 | I-022 | Explain why field requests run slower than the benchmark's | proposed | 193 ms against 157 ms on the same build | other GPU users, hint quality or the recording mix, told apart |
 | I-023 | Measure the battery cost of the hold and the refresh | proposed | About 9 W while recording; a day is unmeasured | a series on battery power |
 | I-024 | Reproduce the Rust test binary's intermittent crash | proposed | SIGSEGV or SIGABRT about 1 run in 15, tied to no change | a reproduction |
-| I-037 | Decode sparsely used expert weights directly into NAX registers | proposed | 68–73 percent of the 32-row weight tiles are at most half full. The 16- and 64-row tiling experiments already lost. Check every BF16 output before timing. | screen it: `benchmark-stop.py --reference` |
-| I-039 | Reuse bit-identical fixed-prompt expert rows inside the full verifier | proposed | The first 56 prompt rows matched at every one of 23 expert layers when three distinct captures used the same 289- or 320-position dispatch. At native lengths, only 350 of 1,288 input rows matched between design review and project update. An oracle with a free, correct prefix saved 3.6–4.0 ms across the expert layers. | Probe native dispatch-length ranges on all 38 fixtures. Verify each reused row and the raw and formatted transcript, and measure the cache comparison, memory per length, and end-to-end tail before keeping. |
+| I-039 | Reuse bit-identical fixed-prompt expert rows inside the full verifier | proposed | All 38 fixed-draft captures produced six distinct patterns for the first 56 prompt inputs and outputs across 23 expert layers. Eighteen typical clips shared one pattern at native lengths of 165–270. A free exact prefix saved 3.6–4.0 ms in isolated expert work. | Test one 6.6 MiB prefix from the common lengths. Prove exact fallback for unseen lengths and inputs, time complete requests including lookup, and measure retained memory before a retention decision. |
 
 <!-- ideas:end -->

@@ -1522,6 +1522,34 @@ the first project-update verification took 117.7 ms in each candidate visit
 and 121.6–125.3 ms installed. Every visit returned the same transcript.
 [MLX Metal library cache](https://github.com/ml-explore/mlx/blob/36969c094354086e15d2a327a9c50feb20b9cf11/mlx/backend/metal/device.cpp#L826-L843)
 
+The revised preparation timing then passed a complete 38-clip replay.
+The installed comparison for typical clips came from the preceding
+candidate-first pair. The short and long controls came from an earlier
+quiet installed replay. Every raw and formatted result matched the frozen
+controller output. No field dictation overlapped these samples.
+
+| Recording range | Clips | Installed request p50 / p95 / p99 | Revised request p50 / p95 / p99 |
+| --- | ---: | --- | --- |
+| Under 5 s | 8 | 101.0 / 119.4 / 119.4 ms | 97.6 / 102.3 / 102.3 ms |
+| 5–15 s | 24 | 95.2 / 114.5 / 115.9 ms | 91.6 / 111.6 / 112.8 ms |
+| Over 15 s | 6 | 167.2 / 364.6 / 364.6 ms | 162.5 / 361.0 / 361.0 ms |
+
+For typical recordings, the paired 95% bootstrap intervals for the
+savings were 2.3–5.3 ms at p50, 0.3–3.4 ms at p95 and 2.3–3.4 ms at p99.
+At this sample size, p95 selects the second-slowest request and p99 selects
+the slowest. See `shipping/audited.json` for each comparison.
+
+The standard Stop benchmark tested the packaged helper twice per side in
+opposite orders. It replays the interval from the scheduled preview to Stop,
+so its hints differ from the Rust controller's pause-aware schedule. Across
+48 requests per side (24 distinct clips), p50 / p95 / p99 went from
+112.9 / 164.2 / 245.9 ms to 109.4 / 158.6 / 244.4 ms. The total request
+time fell 3.2% (95% interval 2.1–4.3%, repeat spread 0.21%). The p95
+interval crossed zero. Both builds took longest on the same field-report
+fixture. All 96 samples were accepted, with exact text and no samples
+discarded. The benchmark returned `faster` and passed its gate. See
+`official-paced/results.json`.
+
 ### What can be reused from a recording preview
 
 - Giving a forecast the exact Stop time and filling the final 100 ms with
@@ -1534,8 +1562,14 @@ and 121.6–125.3 ms installed. Every visit returned the same transcript.
   320 positions, all 1,288 inputs and outputs matched across all three
   clips. All three produced the same target token decisions after padding.
   Giving each layer the correct cached prefix for free saved 3.6–4.0 ms
-  in isolated expert work. A test across native length ranges must still
-  measure cache lookup, storage and complete requests.
+  in isolated expert work. A second probe ran all 38 captures with fixed
+  drafts at their native lengths. Hashing all 56 inputs and outputs at
+  each of the 23 layers produced just six distinct patterns across 37
+  lengths. One pattern covered 18 typical clips from 165 to 270 positions.
+  Those measurements leave gaps between tested lengths. Keeping every
+  pattern's BF16 outputs would take 39.6 MiB before lookup data. The next
+  test can retain just the most common pattern (6.6 MiB), verify equality
+  across the untested lengths and charge the lookup to each request.
 - Rebuilding log-mel features from cached preview frames changed 136 of
   965,760 FP32 values across six recordings. Even the isolated timing
   saved only 0.06–0.32 ms on the typical clips.
@@ -1544,4 +1578,4 @@ Local measurements are in
 `artifacts/performance/register-frontier-MsWoEN/`. The two run orders are
 in `paced/audited.json` and `reverse/audited.json`. The numerical checks
 are in `production-bits.json`, `embeddings.json`, `shape-prefix.json`,
-`prefix.json` and `mel.json`.
+`prefix.json`, `native-prefix.json` and `mel.json`.
