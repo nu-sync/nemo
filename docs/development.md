@@ -4,7 +4,7 @@ For installation and everyday dictation, start with the [README](../README.md). 
 
 ## Cargo bootstrap
 
-The Cargo-installed `nemo` command prepares and opens a real `Nemo.app`. The app runs the dictation daemon; it starts a resumable download when the managed model is missing. Explicit commands such as `nemo status`, `nemo config`, and `nemo model verify` do not trigger installation. `nemo run` starts a daemon directly for development and isolated lifecycle tests.
+The Cargo-installed `nemo` command prepares and opens a real `Nemo.app`. The app runs the dictation daemon; Setup & Repair offers a resumable download when the selected managed model is missing. Explicit commands such as `nemo status`, `nemo config`, and `nemo model verify` do not trigger installation. `nemo run` starts a daemon directly for development and isolated lifecycle tests.
 
 First setup uses the shared Rust build, packaging, and installation code in `crates/nemo-build`. It installs missing native build dependencies with Homebrew. The model manifest and licenses are embedded in the Cargo binary, so the source checkout is not needed afterward. Python and Bash are not required for setup or local builds. Native sources and build output are cached under `~/Library/Application Support/Nemo/runtime-builds/`.
 
@@ -33,7 +33,7 @@ This can install missing build dependencies through Homebrew. Run the same isola
 
 ## Configure
 
-Choose **Settings…** in the menu (or run `nemo settings`) to toggle **Remove trailing period**. Changes save immediately and apply to subsequent transcription output without restarting. The option is off by default and removes only the final `.`.
+Choose **Settings…** in the menu and select **Settings**, or run `nemo settings`, to toggle **Remove trailing period**. Changes save immediately and apply to subsequent transcription output without restarting. The option is off by default and removes only the final `.`.
 
 **Launch on startup** opens Nemo when you log in to your Mac. It uses macOS Login Items and reflects changes made in System Settings. If approval is required, enabling it opens Login Items. This setting is available when running Nemo.app.
 
@@ -75,7 +75,7 @@ Combinations such as `Control+Shift+Space` are also supported as the `hotkey` va
 
 MLX uses eight draft tokens, a 1 GB buffer cache and a 20-minute idle timeout by default. During capture it previews the audio so far at every second from 2 to 16, then at 18 and 24 seconds, one preview at a time. Stop submits the complete recording with a finished preview. The 18-second preview is eligible only if it starts with every token of the completed 12-second preview and the final recording is shorter than 24 seconds. After eight seconds, a speech pause or resumption after a longer pause can also trigger a small GPU submission. Sustained silence and continuous sound generate no periodic wakes. The first audio of a recording, each preview and each of those submissions also asks the helper to keep the GPU at full speed for up to 2.5 seconds, or until the next request, so that Stop does not find it powered down. Set `mtp_draft_tokens = 0` to disable speculation and previews. To override the idle timeout, set `idle_unload_seconds` in seconds. Zero keeps the model resident until shutdown or explicit unload. With MLX the timeout counts from your last keyboard, mouse or trackpad input, not your last dictation: the model stays loaded while you are at the Mac, unloads once you have been away for the timeout, and loads again within a few seconds of your return. Nemo reads only when the last input happened, which needs no permission. Set `stay_loaded_while_present = false` to count from the last dictation instead, as the included engine does. Set `preload_model = true` to start loading MLX in the background when the app opens. The included engine defaults to 60 idle seconds.
 
-`backend` selects the engine (`nemo-speech` or `mlx-audio`); leave it out to use `mlx-audio` when it is [set up](mlx-audio-setup.md) and `nemo-speech` otherwise. `mtp_draft_tokens` (0–8) applies to `mlx-audio` only. `inference_threads = 0` selects the runtime default (eight on this laptop); `encoder_batch_size` accepts 1–16. See [performance measurements and profiling](performance.md) before tuning these settings.
+`backend` selects the engine. New installations prefer [`mlx-audio`](mlx-audio-setup.md). Existing configurations that omit the key keep `nemo-speech`, their original default. Change the engine in **Settings → Speech engine** and reopen Nemo. `mtp_draft_tokens` (0–8) applies to `mlx-audio` only and is cleared when switching to the built-in engine. `inference_threads = 0` selects the runtime default (eight on this laptop); `encoder_batch_size` accepts 1–16. See [performance measurements and profiling](performance.md) before tuning these settings.
 
 ## CLI
 
@@ -103,7 +103,7 @@ MLX uses eight draft tokens, a 1 GB buffer cache and a 20-minute idle timeout by
 
 `transcribe --replay-recording` feeds a saved 48 kHz mono PCM16 WAV at recording speed without using the microphone or clipboard. With `--json`, each result includes the raw `text`, the `formatted` transcript, the number of `preview_tokens` offered at Stop, and `stop_to_text_ms` through formatting. The matching `recording_replay` event on stderr counts speech-triggered wake submissions. Multiple files share the same helper. The initial model load occurs before each file's replay clock starts if a load is needed.
 
-**Prepare Model** in Setup & Repair resumes an interrupted download for the active backend. The CLI command `model download` prepares the default profile. Only files with the pinned size and SHA-256 become usable weights. Downloads and migrations share an exclusive lock; canceling retains resumable data. `model verify` checks the managed model, regardless of custom configuration paths.
+**Prepare Model** in Setup & Repair resumes an interrupted download for the active backend. The CLI commands `model path`, `model download`, and `model verify` use the configured engine. `backend setup mlx-audio` also prepares the helper dependencies. Only files with the pinned size and SHA-256 become usable weights. Downloads and migrations share an exclusive lock; canceling retains resumable data. `model verify` checks every pinned digest for managed weights and checks file availability for custom GGUF paths.
 
 ## Build and verify
 
@@ -158,7 +158,7 @@ Logs: `~/Library/Application Support/Nemo/daemon.log` and `inference.log`. Trans
 
 ### Readiness and recovery
 
-The menu bar's **Setup & Repair** window shares the daemon's readiness snapshot. It offers the macOS microphone prompt, Accessibility repair, selected-backend model preparation and a test field. It opens when a user first launches a bundle with missing assets or grants. A download starts when the user chooses **Prepare Model**. For local signed artifacts, **Install from File** uses the same installer transaction as `nemo install --from`, including exact-build startup confirmation and rollback. If the app's signing identity changes, the app requires confirmation before continuing and macOS may require fresh grants.
+The Nemo window's **Setup & Repair** tab shares the daemon's readiness snapshot. It offers the macOS microphone prompt, Accessibility repair, selected-backend model preparation, and an optional dictation test. It opens when a user first launches a bundle with missing assets or grants. A download starts when the user chooses **Prepare Model**. For local signed artifacts, **Install from File** uses the same installer transaction as `nemo install --from`, including exact-build startup confirmation and rollback. If the app's signing identity changes, the app requires confirmation before continuing and macOS may require fresh grants.
 
 For live Accessibility testing, keep the signed review bundle in an Applications folder under a distinct bundle identifier and the test data in its isolated directory. A temporary bundle can receive a grant while failing System Settings’ app lookup, leaving the Accessibility list without a visible row. If dragging is ignored, use **Copy App Path**, then click **+** in Accessibility and use **Shift–Command–G** to paste the path to the running app.
 
@@ -194,7 +194,7 @@ The controller is MIT licensed. The model uses OpenMDW-1.1; the native runtime u
 
 ## Model and runtime
 
-Uses [NVIDIA Nemotron 3.5 Transcribe 30B-A4B](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B), the [AtomicChat IQ4_NL conversion](https://huggingface.co/AtomicChat/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-GGUF), and NVIDIA's [NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp) Metal backend. The controller, microphone capture, shortcut, and paste integration are Rust. Inference runs in a managed helper subprocess: the native C++ runtime by default, or the optional MLX-Audio helper, which needs `uv` and Python. No cloud service or API key is required at runtime.
+Uses [NVIDIA Nemotron 3.5 Transcribe 30B-A4B](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B), the [AtomicChat IQ4_NL conversion](https://huggingface.co/AtomicChat/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-GGUF), and NVIDIA's [NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp) Metal backend. The controller, microphone capture, shortcut, and paste integration are Rust. Inference runs in a managed helper subprocess: the preferred MLX-Audio helper, which needs `uv` and Python, or the built-in native C++ runtime. No cloud service or API key is required at runtime.
 
 ## Microphone selection
 

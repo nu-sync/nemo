@@ -7,10 +7,10 @@ Audio is processed on your Mac. No account or API key is required. After install
 ## Performance
 
 With the model already loaded, a **30-second dictation took about 0.31 seconds
-after Stop** with opt-in MLX-Audio on an Apple M5 Max (128 GB). The default
-engine took **1.07 seconds for inference** on the same clip in a separate test.
+after Stop** with MLX-Audio on an Apple M5 Max (128 GB). The built-in engine
+took **1.07 seconds for inference** on the same clip in a separate test.
 
-| Speech length | Default `nemo-speech` inference | Opt-in `mlx-audio` Stop to formatted text |
+| Speech length | `nemo-speech` inference | `mlx-audio` Stop to formatted text |
 | --- | ---: | ---: |
 | 5 seconds | 0.31 s | 0.14 s |
 | 10 seconds | 0.47 s | 0.18 s |
@@ -24,16 +24,14 @@ the Mac, the passage, and whether the model needs to load. See the
 
 ## Engines
 
-Nemo runs one of two local inference engines, chosen in `config.toml` without a rebuild:
+Choose a local inference engine under **Settings → Speech engine**. Quit and reopen Nemo to apply the change.
 
 | `backend` | What it is | Needs | Memory while loaded |
 | --- | --- | --- | --- |
-| `nemo-speech` | The default: the bundled NeMo-Speech.cpp runtime. Runs after a standard install. | Nothing extra | about 20 GB |
-| `mlx-audio` | Opt-in: MLX-Audio with speculative decoding. **1.50–1.65x faster** on 5–100 second dictations, same word errors. | `uv`, Python 3.12+, 21.6 GB of MLX weights | about 27 GB |
+| `mlx-audio` | Preferred for new setups. MLX-Audio with speculative decoding. **1.50–1.65x faster** on 5–100 second dictations, same word errors. | `uv`, Python 3.12+, 21.6 GB of MLX weights | about 27 GB |
+| `nemo-speech` | Built-in NeMo-Speech.cpp runtime. | Its own GGUF weights | about 20 GB |
 
-`nemo-speech` is the default. `mlx-audio` is opt-in:
-[set it up](docs/mlx-audio-setup.md) with `nemo backend setup mlx-audio`, then select it
-with `nemo backend use mlx-audio`. If it fails to load, Nemo falls back to `nemo-speech`.
+Upgrades keep the engine used by the existing installation. Setup & Repair checks the selected profile and reuses its existing weights. If MLX fails to load, Nemo can still use a locally available built-in profile as a fallback.
 Numbers are from the
 [November 9 engine comparison](docs/engine-comparison-2026-11-09.md) on an M5 Max.
 
@@ -55,7 +53,7 @@ cargo install --locked --git https://github.com/nu-sync/nemo.git nemo-dictate
 
 Choose one of the following setup paths before opening Nemo.
 
-### Default engine
+### Preferred engine
 
 ```sh
 nemo
@@ -63,19 +61,19 @@ nemo
 
 The first `nemo` run installs build dependencies, builds the inference runtime, and creates Nemo.app. Nemo appears as a **dot in the menu bar**. Open **Setup & Repair** to grant permissions, prepare the model, and try dictation in a test field. Nemo shows the download size before you start and resumes interrupted downloads.
 
-Later, open **Nemo** from Applications or run `nemo`. Choose **Setup & Repair** from the menu whenever you need to check permissions, resume model setup, or reinstall from a signed build.
+MLX-Audio needs [uv](https://docs.astral.sh/uv/) and Python 3.12 or 3.13. If the locked dependencies are missing, run `nemo backend setup mlx-audio` and reopen Nemo. [MLX setup guide](docs/mlx-audio-setup.md)
 
-### Optional MLX-Audio backend
+Later, open **Nemo** from Applications or run `nemo`. Choose **Settings…** from the menu bar and select **Setup & Repair** to check permissions, resume model setup, or reinstall from a signed build.
 
-MLX-Audio needs [uv](https://docs.astral.sh/uv/) and Python 3.12 or 3.13. The CLI can prepare the locked runtime and weights in one step. For a fresh installation:
+### Built-in engine
+
+Choose **Built-in engine** under **Settings → Speech engine**, or select it from the command line:
 
 ```sh
-nemo install
-nemo backend setup mlx-audio
-nemo backend use mlx-audio
+nemo backend use nemo-speech
 ```
 
-Open or reopen Nemo.app. **Setup & Repair** checks the selected backend, and its model action only prepares those weights. To switch back, run `nemo backend use nemo-speech` and reopen Nemo.
+Open or reopen Nemo. **Setup & Repair** will offer model preparation if this engine’s weights are missing.
 
 ## Dictate
 
@@ -94,7 +92,7 @@ The indicator appears above the Dock on the display containing your pointer. It 
 
 ## Settings
 
-Choose **Settings…** from Nemo’s menu, or run `nemo settings`.
+Choose **Settings…** from Nemo’s menu and select **Settings**, or run `nemo settings`.
 
 | Setting | What it does |
 | --- | --- |

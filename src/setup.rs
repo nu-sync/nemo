@@ -2,6 +2,10 @@ use crate::{
     config::Config,
     permissions::{Microphone, MicrophonePrompt, Snapshot},
     readiness::{Activity, Blocker, Readiness},
+    window_style::{
+        CONTENT, Font, GUTTER, ROW_TEXT_X, Topic, WIDTH, card, frame, image, label, page_heading,
+        panel_heading, row_detail, row_heading,
+    },
 };
 use anyhow::Result;
 use objc2::{
@@ -11,21 +15,14 @@ use objc2::{
 use objc2_app_kit::{
     NSAccessibility, NSAlert, NSAlertSecondButtonReturn, NSApplication, NSBox, NSBoxType, NSButton,
     NSColor, NSDragOperation, NSDraggingContext, NSDraggingItem, NSDraggingSession,
-    NSDraggingSource, NSEvent, NSFont, NSFontWeightMedium, NSFontWeightRegular,
-    NSFontWeightSemibold, NSImage, NSImageView, NSModalResponseOK, NSOpenPanel,
+    NSDraggingSource, NSEvent, NSImage, NSImageView, NSModalResponseOK, NSOpenPanel,
     NSProgressIndicator, NSProgressIndicatorStyle, NSRunningApplication, NSTextField, NSView,
-    NSWindow, NSWorkspace,
+    NSWorkspace,
 };
 use objc2_foundation::{
-    NSArray, NSBundle, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL,
+    NSArray, NSBundle, NSObject, NSObjectProtocol, NSPoint, NSRect, NSString, NSURL,
 };
 use std::{cell::Cell, path::PathBuf};
-use tao::{
-    dpi::LogicalSize,
-    event_loop::EventLoopWindowTarget,
-    platform::macos::WindowExtMacOS,
-    window::{Window, WindowBuilder},
-};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -80,7 +77,8 @@ impl RuntimePreparation {
 
 struct Actions {
     on_action: Box<dyn Fn(Action)>,
-    current: Cell<Option<Action>>,
+    repair: Cell<Option<Action>>,
+    test: Cell<Action>,
 }
 
 define_class!(
@@ -109,9 +107,14 @@ define_class!(
 
         #[unsafe(method(performRepair:))]
         fn perform_repair(&self, _sender: &NSButton) {
-            if let Some(action) = self.ivars().current.get() {
+            if let Some(action) = self.ivars().repair.get() {
                 (self.ivars().on_action)(action);
             }
+        }
+
+        #[unsafe(method(performTest:))]
+        fn perform_test(&self, _sender: &NSButton) {
+            (self.ivars().on_action)(self.ivars().test.get());
         }
     }
 );
@@ -259,29 +262,32 @@ impl AccessibilityHelp {
 }
 
 pub struct Setup {
-    pub window: Window,
-    steps: [StepRow; 4],
+    view: Retained<NSView>,
+    steps: [StepRow; 3],
     summary: Retained<NSTextField>,
     setup_progress: Retained<NSProgressIndicator>,
+    repair_panel: Retained<NSView>,
     card_title: Retained<NSTextField>,
     guidance: Retained<NSTextField>,
     download_progress: Retained<NSProgressIndicator>,
+    repair_result: Retained<NSTextField>,
+    repair_button: Retained<NSButton>,
+    test_panel: Retained<NSView>,
+    unavailable_test: Retained<NSView>,
+    test_guidance: Retained<NSTextField>,
     test: Retained<NSTextField>,
-    result: Retained<NSTextField>,
+    test_result: Retained<NSTextField>,
     test_button_fill: Retained<NSBox>,
-    button: Retained<NSButton>,
+    test_button: Retained<NSButton>,
     update: Retained<NSButton>,
     update_status: Retained<NSTextField>,
     target: Retained<SetupTarget>,
-    complete: Cell<bool>,
+    test_passed: Cell<bool>,
     microphone_prompt: Cell<MicrophonePrompt>,
     accessibility_help: Option<AccessibilityHelp>,
 }
 
-const WIDTH: f64 = 520.0;
-const HEIGHT: f64 = 560.0;
-const GUTTER: f64 = 28.0;
-const CONTENT: f64 = WIDTH - 2.0 * GUTTER;
+pub(crate) const HEIGHT: f64 = 560.0;
 
 pub struct Status<'a> {
     pub runtime: RuntimePreparation,
@@ -296,33 +302,9 @@ struct StepRow {
 }
 
 impl StepRow {
-    fn new(
-        view: &NSView,
-        mtm: MainThreadMarker,
-        y: f64,
-        title: &str,
-        icon: &str,
-        color: &NSColor,
-    ) -> Self {
-        let category = image(view, mtm, icon, frame(GUTTER + 8.0, y + 7.0, 23.0, 23.0));
-        category.setContentTintColor(Some(color));
-        label(
-            view,
-            mtm,
-            title,
-            frame(74.0, y + 16.0, CONTENT - 90.0, 20.0),
-            13.0,
-            Font::Heading,
-        );
-        let detail = label(
-            view,
-            mtm,
-            "",
-            frame(74.0, y - 1.0, CONTENT - 90.0, 18.0),
-            11.0,
-            Font::Body,
-        );
-        detail.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    fn new(view: &NSView, mtm: MainThreadMarker, y: f64, title: &str, topic: Topic) -> Self {
+        row_heading(view, y, title, topic, CONTENT - 90.0);
+        let detail = row_detail(view, frame(ROW_TEXT_X, y - 1.0, CONTENT - 90.0, 18.0), "");
         let status = image(
             view,
             mtm,
@@ -365,45 +347,16 @@ impl PasteTest {
 }
 
 impl Setup {
-    pub fn new<T>(
-        event_loop: &EventLoopWindowTarget<T>,
-        on_action: impl Fn(Action) + 'static,
-    ) -> Result<Self> {
-        let window = WindowBuilder::new()
-            .with_title("Nemo Setup & Repair")
-            .with_inner_size(LogicalSize::new(WIDTH, HEIGHT))
-            .with_resizable(false)
-            .with_maximizable(false)
-            .with_minimizable(false)
-            .with_visible(false)
-            .with_focused(false)
-            .build(event_loop)?;
-        let mtm = MainThreadMarker::new().expect("Setup is created on the main thread");
+    pub fn new(content: Retained<NSView>, on_action: impl Fn(Action) + 'static) -> Self {
+        let mtm = content.mtm();
         let target = SetupTarget::alloc(mtm).set_ivars(Actions {
             on_action: Box::new(on_action),
-            current: Cell::new(None),
+            repair: Cell::new(None),
+            test: Cell::new(Action::StartTest),
         });
         let target: Retained<SetupTarget> = unsafe { msg_send![super(target), init] };
-        let parent = unsafe { &*window.ns_view().cast::<NSView>() };
-        let content = NSView::initWithFrame(NSView::alloc(mtm), frame(0.0, 0.0, WIDTH, HEIGHT));
-        parent.addSubview(&content);
         let view = &*content;
-        let background = NSBox::new(mtm);
-        background.setBoxType(NSBoxType::Custom);
-        background.setFrame(view.bounds());
-        background.setBorderWidth(0.0);
-        background.setFillColor(&NSColor::windowBackgroundColor());
-        view.addSubview(&background);
-        let hero = image(view, mtm, "waveform", frame(GUTTER, 494.0, 38.0, 38.0));
-        hero.setContentTintColor(Some(&NSColor::controlAccentColor()));
-        label(
-            view,
-            mtm,
-            "Set up dictation",
-            frame(80.0, 512.0, 408.0, 31.0),
-            24.0,
-            Font::Heading,
-        );
+        page_heading(view, "Set up dictation");
         let summary = label(
             view,
             mtm,
@@ -421,50 +374,17 @@ impl Setup {
         );
 
         let steps = [
-            StepRow::new(
-                view,
-                mtm,
-                411.0,
-                "Microphone",
-                "mic.fill",
-                &NSColor::systemBlueColor(),
-            ),
-            StepRow::new(
-                view,
-                mtm,
-                365.0,
-                "Shortcut & paste",
-                "keyboard",
-                &NSColor::systemPurpleColor(),
-            ),
-            StepRow::new(
-                view,
-                mtm,
-                319.0,
-                "Speech model",
-                "cpu",
-                &NSColor::systemTealColor(),
-            ),
-            StepRow::new(
-                view,
-                mtm,
-                273.0,
-                "Try dictation",
-                "text.bubble",
-                &NSColor::systemIndigoColor(),
-            ),
+            StepRow::new(view, mtm, 411.0, "Microphone", Topic::Microphone),
+            StepRow::new(view, mtm, 365.0, "Shortcut & paste", Topic::Shortcut),
+            StepRow::new(view, mtm, 319.0, "Speech model", Topic::Engine),
         ];
-        let card = NSBox::new(mtm);
-        card.setBoxType(NSBoxType::Custom);
-        card.setFrame(frame(GUTTER, 88.0, CONTENT, 163.0));
-        card.setCornerRadius(14.0);
-        card.setBorderWidth(1.0);
-        card.setBorderColor(&NSColor::separatorColor());
-        card.setFillColor(&NSColor::quaternaryLabelColor().colorWithAlphaComponent(0.055));
-        view.addSubview(&card);
+        let repair_panel =
+            NSView::initWithFrame(NSView::alloc(mtm), frame(0.0, 58.0, WIDTH, 251.0));
+        view.addSubview(&repair_panel);
+        card(&repair_panel, mtm, frame(GUTTER, 88.0, CONTENT, 163.0));
 
         let card_title = label(
-            view,
+            &repair_panel,
             mtm,
             "",
             frame(46.0, 214.0, 422.0, 22.0),
@@ -472,7 +392,7 @@ impl Setup {
             Font::Heading,
         );
         let guidance = label(
-            view,
+            &repair_panel,
             mtm,
             "",
             frame(46.0, 158.0, 428.0, 49.0),
@@ -481,20 +401,53 @@ impl Setup {
         );
         guidance.setTextColor(Some(&NSColor::secondaryLabelColor()));
         let download_progress = progress_bar(
-            view,
+            &repair_panel,
             mtm,
             frame(46.0, 149.0, 428.0, 12.0),
             "Model download progress",
         );
-        let result = label(
-            view,
+        let repair_result = label(
+            &repair_panel,
             mtm,
             "",
             frame(46.0, 96.0, 428.0, 30.0),
             11.0,
             Font::Body,
         );
-        result.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        repair_result.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        let repair_button = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("Continue"),
+                Some(&target),
+                Some(sel!(performRepair:)),
+                mtm,
+            )
+        };
+        repair_button.setFrame(frame(265.0, 108.0, 209.0, 32.0));
+        repair_panel.addSubview(&repair_button);
+        let accessibility_help = AccessibilityHelp::new(&repair_panel, mtm, &target);
+
+        let unavailable_test = test_card(view, mtm, 78.0, 57.0);
+        let unavailable_message = label(
+            &unavailable_test,
+            mtm,
+            "Available when setup is complete.",
+            frame(80.0, 7.0, 394.0, 18.0),
+            11.0,
+            Font::Body,
+        );
+        unavailable_message.setTextColor(Some(&NSColor::secondaryLabelColor()));
+
+        let test_panel = test_card(view, mtm, 105.0, 193.0);
+        let test_guidance = label(
+            &test_panel,
+            mtm,
+            "",
+            frame(46.0, 104.0, 428.0, 42.0),
+            12.0,
+            Font::Body,
+        );
+        test_guidance.setTextColor(Some(&NSColor::secondaryLabelColor()));
         let update_status = label(
             view,
             mtm,
@@ -505,31 +458,39 @@ impl Setup {
         );
         update_status.setTextColor(Some(&NSColor::secondaryLabelColor()));
         let test = NSTextField::new(mtm);
-        test.setFrame(frame(46.0, 129.0, 317.0, 25.0));
+        test.setFrame(frame(46.0, 65.0, 317.0, 25.0));
         test.setEditable(true);
         test.setBezeled(true);
         test.setDrawsBackground(true);
         test.setAccessibilityLabel(Some(&NSString::from_str("Dictation test field")));
         test.setPlaceholderString(Some(&NSString::from_str("Try speaking a short sentence")));
-        view.addSubview(&test);
+        test_panel.addSubview(&test);
         let test_button_fill = NSBox::new(mtm);
         test_button_fill.setBoxType(NSBoxType::Custom);
-        test_button_fill.setFrame(frame(373.0, 129.0, 101.0, 25.0));
+        test_button_fill.setFrame(frame(373.0, 65.0, 101.0, 25.0));
         test_button_fill.setBorderWidth(0.0);
         test_button_fill.setCornerRadius(6.0);
         test_button_fill.setHidden(true);
-        view.addSubview(&test_button_fill);
-        let button = unsafe {
+        test_panel.addSubview(&test_button_fill);
+        let test_button = unsafe {
             NSButton::buttonWithTitle_target_action(
-                &NSString::from_str("Continue"),
+                &NSString::from_str("Start"),
                 Some(&target),
-                Some(sel!(performRepair:)),
+                Some(sel!(performTest:)),
                 mtm,
             )
         };
-        button.setFrame(frame(265.0, 108.0, 209.0, 32.0));
-        view.addSubview(&button);
-        let accessibility_help = AccessibilityHelp::new(view, mtm, &target);
+        test_button.setFrame(frame(373.0, 62.0, 101.0, 32.0));
+        test_panel.addSubview(&test_button);
+        let test_result = label(
+            &test_panel,
+            mtm,
+            "",
+            frame(46.0, 19.0, 428.0, 36.0),
+            11.0,
+            Font::Body,
+        );
+        test_result.setTextColor(Some(&NSColor::secondaryLabelColor()));
         let update = unsafe {
             NSButton::buttonWithTitle_target_action(
                 &NSString::from_str("Install from File…"),
@@ -540,30 +501,31 @@ impl Setup {
         };
         update.setFrame(frame(316.0, 29.0, 176.0, 30.0));
         view.addSubview(&update);
-        Ok(Self {
-            window,
+        Self {
+            view: content,
             steps,
             summary,
             setup_progress,
+            repair_panel,
             card_title,
             guidance,
             download_progress,
+            repair_result,
+            repair_button,
+            test_panel,
+            unavailable_test,
+            test_guidance,
             test,
-            result,
+            test_result,
             test_button_fill,
-            button,
+            test_button,
             update,
             update_status,
             target,
-            complete: Cell::new(false),
+            test_passed: Cell::new(false),
             microphone_prompt: Cell::default(),
             accessibility_help,
-        })
-    }
-
-    pub fn show(&self) {
-        self.window.set_visible(true);
-        self.window.set_focus();
+        }
     }
 
     pub fn begin_accessibility_prompt(&self) -> bool {
@@ -649,27 +611,23 @@ impl Setup {
         alert.runModal() == NSAlertSecondButtonReturn
     }
 
-    fn native_window(&self) -> &NSWindow {
-        unsafe { &*self.window.ns_window().cast::<NSWindow>() }
-    }
-
     pub fn expects_paste(&self) -> bool {
         // The field editor is the first responder during text entry.
-        self.is_active() && self.test.currentEditor().is_some()
-    }
-
-    fn is_active(&self) -> bool {
-        self.window.is_visible()
-            && NSApplication::sharedApplication(
-                MainThreadMarker::new().expect("Setup is on the main thread"),
-            )
-            .isActive()
-            && self.native_window().isKeyWindow()
+        !self.test.isHiddenOrHasHiddenAncestor()
+            && NSApplication::sharedApplication(self.view.mtm()).isActive()
+            && self
+                .view
+                .window()
+                .is_some_and(|window| window.isKeyWindow())
+            && self.test.currentEditor().is_some()
     }
 
     pub fn focus_test(&self) {
-        if self.window.is_visible() && self.test.currentEditor().is_none() {
-            self.native_window().makeFirstResponder(Some(&self.test));
+        if !self.test.isHiddenOrHasHiddenAncestor()
+            && self.test.currentEditor().is_none()
+            && let Some(window) = self.view.window().filter(|window| window.isVisible())
+        {
+            window.makeFirstResponder(Some(&self.test));
         }
     }
 
@@ -694,16 +652,16 @@ impl Setup {
             test.inserted(&editor.string().to_string()),
             "Transcript copied, but the test field did not receive it."
         );
-        self.complete.set(true);
+        self.test_passed.set(true);
         Ok(())
     }
 
     pub fn confirm_clipboard_test(&self) {
-        self.complete.set(true);
+        self.test_passed.set(true);
     }
 
     pub fn clear_test(&self) {
-        self.complete.set(false);
+        self.test_passed.set(false);
     }
 
     pub fn render(
@@ -714,9 +672,6 @@ impl Setup {
         download_size: Option<&str>,
         status: Status<'_>,
     ) {
-        if !self.window.is_visible() {
-            return;
-        }
         let has = |blocker| snapshot.blockers.contains(&blocker);
         let microphone_ready = permissions.microphone == Microphone::Authorized
             && !has(Blocker::MicrophoneUnavailable)
@@ -728,17 +683,12 @@ impl Setup {
         let shortcut_ready = !has(Blocker::Accessibility)
             && !has(Blocker::ShortcutUnavailable)
             && (!config.paste || permissions.accessibility);
-        let model_ready = !has(Blocker::RuntimeMissing)
+        let downloading = snapshot.activity == Activity::DownloadingModel;
+        let model_ready = !downloading
+            && !has(Blocker::RuntimeMissing)
             && !has(Blocker::ModelMissing)
             && status.runtime == RuntimePreparation::Ready;
-        let can_test = microphone_ready && shortcut_ready && model_ready;
-        let downloading = snapshot.activity == Activity::DownloadingModel;
-        let complete = [
-            microphone_ready,
-            shortcut_ready,
-            model_ready,
-            can_test && self.complete.get(),
-        ];
+        let complete = [microphone_ready, shortcut_ready, model_ready];
         let active = if downloading {
             Some(2)
         } else {
@@ -747,7 +697,7 @@ impl Setup {
         let count = complete.iter().filter(|done| **done).count();
         self.setup_progress
             .setDoubleValue(count as f64 / complete.len() as f64);
-        let summary = format!("{count} of {} steps complete", complete.len());
+        let summary = format!("{count} of {} required steps complete", complete.len());
         self.summary.setStringValue(&NSString::from_str(&summary));
 
         let microphone = match permissions.microphone {
@@ -780,6 +730,12 @@ impl Setup {
         };
         let model = if downloading {
             "Downloading…"
+        } else if !has(Blocker::ModelMissing) && has(Blocker::RuntimeMissing) {
+            "Weights found · runtime missing"
+        } else if !has(Blocker::ModelMissing) && status.runtime == RuntimePreparation::NeedsSetup {
+            "Weights found · runtime setup needed"
+        } else if !has(Blocker::ModelMissing) && status.runtime != RuntimePreparation::Ready {
+            "Weights found · checking runtime…"
         } else if has(Blocker::RuntimeMissing) || status.runtime == RuntimePreparation::NeedsSetup {
             "Runtime setup needed"
         } else if status.runtime != RuntimePreparation::Ready {
@@ -787,26 +743,52 @@ impl Setup {
         } else if model_ready {
             "Ready"
         } else {
-            "Weights needed"
+            "Check model files"
         };
         let engine = match config.backend {
             crate::config::Backend::NemoSpeech => "Built-in engine",
             crate::config::Backend::MlxAudio => "MLX Audio",
         };
         let model = format!("{engine} · {model}");
-        let test_label = if complete[3] {
-            "Test passed"
-        } else if can_test {
-            "Ready to try"
-        } else {
-            "Available after setup"
-        };
-        for (index, detail) in [microphone, &shortcut, &model, test_label]
-            .into_iter()
-            .enumerate()
-        {
+        for (index, detail) in [microphone, &shortcut, &model].into_iter().enumerate() {
             self.steps[index].render(detail, complete[index], active == Some(index));
         }
+
+        self.repair_panel.setHidden(active.is_none());
+        self.unavailable_test.setHidden(active.is_none());
+        self.test_panel.setHidden(active.is_some());
+        if let Some(active) = active {
+            self.render_repair(
+                snapshot,
+                permissions,
+                config.paste,
+                download_size,
+                &status,
+                active,
+            );
+        } else {
+            self.render_test(snapshot, config.paste, &status);
+        }
+    }
+
+    fn render_repair(
+        &self,
+        snapshot: &Readiness,
+        permissions: Snapshot,
+        paste: bool,
+        download_size: Option<&str>,
+        status: &Status<'_>,
+        active: usize,
+    ) {
+        let downloading = snapshot.activity == Activity::DownloadingModel;
+        let title = match active {
+            _ if downloading => "Preparing the speech model",
+            0 => "Set up your microphone",
+            1 => "Set up your shortcut",
+            _ if !snapshot.blockers.contains(&Blocker::ModelMissing) => "Set up the speech engine",
+            _ => "Prepare the speech model",
+        };
+        self.card_title.setStringValue(&NSString::from_str(title));
 
         let step = match (self.microphone_prompt.get(), permissions.microphone) {
             (MicrophonePrompt::Pending, _) => ("Waiting for macOS to finish the microphone request…".into(), None),
@@ -814,17 +796,8 @@ impl Setup {
                 "Nemo still needs microphone access. Check its Microphone entry in System Settings.".into(),
                 Some((Action::MicrophoneSettings, "Open Microphone Settings")),
             ),
-            _ => next_step(snapshot, permissions, config.paste, download_size, status.runtime),
+            _ => next_step(snapshot, permissions, paste, download_size, status.runtime),
         };
-        let title = match active {
-            _ if downloading => "Downloading the speech model",
-            Some(0) => "Set up your microphone",
-            Some(1) => "Set up your shortcut",
-            Some(2) => "Prepare the speech model",
-            Some(3) => "Say something to test Nemo",
-            _ => "Dictation is ready",
-        };
-        self.card_title.setStringValue(&NSString::from_str(title));
         let in_progress = !matches!(snapshot.activity, Activity::Checking | Activity::Idle);
         let (mut guidance, mut action) = if downloading {
             let (received, total) = status.download.unwrap_or_default();
@@ -835,7 +808,9 @@ impl Setup {
                 0.0
             };
             self.download_progress.setDoubleValue(fraction);
-            let bytes = if total > 0 {
+            let bytes = if total > 0 && received >= total {
+                "Checking existing files…".into()
+            } else if total > 0 {
                 format!(
                     "{:.1} of {:.1} GB · {:.0}%",
                     gb(received),
@@ -848,23 +823,9 @@ impl Setup {
             (bytes, Some((Action::CancelDownload, "Cancel Download")))
         } else if in_progress {
             (snapshot.activity.label().into(), None)
-        } else if complete[3] {
-            (
-                format!("Click Start to dictate again or use {}.", snapshot.shortcut),
-                None,
-            )
         } else {
             step
         };
-        if can_test && !downloading {
-            action = Some(
-                if status.testing_dictation && snapshot.activity == Activity::Recording {
-                    (Action::StopTest, "Stop")
-                } else {
-                    (Action::StartTest, "Start")
-                },
-            );
-        }
         let accessibility_step = matches!(action, Some((Action::AccessibilitySettings, _)));
         let mut showing_accessibility_help = false;
         if let Some(help) = &self.accessibility_help {
@@ -883,131 +844,124 @@ impl Setup {
         }).as_deref());
         self.target
             .ivars()
-            .current
+            .repair
             .set(action.map(|(action, _)| action));
-        self.button.setHidden(action.is_none());
-        self.test_button_fill.setHidden(true);
+        self.repair_button.setHidden(action.is_none());
         if let Some((action, title)) = action {
-            self.button.setTitle(&NSString::from_str(title));
-            let test_action = matches!(action, Action::StartTest | Action::StopTest);
-            let primary = !test_action && action != Action::CancelDownload;
-            self.button.setFrame(if test_action {
-                frame(373.0, 126.0, 101.0, 32.0)
-            } else {
-                frame(265.0, 108.0, 209.0, 32.0)
-            });
-            let enabled = matches!(action, Action::CancelDownload | Action::StopTest)
-                || snapshot.activity == Activity::Idle;
-            let fill = match action {
-                Action::StartTest if enabled => Some(NSColor::colorWithSRGBRed_green_blue_alpha(
-                    0.08, 0.42, 0.22, 1.0,
-                )),
-                Action::StopTest => Some(NSColor::colorWithSRGBRed_green_blue_alpha(
-                    0.67, 0.15, 0.21, 1.0,
-                )),
-                _ => None,
-            };
-            if let Some(fill) = &fill {
-                self.test_button_fill.setFillColor(fill);
-                self.test_button_fill.setHidden(false);
-            }
-            self.button.setBordered(fill.is_none());
-            self.button
-                .setContentTintColor(fill.is_some().then(NSColor::whiteColor).as_deref());
-            self.button
+            let primary = action != Action::CancelDownload;
+            self.repair_button.setTitle(&NSString::from_str(title));
+            self.repair_button
                 .setBezelColor(primary.then(NSColor::controlAccentColor).as_deref());
-            self.button
+            self.repair_button
                 .setKeyEquivalent(&NSString::from_str(if primary { "\r" } else { "" }));
-            self.button.setEnabled(enabled);
+            self.repair_button
+                .setEnabled(!primary || snapshot.activity == Activity::Idle);
         }
         self.download_progress.setHidden(!downloading);
-        self.test.setHidden(!can_test || downloading);
-        let activity = match status.operation {
-            "Idle"
-            | "Model downloaded"
-            | "Model unloaded"
-            | "Model loaded"
-            | "Transcript delivered" => "",
-            other => other,
-        };
         let feedback = if downloading {
             "Partial downloads are kept."
-        } else if can_test && !activity.is_empty() && !in_progress {
-            activity
-        } else if complete[3] && config.paste {
-            "Nemo pasted your transcript into the field."
-        } else if complete[3] {
-            "Transcript copied. Press Command-V to paste it."
-        } else if can_test && config.paste {
-            "If paste is unavailable, press Command-V to recover the transcript."
-        } else if can_test {
-            "Nemo copies the transcript. Press Command-V to paste it."
-        } else if !showing_accessibility_help
-            && snapshot.activity == Activity::Idle
-            && !activity.is_empty()
-        {
-            activity
+        } else if !showing_accessibility_help && snapshot.activity == Activity::Idle {
+            operation_feedback(status.operation)
         } else {
             ""
         };
-        self.result.setFrame(frame(
+        self.repair_result.setFrame(frame(
             46.0,
             96.0,
             if downloading { 202.0 } else { 428.0 },
             30.0,
         ));
-        self.result.setStringValue(&NSString::from_str(feedback));
-        self.result.setToolTip(Some(&NSString::from_str(feedback)));
+        self.repair_result
+            .setStringValue(&NSString::from_str(feedback));
+        self.repair_result
+            .setToolTip(Some(&NSString::from_str(feedback)));
+    }
+
+    fn render_test(&self, snapshot: &Readiness, paste: bool, status: &Status<'_>) {
+        let idle = snapshot.activity == Activity::Idle;
+        let recording = status.testing_dictation && snapshot.activity == Activity::Recording;
+        let guidance = if idle {
+            format!(
+                "Click Start, speak, then click Stop. You can also focus the field and use {}.",
+                snapshot.shortcut
+            )
+        } else {
+            snapshot.activity.label().into()
+        };
+        self.test_guidance
+            .setStringValue(&NSString::from_str(&guidance));
+
+        let (action, title, fill) = if recording {
+            (
+                Action::StopTest,
+                "Stop",
+                Some(NSColor::colorWithSRGBRed_green_blue_alpha(
+                    0.67, 0.15, 0.21, 1.0,
+                )),
+            )
+        } else {
+            (
+                Action::StartTest,
+                "Start",
+                idle.then(|| NSColor::colorWithSRGBRed_green_blue_alpha(0.08, 0.42, 0.22, 1.0)),
+            )
+        };
+        self.target.ivars().test.set(action);
+        self.test_button.setTitle(&NSString::from_str(title));
+        self.test_button_fill.setHidden(fill.is_none());
+        if let Some(fill) = &fill {
+            self.test_button_fill.setFillColor(fill);
+        }
+        self.test_button.setBordered(fill.is_none());
+        self.test_button
+            .setContentTintColor(fill.is_some().then(NSColor::whiteColor).as_deref());
+        self.test_button.setEnabled(idle || recording);
+
+        let operation = operation_feedback(status.operation);
+        let feedback = if idle && !operation.is_empty() {
+            operation
+        } else if self.test_passed.get() && paste {
+            "Test passed. Nemo pasted your transcript into the field."
+        } else if self.test_passed.get() {
+            "Test passed. Press Command-V to paste the copied transcript."
+        } else if paste {
+            "If paste is unavailable, press Command-V to recover the transcript."
+        } else {
+            "Nemo copies the transcript. Press Command-V to paste it."
+        };
+        self.test_result
+            .setStringValue(&NSString::from_str(feedback));
+        self.test_result
+            .setToolTip(Some(&NSString::from_str(feedback)));
     }
 }
 
-#[derive(Clone, Copy)]
-enum Font {
-    Body,
-    Medium,
-    Heading,
+fn operation_feedback(operation: &str) -> &str {
+    match operation {
+        "Idle"
+        | "Model downloaded"
+        | "Model unloaded"
+        | "Model loaded"
+        | "Transcript delivered" => "",
+        other => other,
+    }
 }
 
-fn label(
-    view: &NSView,
-    mtm: MainThreadMarker,
-    text: &str,
-    bounds: NSRect,
-    size: f64,
-    font: Font,
-) -> Retained<NSTextField> {
-    let field = NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm);
-    let weight = unsafe {
-        match font {
-            Font::Body => NSFontWeightRegular,
-            Font::Medium => NSFontWeightMedium,
-            Font::Heading => NSFontWeightSemibold,
-        }
-    };
-    field.setFont(Some(&NSFont::systemFontOfSize_weight(size, weight)));
-    field.setFrame(bounds);
-    view.addSubview(&field);
-    field
-}
-
-fn image(
-    view: &NSView,
-    mtm: MainThreadMarker,
-    name: &str,
-    bounds: NSRect,
-) -> Retained<NSImageView> {
-    let image = NSImageView::new(mtm);
-    image.setFrame(bounds);
-    image.setImage(
-        NSImage::imageWithSystemSymbolName_accessibilityDescription(
-            &NSString::from_str(name),
-            None,
-        )
-        .as_deref(),
-    );
-    image.setAccessibilityElement(false);
-    view.addSubview(&image);
-    image
+fn test_card(view: &NSView, mtm: MainThreadMarker, y: f64, height: f64) -> Retained<NSView> {
+    let panel = NSView::initWithFrame(NSView::alloc(mtm), frame(0.0, y, WIDTH, height));
+    view.addSubview(&panel);
+    card(&panel, mtm, frame(GUTTER, 0.0, CONTENT, height));
+    panel_heading(&panel, height - 36.0, "Test dictation", Topic::Test);
+    label(
+        &panel,
+        mtm,
+        "Optional",
+        frame(414.0, height - 36.0, 60.0, 21.0),
+        12.0,
+        Font::Medium,
+    )
+    .setTextColor(Some(&NSColor::secondaryLabelColor()));
+    panel
 }
 
 fn progress_bar(
@@ -1025,10 +979,6 @@ fn progress_bar(
     progress.setAccessibilityLabel(Some(&NSString::from_str(name)));
     view.addSubview(&progress);
     progress
-}
-
-fn frame(x: f64, y: f64, width: f64, height: f64) -> NSRect {
-    NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
 }
 
 fn next_step(
@@ -1087,7 +1037,7 @@ fn next_step(
             return if let Some(size) = size {
                 (
                     format!(
-                        "Prepare the selected model ({size}). Nemo can resume an interrupted download."
+                        "Nemo checks existing files first and downloads only what it needs (up to {size}). Partial downloads can resume."
                     ),
                     Some((Download, "Prepare Model")),
                 )
@@ -1096,15 +1046,7 @@ fn next_step(
             };
         }
         Some(blocker) => (blocker.remedy(), None),
-        None => {
-            return (
-                format!(
-                    "Click Start, speak, then click Stop. You can also focus the field and use {}.",
-                    snapshot.shortcut
-                ),
-                None,
-            );
-        }
+        None => ("Checking setup…", None),
     };
     (step.0.into(), step.1)
 }

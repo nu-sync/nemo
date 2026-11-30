@@ -84,6 +84,7 @@ fn fresh_configuration_works_outside_the_checkout() {
         String::from_utf8_lossy(&output.stderr)
     );
     let config: toml::Value = toml::from_str(&String::from_utf8(output.stdout).unwrap()).unwrap();
+    assert_eq!(config["backend"].as_str(), Some("mlx-audio"));
     let model = std::path::PathBuf::from(config["model"].as_str().unwrap());
     assert!(model.starts_with(root.path().join("data/models")));
     assert!(!config["runtime"].as_str().unwrap().contains("vendor"));
@@ -97,8 +98,20 @@ fn fresh_configuration_works_outside_the_checkout() {
     let path = cli(root.path(), &["model", "path"]);
     assert_eq!(
         String::from_utf8(path.stdout).unwrap().trim(),
-        model.to_str().unwrap()
+        root.path().join("data/models/main").to_str().unwrap()
     );
+}
+
+#[test]
+fn an_existing_install_without_a_config_keeps_its_previous_engine() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    fs::create_dir(&data).unwrap();
+    fs::write(data.join("daemon.log"), "").unwrap();
+    let output = cli(root.path(), &["config"]);
+    assert!(output.status.success());
+    let config: toml::Value = toml::from_slice(&output.stdout).unwrap();
+    assert_eq!(config["backend"].as_str(), Some("nemo-speech"));
 }
 
 #[test]
@@ -261,12 +274,15 @@ fn doctor_does_not_warn_about_unused_gguf_weights_when_mlx_is_ready() {
     let report = String::from_utf8(output.stdout).unwrap();
     assert!(report.contains("OK  Model assets [mlx-audio]"));
     assert!(!report.contains("ABSENT  Weights [nemo-speech]"));
-    assert!(report.contains("INFO  Weights [nemo-speech] (inactive): not provisioned"));
+    assert!(!report.contains("Weights [nemo-speech]"));
 }
 
 #[test]
 fn doctor_identifies_the_missing_companion_when_the_gguf_decoder_exists() {
     let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    fs::create_dir(&data).unwrap();
+    fs::write(data.join("config.toml"), "backend = 'nemo-speech'\n").unwrap();
     let output = cli(root.path(), &["model", "path"]);
     assert!(output.status.success());
     let decoder = std::path::PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());

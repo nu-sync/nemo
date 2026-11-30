@@ -51,7 +51,6 @@ const CORRUPT_MARKER: &str = ".corrupt";
 
 /// Provisioning lifecycle of one weight profile.
 ///
-/// The invariant this encodes: an unverified profile is never treated as usable.
 /// `Present` means every pinned file exists at its pinned length, which is what the
 /// running engine needs; `Verified` additionally means every SHA-256 matched. Both
 /// are usable, and only these two are.
@@ -63,9 +62,8 @@ pub enum ProfileState {
     Present,
     /// Every pinned file matched its pinned digest.
     Verified,
-    /// A pinned file hashed differently. Not usable: the only way back is to
-    /// provision again, so a failed check demotes the profile instead of leaving it
-    /// silently running on weights nobody vouched for.
+    /// A pinned file hashed differently. A successful local verification or
+    /// repair can make the profile usable again.
     Corrupt { mismatched: usize },
 }
 
@@ -144,30 +142,10 @@ impl Store {
         std::iter::once(DEFAULT_PROFILE).chain(manifest().profiles.keys().map(String::as_str))
     }
 
-    /// Every profile the manifest defines, paired with its observed provisioning
-    /// state. Unknown profiles cannot appear here: the name comes from the manifest.
-    pub fn profiles() -> Vec<(&'static str, ProfileState)> {
-        let data = config::data_dir();
-        Self::profile_names()
-            .filter_map(|name| {
-                let store = Self::profile_at(&data, name).ok()?;
-                Some((name, store.state()))
-            })
-            .collect()
-    }
-
     /// Observe the provisioning state of this store from the filesystem.
     pub fn state(&self) -> ProfileState {
         let total = self.manifest.files.len();
-        let missing = self
-            .manifest
-            .files
-            .iter()
-            .filter(|asset| {
-                !fs::metadata(self.directory.join(&asset.name))
-                    .is_ok_and(|m| m.is_file() && m.len() == asset.bytes)
-            })
-            .count();
+        let missing = self.missing_files().count();
         if missing > 0 {
             // Absent files are the more actionable problem, and a profile cannot be
             // corrupt if its files are not even there.
@@ -177,6 +155,14 @@ impl Store {
             Some(mismatched) => ProfileState::Corrupt { mismatched },
             None => ProfileState::Present,
         }
+    }
+
+    pub fn missing_files(&self) -> impl Iterator<Item = &str> {
+        self.manifest.files.iter().filter_map(|asset| {
+            (!fs::metadata(self.directory.join(&asset.name))
+                .is_ok_and(|m| m.is_file() && m.len() == asset.bytes))
+            .then_some(asset.name.as_str())
+        })
     }
 
     /// The mismatch count a previous verification recorded, if any.
@@ -192,7 +178,7 @@ impl Store {
         if mismatched == 0 {
             let _ = fs::remove_file(marker);
         } else {
-            let _ = fs::write(marker, mismatched.to_string());
+            let _ = storage::atomic_write(&marker, mismatched.to_string().as_bytes());
         }
     }
 
@@ -202,6 +188,11 @@ impl Store {
     /// `Unprovisioned`: hashing absent files could only produce a worse message than
     /// the provisioning state already carries.
     pub fn verify_state(&self, canceled: &AtomicBool) -> Result<ProfileState> {
+        ensure!(!canceled.load(Ordering::Acquire), "Canceled");
+        if let state @ ProfileState::Unprovisioned { .. } = self.state() {
+            bail!("{}", state.reason().unwrap_or_default());
+        }
+        let _lock = storage::Lock::acquire(&self.directory.join("install.lock"))?;
         match self.state() {
             state @ ProfileState::Unprovisioned { .. } => {
                 bail!("{}", state.reason().unwrap_or_default())
@@ -213,10 +204,11 @@ impl Store {
             ProfileState::Present | ProfileState::Corrupt { .. } => {
                 let mut mismatched = 0;
                 for asset in &self.manifest.files {
-                    if verify_file(&self.directory.join(&asset.name), asset, canceled).is_err() {
+                    if !file_digest_matches(&self.directory.join(&asset.name), asset, canceled)? {
                         mismatched += 1;
                     }
                 }
+                ensure!(!canceled.load(Ordering::Acquire), "Canceled");
                 self.record_verification(mismatched);
                 Ok(if mismatched == 0 {
                     ProfileState::Verified
@@ -258,9 +250,8 @@ impl Store {
     }
 
     pub fn verify(&self, canceled: &AtomicBool) -> Result<()> {
-        for asset in &self.manifest.files {
-            verify_file(&self.directory.join(&asset.name), asset, canceled)?;
-        }
+        let state = self.verify_state(canceled)?;
+        ensure!(state.is_usable(), "{}", state.reason().unwrap_or_default());
         Ok(())
     }
 
@@ -343,6 +334,7 @@ impl Store {
                 }
             }
         }
+        self.record_verification(0);
         Ok(())
     }
 }
@@ -371,7 +363,21 @@ fn download_asset(
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    if verify_file(&target, asset, canceled).is_ok() {
+    let existing_matches = match fs::metadata(&target) {
+        Ok(metadata) => {
+            ensure!(
+                metadata.is_file(),
+                "{} is not a model file",
+                target.display()
+            );
+            metadata.len() == asset.bytes && file_digest_matches(&target, asset, canceled)?
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(error).with_context(|| format!("Cannot check {}", target.display()));
+        }
+    };
+    if existing_matches {
         return Ok(());
     }
     ensure!(!canceled.load(Ordering::Acquire), "Canceled");
@@ -527,6 +533,15 @@ fn resolve_download_url(
 }
 
 fn verify_file(path: &Path, asset: &Asset, canceled: &AtomicBool) -> Result<()> {
+    ensure!(
+        file_digest_matches(path, asset, canceled)?,
+        "Checksum mismatch: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+fn file_digest_matches(path: &Path, asset: &Asset, canceled: &AtomicBool) -> Result<bool> {
     let mut file = File::open(path).with_context(|| format!("Missing {}", path.display()))?;
     ensure!(
         file.metadata()?.len() == asset.bytes,
@@ -543,12 +558,7 @@ fn verify_file(path: &Path, asset: &Asset, canceled: &AtomicBool) -> Result<()> 
         }
         checksum.update(&buffer[..read]);
     }
-    ensure!(
-        format!("{:x}", checksum.finalize()) == asset.sha256,
-        "Checksum mismatch: {}",
-        path.display()
-    );
-    Ok(())
+    Ok(format!("{:x}", checksum.finalize()) == asset.sha256)
 }
 
 #[cfg(test)]
@@ -646,7 +656,10 @@ mod tests {
         fs::create_dir(&legacy).unwrap();
         fs::write(legacy.join("decoder.gguf"), b"GGUF test weights").unwrap();
         let store = fixture(root.path());
+        fs::create_dir(&store.directory).unwrap();
+        fs::write(store.directory.join(CORRUPT_MARKER), "1").unwrap();
         store.migrate(&legacy, &AtomicBool::new(false)).unwrap();
+        assert_eq!(store.state(), ProfileState::Present);
         store.migrate(&legacy, &AtomicBool::new(false)).unwrap();
         store.verify(&AtomicBool::new(false)).unwrap();
         assert!(store.ready());
@@ -1022,6 +1035,51 @@ mod tests {
         // is usable again - the point of clearing it.
         assert_eq!(store.state(), ProfileState::Present);
         assert!(store.state().is_usable());
+    }
+
+    #[test]
+    fn cancellation_does_not_create_or_clear_a_corruption_warning() {
+        let root = tempfile::tempdir().unwrap();
+        let store = profile_store(root.path(), b"GGUF", b"GGUF");
+        fs::create_dir_all(&store.directory).unwrap();
+        fs::write(store.decoder(), b"GGUF").unwrap();
+        let canceled = AtomicBool::new(true);
+        assert!(
+            store
+                .verify_state(&canceled)
+                .unwrap_err()
+                .to_string()
+                .contains("Canceled")
+        );
+        assert_eq!(store.state(), ProfileState::Present);
+        fs::write(store.directory.join(CORRUPT_MARKER), "1").unwrap();
+        assert!(store.verify_state(&canceled).is_err());
+        assert_eq!(store.state(), ProfileState::Corrupt { mismatched: 1 });
+    }
+
+    #[test]
+    fn preparation_reuses_intact_weights_even_with_an_old_corruption_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let store = profile_store(root.path(), b"GGUF", b"GGUF");
+        fs::create_dir_all(&store.directory).unwrap();
+        fs::write(store.decoder(), b"GGUF").unwrap();
+        fs::write(store.directory.join(CORRUPT_MARKER), "1").unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let original_inode = fs::metadata(store.decoder()).unwrap().ino();
+        store.download(&AtomicBool::new(false)).unwrap();
+        assert_eq!(store.state(), ProfileState::Present);
+        assert_eq!(fs::metadata(store.decoder()).unwrap().ino(), original_inode);
+        assert_eq!(fs::read(store.decoder()).unwrap(), b"GGUF");
+    }
+
+    #[test]
+    fn preparation_does_not_download_over_a_directory_at_the_model_path() {
+        let root = tempfile::tempdir().unwrap();
+        let store = profile_store(root.path(), b"GGUF", b"GGUF");
+        fs::create_dir_all(store.decoder()).unwrap();
+        let error = store.download(&AtomicBool::new(false)).unwrap_err();
+        assert!(error.to_string().contains("is not a model file"));
+        assert!(store.decoder().is_dir());
     }
 
     #[test]

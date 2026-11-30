@@ -136,31 +136,6 @@ pub fn run(config: &Config, color: Color) {
             &format!("Speculative decoding: {speculation}")
         )
     );
-    let custom_gguf = config.backend == config::Backend::NemoSpeech
-        && config.model != crate::model::Store::managed().decoder();
-    for (name, state) in crate::model::Store::profiles() {
-        let scope = if name != config.backend.profile() {
-            " (inactive)"
-        } else if custom_gguf {
-            " (unused managed copy)"
-        } else {
-            ""
-        };
-        let state = match state {
-            crate::model::ProfileState::Verified => "verified".into(),
-            crate::model::ProfileState::Present => "present".into(),
-            state => format!("not provisioned ({})", state.reason().unwrap_or_default()),
-        };
-        print!(
-            "{}",
-            row(
-                color,
-                32,
-                "INFO",
-                &format!("Weights [{name}]{scope}: {state}")
-            )
-        );
-    }
     if config.backend != crate::config::Backend::NemoSpeech {
         let observed = crate::prerequisite::Observed::current();
         let state = observed.state();

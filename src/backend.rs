@@ -807,7 +807,11 @@ mod tests {
 
     #[test]
     fn the_bundled_runtime_never_speculates_and_says_so() {
-        let engine = engine(&Config::default());
+        let config = Config {
+            backend: config::Backend::NemoSpeech,
+            ..Config::default()
+        };
+        let engine = engine(&config);
         let arguments = arguments(&engine.command(1, "k"));
         assert!(
             arguments

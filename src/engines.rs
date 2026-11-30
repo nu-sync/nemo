@@ -246,7 +246,11 @@ mod tests {
 
     #[test]
     fn the_included_engine_is_only_a_fallback_when_another_is_selected() {
-        assert!(Config::default().included().is_none());
+        let bundled = Config {
+            backend: Engine::NemoSpeech,
+            ..Config::default()
+        };
+        assert!(bundled.included().is_none());
         let config = Config {
             backend: Engine::MlxAudio,
             ..Config::default()

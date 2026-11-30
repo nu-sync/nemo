@@ -12,6 +12,7 @@ mod model;
 mod network;
 mod output;
 mod permissions;
+mod preferences;
 mod prerequisite;
 mod presence;
 mod readiness;
@@ -23,11 +24,13 @@ mod sounds;
 mod startup;
 mod storage;
 mod telemetry;
+mod window_style;
 
 use anyhow::Result;
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use config::Config;
+use preferences::{Pane, Preferences};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
@@ -172,12 +175,12 @@ enum Command {
 enum BackendCommand {
     /// Every backend, its engine, and what still blocks it.
     List,
-    /// Select a backend. Takes effect at the next model load.
+    /// Select a backend. Reopen Nemo to apply it to a running app.
     Use {
         /// Backend name as printed by `nemo backend list`.
         name: String,
     },
-    /// Check an alternative backend's requirements and verify its weights.
+    /// Prepare a backend's requirements and verify its weights.
     Setup {
         /// Backend name as printed by `nemo backend list`.
         name: String,
@@ -465,6 +468,7 @@ fn execute() -> Result<()> {
         None => Command::Run,
         Some(command) => command,
     };
+    let mut config = Config::load()?;
     // Dependency provisioning is an explicit CLI operation. The installed daemon
     // and its inference children remain offline.
     if let Command::Backend {
@@ -472,24 +476,28 @@ fn execute() -> Result<()> {
     } = &command
         && config::Backend::from_profile(name) == Some(config::Backend::MlxAudio)
     {
-        let mut config = Config::load()?;
-        config.backend = config::Backend::MlxAudio;
-        prerequisite::prepare_mlx(&config)?;
+        let mut setup_config = config.clone();
+        setup_config.backend = config::Backend::MlxAudio;
+        prerequisite::prepare_mlx(&setup_config)?;
     }
     let download_profile = match &command {
         Command::Model {
             command: ModelCommand::Download,
-        } => Some(model::DEFAULT_PROFILE),
+        } => {
+            anyhow::ensure!(
+                config.managed_model_at(&config::data_dir()).is_some(),
+                "Restore the configured model files or select a managed profile before downloading"
+            );
+            Some(config.backend.profile())
+        }
         Command::Backend {
             command: BackendCommand::Setup { name },
-        } => config::Backend::from_profile(name)
-            .filter(|backend| *backend != config::Backend::NemoSpeech)
-            .and_then(|backend| {
-                model::Store::profile_at(&config::data_dir(), backend.profile())
-                    .ok()
-                    .filter(|store| !store.state().is_usable())
-                    .map(|_| backend.profile())
-            }),
+        } => config::Backend::from_profile(name).and_then(|backend| {
+            model::Store::profile_at(&config::data_dir(), backend.profile())
+                .ok()
+                .filter(|store| !store.state().is_usable())
+                .map(|_| backend.profile())
+        }),
         _ => None,
     };
     let mut downloader = download_profile
@@ -498,7 +506,6 @@ fn execute() -> Result<()> {
     if !matches!(command, Command::Run) {
         network::local_only()?;
     }
-    let mut config = Config::load()?;
     match command {
         Command::DownloadWorker { .. }
         | Command::Install { .. }
@@ -593,7 +600,7 @@ fn execute() -> Result<()> {
                         )
                     })?;
                     Config::update(|config| {
-                        config.backend = backend;
+                        config.select_backend(backend);
                         Ok(())
                     })?;
                     println!("Selected backend: {}", backend.label());
@@ -634,9 +641,8 @@ fn execute() -> Result<()> {
             }
         }
         Command::Model { command } => {
-            let store = model::Store::managed();
             if matches!(command, ModelCommand::Path) {
-                println!("{}", store.decoder().display());
+                println!("{}", config.model_path().display());
                 return Ok(());
             }
             let canceled = Arc::new(AtomicBool::new(false));
@@ -644,17 +650,31 @@ fn execute() -> Result<()> {
             ctrlc::set_handler(move || stopping.store(true, Ordering::Release))?;
             match command {
                 ModelCommand::Download => downloader.as_mut().unwrap().download(&canceled)?,
-                ModelCommand::Verify => store.verify(&canceled)?,
+                ModelCommand::Verify => {
+                    if let Some(store) = config.managed_model_at(&config::data_dir()) {
+                        store.verify(&canceled)?;
+                    } else {
+                        config.check_model_assets()?;
+                        println!(
+                            "Configured model files are present: {}",
+                            config.model.display()
+                        );
+                        return Ok(());
+                    }
+                }
                 ModelCommand::Migrate { from } => {
+                    let store = model::Store::managed();
                     store.migrate(&from, &canceled)?;
                     Config::update(|config| {
                         config.model = store.decoder();
                         Ok(())
                     })?;
+                    println!("Model verified: {}", store.decoder().display());
+                    return Ok(());
                 }
                 ModelCommand::Path => unreachable!(),
             }
-            println!("Model verified: {}", store.decoder().display());
+            println!("Model verified: {}", config.model_path().display());
             Ok(())
         }
         Command::Transcribe {
@@ -958,10 +978,11 @@ fn finalized_fields(
 
 fn run(mut config: Config) -> Result<()> {
     let server = control::Server::bind()?;
-    let store = model::Store::managed();
+    if !config::path().exists() {
+        config = Config::update(|_| Ok(()))?;
+    }
     let selected_store = model::Store::profile_at(&config::data_dir(), config.backend.profile())?;
-    let can_download =
-        config.backend != config::Backend::NemoSpeech || config.model == store.decoder();
+    let can_download = config.managed_model_at(&config::data_dir()).is_some();
     let downloader = (can_download && !selected_store.state().is_usable())
         .then(|| download::Downloader::spawn(config.backend.profile()))
         .transpose();
@@ -1000,7 +1021,6 @@ fn run(mut config: Config) -> Result<()> {
     let warm_item = MenuItem::new("Load model", true, None);
     let download_item = MenuItem::new("Prepare selected model…", can_download, None);
     let settings_item = MenuItem::new("Settings…", true, None);
-    let setup_item = MenuItem::new("Setup & Repair…", true, None);
     let config_item = MenuItem::new("Open configuration", true, None);
     let permissions_item = MenuItem::new("Accessibility settings", true, None);
     let input_item = MenuItem::new("Checking microphones…", false, None);
@@ -1014,7 +1034,6 @@ fn run(mut config: Config) -> Result<()> {
         &cancel_item,
         &warm_item,
         &download_item,
-        &setup_item,
         &settings_item,
         &config_item,
         &permissions_item,
@@ -1033,7 +1052,6 @@ fn run(mut config: Config) -> Result<()> {
     let warm_id = warm_item.id().clone();
     let download_id = download_item.id().clone();
     let settings_id = settings_item.id().clone();
-    let setup_id = setup_item.id().clone();
     let config_id = config_item.id().clone();
     let permissions_id = permissions_item.id().clone();
     let microphone_id = microphone_item.id().clone();
@@ -1052,7 +1070,7 @@ fn run(mut config: Config) -> Result<()> {
             else {
                 return;
             };
-            if action == "download" {
+            if matches!(action, "download" | "microphone" | "permissions") {
                 "setup"
             } else {
                 action
@@ -1063,10 +1081,10 @@ fn run(mut config: Config) -> Result<()> {
             "cancel"
         } else if event.id == warm_id {
             "warm"
-        } else if event.id == download_id || event.id == setup_id {
+        } else if event.id == download_id {
             "setup"
         } else if event.id == settings_id {
-            "settings"
+            "preferences"
         } else if event.id == config_id {
             "config"
         } else if event.id == permissions_id {
@@ -1187,13 +1205,25 @@ fn run(mut config: Config) -> Result<()> {
     });
 
     let proxy = event_loop.create_proxy();
-    let settings = settings::Settings::new(&event_loop, &config, move |change| {
-        let _ = proxy.send_event(Event::SettingsChanged(change));
+    let preferences = Preferences::new(&event_loop, move |pane| {
+        let action = match pane {
+            Pane::Settings => "settings",
+            Pane::Setup => "setup",
+        };
+        let _ = proxy.send_event(Event::Action(action.into()));
     })?;
     let proxy = event_loop.create_proxy();
-    let setup = setup::Setup::new(&event_loop, move |action| {
+    let settings = settings::Settings::new(
+        &preferences.content(Pane::Settings),
+        &config,
+        move |change| {
+            let _ = proxy.send_event(Event::SettingsChanged(change));
+        },
+    );
+    let proxy = event_loop.create_proxy();
+    let setup = setup::Setup::new(preferences.content(Pane::Setup), move |action| {
         let _ = proxy.send_event(Event::SetupAction(action));
-    })?;
+    });
     let show_setup = config::data_dir().join("setup-seen");
     let update_error = config::data_dir().join("update-error.txt");
     let repair_after_update = config::data_dir().join("setup-after-update");
@@ -1204,7 +1234,7 @@ fn run(mut config: Config) -> Result<()> {
             || grants.microphone != permissions::Microphone::Authorized
             || ((config.paste || !grants.shortcut_allowed(&config.hotkey)) && !grants.accessibility)
         {
-            setup.show();
+            preferences.show(Pane::Setup);
         }
         let _ = storage::atomic_write(&show_setup, b"1");
     }
@@ -1251,7 +1281,6 @@ fn run(mut config: Config) -> Result<()> {
         ));
         cancel_item.set_enabled(!matches!(state, State::Idle));
         warm_item.set_enabled(matches!(state, State::Idle));
-        download_item.set_enabled(can_download && matches!(state, State::Idle));
     };
     let mut animate_indicator = move |state: &State| {
         indicator.set_phase(state.indicator_phase());
@@ -1289,6 +1318,7 @@ fn run(mut config: Config) -> Result<()> {
                                  input: &readiness::Input,
                                  config: &Config,
                                  assets: (bool, bool)| {
+        download_item.set_enabled(can_download && !assets.0 && matches!(state, State::Idle));
         let snapshot = readiness::Readiness::observe(
             state.activity(),
             &config.hotkey,
@@ -1392,7 +1422,7 @@ fn run(mut config: Config) -> Result<()> {
                 output::sound("Basso");
             }
 
-            if settings.window.is_visible() {
+            if preferences.is_visible(Pane::Settings) {
                 settings.refresh_startup();
             }
             let permissions = observed;
@@ -1420,7 +1450,7 @@ fn run(mut config: Config) -> Result<()> {
                 .then(|| (selected_store.downloaded_bytes(), selected_store.total_bytes()));
             next_permissions_check = Instant::now() + Duration::from_secs(2);
         }
-        if setup.window.is_visible() && matches!(state, State::Idle)
+        if preferences.is_visible(Pane::Setup) && matches!(state, State::Idle)
             && runtime_preparation == setup::RuntimePreparation::Unchecked && assets.1
         {
             runtime_preparation = setup::RuntimePreparation::Checking;
@@ -1448,10 +1478,15 @@ fn run(mut config: Config) -> Result<()> {
             TaoEvent::UserEvent(Event::UpdateFinished(result)) => {
                 updating = false;
                 update_message = match result {
-                    Ok(Some(source)) if setup.window.is_visible() && setup.confirm_identity_change() => {
-                        updating = true;
-                        verify_update(recording_proxy.clone(), source, true);
-                        "Installing update…".into()
+                    Ok(Some(source)) if preferences.window.is_visible() => {
+                        preferences.show(Pane::Setup);
+                        if setup.confirm_identity_change() {
+                            updating = true;
+                            verify_update(recording_proxy.clone(), source, true);
+                            "Installing update…".into()
+                        } else {
+                            "Update canceled. Keep using the current build.".into()
+                        }
                     }
                     Ok(Some(_)) => "Update canceled. Keep using the current build.".into(),
                     Ok(None) => "Update checked.".into(),
@@ -1501,7 +1536,7 @@ fn run(mut config: Config) -> Result<()> {
                     Download => Some("download".into()),
                     CancelDownload if state.activity() == readiness::Activity::DownloadingModel => Some("cancel".into()),
                     CancelDownload => None,
-                    StartTest if !updating && matches!(state, State::Idle) && setup.window.is_visible() => {
+                    StartTest if !updating && matches!(state, State::Idle) && preferences.is_visible(Pane::Setup) => {
                         setup.focus_test();
                         Some("setup-start".into())
                     }
@@ -1584,6 +1619,23 @@ fn run(mut config: Config) -> Result<()> {
                 }
                 None
             }
+            TaoEvent::UserEvent(Event::SettingsChanged(settings::Change::SpeechEngine(backend))) => {
+                match Config::update(|saved| {
+                    saved.select_backend(backend);
+                    Ok(())
+                }) {
+                    Ok(saved) => {
+                        settings.set_engine_choice(saved.backend, config.backend);
+                        settings.set_error("");
+                    }
+                    Err(error) => {
+                        settings.restore_engine_choice();
+                        settings.set_error("Could not save the speech engine.");
+                        eprintln!("Cannot save speech engine: {error:#}");
+                    }
+                }
+                None
+            }
 
             TaoEvent::UserEvent(Event::QuitIfIdle(reply)) => {
                 let idle = matches!(state, State::Idle);
@@ -1601,16 +1653,8 @@ fn run(mut config: Config) -> Result<()> {
                 window_id,
                 event: tao::event::WindowEvent::CloseRequested,
                 ..
-            } if window_id == settings.window.id() => {
-                settings.window.set_visible(false);
-                None
-            }
-            TaoEvent::WindowEvent {
-                window_id,
-                event: tao::event::WindowEvent::CloseRequested,
-                ..
-            } if window_id == setup.window.id() => {
-                setup.window.set_visible(false);
+            } if window_id == preferences.window.id() => {
+                preferences.window.set_visible(false);
                 setup.clear_test();
                 None
             }
@@ -1618,7 +1662,7 @@ fn run(mut config: Config) -> Result<()> {
                 window_id,
                 event: tao::event::WindowEvent::Focused(true),
                 ..
-            } if window_id == setup.window.id() => {
+            } if window_id == preferences.window.id() => {
                 next_permissions_check = Instant::now();
                 None
             }
@@ -1794,7 +1838,7 @@ fn run(mut config: Config) -> Result<()> {
                                 state = State::Idle;
                                 match other {
                                     Ok(Outcome::Delivered) => {
-                                        if testing_dictation && !config.paste && setup.window.is_visible() {
+                                        if testing_dictation && !config.paste && preferences.is_visible(Pane::Setup) {
                                             setup.confirm_clipboard_test();
                                         }
                                         set_status("Transcript delivered");
@@ -1840,7 +1884,7 @@ fn run(mut config: Config) -> Result<()> {
             &config,
             assets,
         );
-        if setup.window.is_visible() {
+        if preferences.is_visible(Pane::Setup) {
             let operation = setup_status.lock().unwrap().clone();
             setup.render(&setup_readiness.lock().unwrap(), observed_permissions, &config,
                 download_size.as_deref(), setup::Status {
@@ -1874,11 +1918,17 @@ fn run(mut config: Config) -> Result<()> {
                 process.shutdown();
                 *flow = ControlFlow::Exit;
             }
-            "settings" => {
-                settings.show();
-            }
-            "setup" => {
-                setup.show();
+            "preferences" | "settings" | "setup" => {
+                let pane = match action.as_str() {
+                    "settings" => Pane::Settings,
+                    "setup" => Pane::Setup,
+                    _ => preferences.selected(),
+                };
+                match pane {
+                    Pane::Settings => settings.prepare_to_show(),
+                    Pane::Setup => next_permissions_check = Instant::now(),
+                }
+                preferences.show(pane);
             }
             "config" => {
                 if !config::path().exists() {
@@ -1929,6 +1979,11 @@ fn run(mut config: Config) -> Result<()> {
                     set_status("Set model to the managed path before downloading");
                     return;
                 }
+                if config.check_model_assets().is_ok() {
+                    assets.0 = true;
+                    set_status("Model already available");
+                    return;
+                }
                 next_id += 1;
                 let canceled = Arc::new(AtomicBool::new(false));
                 let store = model::Store::profile_at(&config::data_dir(), config.backend.profile())
@@ -1959,7 +2014,7 @@ fn run(mut config: Config) -> Result<()> {
                         telemetry::begin_dictation();
                         let permissions = permissions::Snapshot::current();
                         if !permissions.recording_allowed() {
-                            setup.show();
+                            preferences.show(Pane::Setup);
                             set_status("Enable Microphone");
                             telemetry::finish_dictation(telemetry::Ending::Failed(
                                 "Enable Microphone".into(),
@@ -2528,6 +2583,7 @@ mod startup_tests {
     fn startup_preloads_only_when_assets_are_present() {
         let root = tempfile::tempdir().unwrap();
         let config = Config {
+            backend: config::Backend::NemoSpeech,
             model: root.path().join("decoder.gguf"),
             runtime: root.path().join("nemo-speech"),
             preload_model: true,

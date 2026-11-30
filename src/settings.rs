@@ -1,21 +1,18 @@
 use crate::audio::{Inputs, Microphone};
+use crate::config::{Backend, Config};
 use crate::sounds::{Cue, SoundPack};
-use anyhow::Result;
-use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
+use crate::window_style::{
+    CONTENT, Font, GUTTER, PANEL_TEXT_X, ROW_TEXT_X, Topic, WIDTH, card, frame, label,
+    page_heading, panel_heading, row_detail, row_heading,
 };
-use objc2_app_kit::{NSButton, NSPopUpButton, NSTextField, NSView};
-use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
-use std::cell::RefCell;
-use tao::{
-    dpi::LogicalSize,
-    event_loop::EventLoopWindowTarget,
-    platform::macos::WindowExtMacOS,
-    window::{Window, WindowBuilder},
-};
+use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, rc::Retained, sel};
+use objc2_app_kit::{NSAccessibility, NSButton, NSColor, NSPopUpButton, NSTextField, NSView};
+use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
+use std::cell::{Cell, RefCell};
 
 #[derive(Clone)]
 pub enum Change {
+    SpeechEngine(Backend),
     Microphone(Option<Microphone>),
     RemoveTrailingPeriod(bool),
     LaunchOnStartup(bool),
@@ -75,6 +72,13 @@ define_class!(
     unsafe impl NSObjectProtocol for SettingsAction {}
 
     impl SettingsAction {
+        #[unsafe(method(selectSpeechEngine:))]
+        fn select_speech_engine(&self, sender: &NSPopUpButton) {
+            if let Some(engine) = Backend::all().nth(sender.indexOfSelectedItem() as usize) {
+                (self.ivars().on_change)(Change::SpeechEngine(engine));
+            }
+        }
+
         #[unsafe(method(selectMicrophone:))]
         fn select_microphone(&self, sender: &NSPopUpButton) {
             if let Some(choice) = self.ivars().microphones.borrow().get(sender.indexOfSelectedItem() as usize) {
@@ -112,7 +116,9 @@ define_class!(
 );
 
 pub struct Settings {
-    pub window: Window,
+    engine: Retained<NSPopUpButton>,
+    engine_status: Retained<NSTextField>,
+    saved_engine: Cell<Backend>,
     checkbox: Retained<NSButton>,
     startup: Retained<NSButton>,
     sound_pack: Retained<NSPopUpButton>,
@@ -122,27 +128,96 @@ pub struct Settings {
     action: Retained<SettingsAction>,
 }
 
+pub(crate) const HEIGHT: f64 = 560.0;
+const PICKER_X: f64 = 222.0;
+const PICKER_WIDTH: f64 = WIDTH - GUTTER - PICKER_X;
+const PANEL_CONTROL_WIDTH: f64 = WIDTH - GUTTER - 18.0 - PANEL_TEXT_X;
+
 impl Settings {
-    pub fn new<T>(
-        event_loop: &EventLoopWindowTarget<T>,
-        config: &crate::config::Config,
-        on_change: impl Fn(Change) + 'static,
-    ) -> Result<Self> {
-        let window = WindowBuilder::new()
-            .with_title("Nemo Settings")
-            .with_inner_size(LogicalSize::new(460.0, 330.0))
-            .with_resizable(false)
-            .with_maximizable(false)
-            .with_minimizable(false)
-            .with_visible(false)
-            .with_focused(false)
-            .build(event_loop)?;
-        let mtm = MainThreadMarker::new().expect("Settings are created on the main thread");
+    pub fn new(view: &NSView, config: &Config, on_change: impl Fn(Change) + 'static) -> Self {
+        let mtm = view.mtm();
         let action = SettingsAction::alloc(mtm).set_ivars(Actions {
             on_change: Box::new(on_change),
             microphones: RefCell::default(),
         });
         let action: Retained<SettingsAction> = unsafe { msg_send![super(action), init] };
+        page_heading(view, "Dictation settings");
+        row_heading(
+            view,
+            438.0,
+            "Speech engine",
+            Topic::Engine,
+            PICKER_X - ROW_TEXT_X,
+        );
+        let engine = NSPopUpButton::new(mtm);
+        engine.setFrame(frame(PICKER_X, 449.0, PICKER_WIDTH, 30.0));
+        engine.setAccessibilityLabel(Some(&NSString::from_str("Speech engine")));
+        for backend in Backend::all() {
+            engine.addItemWithTitle(&NSString::from_str(backend.settings_title()));
+        }
+        unsafe {
+            engine.setTarget(Some(&action));
+            engine.setAction(Some(sel!(selectSpeechEngine:)));
+        }
+        view.addSubview(&engine);
+        let engine_status = row_detail(view, frame(ROW_TEXT_X, 424.0, CONTENT - 46.0, 20.0), "");
+        row_heading(
+            view,
+            369.0,
+            "Microphone",
+            Topic::Microphone,
+            PICKER_X - ROW_TEXT_X,
+        );
+        let microphone = NSPopUpButton::new(mtm);
+        microphone.setFrame(frame(PICKER_X, 380.0, PICKER_WIDTH, 30.0));
+        microphone.setAccessibilityLabel(Some(&NSString::from_str("Preferred microphone")));
+        unsafe {
+            microphone.setTarget(Some(&action));
+            microphone.setAction(Some(sel!(selectMicrophone:)));
+        }
+        view.addSubview(&microphone);
+        let input_status = row_detail(
+            view,
+            frame(ROW_TEXT_X, 344.0, CONTENT - 46.0, 30.0),
+            "Checking microphones…",
+        );
+
+        card(view, mtm, frame(GUTTER, 191.0, CONTENT, 137.0));
+        panel_heading(view, 292.0, "Sounds", Topic::Sounds);
+        let sound_pack = NSPopUpButton::new(mtm);
+        sound_pack.setFrame(frame(PANEL_TEXT_X, 249.0, PANEL_CONTROL_WIDTH, 30.0));
+        sound_pack.setAccessibilityLabel(Some(&NSString::from_str("Sound pack")));
+        for pack in SoundPack::ALL {
+            sound_pack.addItemWithTitle(&NSString::from_str(pack.label()));
+        }
+        unsafe {
+            sound_pack.setTarget(Some(&action));
+            sound_pack.setAction(Some(sel!(selectSoundPack:)));
+        }
+        view.addSubview(&sound_pack);
+        let preview_width = (PANEL_CONTROL_WIDTH - 16.0) / 3.0;
+        for (index, (title, selector)) in [
+            ("Play start", sel!(previewStart:)),
+            ("Play stop", sel!(previewStop:)),
+            ("Play finish", sel!(previewComplete:)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let preview = unsafe {
+                NSButton::buttonWithTitle_target_action(
+                    &NSString::from_str(title),
+                    Some(&action),
+                    Some(selector),
+                    mtm,
+                )
+            };
+            let x = PANEL_TEXT_X + index as f64 * (preview_width + 8.0);
+            preview.setFrame(frame(x, 207.0, preview_width, 30.0));
+            view.addSubview(&preview);
+        }
+
+        row_heading(view, 127.0, "General", Topic::General, CONTENT - 46.0);
         // The target is retained for the window's lifetime and implements this selector.
         let checkbox = unsafe {
             NSButton::checkboxWithTitle_target_action(
@@ -153,10 +228,8 @@ impl Settings {
             )
         };
         checkbox.setState(isize::from(config.remove_trailing_period));
-        checkbox.setFrame(NSRect::new(
-            NSPoint::new(24.0, 278.0),
-            NSSize::new(412.0, 28.0),
-        ));
+        checkbox.setFrame(frame(ROW_TEXT_X, 103.0, CONTENT - 46.0, 28.0));
+        view.addSubview(&checkbox);
         let startup = unsafe {
             NSButton::checkboxWithTitle_target_action(
                 &NSString::from_str("Launch on startup"),
@@ -165,110 +238,27 @@ impl Settings {
                 mtm,
             )
         };
-        startup.setFrame(NSRect::new(
-            NSPoint::new(24.0, 242.0),
-            NSSize::new(412.0, 28.0),
-        ));
+        startup.setFrame(frame(ROW_TEXT_X, 72.0, CONTENT - 46.0, 28.0));
         startup.setEnabled(crate::startup::available());
         if !crate::startup::available() {
             startup.setToolTip(Some(&NSString::from_str(
                 "Open Nemo.app to change launch on startup.",
             )));
         }
-        let sound_label = NSTextField::labelWithString(&NSString::from_str("Sound pack"), mtm);
-        sound_label.setFrame(NSRect::new(
-            NSPoint::new(24.0, 205.0),
-            NSSize::new(96.0, 22.0),
-        ));
-        let sound_pack = NSPopUpButton::new(mtm);
-        sound_pack.setFrame(NSRect::new(
-            NSPoint::new(122.0, 200.0),
-            NSSize::new(316.0, 30.0),
-        ));
-        for pack in SoundPack::ALL {
-            sound_pack.addItemWithTitle(&NSString::from_str(pack.label()));
-        }
-        unsafe {
-            sound_pack.setTarget(Some(&action));
-            sound_pack.setAction(Some(sel!(selectSoundPack:)));
-        }
-        let preview_start = unsafe {
-            NSButton::buttonWithTitle_target_action(
-                &NSString::from_str("Play start"),
-                Some(&action),
-                Some(sel!(previewStart:)),
-                mtm,
-            )
-        };
-        preview_start.setFrame(NSRect::new(
-            NSPoint::new(122.0, 160.0),
-            NSSize::new(96.0, 30.0),
-        ));
-        let preview_stop = unsafe {
-            NSButton::buttonWithTitle_target_action(
-                &NSString::from_str("Play stop"),
-                Some(&action),
-                Some(sel!(previewStop:)),
-                mtm,
-            )
-        };
-        preview_stop.setFrame(NSRect::new(
-            NSPoint::new(222.0, 160.0),
-            NSSize::new(96.0, 30.0),
-        ));
-        let preview_complete = unsafe {
-            NSButton::buttonWithTitle_target_action(
-                &NSString::from_str("Play finish"),
-                Some(&action),
-                Some(sel!(previewComplete:)),
-                mtm,
-            )
-        };
-        preview_complete.setFrame(NSRect::new(
-            NSPoint::new(322.0, 160.0),
-            NSSize::new(116.0, 30.0),
-        ));
-        let microphone_label =
-            NSTextField::labelWithString(&NSString::from_str("Preferred mic"), mtm);
-        microphone_label.setFrame(NSRect::new(
-            NSPoint::new(24.0, 118.0),
-            NSSize::new(96.0, 22.0),
-        ));
-        let microphone = NSPopUpButton::new(mtm);
-        microphone.setFrame(NSRect::new(
-            NSPoint::new(122.0, 113.0),
-            NSSize::new(316.0, 30.0),
-        ));
-        unsafe {
-            microphone.setTarget(Some(&action));
-            microphone.setAction(Some(sel!(selectMicrophone:)));
-        }
-        let input_status =
-            NSTextField::wrappingLabelWithString(&NSString::from_str("Checking microphones…"), mtm);
-        input_status.setFrame(NSRect::new(
-            NSPoint::new(24.0, 54.0),
-            NSSize::new(412.0, 48.0),
-        ));
-        let error = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-        error.setFrame(NSRect::new(
-            NSPoint::new(24.0, 20.0),
-            NSSize::new(412.0, 22.0),
-        ));
-        // Tao owns this NSView for the lifetime of the window.
-        let view = unsafe { &*window.ns_view().cast::<NSView>() };
-        view.addSubview(&checkbox);
         view.addSubview(&startup);
-        view.addSubview(&sound_label);
-        view.addSubview(&sound_pack);
-        view.addSubview(&preview_start);
-        view.addSubview(&preview_stop);
-        view.addSubview(&preview_complete);
-        view.addSubview(&microphone_label);
-        view.addSubview(&microphone);
-        view.addSubview(&input_status);
-        view.addSubview(&error);
+        let error = label(
+            view,
+            mtm,
+            "",
+            frame(GUTTER + 18.0, 9.0, CONTENT - 36.0, 34.0),
+            12.0,
+            Font::Body,
+        );
+        error.setTextColor(Some(&NSColor::systemOrangeColor()));
         let settings = Self {
-            window,
+            engine,
+            engine_status,
+            saved_engine: Cell::new(config.backend),
             checkbox,
             startup,
             sound_pack,
@@ -278,8 +268,9 @@ impl Settings {
             action,
         };
         settings.set_sound_pack(config.sound_pack);
+        settings.set_engine_choice(config.backend, config.backend);
         settings.refresh_startup();
-        Ok(settings)
+        settings
     }
 
     pub fn set_inputs(
@@ -324,15 +315,33 @@ impl Settings {
                 None => "No microphone available. Connect one or choose an input above.".into(),
             }
         };
-        self.input_status
-            .setStringValue(&NSString::from_str(&message));
+        let message = NSString::from_str(&message);
+        self.input_status.setStringValue(&message);
+        self.input_status.setToolTip(Some(&message));
     }
 
-    pub fn show(&self) {
+    pub fn prepare_to_show(&self) {
         self.set_error("");
         self.refresh_startup();
-        self.window.set_visible(true);
-        self.window.set_focus();
+    }
+
+    pub fn set_engine_choice(&self, selected: Backend, running: Backend) {
+        self.saved_engine.set(selected);
+        self.restore_engine_choice();
+        let message = if selected == running {
+            ""
+        } else {
+            "Quit and reopen Nemo to use this engine."
+        };
+        self.engine_status
+            .setStringValue(&NSString::from_str(message));
+    }
+
+    pub fn restore_engine_choice(&self) {
+        let index = Backend::all()
+            .position(|engine| engine == self.saved_engine.get())
+            .unwrap();
+        self.engine.selectItemAtIndex(index as isize);
     }
 
     pub fn set_remove_trailing_period(&self, enabled: bool) {

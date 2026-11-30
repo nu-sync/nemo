@@ -11,18 +11,17 @@ use std::{
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Backend {
-    /// The bundled `nemo-speech` runtime. The default and the only shipped engine.
-    #[default]
+    /// The bundled NeMo-Speech.cpp runtime.
     NemoSpeech,
-    /// An out-of-tree engine helper (for example an MLX-Audio script) sitting beside
-    /// the bundled runtime. Experimental: it needs its own weights and toolchain.
+    /// The preferred MLX-Audio helper and its own locked weight profile.
+    #[default]
     MlxAudio,
 }
 
 impl Backend {
     /// Every backend, in the order a settings list would show them.
     pub fn all() -> impl Iterator<Item = Self> {
-        [Self::NemoSpeech, Self::MlxAudio].into_iter()
+        [Self::MlxAudio, Self::NemoSpeech].into_iter()
     }
 
     /// The weight profile this backend runs, which is how the store and the CLI
@@ -45,6 +44,17 @@ impl Backend {
             Self::MlxAudio => "mlx-audio",
         }
     }
+
+    pub fn settings_title(self) -> &'static str {
+        match self {
+            Self::MlxAudio => "MLX Audio (Preferred)",
+            Self::NemoSpeech => "Built-in engine",
+        }
+    }
+}
+
+fn legacy_backend() -> Backend {
+    Backend::NemoSpeech
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -55,9 +65,8 @@ pub struct Config {
     pub hotkey: crate::shortcut::Shortcut,
     pub model: PathBuf,
     pub runtime: PathBuf,
-    /// The engine to run. The bundled runtime unless the file names another: MLX-Audio is
-    /// faster but opt-in (docs/engine-comparison-2026-11-09.md).
-    #[serde(skip_serializing_if = "is_default")]
+    /// An existing file that omitted the engine used the old built-in default.
+    #[serde(default = "legacy_backend")]
     pub backend: Backend,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mlx_runtime: Option<PathBuf>,
@@ -193,7 +202,12 @@ impl Config {
             toml::from_str(&fs::read_to_string(&file)?)
                 .with_context(|| format!("Invalid configuration: {}", file.display()))?
         } else {
-            Self::default()
+            let mut defaults = Self::default();
+            let data = data_dir();
+            if data.join("setup-seen").is_file() || data.join("daemon.log").is_file() {
+                defaults.backend = Backend::NemoSpeech;
+            }
+            defaults
         };
         // Older MLX setup instructions used this sentinel to suppress GGUF downloads.
         if config.model == Path::new("/dev/null") {
@@ -246,6 +260,13 @@ impl Config {
         edit(&mut config)?;
         config.write()?;
         Ok(config)
+    }
+
+    pub fn select_backend(&mut self, backend: Backend) {
+        self.backend = backend;
+        if backend == Backend::NemoSpeech {
+            self.mtp_draft_tokens = None;
+        }
     }
 
     fn write(&self) -> Result<()> {
@@ -319,21 +340,31 @@ impl Config {
     }
 
     fn check_model_assets_at(&self, data: &Path) -> Result<()> {
-        if self.backend == Backend::NemoSpeech {
+        let Some(store) = self.managed_model_at(data) else {
             return self.check_gguf_assets();
-        }
-        let state = crate::model::Store::profile_at(data, self.backend.profile())?.state();
+        };
+        let state = store.state();
         ensure!(
             state.is_usable(),
-            "Weights for backend '{}' are not ready{}. Run `nemo backend setup {}`",
+            "Weights for backend '{}' are not ready{}{}. Open Setup & Repair to check the existing files or prepare the selected model",
             self.backend.label(),
             state
                 .reason()
                 .map(|why| format!(" ({why})"))
                 .unwrap_or_default(),
-            self.backend.profile()
+            if matches!(state, crate::model::ProfileState::Unprovisioned { .. }) {
+                format!(": {}", store.missing_files().collect::<Vec<_>>().join(", "))
+            } else {
+                String::new()
+            },
         );
         Ok(())
+    }
+
+    pub fn managed_model_at(&self, data: &Path) -> Option<crate::model::Store> {
+        let store = crate::model::Store::profile_at(data, self.backend.profile())
+            .expect("every backend has a model profile");
+        (self.backend == Backend::MlxAudio || self.model == store.decoder()).then_some(store)
     }
 
     fn check_gguf_assets(&self) -> Result<()> {
@@ -346,14 +377,12 @@ impl Config {
         if self.model.file_name().and_then(|s| s.to_str()) == Some(&manifest.files[0].name) {
             for asset in &manifest.files {
                 let path = self.model.parent().unwrap().join(&asset.name);
-                let size = fs::metadata(&path)
-                    .with_context(|| {
-                        format!("Missing {}. Download the model again", path.display())
-                    })?
-                    .len();
+                let metadata = fs::metadata(&path).with_context(|| {
+                    format!("Missing {}. Download the model again", path.display())
+                })?;
                 ensure!(
-                    size == asset.bytes,
-                    "Incomplete model: {} has {size} of {} bytes. Download the model again",
+                    metadata.is_file() && metadata.len() == asset.bytes,
+                    "Incomplete model: {} must be a file of {} bytes. Check the configured model directory",
                     path.display(),
                     asset.bytes
                 );
@@ -376,7 +405,9 @@ mod tests {
             model: data.join("missing.gguf"),
             ..Config::default()
         };
+        fs::write(&config.model, b"usable custom GGUF").unwrap();
         assert!(config.check_model_assets_at(data).is_err());
+        fs::remove_file(&config.model).unwrap();
         let profile = &crate::model::manifest().profiles[config.backend.profile()];
         let weights = data.join("models").join(&profile.revision);
         for asset in &profile.files {
@@ -393,6 +424,36 @@ mod tests {
             ..config
         };
         assert!(included.check_model_assets_at(data).is_err());
+    }
+
+    #[test]
+    fn managed_gguf_readiness_follows_the_same_pinned_profile_as_the_downloader() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let store = crate::model::Store::profile_at(data, crate::model::DEFAULT_PROFILE).unwrap();
+        let config = Config {
+            backend: Backend::NemoSpeech,
+            model: store.decoder(),
+            ..Config::default()
+        };
+        assert!(config.check_model_assets_at(data).is_err());
+        for asset in &crate::model::manifest().files {
+            fs::create_dir_all(&store.directory).unwrap();
+            fs::File::create(store.directory.join(&asset.name))
+                .unwrap()
+                .set_len(asset.bytes)
+                .unwrap();
+        }
+        let alias = store.decoder().with_extension("backing");
+        fs::rename(store.decoder(), &alias).unwrap();
+        std::os::unix::fs::symlink(&alias, store.decoder()).unwrap();
+        assert!(config.check_model_assets_at(data).is_ok());
+        fs::write(store.directory.join(".corrupt"), "1").unwrap();
+        assert!(config.check_model_assets_at(data).is_err());
+        fs::remove_file(store.directory.join(".corrupt")).unwrap();
+        assert!(config.check_model_assets_at(data).is_ok());
+        fs::remove_file(&alias).unwrap();
+        assert!(config.check_model_assets_at(data).is_err());
     }
 
     #[test]
@@ -416,8 +477,9 @@ mod tests {
         let mlx: Config = toml::from_str("backend = 'mlx-audio'").unwrap();
         assert_eq!((mlx.idle_seconds(), mlx.mtp_draft()), (1200, 8));
         assert!(mlx.recording_previews());
-        assert_eq!(Config::default().idle_seconds(), 60);
-        assert!(!Config::default().recording_previews());
+        let legacy: Config = toml::from_str("").unwrap();
+        assert_eq!(legacy.idle_seconds(), 60);
+        assert!(!legacy.recording_previews());
         for seconds in [0, 17, 300] {
             let config: Config = toml::from_str(&format!(
                 "backend = 'mlx-audio'\nidle_unload_seconds = {seconds}\nmtp_draft_tokens = 0"
@@ -432,7 +494,8 @@ mod tests {
     fn only_mlx_stays_loaded_while_the_person_is_present_unless_told_otherwise() {
         let mlx: Config = toml::from_str("backend = 'mlx-audio'").unwrap();
         assert!(mlx.stays_loaded_while_present());
-        assert!(!Config::default().stays_loaded_while_present());
+        let legacy: Config = toml::from_str("").unwrap();
+        assert!(!legacy.stays_loaded_while_present());
         let off: Config =
             toml::from_str("backend = 'mlx-audio'\nstay_loaded_while_present = false").unwrap();
         assert!(!off.stays_loaded_while_present());
@@ -517,25 +580,28 @@ mod tests {
     }
 
     #[test]
-    fn the_default_backend_is_the_bundled_runtime() {
+    fn new_configs_prefer_mlx_and_legacy_configs_keep_the_bundled_runtime() {
         let config = Config::default();
-        assert_eq!(config.backend, Backend::NemoSpeech);
-        assert_eq!(
-            toml::from_str::<Config>("").unwrap().backend,
-            Backend::NemoSpeech,
-            "the faster engine is opt-in: a file that names none runs the bundled runtime"
-        );
-        assert_eq!(config.runtime_path(), config.runtime);
+        assert_eq!(config.backend, Backend::MlxAudio);
+        assert_eq!(Backend::all().next(), Some(Backend::MlxAudio));
+        let legacy: Config = toml::from_str("").unwrap();
+        assert_eq!(legacy.backend, Backend::NemoSpeech);
+        assert_eq!(legacy.runtime_path(), legacy.runtime);
     }
 
     #[test]
-    fn the_default_configuration_omits_the_backend_key() {
-        let toml = toml::to_string_pretty(&Config::default()).unwrap();
-        assert!(
-            !toml.contains("backend"),
-            "default config must not pin a backend: {toml}"
-        );
-        assert!(!toml.contains("mlx_runtime"));
+    fn either_engine_choice_round_trips_and_does_not_trigger_legacy_default() {
+        for backend in Backend::all() {
+            let mut config = Config::default();
+            config.select_backend(backend);
+            let serialized = toml::to_string_pretty(&config).unwrap();
+            assert!(serialized.contains(&format!("backend = \"{}\"", backend.profile())));
+            assert!(!serialized.contains("mlx_runtime"));
+            assert_eq!(
+                toml::from_str::<Config>(&serialized).unwrap().backend,
+                backend
+            );
+        }
     }
 
     #[test]
@@ -565,7 +631,8 @@ mod tests {
             data_dir().join("models").join("main"),
             "the helper must load the profile that setup provisions"
         );
-        assert_eq!(Config::default().model_path(), Config::default().model);
+        let bundled: Config = toml::from_str("").unwrap();
+        assert_eq!(bundled.model_path(), bundled.model);
     }
 
     #[test]
@@ -588,6 +655,7 @@ mod tests {
     #[test]
     fn a_draft_length_is_rejected_where_it_would_be_ignored_or_unsupported() {
         let unsupported = Config {
+            backend: Backend::NemoSpeech,
             mtp_draft_tokens: Some(4),
             ..Config::default()
         };
