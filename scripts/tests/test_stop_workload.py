@@ -148,6 +148,16 @@ class StopWorkloadTests(unittest.TestCase):
             again = workload.prepare(workload.DEFAULT_CORPUS, manifest, fixtures, ("short",), cache)
             self.assertEqual(again[0]["pcm"], decoded[0]["pcm"])
 
+    def test_extended_long_workload_includes_the_original_six_and_eighteen_new_excerpts(self):
+        standard, _ = workload.load_workload()
+        extended, _ = workload.load_workload(path=workload.DEFAULT_CORPUS / "long-stop-workload.json")
+        original = {c["id"]: c for c in standard["clips"] if c["suite"] == "long"}
+        clips = extended["clips"]
+        self.assertEqual({c["id"]: c for c in clips if c["id"] in original}, original)
+        self.assertEqual(len({c["capture_sha256"] for c in clips}), 24)
+        self.assertEqual(len(clips), 24)
+        self.assertTrue(all(c["suite"] == "long" and 15 <= c["seconds"] <= 30 and c["text"] for c in clips))
+
     def test_a_clip_outside_its_recording_is_rejected(self):
         import tempfile
         from unittest.mock import patch

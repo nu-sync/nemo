@@ -1153,6 +1153,7 @@ def main():
                         help="also replay every clip through nemo this many times and compare")
     parser.add_argument("--nemo", type=Path, default=ROOT / "target/release/nemo")
     parser.add_argument("--corpus", type=Path, default=DEFAULT_CORPUS)
+    parser.add_argument("--workload", type=Path, help="Stop workload JSON to replay with the corpus audio")
     parser.add_argument("--ledger", type=Path, default=ROOT / "artifacts/performance/stop-ledger.jsonl")
     parser.add_argument("--seed", type=int, default=1729)
     args = parser.parse_args()
@@ -1188,10 +1189,18 @@ def main():
         sides.append({"name": name, "runner": runner, "environment": dict(environment), "schedule": schedule,
                       "identity": identity(runner, dict(environment), schedule)})
     suites = tuple(SUITES) if args.suite == "all" else (args.suite,)
-    workload, fixtures = load_workload(args.corpus)
+    workload_path = args.workload or args.corpus / WORKLOAD
+    workload, fixtures = load_workload(args.corpus, workload_path)
+    if args.workload is not None:
+        # Separate saved references and preview hints even if two workloads reuse clip IDs.
+        fingerprint = hashlib.sha256(json.dumps(workload, sort_keys=True).encode()).hexdigest()
+        args.cache = args.cache / fingerprint
+        args.cache.mkdir(parents=True, exist_ok=True)
     # Calibration replays the undecoded source through nemo, which the cache does not keep.
     decoded = sorted(prepare(args.corpus, workload, fixtures, suites, None if args.calibrate else args.cache),
                      key=lambda clip: clip["seconds"])[::2 if args.quick else 1]
+    if not decoded:
+        parser.error(f"no {args.suite} clips in {workload_path}")
     for side in sides:
         side["clips"] = [with_requests(clip, side["schedule"]) for clip in decoded]
     clips = sides[-1]["clips"]
@@ -1318,11 +1327,11 @@ def main():
             print("\nThe saved reference was measured on a slower machine. Replaced it with this run.")
     if args.accept_transcripts:
         try:
-            manifest, changed = accept(json.loads((args.corpus / WORKLOAD).read_text()), clips, report["samples"])
+            manifest, changed = accept(json.loads(workload_path.read_text()), clips, report["samples"])
         except ValueError as error:
             sys.exit(f"Not accepted: {error}.")
-        (args.corpus / WORKLOAD).write_text(json.dumps(manifest, indent=2) + "\n")
-        print(f"\nAccepted this run's transcripts into {args.corpus / WORKLOAD}: {changed} clips changed.")
+        workload_path.write_text(json.dumps(manifest, indent=2) + "\n")
+        print(f"\nAccepted this run's transcripts into {workload_path}: {changed} clips changed.")
     elif quality["changed"] or quality["unstable"]:
         sys.exit("\nTranscripts changed. A faster result with different text is a quality decision, not a win.")
     if failure:
