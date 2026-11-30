@@ -1840,7 +1840,7 @@ caller requests alignment.
 
 In eight visits across two orders, ordinary requests held 201,028,100 fewer
 active MLX bytes. Measured process footprint after transcription and a preview
-was 205–219 MB lower across comparable visits. A separate run with speculative
+was 205–214 MB lower across order-matched visits. A separate run with speculative
 decoding disabled confirmed the same lazy state. Eight fresh-process
 recording-start visits returned the same text, with median time from launch
 to first text of 2.968 s eager and 2.992 s lazy. The CPU and GPU counters
