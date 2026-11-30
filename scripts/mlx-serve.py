@@ -126,6 +126,7 @@ def parse(argv):
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--api-key", default="")
     parser.add_argument("--asr-model", default="")
+    parser.add_argument("--prepare-prefix-bank", type=Path)
     parser.add_argument("--mtp-draft", type=int, default=int(os.environ.get("NEMO_MLX_DRAFT", MAX_DRAFT)))
     args, _unknown = parser.parse_known_args(argv)
     if not 0 <= args.mtp_draft <= MAX_DRAFT:
@@ -259,6 +260,13 @@ def log_stages(request, stages, audio):
 
 def transcribe(path, max_tokens=2048, hint=(), alternates=(), scheduled=()):
     """Return the greedy ASR transcript for one request."""
+    if Handler.prefix_bank is not None:
+        with Handler.prefix_bank.final(path, hint, max_tokens):
+            return transcribe_final(path, max_tokens, hint, alternates, scheduled)
+    return transcribe_final(path, max_tokens, hint, alternates, scheduled)
+
+
+def transcribe_final(path, max_tokens, hint, alternates, scheduled):
     stages = stage_clock() if Handler.draft_head is not None else None
     audio = resample_capture(path, Handler.model.sample_rate)
     if Handler.draft_head is not None:
@@ -293,6 +301,7 @@ class Handler(BaseHTTPRequestHandler):
     key = ""
     draft = MAX_DRAFT
     draft_head = None
+    prefix_bank = None
 
     def log_message(self, *a):
         pass
@@ -503,6 +512,23 @@ def main():
         mx.enable_compile()
     path = weights(args.asr_model)
     print(f"[mlx-serve] loading model={path} draft={args.mtp_draft} wired={WIRED} cache={CACHE_LIMIT} warmup={WARMUP} compile={COMPILE}", flush=True)
+    if args.prepare_prefix_bank is not None:
+        from nemo_prefix_storage import qualified_runtime
+        from nemo_prepare_prompt_banks import prepare
+        import nemo_mtp as mtp
+
+        if COMPILE or not qualified_runtime(mx):
+            raise SystemExit("mlx-serve: this runtime is outside the certified prompt-bank configuration")
+        if not args.prepare_prefix_bank.is_absolute():
+            raise SystemExit("mlx-serve: --prepare-prefix-bank needs an absolute output directory")
+        model = load_local_model(path, load)
+        mtp.prepare_routed_kernels()
+        mtp._prepare_registers()
+        if not (mtp._routes_ready and mtp._registers_ready):
+            raise SystemExit("mlx-serve: the certified verifier kernels are unavailable")
+        prepare(model, path, args.prepare_prefix_bank)
+        print(f"[mlx-serve] verified prompt banks in {args.prepare_prefix_bank}", flush=True)
+        return
     Handler.draft = args.mtp_draft
     Handler.key = args.api_key
     if Handler.draft and mx.metal.is_available():
@@ -517,6 +543,17 @@ def main():
         Handler.draft_head = prepare_draft_head(Handler.model)
         if Handler.draft_head is not None:
             Handler.model.perception.encoder = SingleWindowEncoder(Handler.model.perception.encoder)
+    directory = os.environ.get("NEMO_MLX_PREFIX_BANK_DIR")
+    if directory and not COMPILE and Handler.draft == 8 and Handler.draft_head is not None:
+        try:
+            from nemo_prefix_storage import configure
+            Handler.prefix_bank = configure(Handler.model, path, directory, mx)
+            if Handler.prefix_bank is not None:
+                print("[mlx-serve] prefix bank enabled (44 certified geometries)", flush=True)
+            else:
+                print("[mlx-serve] prefix bank unavailable for this configuration", flush=True)
+        except (ImportError, KeyError, MemoryError, OSError, RuntimeError, TypeError, ValueError) as error:
+            print(f"[mlx-serve] prefix bank unavailable: {error}", flush=True)
     if WARMUP:
         # pay Metal kernel compilation on a throwaway request, not the user's first
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as handle:

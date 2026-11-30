@@ -394,6 +394,9 @@ mod tests {
             ("scripts/mlx-serve.py.lock", b"lock"),
             ("scripts/nemo_mtp.py", b"pass"),
             ("scripts/nemo_registers.py", b"pass"),
+            ("scripts/nemo_prefix.py", b"pass"),
+            ("scripts/nemo_prefix_storage.py", b"pass"),
+            ("scripts/nemo_prepare_prompt_banks.py", b"pass"),
             ("scripts/mlx-runner.sh", b"#!/bin/sh\nexec python3\n"),
         ] {
             let path = root.path().join(path);

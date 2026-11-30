@@ -160,6 +160,37 @@ sets the candidate helper's environment. Each run writes `results.json` and
 `summary.md` to a new directory under `artifacts/performance/` and appends one
 line to `artifacts/performance/stop-ledger.jsonl`.
 
+### Benchmark the opt-in prompt prefix
+
+The final verifier can reuse the fixed prompt for 44 certified input lengths
+in hinted 5–15 second recordings. To compare the same packaged helper with
+and without reuse, prepare the files once and enable them for the candidate:
+
+```sh
+runner="$PWD/dist/Nemo.app/Contents/Resources/runtime/mlx-runner.sh"
+model_dir="$HOME/Library/Application Support/Nemo/models/main"
+bank_dir="$PWD/artifacts/performance/m5-max-prompt-banks"
+"$runner" --asr-model "$model_dir" --prepare-prefix-bank "$bank_dir"
+uv run --no-project scripts/benchmark-stop.py --real-time \
+  --baseline "$runner" --candidate "$runner" --env "NEMO_MLX_PREFIX_BANK_DIR=$bank_dir"
+```
+
+The tested profile is the pinned Nemotron 3.5 Transcribe 30B-A4B checkpoint,
+the 40-core M5 Max GPU with 128 GiB, macOS build `25F84`, MLX and MLX Metal
+0.32.4, and MLX Audio 0.6.8 at commit `93cfb9ff82c10e610ce65570b1c2efc1f0f9411d`.
+Preparation took 10.70 seconds on this Mac, including verification of 16
+checkpoint files (21.58 GB) and generation of three files totaling 46,940,160
+bytes, plus a layout and a receipt. The receipt binds the files to the model
+and numerical helper sources. Repeat preparation after changing either. The
+ordinary verifier remains the default and handles unsupported configurations
+and input lengths.
+
+On an eligible final, a worker copies one 15,646,720-byte file into temporary
+memory during audio processing. The helper checks file-page eviction and
+releases the temporary buffer before returning. For a diagnostic run, append
+`--env NEMO_MLX_PREFIX_TRACE=1`. The candidate helper log records `applied`,
+`resident_pages`, `worker_alive` and `buffer_released` for each final.
+
 ### The two paces
 
 - **Warm**, the default, sends each request as the last one returns. A pass over

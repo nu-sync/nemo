@@ -265,13 +265,13 @@ def sorted_expert_layer(layer, hidden, register_weights=False):
     return hidden + (routed + mixer.shared_experts(x))
 
 
-def target_hidden(backbone, hidden, cache, checkpoint=None, register_weights=False):
+def target_hidden(backbone, hidden, cache, checkpoint=None, register_weights=False, *, layers=None):
     attention_mask = create_attention_mask(hidden, cache[backbone.fa_idx])
     recurrent_mask = create_ssm_mask(hidden, cache[backbone.ssm_idx])
     states = iter(cache)
     packed = (_routes_ready and hidden.dtype == mx.bfloat16 and hidden.shape[0] == 1
               and hidden.shape[-1] == ROUTED_HIDDEN_SIZE and hidden.shape[1] * 6 >= SORTED_MOE_ROWS)
-    for index, layer in enumerate(backbone.layers, 1):
+    for index, layer in enumerate(backbone.layers if layers is None else layers, 1):
         state = next(states) if layer.block_type in ("M", "*") else None
         mask = attention_mask if layer.block_type == "*" else recurrent_mask
         if (packed and layer.block_type == "E" and layer.mixer.num_experts_per_tok == 6
@@ -313,7 +313,50 @@ def sorted_padding(lm, positions):
     return max(0, -(-SORTED_MOE_ROWS // top_k) - positions) if top_k else 0
 
 
+# A helper owns one loaded model. Configuring this only after sidecar authentication
+# keeps ordinary and preview requests independent of the optional numerical path.
+_prefix_model = None
+_prefix_provider = None
+
+
+def configure_prefix_bank(lm, provider):
+    global _prefix_model, _prefix_provider
+    _prefix_model, _prefix_provider = (lm, provider) if provider is not None else (None, None)
+
+
+def _verified_final_with_prefix(lm, embeddings, hint, checkpoint=None, eos=(), first_pass=None, min_rejected=17):
+    total = len(embeddings) + len(hint)
+    result = None
+    try:
+        lease = _prefix_provider.acquire(total)
+        if lease is not None:
+            with lease as (tensors, pin_kv):
+                import nemo_prefix
+
+                if nemo_prefix.matches(embeddings, tensors):
+                    # A failed attempt may have scored the draft before rollback or
+                    # release failed. Only publish observations from a completed lease.
+                    observed = [] if first_pass is not None else None
+                    result = _verify(lm, embeddings, hint, None, eos, observed, min_rejected,
+                                     prefix=(nemo_prefix, tensors, pin_kv))
+                del tensors
+    except (ImportError, MemoryError, OSError, RuntimeError, TypeError, ValueError):
+        # The ordinary retry creates fresh target and draft caches.
+        result = None
+    if result is not None:
+        if first_pass is not None:
+            first_pass.extend(observed)
+        _prefix_provider.applied(total)
+        return result
+    return verified_preview(lm, embeddings, hint, checkpoint=checkpoint, eos=eos,
+                            first_pass=first_pass, min_rejected=min_rejected)
+
+
 def verified_preview(lm, embeddings, hint, checkpoint=None, eos=(), first_pass=None, min_rejected=17):
+    return _verify(lm, embeddings, hint, checkpoint, eos, first_pass, min_rejected)
+
+
+def _verify(lm, embeddings, hint, checkpoint, eos, first_pass, min_rejected, prefix=None):
     cache, draft_cache = lm.make_cache(), [KVCache()]
     for layer in cache:
         if isinstance(layer, MambaCache):
@@ -321,7 +364,11 @@ def verified_preview(lm, embeddings, hint, checkpoint=None, eos=(), first_pass=N
     inputs = mx.concatenate([embeddings[None], lm.backbone.embeddings(mx.array([hint]))], axis=1)
     # Same layers as lm.backbone, but the GPU starts on each 12-layer group while Python
     # builds the next one (bit-identical; 2-5 ms faster per pass on the M5 Max).
-    hidden = target_hidden(lm.backbone, inputs, cache, checkpoint, _registers_ready and checkpoint is None)
+    if prefix is None:
+        hidden = target_hidden(lm.backbone, inputs, cache, checkpoint, _registers_ready and checkpoint is None)
+    else:
+        kernel, tensors, pin_kv = prefix
+        hidden, layers = kernel.run_target(lm, inputs, cache, tensors, pin_kv, target_hidden)
     predictions = mx.argmax(lm.lm_head(hidden[:, -(len(hint) + 1):])[0], axis=-1).tolist()
     accepted = next((i for i, t in enumerate(hint) if t != predictions[i]), len(hint))
     current = predictions[accepted]
@@ -333,7 +380,10 @@ def verified_preview(lm, embeddings, hint, checkpoint=None, eos=(), first_pass=N
     if current in eos:
         return (None, None, None, current), hint[:accepted]
     keep = len(embeddings) + accepted
-    lm.finish_verification(cache, keep, len(hint) - accepted)
+    if prefix is None:
+        lm.finish_verification(cache, keep, len(hint) - accepted)
+    else:
+        kernel.finish_verification(layers, cache, keep, len(hint) - accepted)
     shifted = mx.concatenate([inputs[:, 1:keep], lm.backbone.embeddings(mx.array([[current]]))], axis=1)
     tail = draft_tail(lm.mtp, shifted, hidden[:, :keep], draft_cache)
     mx.eval(tail, [layer.state for layer in cache], draft_cache[0].state)
@@ -506,9 +556,13 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
     state = None
     with mx.stream(generation_stream):
         if hint and len(embeddings) + k <= PREFILL_CHUNK:
-            state, hint = verified_preview(lm, embeddings, hint, checkpoint=checkpoint,
-                                           eos=eos if checkpoint is None else (), first_pass=first_pass,
-                                           min_rejected=8 if long_recording or require_scores else 17)
+            verify = verified_preview
+            if (lm is _prefix_model and checkpoint is None and 5 <= audio_seconds <= 15
+                    and _routes_ready and _registers_ready):
+                verify = _verified_final_with_prefix
+            state, hint = verify(lm, embeddings, hint, checkpoint=checkpoint,
+                                 eos=eos if checkpoint is None else (), first_pass=first_pass,
+                                 min_rejected=8 if long_recording or require_scores else 17)
             stages.mark("verify_hint")
         elif checkpoint is None and 0 < (filler := sorted_padding(lm, len(embeddings))) < max_tokens:
             # Verification keeps a filler token only where greedy decoding emits it anyway,
