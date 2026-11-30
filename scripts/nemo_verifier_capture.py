@@ -45,5 +45,7 @@ class Capture:
             "first_rejection": accepted if accepted < len(proposal) else None,
             "eos": self.eos, "mlx_target_ms": elapsed_ms,
         }, indent=2) + "\n")
-        self.committed.extend(predictions[:accepted + (current is not None)])
+        if current is not None:
+            self.committed.append(current)
+        self.committed.extend(predictions[:accepted])
         self.index += 1
