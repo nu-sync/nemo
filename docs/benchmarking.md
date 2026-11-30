@@ -120,6 +120,27 @@ The clips come from `scripts/stop_workload.py`, which cuts them from the frozen
 corpus at pauses. Their lengths are quantiles of real recording lengths:
 24 of 5–15 seconds, and 8 shorter and 6 longer as guards (`--suite all`).
 
+### The slow tail of 15–30 second recordings
+
+The six long clips in the standard suite give p95 and p99 the same recording.
+For a long-recording change, replay the extended workload after the six-clip
+screen. It includes the original six and 18 more excerpts selected before
+testing from four frozen recordings. At 24 clips, p95 selects the second
+slowest request and p99 the slowest on each pass. The additional excerpts
+contain 413.6 seconds of audio. They share 39.7 seconds with the standard
+38 clips. The excerpts come from six source recordings in total.
+
+```sh
+uv run --no-project scripts/benchmark-stop.py --suite long \
+  --workload benchmarks/speech/long-stop-workload.json \
+  --baseline installed --real-time
+```
+
+The alternate manifest uses its own saved reference and previews. The
+new excerpts' expected text matched three signed builds on original audio.
+For changes to recording-time preview selection, use original-source Rust
+replay and compare the raw and formatted results.
+
 ## What is stored
 
 ```text

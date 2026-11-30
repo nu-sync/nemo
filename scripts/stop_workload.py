@@ -187,11 +187,11 @@ def clip_capture(recording, clip):
     return captured(clip_source(recording, clip)).tobytes()
 
 
-def load_workload(root=DEFAULT_CORPUS):
+def load_workload(root=DEFAULT_CORPUS, path=None):
     """The workload and the corpus fixtures it cuts from, with every clip's bounds checked."""
     root = Path(root)
     fixtures = {fixture["id"]: fixture for fixture in load_corpus(root)["fixtures"]}
-    workload = json.loads((root / WORKLOAD).read_text())
+    workload = json.loads((Path(path) if path is not None else root / WORKLOAD).read_text())
     if workload.get("schema_version") != 1 or not workload.get("clips"):
         raise ValueError("unsupported or empty Stop workload")
     ids = set()

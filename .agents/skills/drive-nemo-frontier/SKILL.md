@@ -96,8 +96,10 @@ Use `benchmark-stop.py --suite long` for a helper change. Use the Rust
 recorder when the proposed saving depends on which preview completes or
 expires. In the six-clip long suite, nearest-rank p95 and p99 both select
 the slowest clip. Name it and report all three percentiles with n=6. An
-additional set of excerpts selected before testing can show whether a
-saving extends beyond that clip.
+extended set of 24 clips gives p95 and p99 different ranks. Run it with
+`--suite long --workload benchmarks/speech/long-stop-workload.json`.
+Report the source count and whether the same recording supplies both
+tails. The six original clips also appear in the extended set.
 
 Keep a short evidence trail from the observation through the hypothesis, search
 source, probe and decision. Retain the counterexample that changed the design,
