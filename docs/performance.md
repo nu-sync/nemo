@@ -1579,3 +1579,72 @@ Local measurements are in
 in `paced/audited.json` and `reverse/audited.json`. The numerical checks
 are in `production-bits.json`, `embeddings.json`, `shape-prefix.json`,
 `prefix.json`, `native-prefix.json` and `mel.json`.
+
+## Recovering a rejected preview on 15–30 second recordings
+
+The 24.59 s field report took 361.0 ms on the M5 Max at `8d12dd9`.
+Encoding took 23.0 ms and the first full-audio check took 129.9 ms. The
+target accepted 31 of 74 preview tokens. Six subsequent rounds took
+another 200.2 ms. An additional 19.25 s library excerpt disagreed on
+the first word and still shared most of the preview's later words.
+
+After the first ordinary recovery round, the helper searches a rejected
+long preview for the last three tokens the target confirmed. It can offer
+up to 24 following tokens when that match is unique, falls within four
+positions of its original location and exceeds the ordinary draft depth.
+The target verifies the proposals against the full recording. The number
+of recording previews and the retained model data stay the same.
+
+The Rust recording controller replayed all 38 frozen clips at their
+original speed. Every raw and formatted transcript matched. Each row
+reports inference time at p50 / p95 / p99. Within a six-clip suite,
+both tail percentiles select the slowest recording.
+
+| Recording length | Clips | Merged control | Suffix recovery |
+| --- | ---: | ---: | ---: |
+| Under 5 s | 8 | 97.6 / 102.3 / 102.3 ms | 97.3 / 99.7 / 99.7 ms |
+| 5–15 s | 24 | 91.6 / 111.6 / 112.8 ms | 91.3 / 109.1 / 111.8 ms |
+| 15–30 s | 6 | 162.5 / 361.0 / 361.0 ms | 160.4 / 307.5 / 307.5 ms |
+
+The change applies only to long recordings. The shorter ranges measure
+ordinary run-to-run variation. Across the 38 clips the GPU averaged
+12.02 W on the control and 11.59 W on the candidate. Sampled median
+helper footprints were 26.09 and 26.10 GB. Both helpers held 24.62 GB
+of active MLX allocations at the end of the separate paced benchmark.
+The first measured recording request was 82.1 and 81.5 ms respectively.
+
+Eighteen additional excerpts, chosen before testing the change, spanned
+15.40–29.85 s. The candidate ran between a traced control and a fresh
+uninstrumented control. Their p50 / p95 / p99 were 201.6 / 326.3 / 326.3,
+196.4 / 275.1 / 275.1 and 196.8 / 324.8 / 324.8 ms, in that order.
+All 18 raw and formatted transcripts matched in both comparisons.
+The slowest recording saved 49.6 ms against the final control. The
+paired 95% bootstrap interval for the tail change across these 18 clips
+was −49.6 to +0.2 ms. Mean GPU power over those three recording replays
+was 11.72, 11.60 and 11.25 W respectively. These synthetic excerpts came from
+four existing source recordings and shared 39.68 s with the frozen suite.
+
+The fixed-schedule helper comparison ran both orders on the six long
+clips. Two pairs put the total 7.5% lower, with a 95% interval crossing
+zero. Four fresh pairs put total request time 8.3% lower (95% interval
+0.7–13.2%) and p95 15.1% lower (4.2–16.2%). Across 24 requests per
+side, p50 / p95 / p99 were 178 / 319 / 320 ms for the control and
+178 / 270 / 271 ms for the candidate. The fixed schedule can offer
+different drafts from the Rust recorder. Both measurements stop at the
+inference response. Field Stop-to-dispatch requires an installed build.
+
+The final signed package repeated all 38 inputs, including a guard for
+previews that exceed the verifier's context. Its short, typical and long
+p50 / p95 / p99 were 97.3 / 99.5 / 99.5, 90.9 / 108.8 / 111.7 and
+161.1 / 308.9 / 308.9 ms. Every raw and formatted transcript matched.
+The long-clip change does not run on shorter recordings. Over a fixed
+650 ms window, median GPU energy on the two improved recordings fell
+from 20.50 to 18.55 J and from 18.10 to 16.01 J. The control clip used
+11.60 J on both versions. Each value covers four requests in two visits.
+
+Local evidence is under `artifacts/performance/overnight-nov30/`.
+`long-trace/stage-summary.json` identifies the first rejection and its
+recovery rounds. `i040-full/audited.json` contains the Rust comparison,
+power, memory and field-overlap check. `i040-paced-four/results.json`
+contains the four paired helper visits. The final package results are in
+`i040-final-all/audited.json` and the energy visits in `recovery-energy/results.json`.

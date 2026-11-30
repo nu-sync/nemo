@@ -388,7 +388,7 @@ def punctuation_draft(tokenizer, offered, accepted, actual, remaining):
 
 
 def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkpoint=None,
-                    stages=NO_STAGES, recover_hint=False, pending=None):
+                    stages=NO_STAGES, audio_seconds=0.0, pending=None):
     if max_tokens == 0:
         return
     lm = model.llm
@@ -414,8 +414,11 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
             stages.mark("prefill")
     stages.count(hint_offered=k, hint_accepted=len(hint))
     rejected = k - len(hint)
-    recover_hint = recover_hint and checkpoint is None and 3 <= len(hint) <= k <= PREVIEW_TOKENS and rejected >= 8
-    widened = recover_hint and depth == 8 and rejected <= 16
+    typical = 5 <= audio_seconds <= 15 and 3 <= len(hint) <= k <= PREVIEW_TOKENS
+    # A long draft can disagree at the first word and still contain the rest.
+    # Reanchor only after an ordinary target round verifies a unique three-token match.
+    recover_hint = checkpoint is None and k <= fit and rejected >= 8 and (typical or 15 < audio_seconds <= 30)
+    widened = recover_hint and typical and depth == 8 and rejected <= 16
     if len(hint) > PREVIEW_TOKENS and checkpoint is None and depth == 8:
         depth = 11
     elif widened:
@@ -427,7 +430,7 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
     remaining = max_tokens - len(hint) - 1
     confirmed = [*hint, current] if recover_hint else []
     initial_draft = (punctuation_draft(model._tokenizer, offered, len(hint), current, remaining)
-                     if recover_hint else [])
+                     if recover_hint and typical else [])
     first_recovery = True
     while remaining and current not in eos:
         # The caller handled the tokens yielded so far.
@@ -513,10 +516,8 @@ def audio_tokens(model, audio, draft, depth, max_tokens, hint=(), checkpoint=Non
     # much of that pass, so the GPU starts late. Evaluating the slice here costs nothing.
     mx.eval(embeddings)
     stages.encoded(embeddings)
-    frames = getattr(audio, "size", 0)
-    recover_hint = (bool(hint) and checkpoint is None
-                    and 5 * model.sample_rate <= frames <= 15 * model.sample_rate)
-    yield from verified_tokens(model, embeddings, draft, depth, max_tokens, hint, checkpoint, stages, recover_hint, pending)
+    seconds = getattr(audio, "size", 0) / model.sample_rate if hint and checkpoint is None else 0.0
+    yield from verified_tokens(model, embeddings, draft, depth, max_tokens, hint, checkpoint, stages, seconds, pending)
 
 
 def transcribe(model, audio, draft, depth, max_tokens, hint=(), stages=NO_STAGES):
