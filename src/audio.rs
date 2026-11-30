@@ -163,11 +163,21 @@ impl RecordingTriggers {
         } else {
             self.quiet_frames = 0;
         }
+        let next_slot = PREVIEW_SECONDS.partition_point(|seconds| seconds * rate <= end);
+        let lead = PREVIEW_SECONDS
+            .get(next_slot)
+            .map(|seconds| seconds * rate - end);
+        // Far from the scheduled preview, wait briefly for speech to resume before
+        // spending this slot. Sustained silence can still offer the ending before Stop.
+        let quiet_ms = if lead.is_some_and(|frames| frames > rate * 450 / 1000) {
+            100
+        } else {
+            70
+        };
         let early_pause =
-            self.heard_speech && !self.offered_pause && self.quiet_frames >= rate * 70 / 1000;
+            self.heard_speech && !self.offered_pause && self.quiet_frames >= rate * quiet_ms / 1000;
         self.offered_pause |= early_pause;
         let pause = self.heard_speech && self.quiet_frames >= rate * 140 / 1000;
-        let next_slot = PREVIEW_SECONDS.partition_point(|seconds| seconds * rate <= end);
         let advanced = self.advanced_slot;
         if advanced.is_some_and(|slot| slot < next_slot) {
             self.advanced_slot = None;
@@ -178,7 +188,8 @@ impl RecordingTriggers {
             && advanced != Some(next_slot)
             && PREVIEW_SECONDS
                 .get(next_slot)
-                .is_some_and(|seconds| *seconds <= 16 && seconds * rate - end >= rate * 150 / 1000);
+                .is_some_and(|seconds| *seconds <= 16)
+            && lead.is_some_and(|frames| frames >= rate * 120 / 1000);
         if pause {
             self.heard_speech = false;
         }
@@ -191,8 +202,11 @@ impl RecordingTriggers {
             RecordingWork::Preview
         } else if can_advance {
             self.advanced_slot = Some(next_slot);
+            // Waiting for confirmation does not change the acoustic endpoint
+            // represented by the draft. Keep the first 70 ms of the pause.
+            let confirmed_after = rate * (quiet_ms - 70) / 1000;
             RecordingWork::PausePreview {
-                frames: end,
+                frames: end - confirmed_after,
                 slot: next_slot,
             }
         } else if start == 0 {
@@ -317,7 +331,18 @@ impl RecordingPreview {
         }
         self.latest_pause
             .store(if pause { available } else { 0 }, Ordering::Release);
-        Some((available - 1, samples[..frames].to_vec(), self.sample_rate))
+        let mut prefix = samples[..frames].to_vec();
+        drop(samples);
+        // A scheduled preview can anticipate an endpoint as speech becomes quiet.
+        // Only its draft hears the extra silence. Stop verifies the captured samples.
+        if !pause && (5 * rate..=15 * rate).contains(&frames) {
+            let end = &prefix[frames.saturating_sub(rate / 10)..];
+            let quiet = trailing_quiet_ms(end, self.sample_rate);
+            if (10.0..70.0).contains(&quiet) {
+                prefix.resize(frames + rate * 160 / 1000, 0.0);
+            }
+        }
+        Some((available - 1, prefix, self.sample_rate))
     }
 
     /// The preview `take_prefix` handed out has been answered, or never will be.
@@ -765,14 +790,14 @@ mod tests {
             (1, Started),
             (1_161, SpeechBoundary),
             (
-                1_338,
+                1_358,
                 PausePreview {
-                    frames: 1_338,
+                    frames: 1_358,
                     slot: 12,
                 },
             ),
             (
-                1_418,
+                1_421,
                 PausePreview {
                     frames: 1_418,
                     slot: 13,
@@ -825,6 +850,49 @@ mod tests {
         samples.lock().unwrap().resize(900, 1.0);
         assert!(preview.take_prefix(RecordingWork::Preview).is_some());
         assert!(preview.ready().for_frames(900).pause.is_none());
+    }
+
+    #[test]
+    fn an_early_pause_must_outlast_a_brief_gap_in_speech() {
+        let mut triggers = RecordingTriggers::default();
+        let jobs: Vec<_> = (0..6_000)
+            .step_by(10)
+            .filter_map(|start| {
+                let quiet = (5_360..5_430).contains(&start) || start >= 5_440;
+                let work =
+                    triggers.observe(start, start + 10, 1_000, if quiet { 0.0 } else { 0.1 });
+                work.filter(|job| matches!(job, RecordingWork::PausePreview { .. }))
+            })
+            .collect();
+        assert_eq!(
+            jobs,
+            vec![RecordingWork::PausePreview {
+                frames: 5_510,
+                slot: RecordingPreview::slot(6),
+            }]
+        );
+    }
+
+    #[test]
+    fn only_a_scheduled_preview_fills_an_emerging_pause() {
+        let rate = 1000;
+        for (quiet, padded) in [(0, false), (10, true), (60, true), (70, false)] {
+            let mut capture = vec![1.0; 5 * rate];
+            capture[5 * rate - quiet..].fill(0.0);
+            let samples = Arc::new(Mutex::new(capture));
+            let preview = RecordingPreview::new(&samples, rate as u32);
+            let (_, prefix, _) = preview.take_prefix(RecordingWork::Preview).unwrap();
+            assert_eq!(prefix.len(), 5 * rate + if padded { 160 } else { 0 });
+            assert_eq!(&prefix[..5 * rate], samples.lock().unwrap().as_slice());
+            assert!(prefix[5 * rate..].iter().all(|&sample| sample == 0.0));
+
+            let preview = RecordingPreview::new(&samples, rate as u32);
+            let pause = RecordingWork::PausePreview {
+                frames: 5 * rate,
+                slot: RecordingPreview::slot(5),
+            };
+            assert_eq!(preview.take_prefix(pause).unwrap().1.len(), 5 * rate);
+        }
     }
 
     #[test]

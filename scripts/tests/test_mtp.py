@@ -10,6 +10,47 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 @unittest.skipUnless(importlib.util.find_spec("mlx_audio"), "requires the MLX helper environment")
 class DraftTests(unittest.TestCase):
+    def test_expert_routes_restore_stock_order_and_bfloat16_sum(self):
+        import mlx.core as mx
+        from nemo_mtp import pack_routes, routed_sum
+
+        tokens, width = 17, 128
+        mx.random.seed(37)
+        hidden = mx.random.normal((1, tokens, width)).astype(mx.bfloat16)
+        indices = mx.random.randint(0, 12, shape=(1, tokens, 6)).astype(mx.uint32)
+        order = mx.argsort(indices.flatten())
+        grouped, ids, inverse = pack_routes(hidden, indices)
+        self.assertTrue(mx.array_equal(grouped[:, 0], hidden[0, order // 6]).item())
+        self.assertTrue(mx.array_equal(ids, indices.flatten()[order]).item())
+        self.assertTrue(mx.array_equal(order[inverse], mx.arange(tokens * 6)).item())
+
+        scores = mx.random.uniform(-1, 1, (1, tokens, 6))
+        rows = mx.random.normal((tokens * 6, 1, width)).astype(mx.bfloat16)
+        expected = (rows[inverse].reshape(1, tokens, 6, width) * scores[..., None]).sum(-2)
+        actual = routed_sum(rows, inverse, scores)
+        self.assertTrue(mx.array_equal(actual.view(mx.uint16), expected.astype(mx.bfloat16).view(mx.uint16)).item())
+
+    def test_partial_final_speaker_window_includes_padding(self):
+        import mlx.core as mx
+        from nemo_mtp import SingleWindowEncoder
+
+        class ASR:
+            def pre_encode(self, features, lengths):
+                return mx.zeros((1, 2, 4)), lengths
+
+            def __call__(self, features, lengths):
+                return features
+
+        def speaker(features, lengths):
+            self.assertEqual(lengths.item(), 16)
+            return mx.arange(16).reshape(1, 16, 1)
+
+        encoder = SimpleNamespace(_factor=8, _config={}, asr_encoder=ASR(),
+                                  asr_norm=SimpleNamespace(weight=mx.ones((1,))),
+                                  diarization_model=speaker, fuse=lambda encoded, probs: probs)
+        result = SingleWindowEncoder(encoder)(mx.arange(18).reshape(1, 2, 9).astype(mx.float32))
+        self.assertEqual(result.flatten().tolist(), [3.5, 11.5])
+
     def test_proposals_rescore_original_weights_and_break_ties_by_token_id(self):
         import mlx.core as mx
         from nemo_mtp import propose
@@ -96,6 +137,13 @@ class DraftTests(unittest.TestCase):
                 with self.subTest(hint=hint):
                     tokens = verified_tokens(model, mx.zeros((2, 1)), None, 8, 12, hint)
                     self.assertEqual(list(tokens), [1, 2, 3, 4])
+
+        # The target can emit EOS after a complete hint or instead of a wrong suffix.
+        for hint in ([1, 2, 3], [1, 2, 3, 6]):
+            with self.subTest(hint=hint), patch.object(model.llm, "finish_verification") as repair:
+                self.assertEqual(list(verified_tokens(model, mx.zeros((2, 1)), None, 8, 12, hint)),
+                                 [1, 2, 3, 4])
+                repair.assert_not_called()
 
         # Two prompt positions and the first matching token survive. The remaining
         # two hint tokens must be removed from the recurrent and attention caches.

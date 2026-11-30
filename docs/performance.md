@@ -1288,3 +1288,50 @@ saved 27.2 and 26.3 ms. The eight short guard clips' maxima moved by
 At this sample size the typical p99 is the slowest clip. Per-clip
 results and paired bootstrap intervals are in
 `artifacts/performance/punctuation-p95-5nZP11/`.
+
+## Confirming pauses before Stop
+
+On AC power, a silent release-controller run on the M5 Max compared a fresh
+measurement of `13285f8` with the candidate on the same 24 recordings of
+5–15 seconds. Previews and Stop ran at recording speed. Each percentile uses
+the nearest rank. With 24 clips, p95 is the second-slowest clip and p99 is
+the slowest.
+
+| Inference after Stop | Baseline | Candidate | Saved |
+| --- | ---: | ---: | ---: |
+| p50 | 106.9 ms | 96.4 ms | 10.5 ms |
+| p95 | 139.8 ms | 116.8 ms | 23.0 ms |
+| p99 | 157.2 ms | 117.2 ms | 40.0 ms |
+
+The candidate waits for 100 ms of quiet when the next preview slot is more
+than 450 ms away. Its preview uses the first 70 ms of that quiet. A brief
+speech gap on one recipe clip ended after 70 ms, whereas another recipe
+stayed quiet through Stop. Simply discarding early pauses raised p99 from
+157.2 to 168.3 ms. Extending the model's audio to the confirmation time took
+138.6 ms on the second recipe. Preserving its original acoustic cutoff took
+93.1 ms in the focused replay.
+
+A scheduled preview can append 160 ms of silence when it lands near the
+start of a pause. That duration was selected on a frozen library recording.
+The final request always uses the full captured waveform. The decoder also
+uses completed hints with a small, locally bounded word-ending correction and
+skips cache repair when the final verifier has already predicted EOS.
+
+For single-window audio the helper submits ASR before evaluating the speaker
+encoder and retains the padded last speaker frame. The target verifier packs
+sorted expert rows and accumulates the six FP32 products in their original
+order. Four model-input comparisons matched the stock encoder and target
+hidden states bit for bit.
+
+Raw and formatted transcripts matched for all 38 clips. The 24 typical clips
+used ordinary real-time replay. The eight short and six long guard clips used
+the same inference and formatter with idle gaps capped at 350 ms. Only the
+typical clips contribute latency numbers. The paced arm took 3 minutes 44
+seconds. The run used one candidate arm against the session's earlier baseline.
+The two slowest clips were river restoration (116.8 ms) and design review
+(117.2 ms). The result cleared the 25 ms saving at p99 and fell 2.0 ms
+short at p95. A second run in reverse order and installed-app paste dispatch
+remain unmeasured.
+
+The per-clip results and paired bootstrap estimates are in
+`artifacts/performance/tail-25ms-ZpOr7u/onset-comparison.json`.

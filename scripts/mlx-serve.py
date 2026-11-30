@@ -31,6 +31,7 @@ import hmac
 import io
 import json
 import os
+import re
 import select
 import sys
 import tempfile
@@ -318,7 +319,8 @@ class Handler(BaseHTTPRequestHandler):
             raise
         finally:
             if request in ("preview", "preview interrupted") and label:
-                self.server.partial_hint = label, tokens, pending[:token_limit - len(tokens)]
+                finished = request == "preview" and len(tokens) < token_limit
+                self.server.partial_hint = label, tokens, pending[:token_limit - len(tokens)], finished
             stages.count(tokens=len(tokens))
             log_stages(request, stages, audio)
         return {"tokens": tokens}
@@ -332,12 +334,28 @@ class Handler(BaseHTTPRequestHandler):
         common = min(len(before), len(after), 48)
         return before[:common] == after[:common]
 
+    def pause_inflection_matches(self, older, newer):
+        # A completed pause can correct a word ending before several identical words.
+        def words(ids):
+            text = self.model._tokenizer.decode(ids, skip_special_tokens=True)
+            return re.findall(r"[^\W_]+", text.casefold())
+
+        a, b = words(older), words(newer)
+        common = min(len(a), len(b))
+        i = next((i for i, (before, after) in enumerate(zip(a, b)) if before != after), common)
+        if i < 2 or common < i + 4:
+            return False
+        short, long = sorted((a[i], b[i]), key=len)
+        return (len(short) >= 3 and long.startswith(short) and 0 < len(long) - len(short) <= 2
+                and a[i + 1:i + 4] == b[i + 1:i + 4])
+
     def hint_at_stop(self, hint):
-        label, partial, pending = getattr(self.server, "partial_hint", (None, [], []))
-        self.server.partial_hint = None, [], []
+        label, partial, pending, complete = getattr(self.server, "partial_hint", (None, [], [], False))
+        self.server.partial_hint = None, [], [], False
         if (label and label == self.headers.get("X-Nemo-Pause-Preview")
                 and len(partial) >= max(8, (2 * len(hint) + 2) // 3)
-                and self.pause_prefix_is_stable(hint, partial)):
+                and (self.pause_prefix_is_stable(hint, partial)
+                     or (complete and self.pause_inflection_matches(hint, partial)))):
             # Only the verified prefix qualifies this preview. The final model verifies
             # both the prefix and any proposals from the interrupted round.
             return partial + pending
@@ -418,11 +436,18 @@ def main():
     print(f"[mlx-serve] loading model={path} draft={args.mtp_draft} wired={WIRED} cache={CACHE_LIMIT} warmup={WARMUP} compile={COMPILE}", flush=True)
     Handler.draft = args.mtp_draft
     Handler.key = args.api_key
+    if Handler.draft and mx.metal.is_available():
+        from threading import Thread
+        from nemo_mtp import prepare_routed_kernels
+
+        Thread(target=prepare_routed_kernels, daemon=True).start()
     Handler.model = load(str(path), strict=True)
     if Handler.draft:
-        from nemo_mtp import prepare_draft_head
+        from nemo_mtp import SingleWindowEncoder, prepare_draft_head
 
         Handler.draft_head = prepare_draft_head(Handler.model)
+        if Handler.draft_head is not None:
+            Handler.model.perception.encoder = SingleWindowEncoder(Handler.model.perception.encoder)
     if WARMUP:
         # pay Metal kernel compilation on a throwaway request, not the user's first
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as handle:

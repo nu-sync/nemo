@@ -159,9 +159,24 @@ class MlxCaptureTests(unittest.TestCase):
             ("recording-1", [3] * 10, [5], old),
         ):
             with self.subTest(label=label, tokens=tokens):
-                handler.server = SimpleNamespace(partial_hint=(label, tokens, pending))
+                handler.server = SimpleNamespace(partial_hint=(label, tokens, pending, False))
                 self.assertEqual(handler.hint_at_stop(old), expected)
                 self.assertEqual(handler.hint_at_stop(old), old)
+
+    def test_only_a_completed_pause_can_correct_an_inflection(self):
+        from types import SimpleNamespace
+
+        handler = object.__new__(serve.Handler)
+        handler.headers = {"X-Nemo-Pause-Preview": "capture"}
+        tokenizer = SimpleNamespace(decode=lambda words, **kwargs: " ".join(words))
+        handler.model = SimpleNamespace(_tokenizer=tokenizer)
+        old = "Failure we checked the database connection pool before changing".split()
+        new = "Failure we check the database connection pool before changing anything".split()
+        for finished, preview, expected in ((True, new, new), (False, new, old),
+                (True, [*new[:3], "our", *new[4:]], old)):
+            with self.subTest(finished=finished, preview=preview):
+                handler.server = SimpleNamespace(partial_hint=("capture", preview, [], finished))
+                self.assertEqual(handler.hint_at_stop(old), expected)
 
     def test_final_request_interrupts_an_active_preview(self):
         started = threading.Event()
@@ -298,7 +313,7 @@ class MlxCaptureTests(unittest.TestCase):
              patch.object(serve, "resample_capture", return_value=SimpleNamespace(size=16000)), \
              patch("nemo_mtp.audio_tokens", interrupted), self.assertRaises(serve.PreviewInterrupted):
             handler.preview(b"")
-        self.assertEqual(handler.server.partial_hint, ("capture", [1] * 62, [3, 4]))
+        self.assertEqual(handler.server.partial_hint, ("capture", [1] * 62, [3, 4], False))
 
     def test_wired_cap_follows_the_request_but_never_exceeds_the_gpu_recommendation(self):
         recommended = 115_000_000_000

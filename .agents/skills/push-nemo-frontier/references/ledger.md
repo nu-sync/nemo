@@ -52,6 +52,7 @@ than one full pass at Stop, not doing the pass faster.
 | I-014 | An unconditional GPU wake at Stop | 10% slower: it queued ahead of the request |
 | I-015 | Pausing previews near Stop | No gain |
 | I-016 | Longer benchmark budgets for a tighter interval | They heat the machine until macOS caps the GPU; add rounds instead |
+| I-030 | Reserve advanced preview slots for pauses nearer the scheduled time | Rejecting every pause more than 450 ms before the next slot lost a terminal preview on the 7.73 s recipe. Across 24 paced clips p95 fell 7.5 ms but p99 rose 11.1 ms against 13285f8. All transcripts matched. |
 
 ## Open
 
@@ -64,5 +65,12 @@ than one full pass at Stop, not doing the pass faster.
 | I-022 | Explain why field requests run slower than the benchmark's | proposed | 193 ms against 157 ms on the same build | other GPU users, hint quality or the recording mix, told apart |
 | I-023 | Measure the battery cost of the hold and the refresh | proposed | About 9 W while recording; a day is unmeasured | a series on battery power |
 | I-024 | Reproduce the Rust test binary's intermittent crash | proposed | SIGSEGV or SIGABRT about 1 run in 15, tied to no change | a reproduction |
+| I-026 | Finish terminal hint verification before preparing decoder caches | proposed | Final EOS can bypass recurrent-cache repair. The combined candidate measured 96.4/116.8/117.2 ms at p50/p95/p99. | Candidate branch. The combined run is 2.0 ms short of the 25 ms p95 goal. A reverse-order run is pending. |
+| I-027 | Use a completed pause hint after a small inflection correction | proposed | Allowing the completed correction helped incident handoff fall from 139 to 92 ms in its focused paced screen. | Candidate branch. The combined run is 2.0 ms short of the 25 ms p95 goal. A reverse-order run is pending. |
+| I-028 | Advance a scheduled preview up to 120 ms before its slot | proposed | Advancing the pause helped river restoration fall from 137 to 100 ms in the endpoint screen. | Candidate branch. The combined run is 2.0 ms short of the 25 ms p95 goal. A reverse-order run is pending. |
+| I-029 | Forecast an endpoint in a scheduled preview at the start of quiet | proposed | A 160 ms scratch extension selected on the library clip helped it fall from 154 to 103 ms in the endpoint screen. | Candidate branch. The combined run is 2.0 ms short of the 25 ms p95 goal. A reverse-order run is pending. |
+| I-031 | Finish a single acoustic window without advancing speaker state | proposed | The stock and single-window encoders matched bit for bit on four model inputs. The focused encoder pass lowered the long typical clips by several milliseconds. | Candidate branch. The combined run is 2.0 ms short of the 25 ms p95 goal. A reverse-order run is pending. |
+| I-032 | Combine sorted expert outputs in their original route order | proposed | Four model-input probes matched stock target hidden states bit for bit. Warming the kernels during model load removed an 85 ms first-use penalty. | Candidate branch. The combined run is 2.0 ms short of the 25 ms p95 goal. A reverse-order run is pending. |
+| I-033 | Confirm sustained quiet while preserving the preview audio cutoff | proposed | Holding the 70 ms cutoff on a confirmed pause helped the two slow clips fall from 121/139 to 91/93 ms. In the 24-clip paced run, p95 fell 23.0 ms and p99 fell 40.0 ms. | Candidate branch. The combined run is 2.0 ms short of the 25 ms p95 goal. A reverse-order run is pending. |
 
 <!-- ideas:end -->
