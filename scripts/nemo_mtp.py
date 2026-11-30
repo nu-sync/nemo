@@ -176,8 +176,20 @@ def prefill(lm, embeddings, checkpoint):
     return cache, draft_cache, tail, current
 
 
+def reanchor_hint(offered, confirmed, depth, remaining):
+    """Find a longer draft after a unique, nearby match to the verified output."""
+    if len(confirmed) < 3:
+        return []
+    suffix = confirmed[-3:]
+    matches = [start + 3 for start in range(len(offered) - 2) if offered[start:start + 3] == suffix]
+    if len(matches) != 1 or abs(matches[0] - len(confirmed)) > 4:
+        return []
+    draft = offered[matches[0]:matches[0] + min(24, remaining - 1)]
+    return draft if len(draft) > depth else []
+
+
 def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkpoint=None,
-                    stages=NO_STAGES):
+                    stages=NO_STAGES, recover_hint=False):
     if max_tokens == 0:
         return
     lm = model.llm
@@ -186,6 +198,7 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
     limit = max(PREVIEW_TOKENS, min(80, fit))
     k = min(len(hint), limit, max_tokens - 1)
     hint = list(hint[:k])
+    offered = hint
     state = None
     with mx.stream(generation_stream):
         if hint and len(embeddings) + k <= PREFILL_CHUNK:
@@ -201,13 +214,20 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
             state = prefill(lm, embeddings, checkpoint)
             stages.mark("prefill")
     stages.count(hint_offered=k, hint_accepted=len(hint))
+    rejected = k - len(hint)
+    recover_hint = recover_hint and checkpoint is None and 3 <= len(hint) <= k <= PREVIEW_TOKENS and rejected >= 8
+    widened = recover_hint and depth == 8 and rejected <= 16
     if len(hint) > PREVIEW_TOKENS and checkpoint is None and depth == 8:
         depth = 11
+    elif widened:
+        depth = 12
     cache, draft_cache, draft_hidden, current = state
     del state
     yield from hint
     yield current
     remaining = max_tokens - len(hint) - 1
+    confirmed = [*hint, current] if recover_hint else []
+    first_recovery = True
     while remaining and current not in eos:
         # The caller handled the tokens yielded so far.
         stages.mark("emit")
@@ -215,7 +235,12 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
             if checkpoint is not None:
                 checkpoint()
             offset = draft_cache[0].offset
-            count = min(depth, remaining - 1)
+            proposals = (reanchor_hint(offered, confirmed, depth, remaining)
+                         if recover_hint and not first_recovery else [])
+            first_recovery = False
+            if proposals:
+                recover_hint = False
+            count = 0 if proposals else min(depth, remaining - 1)
             draft_tokens = []
             for index in range(count):
                 token = propose(draft_hidden[:, -1], draft, lm.lm_head)
@@ -223,7 +248,8 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
                 if index + 1 < count:
                     embedding = lm.backbone.embeddings(token.reshape(1, 1))
                     draft_hidden = lm.mtp(embedding, draft_hidden[:, -1:], draft_cache)
-            proposals = mx.stack(draft_tokens).tolist() if draft_tokens else []
+            if draft_tokens:
+                proposals = mx.stack(draft_tokens).tolist()
             stages.mark("draft")
             # Keep the original verification batch shape when a draft hits EOS.
             for i, token in enumerate(proposals):
@@ -244,6 +270,11 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
                     break
                 accepted += 1
             output = predictions[:accepted + 1]
+            if widened and accepted < 8:
+                depth = 8
+                widened = False
+            if recover_hint:
+                confirmed.extend(output)
             # The round that ends the transcript needs no caches for a next round.
             if not (len(output) >= remaining or any(token in eos for token in output)):
                 lm.finish_verification(cache, len(output), len(proposals) - accepted)
@@ -272,7 +303,10 @@ def audio_tokens(model, audio, draft, depth, max_tokens, hint=(), checkpoint=Non
     # much of that pass, so the GPU starts late. Evaluating the slice here costs nothing.
     mx.eval(embeddings)
     stages.encoded(embeddings)
-    yield from verified_tokens(model, embeddings, draft, depth, max_tokens, hint, checkpoint, stages)
+    frames = getattr(audio, "size", 0)
+    recover_hint = (bool(hint) and checkpoint is None
+                    and 5 * model.sample_rate <= frames <= 15 * model.sample_rate)
+    yield from verified_tokens(model, embeddings, draft, depth, max_tokens, hint, checkpoint, stages, recover_hint)
 
 
 def transcribe(model, audio, draft, depth, max_tokens, hint=(), stages=NO_STAGES):

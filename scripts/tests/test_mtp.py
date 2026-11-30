@@ -248,6 +248,17 @@ class DraftTests(unittest.TestCase):
                         verify.assert_called_once()
                         self.assertEqual(verify.call_args.args[2], offered[:expected])
 
+    def test_recovery_suffix_must_have_a_unique_nearby_anchor_and_extend_the_draft(self):
+        from nemo_mtp import reanchor_hint
+
+        offered = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        recovered = [1, 10, 3, 4, 5]
+        self.assertEqual(reanchor_hint(offered, recovered, 2, 10), [6, 7, 8, 9])
+        self.assertEqual(reanchor_hint(offered, recovered, 4, 10), [])
+        self.assertEqual(reanchor_hint(offered, recovered, 2, 3), [])
+        self.assertEqual(reanchor_hint([*offered, 3, 4, 5, 6], recovered, 2, 10), [])
+        self.assertEqual(reanchor_hint(offered, [0] * 6 + recovered, 2, 10), [])
+
     def test_a_deeper_final_draft_requires_an_extended_verified_hint(self):
         import mlx.core as mx
         from nemo_mtp import verified_tokens

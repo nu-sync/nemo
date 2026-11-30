@@ -1238,3 +1238,18 @@ Raw text matched on 10 of the 12 frozen 16 kHz recordings. Reversing the order r
 - **Laziness Protocol:** used existing JSON/stderr and flat configuration, without another telemetry service or dependency.
 - **Foundational Thinking / Model the Domain:** one model worker owns preparation and transcription; a shared cancellation token follows the recording into preparation and transcription, preventing a late-spawned loader from delaying cancellation.
 - **Boundary Discipline:** kept tuning bounds in configuration validation and preserved existing configuration defaults.
+
+## Recovering rejected preview suffixes
+
+For 5–15 second captures, the final decoder can reuse part of a rejected
+hint after a normal recovery round. Three verified tokens must identify
+one nearby location in the old hint. The remainder is offered once as
+a draft and goes through the full target verifier. For a shorter rejected
+suffix, a 12-token draft can eliminate a round. The decoder returns to
+eight drafts after a weak round.
+
+A release-controller replay against `9b2f736` measured 106/158/211 ms
+at p50/p95/p99 for 24 typical clips with the baseline and 106/144/181 ms
+with this change. All 38 raw and formatted transcripts matched.
+Short and long guard request times were comparable. The isolated run is
+in `artifacts/performance/goal-60min-wyiNDE/reanchor-full/`.
