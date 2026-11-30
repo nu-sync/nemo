@@ -1854,3 +1854,18 @@ interface returns text only. Changing the checkpoint's shape, removing a
 required tensor, truncating its file or corrupting the tokenizer still
 failed strict startup. Local evidence is in
 `artifacts/performance/overnight-nov30/lazy-timestamp-research/`.
+
+On a normal recording-speed visit, all 38 original WAVs matched both
+forms of their frozen transcripts. The 24 typical requests measured
+92.3 / 128.5 / 129.8 ms eager and 92.6 / 129.5 / 132.3 ms lazy.
+In a second four-clip comparison, the visit order was lazy, eager, eager,
+lazy. The typical p99 recording took 131.2, 133.0, 130.8 and 129.6 ms.
+The typical p95 recording took 129.6, 129.4, 129.0 and 129.6 ms. The long
+median recording took 182.5, 179.7, 181.6 and 179.6 ms. All 16 responses
+matched. The higher p99 from the full visit reversed in both pairs.
+
+In that four-clip comparison the lazy helper's median physical footprint
+was 206 and 209 MB lower in the two orders. Device GPU power was
+11.60, 11.46, 11.35 and 11.28 W across the four visits. This change is
+kept for ordinary dictation memory. See
+`artifacts/performance/overnight-nov30/native-timestamp-{all,bracket}`.
