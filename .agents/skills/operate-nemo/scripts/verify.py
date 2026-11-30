@@ -1,5 +1,6 @@
-"""Exercise the signed app with a fresh daemon and controlled clipboard-only fixture."""
+"""Exercise the signed app with a fresh daemon and controlled spoken fixture."""
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -9,6 +10,8 @@ import subprocess
 import tempfile
 import time
 import tomllib
+
+import scratch
 
 PHRASE = "The quick brown fox jumps over the lazy dog."
 
@@ -22,13 +25,19 @@ def wait(check, timeout=30):
     raise TimeoutError("Timed out waiting for " + check.__name__)
 
 
-def run(app, output):
+def run(app, output, visible_paste=False):
     binary = app.resolve() / "Contents/MacOS/nemo"
     source = Path.home() / "Library/Application Support/Nemo"
+    if visible_paste and (source / "run/control.sock").is_socket():
+        current = subprocess.check_output([binary, "status", "--json"], timeout=5,
+                                          env=dict(os.environ, NEMO_DATA_DIR=str(source)))
+        if json.loads(current)["activity"] != "idle":
+            raise RuntimeError("The regular Nemo daemon is busy")
     config = (source / "config.toml").read_text()
-    config = re.sub(r"(?m)^paste\s*=\s*true\b", "paste = false", config)
-    if tomllib.loads(config).get("paste") is not False:
-        raise RuntimeError("Could not establish clipboard-only delivery")
+    paste = "true" if visible_paste else "false"
+    config = re.sub(r"(?m)^paste\s*=\s*(true|false)\b", f"paste = {paste}", config)
+    if tomllib.loads(config).get("paste") is not visible_paste:
+        raise RuntimeError("Could not establish the requested delivery mode")
     output.mkdir(parents=True, exist_ok=False)
     evidence = []
 
@@ -58,7 +67,7 @@ def run(app, output):
             assert (result.returncode == 0) == ok and observed == expected, (args, observed)
             note("nemo " + " ".join(args), observed)
 
-        with (output / "daemon.log").open("w") as log:
+        with ExitStack() as resources, (output / "daemon.log").open("w") as log:
             daemon = subprocess.Popen([binary, "run"], env=env, stdout=log, stderr=log)
             board = None
             try:
@@ -84,6 +93,10 @@ def run(app, output):
                     assert observed == expected, observed
                     note("clipboard " + command, observed)
 
+                if visible_paste:
+                    pid, receipt = resources.enter_context(scratch.editor(data, PHRASE, wait))
+                    scratch.require_focus(pid)
+                    note("scratch editor", {"pid": pid, "focused": True})
                 action("start", expected="starting")
                 wait(lambda: status()["activity"] == "recording")
                 active = status()
@@ -94,13 +107,35 @@ def run(app, output):
                 time.sleep(.6)
                 subprocess.run(["/usr/bin/say", PHRASE], check=True, timeout=15)
                 time.sleep(.4)
+                if visible_paste:
+                    scratch.require_focus(pid)
+                    if receipt.stat().st_size:
+                        raise RuntimeError("Unexpected paste before Stop")
+                    stop_requested = time.time()
                 action("stop", expected="stopping")
                 action("stop", expected="already-stopped")
                 final = wait(lambda: (s if (s := status())["last_completed"] else None), 60)
                 assert final == dict(activity="idle", active_dictation_id=None, can_copy_last=True,
                                      last_completed=dict(id=active["active_dictation_id"], outcome="delivered"))
                 note("nemo status --json", final)
-                clipboard("claim", "fixture matched")
+                if visible_paste:
+                    received = wait(lambda: scratch.insertion(receipt), timeout=5)
+                    elapsed = (received["unix_seconds"] - stop_requested) * 1000
+                    if elapsed < 0:
+                        raise RuntimeError("Paste receipt predates Stop")
+                    rows = (json.loads(line) for line in (data / "daemon.log").read_text().splitlines()
+                            if line.startswith("{"))
+                    delivery, = (row for row in rows if row.get("event") == "delivery"
+                                 and row.get("dictation") == active["active_dictation_id"])
+                    if not delivery["success"]:
+                        raise RuntimeError("Daemon reported a failed delivery")
+                    note("scratch paste", {"dictation_id": active["active_dictation_id"],
+                                          "stop_to_dispatch_ms": delivery["stop_to_dispatch_ms"],
+                                          "cli_stop_to_insertion_ms": round(elapsed, 2),
+                                          **received})
+                    clipboard(f"claim {received['clipboard_generation']}", "fixture matched")
+                else:
+                    clipboard("claim", "fixture matched")
                 clipboard("replace", "sentinel written")
                 action("copy-last", expected="copied")
                 clipboard("compare", "exact recall matched")
@@ -123,5 +158,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app", type=Path, default=Path.home() / "Applications/Nemo.app")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--visible-paste", action="store_true",
+                        help="focus a temporary native editor and verify actual paste insertion")
     args = parser.parse_args()
-    run(args.app, args.output)
+    run(args.app, args.output, args.visible_paste)
