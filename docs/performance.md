@@ -1850,6 +1850,12 @@ fell 36.5 ms and field report fell 15.2 ms. On 24 typical recordings,
 92.6 / 129.5 / 132.3 became 93.6 / 129.1 / 130.8 ms. On eight short
 recordings, 93.1 / 100.2 / 100.2 became 93.2 / 100.4 / 100.4 ms.
 
+The 7.04 s incident clip moved from 85.9 to 100.1 ms on that visit
+despite an identical 17-token preview. It crossed the median rank. In
+a recovery, stock, recovery replay it took 85.7, 88.1 and 86.3 ms.
+The ordinary median control measured 92.4, 91.8 and 92.2 ms. All six
+raw and formatted responses matched. See `native-recovery-median-bracket`.
+
 During the full visits, median process footprint was 25.91 GB in both
 arms and device GPU power averaged 11.84 and 11.83 W. A separate
 four-visit comparison on the 24.59 s field report used the same signed
