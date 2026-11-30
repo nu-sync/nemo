@@ -1,0 +1,236 @@
+{
+  "source_commit": "e638dafaafd2a04d4ff27d273f29e98c7ee686f0",
+  "started_utc": "2026-11-30T17:17:37+00:00",
+  "workload_sha256": "2839e5afdf2c2fcaff024b845be54db5872f87df9f5f37eba30ed349dfb47301",
+  "pace": "real-time",
+  "suite": "typical",
+  "helper_identity": "6bd3b661e8cf",
+  "clip_count": 24,
+  "request_ms": {
+    "n": 48,
+    "p50": 109.44166698027402,
+    "p95": 160.66483297618106,
+    "p99": 243.33349999506027,
+    "min": 81.50108403060585,
+    "max": 243.33349999506027,
+    "p95_sample_warning": true
+  },
+  "model_loads": [
+    {
+      "round": 1,
+      "load_ms": 3034.1266250470653,
+      "machine_ms": [
+        0.9526250069029629,
+        0.9091660031117499
+      ],
+      "peak_mlx_bytes": 25119481984
+    },
+    {
+      "round": 2,
+      "load_ms": 1997.1652909880504,
+      "machine_ms": [
+        0.9852080256678164,
+        0.9172499994747341
+      ],
+      "peak_mlx_bytes": 25120038744
+    }
+  ],
+  "previews_ready_at_stop": 42,
+  "preview_errors": 0,
+  "discarded_requests": 0,
+  "exact_raw_transcripts": 48,
+  "clips": {
+    "typical-01-field-report": {
+      "seconds": 5.23,
+      "samples": 2,
+      "request_ms": 81.89918752759695,
+      "slowest_ms": 82.29729102458805,
+      "hint_tokens": 16.0,
+      "preview_ready": 1.0
+    },
+    "typical-02-library-proposal": {
+      "seconds": 5.56,
+      "samples": 2,
+      "request_ms": 82.79333350947127,
+      "slowest_ms": 83.06504203937948,
+      "hint_tokens": 16.0,
+      "preview_ready": 1.0
+    },
+    "typical-03-incident-handoff": {
+      "seconds": 5.83,
+      "samples": 2,
+      "request_ms": 111.92506249062717,
+      "slowest_ms": 112.07333399215713,
+      "hint_tokens": 15.0,
+      "preview_ready": 1.0
+    },
+    "typical-04-recipe": {
+      "seconds": 6.03,
+      "samples": 2,
+      "request_ms": 128.20489550358616,
+      "slowest_ms": 128.5012500011362,
+      "hint_tokens": 16.0,
+      "preview_ready": 0.0
+    },
+    "typical-05-field-report": {
+      "seconds": 6.21,
+      "samples": 2,
+      "request_ms": 83.5836875194218,
+      "slowest_ms": 84.51637503458187,
+      "hint_tokens": 18.0,
+      "preview_ready": 1.0
+    },
+    "typical-06-river-restoration": {
+      "seconds": 6.72,
+      "samples": 2,
+      "request_ms": 118.24574999627657,
+      "slowest_ms": 118.36562497774139,
+      "hint_tokens": 17.0,
+      "preview_ready": 1.0
+    },
+    "typical-07-incident-handoff": {
+      "seconds": 7.04,
+      "samples": 2,
+      "request_ms": 92.70191652467474,
+      "slowest_ms": 94.9237080058083,
+      "hint_tokens": 17.0,
+      "preview_ready": 0.0
+    },
+    "typical-08-design-review": {
+      "seconds": 7.35,
+      "samples": 2,
+      "request_ms": 87.07185400999151,
+      "slowest_ms": 87.167292018421,
+      "hint_tokens": 20.0,
+      "preview_ready": 1.0
+    },
+    "typical-09-recipe": {
+      "seconds": 7.73,
+      "samples": 2,
+      "request_ms": 159.89958349382505,
+      "slowest_ms": 160.66483297618106,
+      "hint_tokens": 27.0,
+      "preview_ready": 1.0
+    },
+    "typical-10-river-restoration": {
+      "seconds": 8.09,
+      "samples": 2,
+      "request_ms": 135.7864375167992,
+      "slowest_ms": 140.18774998839945,
+      "hint_tokens": 19.0,
+      "preview_ready": 0.0
+    },
+    "typical-11-field-report": {
+      "seconds": 8.36,
+      "samples": 2,
+      "request_ms": 91.8191039818339,
+      "slowest_ms": 91.94620797643438,
+      "hint_tokens": 27.0,
+      "preview_ready": 1.0
+    },
+    "typical-12-project-update": {
+      "seconds": 8.82,
+      "samples": 2,
+      "request_ms": 92.7918755041901,
+      "slowest_ms": 93.89416698832065,
+      "hint_tokens": 27.0,
+      "preview_ready": 1.0
+    },
+    "typical-13-design-review": {
+      "seconds": 8.95,
+      "samples": 2,
+      "request_ms": 157.25264602224343,
+      "slowest_ms": 158.3500420092605,
+      "hint_tokens": 21.0,
+      "preview_ready": 1.0
+    },
+    "typical-14-library-proposal": {
+      "seconds": 9.31,
+      "samples": 2,
+      "request_ms": 93.19356252672151,
+      "slowest_ms": 93.4571250109002,
+      "hint_tokens": 33.0,
+      "preview_ready": 1.0
+    },
+    "typical-15-incident-handoff": {
+      "seconds": 9.61,
+      "samples": 2,
+      "request_ms": 92.51281301840208,
+      "slowest_ms": 93.05470902472734,
+      "hint_tokens": 22.0,
+      "preview_ready": 1.0
+    },
+    "typical-16-garden": {
+      "seconds": 9.93,
+      "samples": 2,
+      "request_ms": 125.70570802199654,
+      "slowest_ms": 127.93529103510082,
+      "hint_tokens": 32.0,
+      "preview_ready": 1.0
+    },
+    "typical-17-recipe": {
+      "seconds": 10.57,
+      "samples": 2,
+      "request_ms": 121.58064550021663,
+      "slowest_ms": 121.68995797401294,
+      "hint_tokens": 36.0,
+      "preview_ready": 1.0
+    },
+    "typical-18-field-report": {
+      "seconds": 10.87,
+      "samples": 2,
+      "request_ms": 242.82606251654215,
+      "slowest_ms": 243.33349999506027,
+      "hint_tokens": 31.0,
+      "preview_ready": 1.0
+    },
+    "typical-19-library-proposal": {
+      "seconds": 11.39,
+      "samples": 2,
+      "request_ms": 98.04120851913467,
+      "slowest_ms": 98.39479200309142,
+      "hint_tokens": 30.0,
+      "preview_ready": 1.0
+    },
+    "typical-20-customer-feedback": {
+      "seconds": 12.0,
+      "samples": 2,
+      "request_ms": 135.33420849125832,
+      "slowest_ms": 135.36608399590477,
+      "hint_tokens": 35.0,
+      "preview_ready": 1.0
+    },
+    "typical-21-river-restoration": {
+      "seconds": 12.36,
+      "samples": 2,
+      "request_ms": 106.24018748058006,
+      "slowest_ms": 106.54120898107067,
+      "hint_tokens": 42.0,
+      "preview_ready": 1.0
+    },
+    "typical-22-weekend": {
+      "seconds": 12.97,
+      "samples": 2,
+      "request_ms": 131.2528749986086,
+      "slowest_ms": 131.28737499937415,
+      "hint_tokens": 37.0,
+      "preview_ready": 1.0
+    },
+    "typical-23-project-update": {
+      "seconds": 13.31,
+      "samples": 2,
+      "request_ms": 109.14512549061328,
+      "slowest_ms": 109.44166698027402,
+      "hint_tokens": 44.0,
+      "preview_ready": 1.0
+    },
+    "typical-24-design-review": {
+      "seconds": 14.55,
+      "samples": 2,
+      "request_ms": 111.50133301271126,
+      "slowest_ms": 111.5170830162242,
+      "hint_tokens": 43.0,
+      "preview_ready": 1.0
+    }
+  }
+}

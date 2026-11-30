@@ -52,6 +52,7 @@ events had timestamps; `scripts/latency-report.py` still reads those.
 | Question | Command |
 | --- | --- |
 | How are dictations going overall? | `uv run --no-project scripts/telemetry-report.py` |
+| How do 5–15 s dictations compare across devices? | `... --comparison --by build` |
 | Did a new build change anything? | `... --by build` |
 | When did something start? | `... --by day`, then narrow with `--since 2026-11-22T01:24 --until ...` (UTC) |
 | What happened in one dictation? | `... --dictation last`, `--dictation slowest`, or `--dictation <id>` |

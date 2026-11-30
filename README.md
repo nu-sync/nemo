@@ -20,7 +20,8 @@ took **1.07 seconds for inference** on the same clip in a separate test.
 Each number is a warm median for one saved speech clip. MLX-Audio uses previews
 while you speak. Both measurements end before paste, and the wait varies with
 the Mac, the passage, and whether the model needs to load. See the
-[benchmark methods and results](docs/performance.md#benchmark-numbers-for-the-readme).
+[benchmark methods and results](docs/performance.md#benchmark-numbers-for-the-readme)
+or [run the benchmark on another Mac](docs/benchmarking.md#compare-two-macs).
 
 ## Engines
 

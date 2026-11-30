@@ -53,6 +53,10 @@ PREVIEW_GAP = ("seconds_past_preview runs from a recording's last preview to its
 TAIL_STEPS = ("finalization_ms", "load_wait_ms", "request_ms", "delivery_ms")
 TAIL_FIELDS = ("dictation", "ts", "build", "audio_seconds", "stop_to_dispatch_ms", *TAIL_STEPS, "cold",
                "preview_tokens", "seconds_past_preview", "gap_source")
+COMPARISON_SCOPE = ("Delivered recordings of 5–15 seconds inclusive, by engine and model readiness. "
+                    "Stop-to-dispatch ends at the paste keystroke. Timings are in milliseconds. "
+                    "A cold dictation has an associated model load. "
+                    "Load wait is the interval from audio finalization to inference start.")
 
 
 def stamped_events(lines):
@@ -277,6 +281,33 @@ def tail(rows, _events):
     }
 
 
+def comparison(rows, _events):
+    """Aggregate the field workload without free-form errors or per-dictation details."""
+    cohorts = {}
+    for row in rows:
+        if row["outcome"] == "delivered" and 5 <= row.get("audio_seconds", 0) <= 15:
+            cohorts.setdefault(row.get("engine", "unknown"), []).append(row)
+    result = {}
+    for engine, typical in sorted(cohorts.items()):
+        cold = [row for row in typical if row["cold"]]
+        warm = [row for row in typical if not row["cold"]]
+        result[engine] = {
+            "delivered": len(typical),
+            "waited_for_load": sum(row["waited_for_load"] for row in cold),
+            **{
+                label: {
+                    "delivered": len(cohort),
+                    "timings": {
+                        field: distribution([row[field] for row in cohort if field in row])
+                        for field in ("stop_to_dispatch_ms", *TAIL_STEPS)
+                    },
+                }
+                for label, cohort in (("all", typical), ("warm", warm), ("cold", cold))
+            },
+        }
+    return result
+
+
 def group_key(record, by):
     return {"all": "all", "build": record.get("build") or "no build",
             "version": record.get("version") or "no version", "day": record["ts"][:10]}[by]
@@ -288,11 +319,17 @@ def report(lines, by="all", since=None, until=None, view=summarize):
               if (since is None or event["ts"] >= since) and (until is None or event["ts"] < until)]
     rows = dictation_rows(events)
     keys = sorted({group_key(record, by) for record in rows + events})
+    if view is comparison:
+        scope = COMPARISON_SCOPE
+        dates = {"first_day_utc": min((event["ts"][:10] for event in events), default=None),
+                 "last_day_utc": max((event["ts"][:10] for event in events), default=None)}
+    else:
+        scope = SCOPE if view is summarize else f"{SCOPE}; {PREVIEW_GAP}"
+        dates = {"first_ts": events[0]["ts"] if events else None, "last_ts": events[-1]["ts"] if events else None}
     return {
-        "scope": SCOPE if view is summarize else f"{SCOPE}; {PREVIEW_GAP}",
+        "scope": scope,
         "unstamped_events_skipped": unstamped,
-        "first_ts": events[0]["ts"] if events else None,
-        "last_ts": events[-1]["ts"] if events else None,
+        **dates,
         "groups": {key: view([row for row in rows if group_key(row, by) == key],
                              [event for event in events if group_key(event, by) == key])
                    for key in keys},
@@ -333,8 +370,12 @@ def main():
                         help="print warm request_ms by recording length and by seconds past the last preview point")
     parser.add_argument("--tail", action="store_true",
                         help="list each delivered dictation above the p95 stop_to_dispatch_ms with a likely cause")
+    parser.add_argument("--comparison", action="store_true",
+                        help="summarize delivery and request timings for 5–15 s recordings by engine and model readiness")
     parser.add_argument("--output", type=Path, help="optional new JSON report; refuses to overwrite")
     args = parser.parse_args()
+    if args.comparison and (args.dictation or args.rows or args.previews or args.tail):
+        parser.error("--comparison cannot be combined with --dictation, --rows, --previews, or --tail")
     with args.log.open(errors="replace") as source:
         lines = list(source)
     if args.dictation:
@@ -346,7 +387,7 @@ def main():
                                  and (args.until is None or event["ts"] < args.until)])
         print(PREVIEW_GAP, file=sys.stderr)
     else:
-        view = tail if args.tail else previews if args.previews else summarize
+        view = comparison if args.comparison else tail if args.tail else previews if args.previews else summarize
         result = report(lines, args.by, args.since, args.until, view)
     text = "\n".join(json.dumps(item) for item in result) if isinstance(result, list) else json.dumps(result, indent=2)
     print(text)

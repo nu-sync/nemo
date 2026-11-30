@@ -53,7 +53,7 @@ def at(ms):
     return f"2026-11-26T00:{ms // 60_000:02}:{ms // 1000 % 60:02}.{ms % 1000:03}Z"
 
 
-def spoken(start, seconds, request_ms, wait_ms=0.5, finalized=None, **transcription):
+def spoken(start, seconds, request_ms, wait_ms=0.5, finalized=None, engine="mlx-audio", **transcription):
     """A delivered dictation that began `start` ms into the fixture day and recorded for `seconds`.
 
     `finalized` is what a newer build adds to `audio_finalized`; the other fields go on `transcription`.
@@ -65,7 +65,7 @@ def spoken(start, seconds, request_ms, wait_ms=0.5, finalized=None, **transcript
         event("audio_finalized", at(stop + 20), identifier, success=True, finalization_ms=20, **(finalized or {})),
         event("inference_started", at(stop + 20 + round(wait_ms)), identifier, stop_to_inference_ms=20 + wait_ms),
         event("transcription", at(done), identifier, success=True, audio_seconds=seconds, request_ms=request_ms,
-              reused_model=True, engine="mlx-audio", **transcription),
+              reused_model=True, engine=engine, **transcription),
         event("delivery", at(done + 1), identifier, success=True, delivery_ms=1,
               stop_to_dispatch_ms=21 + wait_ms + request_ms),
         event("dictation", at(done + 1), identifier, outcome="delivered", phase="delivery",
@@ -360,6 +360,29 @@ class TelemetryReportTests(unittest.TestCase):
             row = json.loads(dictation[-3])
             self.assertEqual(label(dictation), expected, (row["audio_seconds"], row.get("preview_tokens")))
 
+    def test_comparison_keeps_aggregate_timings_for_delivered_typical_recordings(self):
+        log = [
+            *spoken(10_000, 4.99, 40),
+            *spoken(30_000, 5, 100),
+            *with_load(spoken(50_000, 15, 180), 3,
+                       load(49_999, 65_123, DAY + 50_000, success=True)),
+            *spoken(80_000, 15.01, 300),
+            *spoken(100_000, 8, 250, engine="nemo-speech"),
+            *not_delivered(spoken(120_000, 7, 500), "failed", "delivery", "private path"),
+        ]
+        report = telemetry.report(log, "build", view=telemetry.comparison)
+        mlx = report["groups"]["aaa"]["mlx-audio"]
+        self.assertEqual(mlx["delivered"], 2)
+        self.assertEqual(mlx["waited_for_load"], 1)
+        self.assertEqual(mlx["all"]["timings"]["request_ms"]["p95"], 180)
+        self.assertEqual(mlx["warm"]["timings"]["delivery_ms"]["p50"], 1)
+        self.assertEqual(mlx["cold"]["timings"]["load_wait_ms"]["n"], 1)
+        self.assertEqual(report["groups"]["aaa"]["nemo-speech"]["delivered"], 1)
+        self.assertEqual(report["first_day_utc"], "2026-11-26")
+        self.assertNotIn("private path", json.dumps(report))
+        self.assertNotIn(at(30_000), json.dumps(report))
+        self.assertNotIn(str(DAY + 30_000), json.dumps(report))
+
     def test_command_line_prints_each_view_and_says_where_the_preview_gap_comes_from(self):
         def run(*flags):
             output, errors = io.StringIO(), io.StringIO()
@@ -374,6 +397,7 @@ class TelemetryReportTests(unittest.TestCase):
             self.assertIn("cold_dictations", json.loads(run()[0])["groups"]["all"])
             self.assertIn("request_ms_by_length", json.loads(run("--previews", "--by", "build")[0])["groups"]["aaa"])
             self.assertIn("labels", json.loads(run("--tail")[0])["groups"]["all"])
+            self.assertIn("mlx-audio", json.loads(run("--comparison", "--by", "build")[0])["groups"]["aaa"])
             rows, note = run("--rows")
             self.assertEqual(json.loads(rows.splitlines()[1])["seconds_past_preview"], 0.5)
             self.assertRegex(note, "gap_source says where each row's value comes from.*derived, not logged")

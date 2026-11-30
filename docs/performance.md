@@ -1,5 +1,9 @@
 # Performance on the M5 Max
 
+For a dated reference run with a pinned reproduction command, per-clip results,
+and aggregate Stop-to-dispatch timings, see the
+[November 30 M5 Max baseline](performance-baseline-m5-max-2026-11-30.md).
+
 For an illustrated walkthrough of the installed MLX decoder, its accuracy checks,
 and the next stages to profile, see [How Nemo turns speech into text](dictation-performance/index.html).
 

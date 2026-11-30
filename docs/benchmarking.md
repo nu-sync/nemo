@@ -16,6 +16,130 @@ text pasted within 50 ms of Stop on 5–15 second recordings, at p50, p95 and p9
 The corpus harness below measures HTTP timings, which are separate from that goal.
 To work toward it, start with the Stop benchmark.
 
+## Compare two Macs
+
+Run the benchmark from the latest public `main` and compare it with the
+[latest published reference](#latest-reference-results). Record the commit,
+helper identity, model and workload in your run. The revision recorded in a
+reference lets you reproduce that measurement later.
+
+Compare the final request p50, p95 and p99, then line up the same clip IDs in
+`summary.candidate.clips` in the new `results.json` and `clips` in the
+reference JSON. Inspect `visits[].load_ms` for model startup. Look at
+`preview_ms`, `preview_ready`, and `hint_tokens` in `samples` to see
+whether the slower Mac had the same preview ready at Stop. A missed preview
+can increase the final request by changing how much text the helper has to
+decode. Resolve transcript mismatches before drawing conclusions from the
+speed comparison.
+
+When the helper, model, or workload has changed, call out the differences.
+To isolate hardware as a variable, run both Macs with matching software,
+weights, and clips. Keep both on AC and record their power modes.
+
+For Macs that cannot run this MLX-Audio profile, use the
+[default-engine benchmark](#compare-engines-through-the-app-path) on both Macs.
+The [November 9 engine comparison](engine-comparison-2026-11-09.md#warm-requests)
+has historical warm-request results for the default engine on the M5 Max.
+
+After ordinary use, export aggregate field timings from each Mac with the
+current checkout:
+
+```sh
+uv run --no-project scripts/telemetry-report.py --comparison --by build \
+  --since 2026-11-30 --until 2026-12-01 \
+  --output artifacts/performance/field-comparison.json
+```
+
+Set the dates to the UTC window you observed. Match the build to the first
+12 characters of `nemo identity`'s SHA-256, then choose the same engine.
+The report covers delivered 5–15 second recordings and gives the count and
+p50/p95/p99 for Stop-to-dispatch, finalization, wait before inference, inference
+request, and delivery. It includes separate counts and timings for recordings
+that started warm and those associated with a model load. The export omits raw
+events, per-dictation IDs and timestamps, and error strings.
+
+The field sample shows how much time the app spends in each step during
+actual use, where speech and model readiness vary across devices. For a slowdown
+inside a matched request, the [MLX stage profiler](performance.md#where-an-mlx-request-spends-its-time)
+can distinguish encode, hint verification, and decoding on frozen recordings.
+
+### Latest reference results
+
+| Reference device | Measured | Report | Per-clip data |
+| --- | --- | --- | --- |
+| Apple M5 Max, 128 GB | November 30, 2026 | [Replay and field telemetry](performance-baseline-m5-max-2026-11-30.md) | [JSON](../benchmarks/baselines/m5-max-2026-11-30.json) |
+
+Update this row when a newer reference run is published. Keep dated results
+available for reproducing earlier comparisons.
+
+### Copy-paste handoff for another Mac
+
+```text
+Run Nemo's latest cross-device benchmark locally and compare this Mac with the
+latest published reference. Do the setup, benchmark, and analysis yourself.
+Return measured results and the paths to the artifacts you saved.
+
+Repository: https://github.com/nu-sync/nemo
+Latest reference report and per-clip JSON:
+https://github.com/nu-sync/nemo/blob/main/docs/benchmarking.md#latest-reference-results
+Runner: https://github.com/nu-sync/nemo/blob/main/scripts/benchmark-stop.py
+MLX setup: https://github.com/nu-sync/nemo/blob/main/docs/mlx-audio-setup.md
+Model manifest: https://github.com/nu-sync/nemo/blob/main/models/manifest.json
+
+1. Fetch current main and use a clean clone or worktree at that revision. Read
+   the latest reference report and JSON. Record your checkout commit, chip,
+   CPU and GPU core counts, unified memory, macOS build, power mode, uv and
+   Python versions. Run on AC on Apple Silicon with macOS 26+ and wait for
+   dictation and other heavy workloads to finish.
+
+2. Create an absolute run_dir for evidence. Reuse the managed MLX weights when
+   they match the current manifest. Otherwise use Nemo's documented
+   'backend setup mlx-audio' command to provision and verify them. Allow disk
+   space for the weights and use the setup guide to check memory requirements.
+   If a separate bundle is needed, package it into the run directory with
+   'cargo xtask package --output "$run_dir/Nemo.app"' and use absolute
+   NEMO_APP_PATH and NEMO_DATA_DIR overrides for that setup. Preserve the
+   existing app, settings and data. Check the live app for activity separately
+   if using an isolated data directory. Record any setup or memory blocker.
+
+3. Prepare the locked helper and validate the corpus, then run the paced
+   reference workload from the current checkout:
+
+   uv sync --offline --locked --script scripts/mlx-serve.py
+   uv run --no-project scripts/speech_corpus.py
+   shasum -a 256 benchmarks/speech/stop-workload.json
+   uv run --no-project scripts/benchmark-stop.py \
+     --candidate scripts/mlx-runner.sh --suite typical --real-time \
+     --rounds 2 --passes 1 --output "$run_dir/stop" \
+     --cache "$run_dir/cache" --ledger "$run_dir/ledger.jsonl"
+
+   If the offline sync lacks dependencies, run the same sync without
+   --offline before timing. Preserve transcript failures and retries.
+   Keep the workload's accepted transcripts and the machine guards in place.
+   Retry a disturbed run when the Mac is quiet, using a fresh output path.
+
+4. Report final-request p50/p95/p99, sample counts, exact transcript matches,
+   and the change versus the latest reference in milliseconds and percent.
+   Match identical clips using the workload hash and clip IDs. For the largest
+   per-clip differences, inspect preview readiness at Stop, offered hint
+   tokens, and preview time. Report helper load times separately. Record any
+   differences in the helper, model, or workload and limit conclusions
+   accordingly. If the benchmark inputs differ, mark the comparison as
+   contextual and omit unmatched clip deltas. Use matching software, weights,
+   and inputs on both Macs if a hardware-only result is needed.
+
+5. If Nemo field logs already exist, export aggregate timings for the observed
+   UTC window with 'uv run --no-project scripts/telemetry-report.py --comparison
+   --by build --output "$run_dir/field.json"' and the appropriate --since and
+   --until dates. Compare the same engine and similar model readiness. Keep
+   field timings separate from paced replay and report the build digest and
+   sample counts. Keep raw logs local. Skip this step if no suitable logs exist.
+
+Return the timing comparison, transcript results, preview and startup
+findings, hardware and software differences, and paths to results.json,
+summary.md, and any aggregate field export. Leave the evidence on disk.
+```
+
 ## Hill-climb the request after Stop
 
 `scripts/benchmark-stop.py` times the MLX helper's final request on 24 clips sized
@@ -152,6 +276,7 @@ benchmarks/speech/
   reference-check.json  # Frozen independent Whisper check, raw text and WER
   nemo-check.json    # Frozen native-runtime smoke evidence, including failures
   README.md          # Corpus scope, attribution, and reference limitations
+benchmarks/baselines/  # Dated per-clip reference measurements
 scripts/
   generate-speech-corpus.py       # Local Kokoro TTS; uv inline dependencies
   generate-speech-corpus.py.lock  # Locked generation environment
@@ -162,10 +287,9 @@ scripts/
   latency-report.py              # Actual daemon telemetry, reported separately
 ```
 
-Generated model weights, decoded WAV files, and benchmark results are **not**
-source assets. TTS weights are cached in ignored `artifacts/tts/`; reports go in
-ignored `artifacts/performance/`. The runner streams model hashes without loading
-the model files into Python memory. It does not duplicate Nemo's weights.
+TTS weights are cached in ignored `artifacts/tts/`. Raw benchmark reports go
+in ignored `artifacts/performance/`. The runner streams model hashes without
+loading the model files into Python memory or duplicating Nemo's weights.
 
 ## Validate or regenerate the corpus
 
