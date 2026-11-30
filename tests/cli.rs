@@ -196,6 +196,10 @@ fn doctor_with_readiness(color: &str) -> Output {
 }
 
 fn with_readiness(response: &str, args: &[&str]) -> Output {
+    with_control_reply("readiness\n", response, args)
+}
+
+fn with_control_reply(expected_command: &'static str, response: &str, args: &[&str]) -> Output {
     use std::{
         io::{BufRead, BufReader, Write},
         os::unix::net::UnixListener,
@@ -210,7 +214,7 @@ fn with_readiness(response: &str, args: &[&str]) -> Output {
         let (mut stream, _) = listener.accept().unwrap();
         let mut command = String::new();
         BufReader::new(&stream).read_line(&mut command).unwrap();
-        assert_eq!(command, "readiness\n");
+        assert_eq!(command, expected_command);
         writeln!(stream, "{response}").unwrap();
     });
     let output = Command::new(env!("CARGO_BIN_EXE_nemo"))
@@ -224,6 +228,17 @@ fn with_readiness(response: &str, args: &[&str]) -> Output {
         .unwrap();
     server.join().unwrap();
     output
+}
+
+#[test]
+fn menu_requires_the_running_app_to_accept_the_request() {
+    let accepted = with_control_reply("menu\n", "accepted", &["menu"]);
+    assert!(accepted.status.success());
+    assert_eq!(accepted.stdout, b"accepted\n");
+
+    let older_app = with_control_reply("menu\n", "unknown command", &["menu"]);
+    assert!(!older_app.status.success());
+    assert!(String::from_utf8_lossy(&older_app.stderr).contains("Start the updated Nemo app"));
 }
 
 #[test]
