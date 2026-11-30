@@ -543,6 +543,12 @@ def main():
         Handler.draft_head = prepare_draft_head(Handler.model)
         if Handler.draft_head is not None:
             Handler.model.perception.encoder = SingleWindowEncoder(Handler.model.perception.encoder)
+    if capture_dir := os.environ.get("NEMO_RUST_VERIFIER_CAPTURE_DIR"):
+        if os.environ.get("NEMO_RUST_VERIFIER") or os.environ.get("NEMO_MLX_PREFIX_BANK_DIR"):
+            raise ValueError("Verifier capture needs the uncached-prompt MLX reference")
+        import nemo_mtp
+
+        nemo_mtp._verifier_capture_dir = Path(capture_dir).resolve(strict=True)
     if os.environ.get("NEMO_RUST_VERIFIER"):
         import nemo_mtp
         from nemo_native_verifier import configured

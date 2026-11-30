@@ -395,6 +395,7 @@ mod tests {
             ("scripts/nemo_mtp.py", b"pass"),
             ("scripts/nemo_registers.py", b"pass"),
             ("scripts/nemo_native_verifier.py", b"pass"),
+            ("scripts/nemo_verifier_capture.py", b"pass"),
             ("scripts/nemo_prefix.py", b"pass"),
             ("scripts/nemo_prefix_storage.py", b"pass"),
             ("scripts/nemo_prepare_prompt_banks.py", b"pass"),

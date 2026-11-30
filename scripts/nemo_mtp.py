@@ -316,6 +316,7 @@ def sorted_padding(lm, positions):
 # A helper owns one loaded model. Configuring this only after sidecar authentication
 # keeps ordinary and preview requests independent of the optional numerical path.
 _native_verifier = None
+_verifier_capture_dir = None
 _prefix_model = None
 _prefix_provider = None
 
@@ -353,11 +354,11 @@ def _verified_final_with_prefix(lm, embeddings, hint, checkpoint=None, eos=(), f
                             first_pass=first_pass, min_rejected=min_rejected)
 
 
-def verified_preview(lm, embeddings, hint, checkpoint=None, eos=(), first_pass=None, min_rejected=17):
-    return _verify(lm, embeddings, hint, checkpoint, eos, first_pass, min_rejected)
+def verified_preview(lm, embeddings, hint, checkpoint=None, eos=(), first_pass=None, min_rejected=17, capture=None):
+    return _verify(lm, embeddings, hint, checkpoint, eos, first_pass, min_rejected, capture=capture)
 
 
-def _verify(lm, embeddings, hint, checkpoint, eos, first_pass, min_rejected, prefix=None):
+def _verify(lm, embeddings, hint, checkpoint, eos, first_pass, min_rejected, prefix=None, capture=None):
     cache, draft_cache = lm.make_cache(), [KVCache()]
     for layer in cache:
         if isinstance(layer, MambaCache):
@@ -365,12 +366,15 @@ def _verify(lm, embeddings, hint, checkpoint, eos, first_pass, min_rejected, pre
     inputs = mx.concatenate([embeddings[None], lm.backbone.embeddings(mx.array([hint]))], axis=1)
     # Same layers as lm.backbone, but the GPU starts on each 12-layer group while Python
     # builds the next one (bit-identical; 2-5 ms faster per pass on the M5 Max).
+    started = time.perf_counter() if capture is not None else 0
     if prefix is None:
         hidden = target_hidden(lm.backbone, inputs, cache, checkpoint, _registers_ready and checkpoint is None)
     else:
         kernel, tensors, pin_kv = prefix
         hidden, layers = kernel.run_target(lm, inputs, cache, tensors, pin_kv, target_hidden)
     predictions = mx.argmax(lm.lm_head(hidden[:, -(len(hint) + 1):])[0], axis=-1).tolist()
+    if capture is not None:
+        capture.save(lm, inputs, hint, predictions, (time.perf_counter() - started) * 1000)
     accepted = next((i for i, t in enumerate(hint) if t != predictions[i]), len(hint))
     current = predictions[accepted]
     if first_pass is not None and current not in eos and len(hint) - accepted >= min_rejected:
@@ -560,15 +564,21 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
     require_scores = bool(scheduled)
     first_pass = [] if checkpoint is None and depth == 8 and 5 <= audio_seconds <= 30 else None
     state = None
+    capture = None
+    if _verifier_capture_dir is not None and checkpoint is None and hint and len(embeddings) + k <= 512:
+        from nemo_verifier_capture import Capture
+
+        capture = Capture(_verifier_capture_dir, embeddings, eos, audio_seconds)
     with mx.stream(generation_stream):
         if hint and len(embeddings) + k <= PREFILL_CHUNK:
             verify = verified_preview
             if (lm is _prefix_model and checkpoint is None and 5 <= audio_seconds <= 15
                     and _routes_ready and _registers_ready):
                 verify = _verified_final_with_prefix
+            options = {"capture": capture} if capture is not None else {}
             state, hint = verify(lm, embeddings, hint, checkpoint=checkpoint,
                                  eos=eos if checkpoint is None else (), first_pass=first_pass,
-                                 min_rejected=8 if long_recording or require_scores else 17)
+                                 min_rejected=8 if long_recording or require_scores else 17, **options)
             stages.mark("verify_hint")
         elif checkpoint is None and 0 < (filler := sorted_padding(lm, len(embeddings))) < max_tokens:
             # Verification keeps a filler token only where greedy decoding emits it anyway,
@@ -672,10 +682,13 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
             # a continuation. The final request can verify those IDs against its own audio.
             if pending is not None:
                 pending[:] = proposals[:-1] if proposals and proposals[-1] in eos else proposals
+            started = time.perf_counter() if capture is not None else 0
             hidden = target_hidden(lm.backbone, inputs, cache, checkpoint)
             if pending is not None:
                 pending.clear()
             predictions = mx.argmax(lm.lm_head(hidden)[0], axis=-1).tolist()
+            if capture is not None:
+                capture.save(lm, inputs, proposals, predictions, (time.perf_counter() - started) * 1000, current)
             stages.mark("verify")
             accepted = 0
             for proposal, prediction in zip(proposals, predictions):

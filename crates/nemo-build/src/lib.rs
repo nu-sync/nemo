@@ -46,6 +46,7 @@ const RUNTIME_FILES: &[&str] = &[
     "nemo_mtp.py",
     "nemo_registers.py",
     "nemo_native_verifier.py",
+    "nemo_verifier_capture.py",
     "nemo_prefix.py",
     "nemo_prefix_storage.py",
     "nemo_prepare_prompt_banks.py",

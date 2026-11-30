@@ -49,8 +49,11 @@ class NativeVerifier:
         if width != 2688 or inputs.dtype != mx.bfloat16 or rows > 512:
             raise ValueError("Unsupported Rust verifier input")
         heads = len(hint) + 1
+        return self.score_request(rows, heads, np.ascontiguousarray(inputs.view(mx.uint16)).data)
+
+    def score_request(self, rows, heads, payload):
         self.child.stdin.write(struct.pack("<II", rows, heads))
-        self.child.stdin.write(np.ascontiguousarray(inputs.view(mx.uint16)).data)
+        self.child.stdin.write(payload)
         self.child.stdin.flush()
         data = self.child.stdout.read(heads * 4)
         if len(data) != heads * 4:
