@@ -119,6 +119,8 @@ enum Command {
     Cancel,
     /// Open the running daemon's settings.
     Settings,
+    /// Open the running daemon's menu-bar menu.
+    Menu,
     /// Report readiness after an upgrade and open Setup & Repair if attention is needed.
     UpgradeStatus,
     /// Print the daemon's current state.
@@ -523,6 +525,15 @@ fn execute() -> Result<()> {
         Command::UpgradeStatus => report_upgrade(&config),
         Command::Identity => remote("identity"),
         Command::Settings => remote("settings"),
+        Command::Menu => {
+            let response = control::send("menu")?;
+            anyhow::ensure!(
+                response == "accepted",
+                "Nemo could not open its menu ({response}). Start the updated Nemo app and try again"
+            );
+            println!("{response}");
+            Ok(())
+        }
         Command::Warm => remote("warm"),
         Command::Quit { if_idle: false } => remote("quit"),
         Command::Quit { if_idle: true } => {
@@ -1095,6 +1106,7 @@ fn run(mut config: Config) -> Result<()> {
         .with_icon(icon([160, 160, 160]))
         .with_tooltip("Nemo — Checking readiness")
         .build()?;
+    let menu_tray = tray.clone();
     let readiness_id = readiness_item.id().clone();
     let toggle_id = toggle_item.id().clone();
     let cancel_id = cancel_item.id().clone();
@@ -1210,7 +1222,11 @@ fn run(mut config: Config) -> Result<()> {
                         Err(_) => "unresponsive".into(),
                     }
                 }
-            } else if ["toggle", "cancel", "warm", "settings", "setup", "quit"].contains(&command) {
+            } else if [
+                "toggle", "cancel", "warm", "settings", "menu", "setup", "quit",
+            ]
+            .contains(&command)
+            {
                 if proxy.send_event(Event::Action(command.into())).is_ok() {
                     "accepted".into()
                 } else {
@@ -1990,6 +2006,7 @@ fn run(mut config: Config) -> Result<()> {
             return;
         };
         match action.as_str() {
+            "menu" => menu_tray.show_menu(),
             "quit" => {
                 if let State::Working { canceled, .. }
                 | State::Starting { canceled, .. }
