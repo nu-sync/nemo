@@ -72,6 +72,20 @@ Use Rust `#[test]` and Python `unittest`; name tests after observable behavior (
 
 Recent commits use `feat: ...` and `feat(install): ...`; prefer concise, imperative conventional subjects. PRs should explain the problem, resulting behavior, and exact validation commands/results. Link relevant issues and include screenshots for visible UI changes.
 
+### Frontier PR benchmarks
+
+Put a `## Benchmarks` section after the summary in every frontier performance PR. Use one row per metric and workload.
+
+| Workload and sample size | Metric | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| 5–15 s paced replay, n = … per arm | Inference request p50 | … ms | … ms | … ms |
+| 5–15 s paced replay, n = … per arm | Inference request p95 | … ms | … ms | … ms |
+| 5–15 s paced replay, n = … per arm | Inference request p99 | … ms | … ms | … ms |
+
+Use the measured workload and name the timed interval. Calculate delta as after minus before. Report all three percentiles for suite comparisons and give both the clip count and requests per arm when clips repeat. Label warm screens, paced replays, and field Stop-to-dispatch observations in the workload column. For a focused clip, report its measured statistic and repeat count.
+
+Below the table, identify the baseline and candidate, the replay method, and the exact raw and formatted transcript match counts. Include uncertainty, run-to-run noise, and timing caveats when they affect the decision. Mark provisional results and link to the detailed evidence or reproduction commands.
+
 ## Configuration & Agent Guidance
 
 Skills live in `.agents/skills/`. `.claude/skills` is a symlink to that directory, so Claude Code and other agents read the same files: add or edit a skill under `.agents/skills/` only.
