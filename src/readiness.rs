@@ -92,13 +92,11 @@ impl Blocker {
             Self::Accessibility => format!("{shortcut} blocked: enable Accessibility"),
             Self::ShortcutUnavailable => format!("{shortcut} unavailable: retrying registration"),
             Self::MicrophonePermission => "Recording blocked: enable Microphone".into(),
-            Self::MicrophoneNotDetermined => {
-                "Microphone permission needed on first recording".into()
-            }
+            Self::MicrophoneNotDetermined => "Microphone permission needed".into(),
             Self::CheckingMicrophones => "Checking microphones".into(),
             Self::MicrophoneUnavailable => "Recording blocked: no microphone available".into(),
             Self::MicrophoneScanFailed(error) => format!("Cannot check microphones: {error}"),
-            Self::ModelMissing => "Transcription blocked: model missing".into(),
+            Self::ModelMissing => "Selected model needs attention".into(),
             Self::RuntimeMissing => "Transcription blocked: runtime missing".into(),
         }
     }
@@ -116,7 +114,7 @@ impl Blocker {
     pub fn remedy(&self) -> &'static str {
         match self {
             Self::Accessibility => {
-                "Enable Nemo in System Settings → Privacy & Security → Accessibility. If already enabled, toggle it off and on, then reopen Nemo."
+                "Enable Nemo in System Settings → Privacy & Security → Accessibility. If it already appears enabled, remove its entry, then add and enable the installed Nemo.app."
             }
             Self::ShortcutUnavailable => {
                 "Nemo retries registration every two seconds. Check daemon.log if it remains unavailable."
@@ -125,13 +123,13 @@ impl Blocker {
                 "Enable Nemo in System Settings → Privacy & Security → Microphone."
             }
             Self::MicrophoneNotDetermined => {
-                "Choose Record in the tray and allow Nemo's microphone request."
+                "Open Setup & Repair and continue to the macOS microphone prompt."
             }
             Self::CheckingMicrophones => "Wait for microphone discovery.",
             Self::MicrophoneUnavailable | Self::MicrophoneScanFailed(_) => {
                 "Connect a microphone and select it in Nemo Settings."
             }
-            Self::ModelMissing => "Choose Download model in the tray.",
+            Self::ModelMissing => "Open Setup & Repair to prepare the selected model.",
             Self::RuntimeMissing => "Reinstall Nemo to restore the bundled runtime.",
         }
     }

@@ -1,3 +1,5 @@
+mod devices;
+
 use anyhow::{Context, Result, bail, ensure};
 use cpal::{
     FromSample, SizedSample,
@@ -22,19 +24,7 @@ pub struct Inputs {
 
 impl Inputs {
     pub fn current() -> Result<Self> {
-        let host = cpal::default_host();
-        let describe = |device: cpal::Device| -> Result<Microphone> {
-            Ok(Microphone {
-                id: device.id()?.to_string(),
-                name: device.description()?.name().to_owned(),
-            })
-        };
-        let devices = host
-            .input_devices()?
-            .map(describe)
-            .collect::<Result<Vec<_>>>()?;
-        let default = host.default_input_device().map(describe).transpose()?;
-        Ok(Self { devices, default })
+        devices::current()
     }
 
     pub fn resolve(&self, selected: Option<&Microphone>) -> Option<&Microphone> {
@@ -470,6 +460,10 @@ impl Recording {
         let device = cpal::default_host()
             .device_by_id(&microphone.id.parse()?)
             .context("Microphone disconnected before recording started")?;
+        ensure!(
+            device.supports_input(),
+            "The selected device no longer has a microphone input"
+        );
         let supported = device.default_input_config().context(
             "Cannot open microphone. Check System Settings → Privacy & Security → Microphone",
         )?;
@@ -555,6 +549,10 @@ pub fn probe(microphone: &Microphone) -> Result<String> {
     let device = cpal::default_host()
         .device_by_id(&microphone.id.parse()?)
         .context("Microphone disconnected before its stream could be checked")?;
+    ensure!(
+        device.supports_input(),
+        "The selected device no longer has a microphone input"
+    );
     let supported = device
         .default_input_config()
         .context("Cannot read the microphone's default input configuration")?;

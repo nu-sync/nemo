@@ -25,7 +25,12 @@ CAP="${NEMO_ENGINE_CAP:-2}"
 # a `pgrep` on the bare filename counts the terminal command that started the comparison.
 running() { pgrep -f "bin/python .*mlx-serve\.py" 2>/dev/null | wc -l | tr -d ' '; }
 
-if [ "$(running)" -ge "$CAP" ]; then
+PREPARE_ONLY=false
+if [ "${1:-}" = "--nemo-prepare-runtime" ]; then
+    PREPARE_ONLY=true
+fi
+
+if [ "$PREPARE_ONLY" = false ] && [ "$(running)" -ge "$CAP" ]; then
     echo "mlx-runner: refusing to start - $CAP engine process(es) already running (cap $CAP)." >&2
     echo "mlx-runner: reap them first: pkill -f mlx-serve.py" >&2
     exit 75
@@ -58,4 +63,7 @@ if ! "$UV" sync --quiet --offline --locked --script "$SCRIPT"; then
     exit 1
 fi
 PY="$("$UV" python find --offline --script "$SCRIPT")"
+if [ "$PREPARE_ONLY" = true ]; then
+    exit 0
+fi
 exec "$PY" "$SCRIPT" "$@"

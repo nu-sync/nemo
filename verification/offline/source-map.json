@@ -1,6 +1,6 @@
 {
   "src/main.rs": {
-    "sha256": "8d72f524379882a29fdbf3a5f608e5ee4cedb69b541eaa21117882e4105e5951",
+    "sha256": "af24bacfcd31e8808872fd318fff362440f45854de7cbadf99da23d2222a6ef5",
     "symbols": "run; Job::Download; recording worker",
     "mapping": "ChooseStartup, LockSuccess/Failure, BeginDownload, DropDownloadHelper, ReapDownloadHelper, Record"
   },
@@ -10,8 +10,8 @@
     "mapping": "HelperReady, CancelPublishedResult, DropDownloadHelper, ReapDownloadHelper, ParentWatchdog, HelperKilled; fixed pipe has no audio parameter"
   },
   "src/backend.rs": {
-    "sha256": "7d4e5fd1e0e246068a1e760dff77d3db80c5c6c965f08aeec77c8f1e3678e143",
-    "symbols": "Process::stop; Backend::load/transcribe",
+    "sha256": "2b1418fc79c1f2dc336e5bbd7006ae0c999baf2d47214a270b8b83ad7ec8d829",
+    "symbols": "Process::start/stop; Backend::load/transcribe; sandboxed Engine commands",
     "mapping": "Infer, InferenceExits; native child ownership only"
   },
   "src/network.rs": {
@@ -25,7 +25,7 @@
     "mapping": "confined means no direct external IP connections; loopback/Unix sockets excluded"
   },
   "src/model.rs": {
-    "sha256": "aae4f125f7f7736daa79219166b104b9338721abbbb6e2a81674520a4bddbfc0",
+    "sha256": "fdd33b622e19be45b66154c5c5fbd425a025445f46b8491fa3845558f0b6f80a",
     "symbols": "Store::ready/download; publish/verify_file",
     "mapping": "StartTransfer, TransferCompletes, CancelCompletes, VerifySuccess/Failure; HTTP activity belongs to helper; cached presence/size differs from hash verification"
   }

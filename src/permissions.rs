@@ -1,5 +1,6 @@
 use crate::shortcut::Shortcut;
 use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
+use objc2_core_foundation::{CFBoolean, CFDictionary, CFString};
 use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -41,10 +42,54 @@ impl Snapshot {
     }
 
     pub fn recording_allowed(self) -> bool {
-        matches!(
-            self.microphone,
-            Microphone::Authorized | Microphone::NotDetermined
-        )
+        self.microphone == Microphone::Authorized
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MicrophonePrompt {
+    #[default]
+    Available,
+    Pending,
+    Finished,
+}
+
+impl MicrophonePrompt {
+    pub fn begin(&mut self, microphone: Microphone) -> bool {
+        if *self == Self::Available && microphone == Microphone::NotDetermined {
+            *self = Self::Pending;
+            return true;
+        }
+        false
+    }
+
+    pub fn finish(&mut self) {
+        *self = Self::Finished;
+    }
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    static kAXTrustedCheckOptionPrompt: &'static CFString;
+    fn AXIsProcessTrustedWithOptions(options: &CFDictionary<CFString, CFBoolean>) -> bool;
+}
+
+pub fn request_accessibility() {
+    // The system presents its prompt asynchronously. Read actual trust separately.
+    let options = CFDictionary::from_slices(
+        &[unsafe { kAXTrustedCheckOptionPrompt }],
+        &[CFBoolean::new(true)],
+    );
+    unsafe { AXIsProcessTrustedWithOptions(&options) };
+}
+
+pub fn request_microphone(on_complete: impl Fn() + Send + Sync + 'static) {
+    let callback = block2::RcBlock::new(move |_| on_complete());
+    unsafe {
+        AVCaptureDevice::requestAccessForMediaType_completionHandler(
+            AVMediaTypeAudio.expect("audio media type"),
+            &callback,
+        );
     }
 }
 
@@ -52,13 +97,18 @@ impl Snapshot {
 mod tests {
     use super::*;
     #[test]
-    fn first_run_can_request_microphone_without_accessibility() {
+    fn first_run_requests_permission_before_opening_the_microphone() {
         let first = Snapshot {
             accessibility: false,
             microphone: Microphone::NotDetermined,
         };
         assert!(!first.shortcut_allowed(&Shortcut::RightOption));
-        assert!(first.recording_allowed());
+        assert!(!first.recording_allowed());
+        let mut prompt = MicrophonePrompt::default();
+        assert!(prompt.begin(first.microphone));
+        assert!(!prompt.begin(first.microphone));
+        prompt.finish();
+        assert!(!prompt.begin(first.microphone));
     }
     #[test]
     fn granting_accessibility_enables_the_shortcut() {
@@ -77,6 +127,7 @@ mod tests {
                 microphone,
             };
             assert!(!permissions.recording_allowed());
+            assert!(!MicrophonePrompt::default().begin(microphone));
             assert!(permissions.shortcut_allowed(&Shortcut::RightOption));
         }
     }

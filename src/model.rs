@@ -227,10 +227,29 @@ impl Store {
         }
     }
 
+    pub fn total_bytes(&self) -> u64 {
+        self.manifest.files.iter().map(|asset| asset.bytes).sum()
+    }
+
+    pub fn downloaded_bytes(&self) -> u64 {
+        self.manifest
+            .files
+            .iter()
+            .map(|asset| {
+                let target = self.directory.join(&asset.name);
+                let bytes = |path: &Path| fs::metadata(path).map_or(0, |metadata| metadata.len());
+                bytes(&target)
+                    .max(bytes(&target.with_extension("gguf.part")))
+                    .min(asset.bytes)
+            })
+            .sum()
+    }
+
     pub fn decoder(&self) -> PathBuf {
         self.directory.join(&self.manifest.files[0].name)
     }
 
+    #[cfg(test)]
     pub fn ready(&self) -> bool {
         self.manifest.files.iter().all(|asset| {
             fs::metadata(self.directory.join(&asset.name))

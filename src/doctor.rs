@@ -136,28 +136,28 @@ pub fn run(config: &Config, color: Color) {
             &format!("Speculative decoding: {speculation}")
         )
     );
+    let custom_gguf = config.backend == config::Backend::NemoSpeech
+        && config.model != crate::model::Store::managed().decoder();
     for (name, state) in crate::model::Store::profiles() {
-        let ok = state.is_usable();
+        let scope = if name != config.backend.profile() {
+            " (inactive)"
+        } else if custom_gguf {
+            " (unused managed copy)"
+        } else {
+            ""
+        };
+        let state = match state {
+            crate::model::ProfileState::Verified => "verified".into(),
+            crate::model::ProfileState::Present => "present".into(),
+            state => format!("not provisioned ({})", state.reason().unwrap_or_default()),
+        };
         print!(
             "{}",
             row(
                 color,
-                if ok { 32 } else { 33 },
-                if ok { "OK" } else { "ABSENT" },
-                &format!(
-                    "Weights [{name}]: {}{}",
-                    if matches!(state, crate::model::ProfileState::Verified) {
-                        "verified"
-                    } else if ok {
-                        "present"
-                    } else {
-                        "not provisioned"
-                    },
-                    state
-                        .reason()
-                        .map(|why| format!(" ({why})"))
-                        .unwrap_or_default()
-                )
+                32,
+                "INFO",
+                &format!("Weights [{name}]{scope}: {state}")
             )
         );
     }
@@ -188,16 +188,12 @@ pub fn run(config: &Config, color: Color) {
             )
         );
     }
-    let model = config.check_model_assets().is_ok();
-    print!(
-        "{}",
-        row(
-            color,
-            if model { 32 } else { 31 },
-            if model { "OK" } else { "MISSING" },
-            &format!("Model assets: {}", config.model.display())
-        )
-    );
+    let model = format!("Model assets [{}]", config.backend.label());
+    let report = match config.check_model_assets() {
+        Ok(()) => row(color, 32, "OK", &model),
+        Err(error) => row(color, 33, "CHECK", &format!("{model}: {error:#}")),
+    };
+    print!("{report}");
     println!(
         "Config: {}\nConfigured shortcut: {}",
         config::path().display(),
@@ -209,6 +205,19 @@ pub fn run(config: &Config, color: Color) {
         "CLI permissions (this process only): Accessibility={}, Microphone={:?}",
         local.accessibility, local.microphone
     );
+    if !local.recording_allowed() {
+        print!(
+            "{}",
+            row(
+                color,
+                33,
+                "NOT TESTED",
+                "Microphone discovery requires microphone permission"
+            )
+        );
+        println!("Log: {}", config::data_dir().join("daemon.log").display());
+        return;
+    }
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         let _ = sender.send(audio::Inputs::current());

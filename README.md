@@ -61,37 +61,21 @@ Choose one of the following setup paths before opening Nemo.
 nemo
 ```
 
-The first `nemo` run installs the build dependencies through Homebrew, builds the inference runtime, and creates `~/Applications/Nemo.app`. Nemo appears as a **dot in the menu bar** and automatically downloads the Nemotron model. Open its menu to check the download.
+The first `nemo` run installs build dependencies, builds the inference runtime, and creates Nemo.app. Nemo appears as a **dot in the menu bar**. Open **Setup & Repair** to grant permissions, prepare the model, and try dictation in a test field. Nemo shows the download size before you start and resumes interrupted downloads.
 
-Setup happens once. Later, run `nemo` or open **Nemo** from `~/Applications`.
+Later, open **Nemo** from Applications or run `nemo`. Choose **Setup & Repair** from the menu whenever you need to check permissions, resume model setup, or reinstall from a signed build.
 
-### MLX-Audio only
+### Optional MLX-Audio backend
 
-Install [`uv`](https://docs.astral.sh/uv/) and make sure `python3 --version` reports 3.12 or newer. Run the following before opening Nemo for the first time:
+MLX-Audio needs [uv](https://docs.astral.sh/uv/) and Python 3.12 or 3.13. The CLI can prepare the locked runtime and weights in one step. For a fresh installation:
 
 ```sh
 nemo install
-uv sync --locked --script "$HOME/Applications/Nemo.app/Contents/Resources/runtime/mlx-serve.py"
 nemo backend setup mlx-audio
 nemo backend use mlx-audio
 ```
 
-Open `~/Library/Application Support/Nemo/config.toml` and replace the existing `model` line with:
-
-```toml
-model = "/dev/null"
-```
-
-This setting skips the automatic download of the default GGUF weights. MLX-Audio loads the weights downloaded by `nemo backend setup mlx-audio`.
-
-```sh
-open -a "$HOME/Applications/Nemo.app"
-nemo backend list
-```
-
-Look for `* mlx-audio: weights ready`. The app bundle includes both runtimes. On a fresh install with these steps, the list shows the default weights as `not provisioned`. The menu bar may report **Transcription blocked: model missing** because its readiness check looks for GGUF weights. Use `nemo backend list` to check the MLX weights.
-
-If you later switch to `nemo-speech`, remove the `model` line to restore its default download path.
+Open or reopen Nemo.app. **Setup & Repair** checks the selected backend, and its model action only prepares those weights. To switch back, run `nemo backend use nemo-speech` and reopen Nemo.
 
 ## Dictate
 
@@ -130,7 +114,9 @@ See [advanced configuration](docs/development.md#configure) for shortcuts, recor
 
 ## Update
 
-Finish your current dictation, then run:
+With a signed prebuilt Nemo.app, choose **Setup & Repair → Install from File** and select the app. You can use the same action to reinstall. Nemo verifies the bundle, waits for an idle session, and checks that the replacement starts. For a command-line installation of a prebuilt app, use `nemo install --from /path/to/Nemo.app`.
+
+For an update from source, finish your current dictation, then run:
 
 ```sh
 cargo install --locked --force --git https://github.com/nu-sync/nemo.git nemo-dictate
@@ -146,7 +132,7 @@ nemo install --allow-permission-reset
 nemo
 ```
 
-You may need to grant Microphone and Accessibility access again.
+Open **Setup & Repair** to check access after restarting. If Accessibility looks enabled in System Settings but Nemo remains untrusted, remove Nemo's entry and add the installed app again.
 
 ## Troubleshooting
 
@@ -158,7 +144,7 @@ nemo status
 `doctor` reports model and runtime paths, the input device, and permissions for both the command and the running app. Logs are in `~/Library/Application Support/Nemo/daemon.log` and `inference.log`.
 
 - **No recording or paste:** check Nemo’s Microphone and Accessibility entries in System Settings.
-- **Interrupted model download:** choose **Download model** in the menu, or quit Nemo and run `nemo` again. Partial downloads are retained.
+- **Interrupted model download:** choose **Prepare Model** in **Setup & Repair**. If Nemo asks you to reopen it, reopen it and retry. Partial downloads are retained.
 - **Build failed:** fix the reported dependency or build error and run `nemo` again. Completed build files are retained.
 
 ## Development

@@ -222,7 +222,7 @@ impl Setup {
         })
     }
 
-    fn install(&self, allow_permission_reset: bool) -> Result<PathBuf> {
+    fn install(&self, allow_permission_reset: bool, confirm_launch: bool) -> Result<PathBuf> {
         let executable = std::env::current_exe()?;
         let source = sha256(&executable)?;
         if self.paths.app.exists() {
@@ -252,6 +252,9 @@ impl Setup {
         if allow_permission_reset {
             prepare.arg("--allow-permission-reset");
         }
+        if confirm_launch {
+            prepare.arg("--confirm-launch");
+        }
         self.runner.run(&mut prepare, "native app preparation")?;
         Ok(self.paths.app.clone())
     }
@@ -262,6 +265,7 @@ pub fn prepare(
     binary: PathBuf,
     destination: PathBuf,
     allow_permission_reset: bool,
+    confirm_launch: bool,
 ) -> Result<()> {
     nemo_build::native::prepare_tools()?;
     let native_dir = nemo_build::native::build(&root)?;
@@ -278,18 +282,73 @@ pub fn prepare(
         version: env!("CARGO_PKG_VERSION").into(),
         sign_identity,
     })?;
-    nemo_build::install::install(&nemo_build::install::Options {
-        source: output,
-        destination,
-        allow_permission_reset,
-        launch: false,
-    })?;
+    nemo_build::install::install_with(
+        &nemo_build::install::Options {
+            source: output,
+            destination,
+            allow_permission_reset,
+            launch: false,
+        },
+        |app| {
+            if confirm_launch {
+                confirm_installed_app(app)?;
+            }
+            Ok(())
+        },
+    )?;
     Ok(())
 }
 
 pub fn install(allow_permission_reset: bool) -> Result<PathBuf> {
     ensure_cargo_launcher(&std::env::current_exe()?)?;
-    Setup::new()?.install(allow_permission_reset)
+    Setup::new()?.install(allow_permission_reset, false)
+}
+
+pub fn install_bundle(
+    source: &Path,
+    allow_permission_reset: bool,
+    repair_on_launch: bool,
+) -> Result<()> {
+    let executable = std::env::current_exe()?;
+    let destination = if bundled_executable(&executable) {
+        executable.ancestors().nth(3).unwrap().to_owned()
+    } else {
+        Paths::current()?.app
+    };
+    let data = config::data_dir();
+    ensure!(data.is_absolute(), "NEMO_DATA_DIR must be an absolute path");
+    let failure_notice = data.join("update-error.txt");
+    let backup = nemo_build::install::install_with(
+        &nemo_build::install::Options {
+            source: source.to_owned(),
+            destination: destination.clone(),
+            allow_permission_reset,
+            launch: false,
+        },
+        |installed| {
+            if repair_on_launch {
+                storage::atomic_write(&data.join("setup-after-update"), b"1")?;
+            }
+            confirm_installed_app(installed).inspect_err(|_| {
+                let _ = storage::atomic_write(
+                    &failure_notice,
+                    b"The replacement did not start. Check the retained backup before retrying.",
+                );
+            })?;
+            Ok(())
+        },
+    )?;
+    println!("Installed and started {}", destination.display());
+    if let Some(backup) = backup {
+        println!("Previous build: {}", backup.display());
+    }
+    Ok(())
+}
+
+fn confirm_installed_app(app: &Path) -> Result<String> {
+    nemo_build::install::launch_and_confirm(app, || {
+        serde_json::from_str(&control::send("identity")?).map_err(Into::into)
+    })
 }
 
 fn ensure_cargo_launcher(executable: &Path) -> Result<()> {
@@ -332,7 +391,7 @@ fn app_running(app: &Path) -> Result<bool> {
 pub fn launch() -> Result<()> {
     ensure_cargo_launcher(&std::env::current_exe()?)?;
     let setup = Setup::new()?;
-    let app = setup.install(false)?;
+    let app = setup.install(false, true)?;
     if control::send("status").is_ok() {
         ensure!(
             app_running(&app)?,

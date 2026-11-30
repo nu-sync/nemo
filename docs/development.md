@@ -29,7 +29,7 @@ NEMO_DATA_DIR="$nemo_check/data" NEMO_APP_PATH="$nemo_check/Nemo.app" \
 codesign --verify --deep --strict "$nemo_check/Nemo.app"
 ```
 
-This can install missing build dependencies through Homebrew. Run the same isolated `install` command again to check reuse. `nemo install` does not open the app; bare `nemo` opens it and can start the model download. Keep both overrides when testing that path.
+This can install missing build dependencies through Homebrew. Run the same isolated `install` command again to check reuse. `nemo install` does not open the app; bare `nemo` opens it and offers model preparation in Setup & Repair. Keep both overrides when testing that path.
 
 ## Configure
 
@@ -103,7 +103,7 @@ MLX uses eight draft tokens, a 1 GB buffer cache and a 20-minute idle timeout by
 
 `transcribe --replay-recording` feeds a saved 48 kHz mono PCM16 WAV at recording speed without using the microphone or clipboard. With `--json`, each result includes the raw `text`, the `formatted` transcript, the number of `preview_tokens` offered at Stop, and `stop_to_text_ms` through formatting. The matching `recording_replay` event on stderr counts speech-triggered wake submissions. Multiple files share the same helper. The initial model load occurs before each file's replay clock starts if a load is needed.
 
-**Download model** in the menu or `model download` resumes interrupted downloads into `.part` files. Only files with the pinned size and SHA-256 become usable weights. Downloads and migrations share an exclusive lock; canceling retains resumable data. `model verify` checks the managed model, regardless of custom configuration paths.
+**Prepare Model** in Setup & Repair resumes an interrupted download for the active backend. The CLI command `model download` prepares the default profile. Only files with the pinned size and SHA-256 become usable weights. Downloads and migrations share an exclusive lock; canceling retains resumable data. `model verify` checks the managed model, regardless of custom configuration paths.
 
 ## Build and verify
 
@@ -157,6 +157,10 @@ Then re-enable Nemo in Accessibility if macOS requires it. Retain the backup pat
 Logs: `~/Library/Application Support/Nemo/daemon.log` and `inference.log`. Transcription timing events in `daemon.log` report model loading, request latency, audio duration, model reuse, and success as JSON, without audio or transcript content. CLI timing events go to stderr. Startup failures from Finder appear in `daemon.log`; `nemo doctor` checks paths and the input device, and distinguishes CLI permissions from those reported by the running daemon. `nemo permissions` inspects its own process without opening a microphone stream. An app launched from Finder can have different permissions than a command run from a permitted terminal.
 
 ### Readiness and recovery
+
+The menu bar's **Setup & Repair** window shares the daemon's readiness snapshot. It offers the macOS microphone prompt, Accessibility repair, selected-backend model preparation and a test field. It opens when a user first launches a bundle with missing assets or grants. A download starts when the user chooses **Prepare Model**. For local signed artifacts, **Install from File** uses the same installer transaction as `nemo install --from`, including exact-build startup confirmation and rollback. If the app's signing identity changes, the app requires confirmation before continuing and macOS may require fresh grants.
+
+For live Accessibility testing, keep the signed review bundle in an Applications folder under a distinct bundle identifier and the test data in its isolated directory. A temporary bundle can receive a grant while failing System Settings’ app lookup, leaving the Accessibility list without a visible row. If dragging is ignored, use **Copy App Path**, then click **+** in Accessibility and use **Shift–Command–G** to paste the path to the running app.
 
 The first tray row shows readiness independently of recording activity or the last result. When it says **Right Option blocked: enable Accessibility**, click that row to open the Accessibility settings pane and enable Nemo. Permission changes are observed every two seconds. Failed shortcut registration is retried on that interval; a granted permission alone does not count as a registered shortcut.
 

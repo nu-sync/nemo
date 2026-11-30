@@ -31,7 +31,7 @@ Record the commit used for the release. Pin a tag or revision when validating a 
 
 ## Prepare a downloadable app
 
-Use `cargo xtask package` to build a candidate. Keep the candidate separate from the working installed app until it passes review.
+Use `cargo xtask package` to build a candidate. Keep the candidate separate from the working installed app until it passes review. With a published signed artifact, the first install can use the normal Finder flow, and subsequent reinstalls or upgrades can use **Setup & Repair → Install from File**.
 
 | Component | License and release input |
 | --- | --- |
@@ -50,7 +50,7 @@ Verify the actual downloadable archive:
 - Native libraries resolve inside the app or to macOS system libraries; no developer-specific Homebrew paths remain.
 - The bundle contains its licenses, notices, model manifest, and installation receipt, but no model weights, local configuration, recordings, transcripts, or credentials.
 - A clean supported Mac can open the downloaded artifact through the normal macOS launch path. Gatekeeper, notarization, permissions, and first-run downloads are checked using that artifact.
-- Two successive signed builds preserve expected permission behavior. Recording, transcription, cancellation, paste, shutdown, and model unloading are verified when real-audio testing is authorized.
+- Two successive signed builds preserve expected permission behavior. Confirm clean first launch, denied and revoked grants, re-adding a stale Accessibility entry, both backend profiles, a resumed download, and clipboard recovery after failed paste. Recording, transcription, cancellation, paste, shutdown, and model unloading are verified when real-audio testing is authorized.
 - Busy upgrade refusal, startup confirmation, rollback, and recovery from the retained backup are exercised.
 
 A successful `open` command only means macOS accepted a launch request. Confirm that the responding daemon reports the expected startup build identity. The silent indicator preview validates the panel; it does not replace the microphone, shortcut, transcription, or paste checks.

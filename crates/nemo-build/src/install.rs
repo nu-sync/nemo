@@ -1,4 +1,5 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::Value;
 use std::{
     fs::{self, OpenOptions},
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
@@ -14,6 +15,17 @@ pub struct Options {
     pub allow_permission_reset: bool,
     pub launch: bool,
 }
+
+#[derive(Debug)]
+pub struct SigningIdentityChanged;
+
+impl std::fmt::Display for SigningIdentityChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The update changes code identity and may reset macOS permissions. Use a stable signing identity or explicitly allow a permission reset. The installed app is unchanged")
+    }
+}
+
+impl std::error::Error for SigningIdentityChanged {}
 
 type Executor<'a> = dyn Fn(&mut Command) -> Result<String> + 'a;
 
@@ -50,6 +62,7 @@ pub fn open(app: &Path) -> Result<()> {
 
 fn open_with(app: &Path, execute: &Executor<'_>) -> Result<()> {
     let mut command = Command::new("/usr/bin/open");
+    command.arg("-g");
     let overrides: Vec<_> = ["NEMO_DATA_DIR", "NEMO_RUNTIME"]
         .into_iter()
         .filter_map(|name| {
@@ -69,6 +82,105 @@ fn open_with(app: &Path, execute: &Executor<'_>) -> Result<()> {
     }
     execute(command.arg(app))?;
     Ok(())
+}
+
+/// Launch the installed bundle and require an identity reply from that exact build.
+pub fn launch_and_confirm(app: &Path, query: impl Fn() -> Result<Value>) -> Result<String> {
+    let executable = app.join("Contents/MacOS/nemo").canonicalize()?;
+    let expected = crate::sha256(&executable)?;
+    if let Ok(identity) = query() {
+        validate_identity(&identity, &executable, &expected)?;
+        return Ok(expected);
+    }
+    let before = running_pids(&executable)?;
+    ensure!(
+        before.is_empty(),
+        "Installed Nemo is running but unresponsive; finish or quit it before retrying"
+    );
+    open(app)?;
+    let result = (|| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if let Ok(identity) = query() {
+                validate_identity(&identity, &executable, &expected)?;
+                return Ok(expected.clone());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        bail!("Installed Nemo did not become ready within 15 seconds")
+    })();
+    if result.is_err() {
+        stop_started_app(&executable)?;
+    }
+    result
+}
+
+fn validate_identity(identity: &Value, executable: &Path, expected: &str) -> Result<()> {
+    ensure!(
+        identity["pid"].as_u64().is_some_and(|pid| pid > 0),
+        "Daemon identity has no process ID"
+    );
+    ensure!(
+        identity["sha256"] == expected,
+        "The responding daemon does not match the installed build"
+    );
+    let reported = identity["executable"]
+        .as_str()
+        .context("Daemon identity has no executable")?;
+    ensure!(
+        Path::new(reported).canonicalize()? == executable,
+        "A daemon outside the installed app is responding"
+    );
+    Ok(())
+}
+
+fn running_pids(executable: &Path) -> Result<Vec<u32>> {
+    let processes = crate::run(Command::new("/bin/ps").args(["-A", "-o", "pid=,comm="]))?;
+    Ok(processes
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let (pid, name) = line.split_once(char::is_whitespace)?;
+            let pid = pid.parse::<u32>().ok()?;
+            (pid != std::process::id() && same_path(Path::new(name.trim()), executable))
+                .then_some(pid)
+        })
+        .collect())
+}
+
+fn stop_started_app(executable: &Path) -> Result<()> {
+    let owned = running_pids(executable)?;
+    for pid in &owned {
+        crate::run(Command::new("/bin/kill").args(["-TERM", &pid.to_string()]))?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining: Vec<_> = running_pids(executable)?
+            .into_iter()
+            .filter(|pid| owned.contains(pid))
+            .collect();
+        if remaining.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            for pid in remaining {
+                crate::run(Command::new("/bin/kill").args(["-KILL", &pid.to_string()]))?;
+            }
+            let killed_deadline = Instant::now() + Duration::from_secs(2);
+            while running_pids(executable)?
+                .iter()
+                .any(|pid| owned.contains(pid))
+            {
+                ensure!(
+                    Instant::now() < killed_deadline,
+                    "Candidate process did not exit; restore the retained backup after stopping it"
+                );
+                thread::sleep(Duration::from_millis(50));
+            }
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 pub fn same_identity(existing: &Path, candidate: &Path) -> Result<bool> {
@@ -115,15 +227,29 @@ fn running(app: &Path, execute: &Executor<'_>) -> Result<bool> {
     Ok(processes.lines().any(|line| {
         line.trim()
             .split_once(char::is_whitespace)
-            .is_some_and(|(_, path)| path.trim() == executable.to_string_lossy())
+            .is_some_and(|(pid, path)| {
+                pid.parse::<u32>().ok() != Some(std::process::id())
+                    && same_path(Path::new(path.trim()), &executable)
+            })
     }))
 }
 
-fn stop_idle(destination: &Path, staged: &Path, execute: &Executor<'_>) -> Result<bool> {
+fn same_path(reported: &Path, expected: &Path) -> bool {
+    reported == expected
+        || (reported.is_absolute()
+            && reported.file_name() == expected.file_name()
+            && reported
+                .canonicalize()
+                .ok()
+                .zip(expected.canonicalize().ok())
+                .is_some_and(|(actual, expected)| actual == expected))
+}
+
+fn stop_idle(destination: &Path, execute: &Executor<'_>) -> Result<bool> {
     if !running(destination, execute)? {
         return Ok(false);
     }
-    let executable = staged.join("Contents/MacOS/nemo");
+    let executable = destination.join("Contents/MacOS/nemo");
     let state = execute(Command::new(&executable).arg("status"))?;
     ensure!(
         !matches!(
@@ -224,12 +350,12 @@ fn install_execute(
     let staged = temporary.path().join(destination.file_name().unwrap());
     execute(Command::new("/usr/bin/ditto").arg(&source).arg(&staged))?;
     verify_with(&staged, execute)?;
-    ensure!(
-        !destination.exists()
-            || options.allow_permission_reset
-            || same_identity_with(&destination, &staged, execute)?,
-        "The update changes code identity and may reset macOS permissions. Use a stable signing identity or explicitly allow a permission reset. The installed app is unchanged"
-    );
+    if destination.exists()
+        && !options.allow_permission_reset
+        && !same_identity_with(&destination, &staged, execute)?
+    {
+        return Err(SigningIdentityChanged.into());
+    }
     let backup = if destination.exists() {
         let backups = parent.join(format!(".{stem}.backups"));
         fs::create_dir_all(&backups)?;
@@ -243,7 +369,7 @@ fn install_execute(
     } else {
         None
     };
-    let was_running = stop_idle(&destination, &staged, execute)?;
+    let was_running = stop_idle(&destination, execute)?;
     let result = (|| {
         if let Some(backup) = &backup {
             fs::rename(&destination, backup)?;

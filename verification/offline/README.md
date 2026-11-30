@@ -79,7 +79,7 @@ gate is **not** Rust-to-TLA translation or a refinement proof.
 
 | Model action/state | Rust boundary |
 | --- | --- |
-| `ChooseStartup`, `LockSuccess/Failure` | `run`: cached/custom models skip helper; confinement precedes UI/audio. |
+| `ChooseStartup`, `LockSuccess/Failure` | `run`: cached/custom models skip the helper; an unprovisioned selected managed profile can reserve one helper before confinement; the user starts the transfer from Setup & Repair. Confinement precedes UI/audio. |
 | `HelperReady` | `worker`: parent/group/handler/watchdog, restrictive policy, then ready reply. |
 | `StartTransfer`, `TransferCompletes` | In-process `model::transfer`; sequential HEAD/body requests and both assets coalesce into one owned activity. No subprocess registration step remains. |
 | `Cancel`, `CancelCompletes` | SIGINT sets the helper's cancellation flag; transfer/hash checks stop the attempt before its error reply. |
@@ -96,7 +96,7 @@ ends execution atomically in this abstraction; wait remains separate.
 
 Kill failures, kernel signal timing, PID reuse, simultaneous app families, model
 replacement/deletion, local proxies, IPC/clipboard forwarding, secure erasure and
-source-install networking are excluded. There are no fairness/liveness properties;
+source-install networking are excluded. The optional Setup & Repair probe inherits the controller's network denial and checks the locked MLX environment offline without starting an inference server. The model does not represent that probe as a separate process. There are no fairness/liveness properties;
 `CHECK_DEADLOCK FALSE` permits idle and terminal states. Cancellation during a
 blocked HTTP read can take up to the configured 30-second read timeout. Keep the
 real [offline runtime checks](../../.agents/skills/verify-offline/SKILL.md) alongside

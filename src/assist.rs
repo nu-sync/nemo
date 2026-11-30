@@ -228,7 +228,7 @@ mod tests {
         let guidance = blocked(Blocker::ModelMissing);
         assert_eq!(
             guidance.message,
-            "Transcription blocked: model missing. Choose Download model in the tray."
+            "Selected model needs attention. Open Setup & Repair to prepare the selected model."
         );
         let mut events = Vec::new();
         perform(&guidance, true, |effect| {

@@ -43,15 +43,19 @@ pub fn frontmost_app() -> String {
 pub fn deliver(text: &str, paste: bool, canceled: &AtomicBool) -> Result<()> {
     objc2::rc::autoreleasepool(|_| {
         ensure!(!canceled.load(Ordering::Acquire), "Canceled");
-        let clipboard = NSPasteboard::generalPasteboard();
-        clipboard.clearContents();
-        ensure!(
-            clipboard
-                .setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString }),
-            "Copy to clipboard failed"
-        );
+        copy_text(&NSString::from_str(text))?;
         post_paste(paste, canceled)
     })
+}
+
+pub fn copy_text(text: &NSString) -> Result<()> {
+    let clipboard = NSPasteboard::generalPasteboard();
+    clipboard.clearContents();
+    ensure!(
+        clipboard.setString_forType(text, unsafe { NSPasteboardTypeString }),
+        "Copy to clipboard failed"
+    );
+    Ok(())
 }
 
 fn post_paste(paste: bool, canceled: &AtomicBool) -> Result<()> {

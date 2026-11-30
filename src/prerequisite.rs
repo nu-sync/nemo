@@ -8,6 +8,46 @@
 
 use std::process::Command;
 
+pub fn prepare_mlx(config: &crate::config::Config) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    let tools = Observed::current().state();
+    ensure!(
+        tools.is_ready(),
+        "{}. Run `{}` first.",
+        tools.reason().unwrap_or_default(),
+        tools.remedy().unwrap_or_default()
+    );
+    // Custom helpers may manage their dependencies separately.
+    if config.mlx_runtime.is_some() {
+        return Ok(());
+    }
+    let script = config.runtime_path().with_file_name("mlx-serve.py");
+    ensure!(
+        script.is_file(),
+        "Reinstall Nemo to restore the bundled MLX helper."
+    );
+    println!("Preparing locked MLX runtime dependencies");
+    let status = Command::new("uv")
+        .args(["sync", "--locked", "--script"])
+        .arg(script)
+        .status()
+        .context("Cannot run uv for MLX setup")?;
+    ensure!(status.success(), "MLX runtime dependency setup failed");
+    Ok(())
+}
+
+pub fn prepare_mlx_offline(runtime: &std::path::Path) -> anyhow::Result<()> {
+    let output = crate::network::helper_inference_command(runtime)
+        .arg("--nemo-prepare-runtime")
+        .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}
+
 /// The oldest Python the helper supports, matching its PEP 723 header.
 pub const MINIMUM_PYTHON: (u32, u32) = (3, 12);
 

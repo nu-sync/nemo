@@ -1,6 +1,9 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 /// The engine that runs transcription. Nemo speaks the local HTTP contract that
 /// `Backend` and the benchmark harness both drive; any other engine has to speak
@@ -186,12 +189,16 @@ impl Config {
             "NEMO_DATA_DIR must be an absolute path"
         );
         let file = path();
-        let config: Self = if file.exists() {
+        let mut config: Self = if file.exists() {
             toml::from_str(&fs::read_to_string(&file)?)
                 .with_context(|| format!("Invalid configuration: {}", file.display()))?
         } else {
             Self::default()
         };
+        // Older MLX setup instructions used this sentinel to suppress GGUF downloads.
+        if config.model == Path::new("/dev/null") {
+            config.model = crate::model::Store::managed().decoder();
+        }
         config.validate()?;
         Ok(config)
     }
@@ -304,10 +311,18 @@ impl Config {
             "Inference runtime missing for backend '{}'. Reinstall Nemo or set the runtime path in configuration",
             self.backend.label()
         );
+        self.check_model_assets()
+    }
+
+    pub fn check_model_assets(&self) -> Result<()> {
+        self.check_model_assets_at(&data_dir())
+    }
+
+    fn check_model_assets_at(&self, data: &Path) -> Result<()> {
         if self.backend == Backend::NemoSpeech {
-            return self.check_model_assets();
+            return self.check_gguf_assets();
         }
-        let state = crate::model::Store::profile_at(&data_dir(), self.backend.profile())?.state();
+        let state = crate::model::Store::profile_at(data, self.backend.profile())?.state();
         ensure!(
             state.is_usable(),
             "Weights for backend '{}' are not ready{}. Run `nemo backend setup {}`",
@@ -321,15 +336,14 @@ impl Config {
         Ok(())
     }
 
-    pub fn check_model_assets(&self) -> Result<()> {
+    fn check_gguf_assets(&self) -> Result<()> {
         ensure!(
             self.model.is_file(),
-            "Model missing. Choose Download model in Nemo, or run `nemo model download`"
+            "Cannot find the configured decoder at {}. Open Setup & Repair to prepare the managed model",
+            self.model.display()
         );
         let manifest = crate::model::manifest();
-        if self.model.file_name().and_then(|s| s.to_str())
-            == Some("NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-AD-IQ4_NL.gguf")
-        {
+        if self.model.file_name().and_then(|s| s.to_str()) == Some(&manifest.files[0].name) {
             for asset in &manifest.files {
                 let path = self.model.parent().unwrap().join(&asset.name);
                 let size = fs::metadata(&path)
@@ -352,6 +366,34 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mlx_readiness_uses_its_profile_even_when_gguf_is_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let config = Config {
+            backend: Backend::MlxAudio,
+            model: data.join("missing.gguf"),
+            ..Config::default()
+        };
+        assert!(config.check_model_assets_at(data).is_err());
+        let profile = &crate::model::manifest().profiles[config.backend.profile()];
+        let weights = data.join("models").join(&profile.revision);
+        for asset in &profile.files {
+            let path = weights.join(&asset.name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::File::create(path)
+                .unwrap()
+                .set_len(asset.bytes)
+                .unwrap();
+        }
+        assert!(config.check_model_assets_at(data).is_ok());
+        let included = Config {
+            backend: Backend::NemoSpeech,
+            ..config
+        };
+        assert!(included.check_model_assets_at(data).is_err());
+    }
 
     #[test]
     fn existing_configuration_keeps_inference_defaults() {

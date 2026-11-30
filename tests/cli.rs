@@ -102,6 +102,31 @@ fn fresh_configuration_works_outside_the_checkout() {
 }
 
 #[test]
+fn switching_back_from_legacy_mlx_setup_restores_the_managed_model_path() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    fs::create_dir(&data).unwrap();
+    let config_path = data.join("config.toml");
+    fs::write(
+        &config_path,
+        "backend = 'mlx-audio'\nmodel = '/dev/null'\npaste = false\n",
+    )
+    .unwrap();
+
+    let result = cli(root.path(), &["backend", "use", "nemo-speech"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let saved: toml::Value = toml::from_str(&fs::read_to_string(config_path).unwrap()).unwrap();
+    let decoder = std::path::Path::new(saved["model"].as_str().unwrap());
+    assert!(decoder.starts_with(data.join("models")));
+    assert_eq!(saved["paste"].as_bool(), Some(false));
+    assert!(!data.join("models").exists());
+}
+
+#[test]
 fn updating_a_shortcut_preserves_existing_model_and_preferences() {
     let root = tempfile::tempdir().unwrap();
     fs::create_dir(root.path().join("data")).unwrap();
@@ -208,6 +233,57 @@ fn doctor_can_force_color_when_redirected() {
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("\x1b[33mATTENTION\x1b[0m  Right Option blocked: enable Accessibility"));
+}
+
+#[test]
+fn doctor_does_not_warn_about_unused_gguf_weights_when_mlx_is_ready() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    fs::create_dir(&data).unwrap();
+    fs::write(data.join("config.toml"), "backend = 'mlx-audio'\n").unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_str(include_str!("../models/manifest.json")).unwrap();
+    let profile = &manifest["profiles"]["mlx-audio"];
+    let weights = data
+        .join("models")
+        .join(profile["revision"].as_str().unwrap());
+    for asset in profile["files"].as_array().unwrap() {
+        let path = weights.join(asset["name"].as_str().unwrap());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::File::create(path)
+            .unwrap()
+            .set_len(asset["bytes"].as_u64().unwrap())
+            .unwrap();
+    }
+
+    let output = cli(root.path(), &["doctor", "--color", "never"]);
+    assert!(output.status.success());
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(report.contains("OK  Model assets [mlx-audio]"));
+    assert!(!report.contains("ABSENT  Weights [nemo-speech]"));
+    assert!(report.contains("INFO  Weights [nemo-speech] (inactive): not provisioned"));
+}
+
+#[test]
+fn doctor_identifies_the_missing_companion_when_the_gguf_decoder_exists() {
+    let root = tempfile::tempdir().unwrap();
+    let output = cli(root.path(), &["model", "path"]);
+    assert!(output.status.success());
+    let decoder = std::path::PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
+    let manifest: serde_json::Value =
+        serde_json::from_str(include_str!("../models/manifest.json")).unwrap();
+    let files = manifest["files"].as_array().unwrap();
+    fs::create_dir_all(decoder.parent().unwrap()).unwrap();
+    fs::File::create(decoder)
+        .unwrap()
+        .set_len(files[0]["bytes"].as_u64().unwrap())
+        .unwrap();
+
+    let output = cli(root.path(), &["doctor", "--color", "never"]);
+    assert!(output.status.success());
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(report.contains("CHECK  Model assets [nemo-speech]"));
+    assert!(report.contains(files[1]["name"].as_str().unwrap()));
 }
 
 #[test]

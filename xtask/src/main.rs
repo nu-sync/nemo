@@ -1,6 +1,6 @@
 mod privacy;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use nemo_build::{install, native, package};
 use serde_json::Value;
@@ -8,8 +8,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 #[derive(Parser)]
@@ -331,106 +330,11 @@ fn receipt_matches(app: &Path, hash: &str, runtime: &str, version: &str) -> bool
 }
 
 fn confirm_running(binary: &Path, app: &Path) -> Result<()> {
-    let executable = app.join("Contents/MacOS/nemo").canonicalize()?;
-    let expected = nemo_build::sha256(&executable)?;
-    let query = || -> Result<Value> {
+    let hash = install::launch_and_confirm(app, || {
         serde_json::from_str(&output(Command::new(binary).arg("identity"))?).map_err(Into::into)
-    };
-    if let Ok(identity) = query() {
-        validate_identity(&identity, &executable, &expected)?;
-        println!("Running build: {expected}");
-        return Ok(());
-    }
-    let before = running_pids(&executable)?;
-    ensure!(
-        before.is_empty(),
-        "Installed Nemo is running but unresponsive; finish or quit it before retrying"
-    );
-    install::open(app)?;
-    let result = (|| {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while Instant::now() < deadline {
-            if let Ok(identity) = query() {
-                validate_identity(&identity, &executable, &expected)?;
-                println!("Running build: {expected}");
-                return Ok(());
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-        bail!("Installed Nemo did not become ready within 15 seconds")
-    })();
-    if result.is_err() {
-        stop_started_app(&executable)?;
-    }
-    result
-}
-
-fn validate_identity(identity: &Value, executable: &Path, expected: &str) -> Result<()> {
-    ensure!(
-        identity["pid"].as_u64().is_some_and(|pid| pid > 0),
-        "Daemon identity has no process ID"
-    );
-    ensure!(
-        identity["sha256"] == expected,
-        "The responding daemon does not match the installed build"
-    );
-    let reported = identity["executable"]
-        .as_str()
-        .context("Daemon identity has no executable")?;
-    ensure!(
-        Path::new(reported).canonicalize()? == executable,
-        "A daemon outside the installed app is responding"
-    );
+    })?;
+    println!("Running build: {hash}");
     Ok(())
-}
-
-fn running_pids(executable: &Path) -> Result<Vec<u32>> {
-    let processes = output(Command::new("/bin/ps").args(["-A", "-o", "pid=,comm="]))?;
-    Ok(processes
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            let (pid, name) = line.split_once(char::is_whitespace)?;
-            (Path::new(name.trim()) == executable)
-                .then(|| pid.parse().ok())
-                .flatten()
-        })
-        .collect())
-}
-
-fn stop_started_app(executable: &Path) -> Result<()> {
-    let owned = running_pids(executable)?;
-    for pid in &owned {
-        run(Command::new("/bin/kill").args(["-TERM", &pid.to_string()]))?;
-    }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let remaining: Vec<_> = running_pids(executable)?
-            .into_iter()
-            .filter(|pid| owned.contains(pid))
-            .collect();
-        if remaining.is_empty() {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            for pid in remaining {
-                run(Command::new("/bin/kill").args(["-KILL", &pid.to_string()]))?;
-            }
-            let killed_deadline = Instant::now() + Duration::from_secs(2);
-            while running_pids(executable)?
-                .iter()
-                .any(|pid| owned.contains(pid))
-            {
-                ensure!(
-                    Instant::now() < killed_deadline,
-                    "Candidate process did not exit; restore the retained backup after stopping it"
-                );
-                thread::sleep(Duration::from_millis(50));
-            }
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
 }
 
 fn verify(root: &Path) -> Result<()> {

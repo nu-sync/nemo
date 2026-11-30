@@ -9,11 +9,10 @@ It is opt-in. The default stays `nemo-speech`; MLX-Audio runs only when `config.
 ```sh
 nemo quit
 cargo xtask install
-uv sync --locked --script "$HOME/Applications/Nemo.app/Contents/Resources/runtime/mlx-serve.py"
 nemo backend setup mlx-audio
 ```
 
-Quit Nemo before installing: `cargo xtask install` refuses to replace a running app. The app bundle includes `mlx-serve.py`, its lockfile, and `mlx-runner.sh` in `Contents/Resources/runtime/`; `mlx_runtime` can remain unset. `nemo backend setup mlx-audio` downloads missing weights from the pinned manifest into the managed profile directory (`models/main`) and checks every recorded SHA-256 digest. Setup reports `verified` on success. Its dedicated downloader has a scoped network grant and is retired after the fetch; inference remains under the local-only sandbox. A second setup with usable weights performs local verification without starting a downloader. The bundled helper loads that managed profile, so deleting the development cache does not break the app.
+Quit Nemo before installing: `cargo xtask install` refuses to replace a running app. The app bundle includes `mlx-serve.py`, its lockfile, and `mlx-runner.sh` in `Contents/Resources/runtime/`; `mlx_runtime` can remain unset. `nemo backend setup mlx-audio` syncs the locked helper dependencies, downloads missing weights from the pinned manifest into the managed profile directory (`models/main`) and checks every recorded SHA-256 digest. Setup reports `verified` on success. Its dedicated downloader has a scoped network grant and is retired after the fetch; inference remains under the local-only sandbox. A second setup with usable weights syncs the runtime and verifies the weights without starting a model downloader. Setup & Repair can prepare the helper from the local uv cache and resume or repair the selected weights. If locked dependencies are absent from the cache, run the setup command once to fetch them and then reopen or retry in Setup & Repair. The bundled helper loads that managed profile, so deleting the development cache does not break the app.
 
 ## Select and run
 
