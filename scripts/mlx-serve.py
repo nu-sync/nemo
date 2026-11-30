@@ -286,8 +286,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         import mlx.core as mx
 
-        work = mx.ones((64, 64))
         deadline = time.perf_counter() + seconds
+        if self.draft_head is not None:
+            from nemo_mtp import start_register_preparation
+            start_register_preparation()
+        work = mx.ones((64, 64))
         while time.perf_counter() < deadline and not select.select([self.server.socket], [], [], 0)[0]:
             mx.eval(work @ work)
 

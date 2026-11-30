@@ -10,6 +10,74 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 @unittest.skipUnless(importlib.util.find_spec("mlx_audio"), "requires the MLX helper environment")
 class DraftTests(unittest.TestCase):
+    def test_recording_prepares_registers_once_and_keeps_stock_on_failure(self):
+        import nemo_mtp
+
+        nemo_mtp.start_register_preparation.cache_clear()
+        self.addCleanup(nemo_mtp.start_register_preparation.cache_clear)
+        with patch.object(nemo_mtp.mx, "device_info", return_value={"device_name": "Apple M5 Max"}), \
+             patch.object(nemo_mtp.platform, "mac_ver", return_value=("26.2", (), "")), \
+             patch.object(nemo_mtp, "Thread") as thread:
+            nemo_mtp.start_register_preparation()
+            nemo_mtp.start_register_preparation()
+            thread.assert_called_once_with(target=nemo_mtp._prepare_registers, daemon=True)
+            thread.return_value.start.assert_called_once_with()
+
+        with patch.object(nemo_mtp, "_registers_ready", False), \
+             patch.object(nemo_mtp.nemo_registers, "prepare", side_effect=RuntimeError("headers differ")), \
+             patch("builtins.print") as log:
+            nemo_mtp._prepare_registers()
+            self.assertFalse(nemo_mtp._registers_ready)
+            log.assert_called_once()
+
+    def test_register_layout_requires_the_scaled_nvfp4_weight_format(self):
+        import mlx.core as mx
+        from mlx import nn
+        from mlx_audio.quantization.nvfp4 import ScaledQuantizedSwitchLinear
+        from nemo_mtp import register_layout
+
+        linear = nn.Module()
+        linear.weight = mx.zeros((128, 64, 8), dtype=mx.uint32)
+        linear.scales = mx.zeros((128, 64, 4), dtype=mx.uint8)
+        linear.group_size, linear.bits, linear.mode = 16, 4, "nvfp4"
+        self.assertFalse(register_layout(linear, 64, 64))
+        scaled = ScaledQuantizedSwitchLinear(linear, mx.ones((128,)), "weight_scale_2")
+        self.assertTrue(register_layout(scaled, 64, 64))
+        self.assertFalse(register_layout(scaled, 128, 64))
+        scaled.pre_quant_scale = mx.ones((64,))
+        self.assertFalse(register_layout(scaled, 64, 64))
+
+    def test_register_projections_match_sorted_nvfp4_for_sparse_and_full_tiles(self):
+        import platform
+        import mlx.core as mx
+        import numpy as np
+        import nemo_registers
+
+        if (mx.device_info().get("device_name") != "Apple M5 Max"
+                or tuple(map(int, platform.mac_ver()[0].split(".")[:2])) < (26, 2)):
+            self.skipTest("requires the M5 Max grouped NAX kernel")
+        nemo_registers.prepare()
+        counts = np.zeros(128, dtype=int)
+        counts[1:31:2] = [1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 70, 80]
+        ids = mx.array(np.repeat(np.arange(128, dtype=np.uint32), counts))
+        starts = nemo_registers.offsets(ids, 128)
+        self.assertEqual(starts.tolist(), np.r_[0, np.cumsum(counts)[:-1]].tolist())
+        rng = np.random.default_rng(37)
+        for k, n, name in ((128, 64, "weight_global_scale"), (64, 128, "weight_scale_2")):
+            with self.subTest(scale=name):
+                weight = mx.array(rng.integers(0, 2**32, (128, n, k // 8), dtype=np.uint32))
+                scales = mx.array(rng.integers(20, 96, (128, n, k // 16), dtype=np.uint8))
+                input_rows = mx.array(rng.normal(size=(ids.size, 1, k))).astype(mx.bfloat16)
+                scale = mx.arange(1, 129, dtype=mx.float32) / 19
+                layer = SimpleNamespace(weight=weight, scales=scales, num_experts=128,
+                                        global_scale=scale, _scale_name=name)
+                factor = 2688 / scale if name == "weight_global_scale" else 2688 * scale
+                expected = mx.gather_qmm(input_rows, weight, scales, rhs_indices=ids, transpose=True,
+                                         group_size=16, bits=4, mode="nvfp4", global_scale=factor,
+                                         sorted_indices=True)
+                actual = nemo_registers.project(layer, input_rows, starts)
+                self.assertTrue(mx.array_equal(expected.view(mx.uint16), actual.view(mx.uint16)).item())
+
     def test_expert_routes_restore_stock_order_and_bfloat16_sum(self):
         import mlx.core as mx
         from nemo_mtp import pack_routes, routed_sum

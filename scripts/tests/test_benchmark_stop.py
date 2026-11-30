@@ -585,6 +585,9 @@ class HelperProcessTests(unittest.TestCase):
             self.assertNotEqual(first, bench.identity(runner, {}, (2, 4, 6)), "another preview schedule is another subject")
             (Path(directory) / "nemo_mtp.py").write_text("changed = True\n")
             self.assertNotEqual(first, bench.identity(runner, {}))
+            previous = bench.identity(runner, {})
+            (Path(directory) / "nemo_registers.py").write_text("changed = True\n")
+            self.assertNotEqual(previous, bench.identity(runner, {}))
 
 
 def run_of(ratios, rounds=2, base=100.0, wobble=1.0):

@@ -25,6 +25,8 @@ SOFTWARE.
 """
 # Target layer traversal adapted from mlx-lm's nemotron_h.py, Copyright © 2025 Apple Inc. (MIT).
 from functools import cache
+import platform
+from threading import Thread
 import time
 
 import mlx.core as mx
@@ -32,8 +34,10 @@ from mlx import nn
 from mlx_audio.lm.generate import StreamingDetokenizer, generation_stream
 from mlx_audio.lm.models.base import create_attention_mask, create_ssm_mask
 from mlx_audio.lm.models.cache import KVCache
+from mlx_audio.quantization.nvfp4 import ScaledQuantizedSwitchLinear
 from mlx_audio.stt.models.nemotron_transcribe.language_model import MambaCache
 from mlx_audio.stt.models.nemotron_transcribe.nemotron_transcribe import resolve_prompt
+import nemo_registers
 
 
 class Stages:
@@ -197,6 +201,7 @@ def pack_routes(hidden, indices):
 # The helper can use its ordinary MLX layers immediately. Enable the specializations
 # only after Metal has compiled them for this model's activation type and width.
 _routes_ready = False
+_registers_ready = False
 
 
 ROUTED_HIDDEN_SIZE = 2688
@@ -215,19 +220,52 @@ def prepare_routed_kernels():
         print(f"[mlx-serve] using standard expert routing: {error}", flush=True)
 
 
-def sorted_expert_layer(layer, hidden):
+def _prepare_registers():
+    global _registers_ready
+    try:
+        with mx.stream(mx.new_stream(mx.gpu)):
+            nemo_registers.prepare()
+        _registers_ready = True
+    except (OSError, RuntimeError, ValueError) as error:
+        print(f"[mlx-serve] using standard expert projections: {error}", flush=True)
+
+
+@cache
+def start_register_preparation():
+    # MLX compiles under a device-wide lock. Start once during the recording's
+    # GPU hold, after replying, so a fresh helper can serve a direct final immediately.
+    if (mx.device_info().get("device_name") == "Apple M5 Max"
+            and tuple(map(int, platform.mac_ver()[0].split(".")[:2])) >= (26, 2)):
+        Thread(target=_prepare_registers, daemon=True).start()
+
+
+def register_layout(projection, inputs, outputs):
+    return (type(projection) is ScaledQuantizedSwitchLinear
+            and projection.mode == "nvfp4" and projection.group_size == 16 and projection.bits == 4
+            and projection.weight.shape == (128, outputs, inputs // 8) and projection.weight.dtype == mx.uint32
+            and projection.scales.shape == (128, outputs, inputs // 16) and projection.scales.dtype == mx.uint8
+            and projection.global_scale.size in (1, 128) and "pre_quant_scale" not in projection
+            and "bias" not in projection)
+
+
+def sorted_expert_layer(layer, hidden, register_weights=False):
     mixer = layer.mixer
     x = layer.norm(hidden)
     indices, scores = mixer.gate(x)
     grouped, sorted_ids, inverse = pack_routes(x, indices)
     mlp = mixer.switch_mlp
-    activated = mlp.activation(mlp.fc1(grouped, sorted_ids, sorted_indices=True))
-    rows = mlp.fc2(activated, sorted_ids, sorted_indices=True)
+    if register_weights and register_layout(mlp.fc1, 2688, 1856) and register_layout(mlp.fc2, 1856, 2688):
+        starts = nemo_registers.offsets(sorted_ids, mlp.fc1.num_experts)
+        activated = mlp.activation(nemo_registers.project(mlp.fc1, grouped, starts))
+        rows = nemo_registers.project(mlp.fc2, activated, starts)
+    else:
+        activated = mlp.activation(mlp.fc1(grouped, sorted_ids, sorted_indices=True))
+        rows = mlp.fc2(activated, sorted_ids, sorted_indices=True)
     routed = routed_sum(rows, inverse, scores)
     return hidden + (routed + mixer.shared_experts(x))
 
 
-def target_hidden(backbone, hidden, cache, checkpoint=None):
+def target_hidden(backbone, hidden, cache, checkpoint=None, register_weights=False):
     attention_mask = create_attention_mask(hidden, cache[backbone.fa_idx])
     recurrent_mask = create_ssm_mask(hidden, cache[backbone.ssm_idx])
     states = iter(cache)
@@ -238,7 +276,7 @@ def target_hidden(backbone, hidden, cache, checkpoint=None):
         mask = attention_mask if layer.block_type == "*" else recurrent_mask
         if (packed and layer.block_type == "E" and layer.mixer.num_experts_per_tok == 6
                 and layer.mixer.moe_latent_size is None and layer.mixer.config.n_shared_experts):
-            hidden = sorted_expert_layer(layer, hidden)
+            hidden = sorted_expert_layer(layer, hidden, register_weights)
         else:
             hidden = layer(hidden, mask=mask, cache=state)
         if index % 12 == 0:
@@ -283,7 +321,7 @@ def verified_preview(lm, embeddings, hint, checkpoint=None, eos=()):
     inputs = mx.concatenate([embeddings[None], lm.backbone.embeddings(mx.array([hint]))], axis=1)
     # Same layers as lm.backbone, but the GPU starts on each 12-layer group while Python
     # builds the next one (bit-identical; 2-5 ms faster per pass on the M5 Max).
-    hidden = target_hidden(lm.backbone, inputs, cache, checkpoint)
+    hidden = target_hidden(lm.backbone, inputs, cache, checkpoint, _registers_ready and checkpoint is None)
     predictions = mx.argmax(lm.lm_head(hidden[:, -(len(hint) + 1):])[0], axis=-1).tolist()
     accepted = next((i for i, t in enumerate(hint) if t != predictions[i]), len(hint))
     current = predictions[accepted]
