@@ -1798,3 +1798,33 @@ in order. The incident request took 271.7, 275.3, 271.9 and 273.9 ms.
 The field report took 270.8, 268.8, 272.1 and 269.5 ms. Every visit
 returned the same two raw and formatted transcripts. See
 `native-cold-tail-bracket/results.json`.
+
+## A rejected comma sets the tail on 18 longer recordings
+
+Eighteen further excerpts span 15.40–29.85 seconds. They contain 413.6
+seconds of speech and share 39.7 seconds of audio with the original frozen
+suite. The signed Rust recorder replayed each original WAV on AC. Verified
+suffix recovery reduced p50 / p95 / p99 from 203.6 / 470.0 / 470.0 ms on
+`8d12dd9` to 203.1 / 417.3 / 417.3 ms on `fbf98bb`. Both tail ranks
+select the same 28.1-second river recording. All 18 raw and formatted
+results matched across builds.
+
+In that recording, the draft predicts a comma after “foot traffic”. The
+full-audio target continues with “and”. The starting build accepted six
+of the 74 offered tokens, then took nine recovery rounds. Encoding took
+24 ms and the first verification took 135 ms. Two earlier previews already
+contained the correction. In a traced visit, reusing one of them verified
+all 48 proposed tokens in the next round. Local evidence is in
+`artifacts/performance/overnight-nov30/native-additional-{start,suffix}`
+and `native-extended-tail-trace`.
+
+A separate probe preserved the original eight-bit codes for dense ASR
+and Mamba projections and decoded them during the multiplication.
+All 85,693,760 BF16 outputs matched. The 32 ASR projections took 1.600 ms
+versus 1.449 ms, and 23 Mamba projections took 8.049 ms versus 7.620 ms.
+The extra decoding also raised GPU energy for these groups. Another
+recovery experiment reused a selected suffix after a spelling correction.
+A wrong first suffix token added a target round and about 35 ms. Both
+experiments were dropped. The fixed inputs and counterexamples are in
+`structural-research/` and `native-recovery-research/replacement/` in
+the same evidence directory.

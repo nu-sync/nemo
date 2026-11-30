@@ -12,10 +12,10 @@ before predictions were kept, so they have none.
 
 | Step, typical 5–15 s recording | p50 | p95 | p99 |
 | --- | ---: | ---: | ---: |
-| Request, original paced replay on `6446c11` (24 clips) | 96.4 ms | 116.8 ms | 117.2 ms |
-| Request, installed-first paced replay (24 clips) | 95.0 ms | 115.8 ms | 117.7 ms |
-| Request, installed control for the register kernel (24 clips) | 95.2 ms | 114.5 ms | 115.9 ms |
-| Request, register kernel prepared during recording (24 clips) | 91.6 ms | 111.6 ms | 112.8 ms |
+| Request, installed `6446c11`, original recordings (24 clips) | 96.7 ms | 134.8 ms | 135.1 ms |
+| Request, sparse expert projections `8d12dd9` (24 clips) | 92.7 ms | 129.0 ms | 129.5 ms |
+| Request, verified earlier drafts `0b5ac7f` (24 clips) | 92.8 ms | 129.4 ms | 129.5 ms |
+| Request, concurrent tokenizer loading `f929bfc` (24 clips) | 92.3 ms | 128.5 ms | 129.8 ms |
 | Request, installed field build `f5c6d3e0b153` (4 dictations) | 131.5 ms | 202.7 ms | 202.7 ms |
 | Time outside inference in those dictations | 1.75 ms | 2.05 ms | 2.05 ms |
 | Stop to paste dispatch in those dictations | 133.3 ms | 204.7 ms | 204.7 ms |
@@ -24,12 +24,15 @@ Several field dictations coincided with benchmark activity. At four samples
 the tail measures the slowest dictation. The observed overhead leaves about
 48 ms for inference within the 50 ms dispatch target.
 
-On design review, river restoration and project update, encoding took
-16.3–17.5 ms and the first verifier took 91.7–95.6 ms. All three finished
-in that pass. The two routed projections accounted for 49.5–55.9 ms when
-timed on the captured inputs. Earlier profiles put each extra decode round
-at about 22 ms. One pass reads about 18.7 GB of weights, which takes at
-least 37 ms at this Mac's memory bandwidth. [First-pass profiles and guard results](../../../../docs/performance.md#the-first-verifier-pass-on-a-correct-preview)
+The earlier 96.4 / 116.8 / 117.2 ms installed replay fed the recorder
+samples that had already undergone capture conversion. The rows above use
+the original recording and independently match the final PCM to the manifest.
+On river restoration, project update and design review, encoding took
+15.5 / 16.3 / 17.0 ms. The first full verifier took 86.1 / 88.4 / 90.2 ms,
+and all three finished in that pass. The installed routed projections each
+took about 24 ms across 23 layers. Sparse registers reduced each to about
+22–23 ms. All 517,334,400 captured BF16 outputs matched.
+[Original recording checks and exact stage timings](../../../../docs/performance.md#checking-the-original-recording-samples)
 
 The [evidence trail for `6446c11`](../../benchmark-nemo/references/evidence.md#how-the-pause-confirmation-baseline-was-found)
 records the field and replay telemetry, source research, rejected pause rule,
@@ -80,6 +83,8 @@ and final transcript checks.
 | I-035 | Use 16-row expert tiles for sparse assignments in the full verifier | Using 16 rows per weight tile slowed FC1 and FC2 on all three traced shapes. The fixed-draft 24-clip screen moved p50/p95/p99 from 128.0/170.7/288.7 to 132.3/175.4/296.4 ms. All 38 raw and formatted transcripts matched. |
 | I-036 | Reuse the sorted expert offsets for both verifier projections | A 1.45% total warm-screen gain did not carry through all three paced percentiles. On 24 clean recording-speed clips, shared offsets moved p50/p95/p99 by -0.9/-0.4/+2.1 ms; all paired 95% intervals included zero. Weekend became p99, and a separate trace reproduced its slower first verifier (92.5 to 94.2 ms) with exactly 38 accepted and zero recovery rounds. |
 | I-038 | Reuse a predicted final transcript only on identical decoder inputs | With the true Stop time supplied, 100 ms of forecast silence reproduced the full decoder inputs on 9 of 24 typical clips (13 of 38 overall). Free hits moved the prior 95.0 ms median to 87.3 ms, while p95 and p99 stayed at 115.8 and 117.7 ms. At 160 ms only 7 typical clips matched. See register-frontier-MsWoEN/embeddings.json. |
+| I-050 | Keep original FP8 codes for dense BF16 matrix inputs | All 85,693,760 BF16 outputs matched. At full GPU frequency the 32 ASR projections took 1.600 vs 1.449 ms and 23 Mamba projections took 8.049 vs 7.620 ms. A direct bit decoder was also slower. Energy rose for both groups. |
+| I-054 | Verify a stale suffix after a one-word spelling correction | A spelling-only extension took the original 12.82 s library ending from three recovery rounds to two, but an immediate legitimate disagreement added a fourth round and about 35 ms. Requiring agreement from the existing ordinary proposals kept the same positive result and avoided that extra round. |
 
 ## Open
 
@@ -100,5 +105,13 @@ and final transcript checks.
 | I-047 | Batch four small GPU hold operations before awaiting completion | proposed | A half-duty hold and long idle pulses lost clock residency in earlier trials. This trial keeps work queued, brackets with the stock hold, and measures the first new GPU command after interruption. | screen it: `benchmark-stop.py --reference` |
 | I-048 | Use an older verified correction on typical recordings | proposed | A 12.82 s paired field-shaped clip offered 33 tokens, first disagreed at token 17 and spent 93 ms in three recovery rounds. An older completed draft supplied the corrected word and all 16 subsequent verifiable tokens. Predict one less round and 20–35 ms lower p95/p99 in the 16 field-shaped clips, with zero typical median saving expected. | screen it: `benchmark-stop.py --reference` |
 | I-049 | Notice Stop before submitting a group of preview layers | proposed | On 28 earlier forced stops the pre-submit check reduced median listener-to-checkpoint by 3.83 ms but whole-request time by only 0.56 ms. Field-shaped 50–150 ms cutoffs are the new test. | screen it: `benchmark-stop.py --reference` |
+| I-051 | Resample directly into the padded capture buffer | proposed | 48 kHz audio currently allocates a float64 conversion buffer and copies it for FIR padding. Converting directly into the final padded array saves 3.8 MB per 10 seconds of recording and a memory pass. Test it separately from reusing the complex FFT product buffer, require equal output bits, and time the full request. | screen it: `benchmark-stop.py --reference` |
+| I-052 | Materialize timestamp-decoder weights on alignment | proposed | Ordinary dictation eagerly evaluates 39 timestamp tensors totaling 201,011,936 bytes. Their parameter assignments and tokenizers can remain strictly validated while ordinary requests retain the lazy weights. Measure physical footprint, first alignment, absolute cold response, complete word and speaker results and the timing of file errors. | screen it: `benchmark-stop.py --reference` |
+| I-053 | End the first recovery rollout after speculative EOS | proposed | For a nearly accepted final hint, an EOS among the first three draft IDs makes later draft steps unnecessary. Keep the verifier shape and its rejection repair. The prior field-shaped stress set predicts about 3 ms on eligible cases and no gain on its slowest recording; test the original input and charge the CPU read. | screen it: `benchmark-stop.py --reference` |
+| I-055 | Extend a recovery draft when MTP confirms its first tokens | proposed | On the original short-ending library recording, all eight ordinary recovery proposals matched the same-position stale suffix after a real target correction. Extending the existing proposal to 16 can remove a recovery round. Compare the complete ordinary proposal first, avoid extension on EOS, and verify adverse 0, 4 and 8-token matches. Predict a 15–25 ms eligible saving without spelling rules or additional headers. | screen it: `benchmark-stop.py --reference` |
+| I-056 | Align the first MTP recovery proposals to a nearby matching preview suffix | proposed | On the 28.1 s original river excerpt the first full target deletes a draft comma and its first eight ordinary proposals all match the selected suffix one slot later. A unique nearby six-ID match could retain those existing proposals and verify up to 48 IDs at once. Predict 20–60 ms on eligible long tails, with no median change on terminal hints. Test ambiguous repeats and wrong continuations after a real match. | screen it: `benchmark-stop.py --reference` |
+| I-057 | Decode compact single-token draft expert banks inside gather GEMV | proposed | The two MTP expert banks expand by 1,277,165,568 bytes during model load. All 681,600 outputs on 25 native one-token steps matched an E4M3 lookup with the same reduction. The layer screen cut about 120 microseconds per drafted token but added 4.6 mJ at different clock residency. Predict 2–5 ms on recovery-heavy requests and lower resident memory. Compare full recordings, fresh compilation and matched-frequency energy before keeping. | screen it: `benchmark-stop.py --reference` |
+| I-058 | Reuse a second suffix after the long target accepts an entire splice | proposed | The 28.1 s river first-pass correction changed a comma to and. The normal earlier-hint splice then matched all 48 supplied IDs. Seventeen selected IDs still matched beyond its unique three-token anchor. One extra reanchor could remove one of the five remaining-target rounds and save roughly 20–30 ms on that long tail. Deliberately wrong first and ninth suffix tokens control for extra verification. | screen it: `benchmark-stop.py --reference` |
+| I-059 | Use corroborated punctuation edits from completed long previews | proposed | The two earlier hints already sent for the 28.1 s river excerpt independently continued through the same comma deletion. Removing only that comma from the 74-token offer would match 73 target tokens instead of six while retaining the full-audio target. Test the complete target and crossed cases where both earlier offers support the wrong edit; predict 70–150 ms on an eligible long tail. | screen it: `benchmark-stop.py --reference` |
 
 <!-- ideas:end -->
