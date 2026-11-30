@@ -1799,6 +1799,39 @@ The field report took 270.8, 268.8, 272.1 and 269.5 ms. Every visit
 returned the same two raw and formatted transcripts. See
 `native-cold-tail-bracket/results.json`.
 
+## Verify a longer recovery draft after the first rejected token
+
+The full verifier already computes one greedy prediction at every offered
+position. Predictions after a rejection depend on the old prefix. They can
+suggest more tokens to check. Only the next full target pass can emit them
+under the corrected prefix.
+
+For a 5–30 second final request at the default draft depth of eight, Nemo
+keeps the ordinary MTP proposals. If those proposals match the selected
+preview, it can append consecutive IDs that the first target predicted at
+those positions. On a long recording, a unique six-token match also lets
+the suffix start up to four positions earlier or later. After all 48 tokens
+of an older splice verify, one more such extension can use the ordinary
+next eight proposals. A missing witness, an ambiguous match or a different
+configured draft depth keeps the original recovery schedule.
+
+In controlled replays on original audio, the shifted match reduced the
+17.95 s incident and 19.25 s library from four recovery passes to two.
+The five passes on the 28.1 s river became four after a verified 48-token
+splice. In a deliberately wrong continuation after that splice, an
+unconditional rejoin added a sixth pass and about 33 ms. Checking both
+the eight ordinary proposals and the first target's scores retained five
+passes. Another altered continuation cost 44 ms when the shifted match
+was used alone. Requiring the existing target predictions removed that
+penalty. All emitted tokens still went through greedy full-audio verification.
+
+Two paired real-time passes of the six-clip long helper suite reduced
+total request time 4.5% (paired 95% interval 0.3–8.8%) and p95 and
+p99 each fell 5.7% (0.7–12.8%). The median moved less than 0.1%.
+The local evidence is in
+`artifacts/performance/overnight-nov30/{combined-long-paced,native-combined-positive,native-combined-river}`
+and `resume-verified-splice/guard-first/audit.json`.
+
 ## A rejected comma sets the tail on 18 longer recordings
 
 Eighteen further excerpts span 15.40–29.85 seconds. They contain 413.6
