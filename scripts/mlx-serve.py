@@ -257,7 +257,7 @@ def log_stages(request, stages, audio):
             "total_ms": sum(stages.ms.values()), "ms": stages.ms, "counts": stages.counts}), flush=True)
 
 
-def transcribe(path, max_tokens=2048, hint=(), alternates=()):
+def transcribe(path, max_tokens=2048, hint=(), alternates=(), scheduled=()):
     """Return the greedy ASR transcript for one request."""
     stages = stage_clock() if Handler.draft_head is not None else None
     audio = resample_capture(path, Handler.model.sample_rate)
@@ -266,7 +266,7 @@ def transcribe(path, max_tokens=2048, hint=(), alternates=()):
 
         stages.mark("resample")
         text = transcribe_with_shortlist(
-            Handler.model, audio, Handler.draft_head, Handler.draft, max_tokens, hint, stages, alternates
+            Handler.model, audio, Handler.draft_head, Handler.draft, max_tokens, hint, stages, alternates, scheduled
         )
         log_stages("final", stages, audio)
         return text
@@ -456,7 +456,11 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("invalid alternate previews")
                     for older in alternates:
                         self.validate_preview(older)
+                scheduled = hint
+                tag, _, pending, complete = getattr(self.server, "partial_hint", (None, [], [], False))
                 hint = self.hint_at_stop(hint)
+                witness = (scheduled if tag and tag == self.headers.get("X-Nemo-Pause-Preview")
+                           and complete and not pending and hint is not scheduled else ())
             body = self.rfile.read(size)
             wav = body if preview else extract_file(body, self.headers.get("Content-Type", ""))
         except (IndexError, ValueError) as error:
@@ -470,7 +474,7 @@ class Handler(BaseHTTPRequestHandler):
                 if preview:
                     result = self.preview(source, hint)
                 else:
-                    result = {"text": transcribe(source, hint=hint, alternates=alternates)}
+                    result = {"text": transcribe(source, hint=hint, alternates=alternates, scheduled=witness)}
             self.reply(200, result)
             if preview:
                 # The next request is the next preview or the recording itself.

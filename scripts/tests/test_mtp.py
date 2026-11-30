@@ -341,6 +341,45 @@ class DraftTests(unittest.TestCase):
                                              audio_seconds=21, alternates=[older])
                     self.assertEqual(list(tokens), list(range(1, 18)))
 
+        # The target resolves the earlier correction. The old-conditioned argmax can
+        # still support a wrong later token; all 12 proposals require ordinary verification.
+        real_first = nemo_mtp.verified_preview
+        tokenizer = SimpleNamespace(convert_tokens_to_ids=lambda _: [30, 31])
+        for wrong, stale_scores, depth, has_scheduled, skips_first_rollout in (
+            (False, False, 8, True, True), (True, False, 8, True, False),
+            (True, True, 8, True, True), (False, False, 8, False, False),
+            (False, False, 3, True, False),
+        ):
+            selected = [1, 2, 3, 29, *range(5, 17)]
+            scheduled = [*range(1, 15), 16] if has_scheduled else []
+            old_scores = list(range(1, 18))
+            if wrong:
+                selected[14] = 27
+            if stale_scores:
+                old_scores[14] = 27
+
+            def initial(*args, first_pass, **kwargs):
+                state = real_first(*args, first_pass=first_pass, **kwargs)
+                if first_pass:
+                    first_pass[:] = old_scores
+                return state
+
+            model.llm.backbone.verification_batches.clear()
+            with self.subTest(wrong=wrong, stale_scores=stale_scores, depth=depth, scheduled=has_scheduled), \
+                 patch.object(model, "_tokenizer", tokenizer, create=True), \
+                 patch.object(model.llm, "lm_head", side_effect=scores), \
+                 patch.object(model.llm, "finish_verification", wraps=model.llm.finish_verification) as repair, \
+                 patch("nemo_mtp.verified_preview", side_effect=initial), \
+                 patch("nemo_mtp.propose", wraps=next_token) as head:
+                result = verified_tokens(model, mx.zeros((2, 1)), None, depth, 32, selected,
+                                         audio_seconds=6, scheduled=scheduled)
+                self.assertEqual([next(result) for _ in range(5)], list(range(1, 6)))
+                self.assertEqual(head.call_count == 0, skips_first_rollout)
+                self.assertEqual(list(result), list(range(6, 18)))
+                if wrong and stale_scores:
+                    self.assertEqual(repair.call_args_list[1].args[1:], (11, 2))
+                    self.assertIn([4, *selected[4:]], model.llm.backbone.verification_batches)
+
         # An inserted old token puts the verified 48-token splice's bonus at old
         # position 56. The next normal draft must rejoin at 57 and keep all eight IDs.
         model.config.eos_token_id = [87]

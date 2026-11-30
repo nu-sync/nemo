@@ -478,8 +478,19 @@ def punctuation_draft(tokenizer, offered, accepted, actual, remaining):
     return [replacement[0], *proposals[1:]]
 
 
+def completed_pause_draft(offered, scheduled, accepted, current, width, remaining):
+    """Propose one ordinary-width suffix after the target resolves an interior disagreement."""
+    start = accepted + 1
+    if (not scheduled or accepted < 3 or len(offered) != start + width or remaining <= width
+            or len(scheduled) != len(offered) - 1 or scheduled[-1] != offered[-1]
+            or scheduled[:accepted] != offered[:accepted] or scheduled[accepted] != current
+            or len(scheduled) - 1 - start < 8 or scheduled[start:-1] != offered[start:-2]):
+        return []
+    return offered[start:]
+
+
 def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkpoint=None,
-                    stages=NO_STAGES, audio_seconds=0.0, pending=None, alternates=()):
+                    stages=NO_STAGES, audio_seconds=0.0, pending=None, alternates=(), scheduled=()):
     if max_tokens == 0:
         return
     lm = model.llm
@@ -490,13 +501,14 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
     hint = list(hint[:k])
     offered = hint
     long_recording = 15 < audio_seconds <= 30
+    require_scores = bool(scheduled)
     first_pass = [] if checkpoint is None and depth == 8 and 5 <= audio_seconds <= 30 else None
     state = None
     with mx.stream(generation_stream):
         if hint and len(embeddings) + k <= PREFILL_CHUNK:
             state, hint = verified_preview(lm, embeddings, hint, checkpoint=checkpoint,
                                            eos=eos if checkpoint is None else (), first_pass=first_pass,
-                                           min_rejected=8 if long_recording else 17)
+                                           min_rejected=8 if long_recording or require_scores else 17)
             stages.mark("verify_hint")
         elif checkpoint is None and 0 < (filler := sorted_padding(lm, len(embeddings))) < max_tokens:
             # Verification keeps a filler token only where greedy decoding emits it anyway,
@@ -530,6 +542,10 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
         initial_draft = alternate_draft(offered, alternates, confirmed, depth, remaining)
         if initial_draft:
             stages.count(alternate_proposals=len(initial_draft))
+    witness = (completed_pause_draft(offered, scheduled, len(hint), current, depth, remaining)
+               if widened and not initial_draft else [])
+    if witness and require_scores and supported_suffix_length(offered, first_pass, len(hint) + 1, depth, eos) != depth:
+        witness = []
     first_recovery = True
     splice_start = None
     while remaining and current not in eos:
@@ -550,6 +566,8 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
             first_recovery = False
             if proposals:
                 recover_hint = False
+            if witness:
+                proposals, witness = witness, []
             count = 0 if proposals else min(depth, remaining - 1)
             draft_tokens = []
             for index in range(count):
@@ -624,7 +642,7 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
 
 
 def audio_tokens(model, audio, draft, depth, max_tokens, hint=(), checkpoint=None,
-                 stages=NO_STAGES, pending=None, alternates=()):
+                 stages=NO_STAGES, pending=None, alternates=(), scheduled=()):
     prompt = resolve_prompt("asr", None, None, None, model.config.audio_locator_tag)
     # The helper keeps one wired limit for its lifetime (mlx-serve.py main), so requests do
     # not raise and restore it.
@@ -637,12 +655,12 @@ def audio_tokens(model, audio, draft, depth, max_tokens, hint=(), checkpoint=Non
     stages.encoded(embeddings)
     seconds = getattr(audio, "size", 0) / model.sample_rate if hint and checkpoint is None else 0.0
     yield from verified_tokens(model, embeddings, draft, depth, max_tokens, hint, checkpoint, stages,
-                               seconds, pending, alternates)
+                               seconds, pending, alternates, scheduled)
 
 
-def transcribe(model, audio, draft, depth, max_tokens, hint=(), stages=NO_STAGES, alternates=()):
+def transcribe(model, audio, draft, depth, max_tokens, hint=(), stages=NO_STAGES, alternates=(), scheduled=()):
     decoder = StreamingDetokenizer(model._tokenizer, skip_special_tokens=False)
-    for token in audio_tokens(model, audio, draft, depth, max_tokens, hint, stages=stages, alternates=alternates):
+    for token in audio_tokens(model, audio, draft, depth, max_tokens, hint, stages=stages, alternates=alternates, scheduled=scheduled):
         if token in model.config.eos_token_id:
             break
         decoder.add_token(token)

@@ -224,7 +224,7 @@ class MlxCaptureTests(unittest.TestCase):
         import io
         import json
 
-        def decode(model, audio, draft, depth, max_tokens, hint, stages, alternates=()):
+        def decode(model, audio, draft, depth, max_tokens, hint, stages, alternates=(), scheduled=()):
             stages.mark("verify")
             stages.count(passes=1)
             return "text"
@@ -351,7 +351,7 @@ class MlxCaptureTests(unittest.TestCase):
     def test_a_capture_recording_reaches_the_decoder_from_memory_and_other_audio_from_a_file(self):
         received = []
 
-        def decode(source, max_tokens=2048, hint=(), alternates=()):
+        def decode(source, max_tokens=2048, hint=(), alternates=(), scheduled=()):
             received.append((type(source), os.path.exists(source) if isinstance(source, str) else None, hint))
             return "text"
 
@@ -399,11 +399,13 @@ class MlxCaptureTests(unittest.TestCase):
         handler.preview = Mock(return_value={"tokens": [3]})
         handler.hold_gpu = Mock()
 
-        def post(alternates=None, preview=False):
+        def post(alternates=None, preview=False, tag=None):
             body = b"wav" if preview else b'--x\r\nContent-Disposition: form-data; name="file"\r\n\r\nwav\r\n--x--\r\n'
             handler.path = "/v1/audio/preview" if preview else "/v1/audio/transcriptions"
             handler.headers = {"Content-Length": str(len(body)), "Content-Type": "multipart/form-data; boundary=x",
                                "X-Nemo-Preview": "[1,2]"}
+            if tag is not None:
+                handler.headers["X-Nemo-Pause-Preview"] = tag
             if alternates is not None:
                 handler.headers["X-Nemo-Alternate-Previews"] = json.dumps(alternates)
             handler.rfile = io.BytesIO(body)
@@ -412,15 +414,32 @@ class MlxCaptureTests(unittest.TestCase):
 
         with patch.object(serve, "transcribe", return_value="text") as final:
             self.assertEqual(post([[1, 3]]), 200)
-            self.assertEqual(final.call_args.kwargs, {"hint": [1, 2], "alternates": [[1, 3]]})
+            self.assertEqual(final.call_args.kwargs, {"hint": [1, 2], "alternates": [[1, 3]], "scheduled": ()})
             self.assertEqual(post([[99]], preview=True), 200)
             self.assertEqual(handler.preview.call_args.args[1], [1, 2])
             self.assertEqual(post(), 200)
-            self.assertEqual(final.call_args.kwargs, {"hint": [1, 2], "alternates": ()})
+            self.assertEqual(final.call_args.kwargs, {"hint": [1, 2], "alternates": (), "scheduled": ()})
             for malformed in (42, [[]] * 5, [[1] * 81], [2], [[-1]], [[True]], [[99]], [[100]]):
                 with self.subTest(alternates=malformed):
                     self.assertEqual(post(malformed), 400)
             self.assertEqual(final.call_count, 2)
+
+            # Only a completed, selected pause from this recording supplies a second witness.
+            partial = list(range(1, 10))
+            for tag, pending, complete, select, expected in (
+                ("capture", [], True, True, [1, 2]), ("other", [], True, True, ()),
+                ("capture", [10], True, True, ()), ("capture", [], False, True, ()),
+                ("capture", [], True, False, ()),
+            ):
+                with self.subTest(tag=tag, pending=pending, complete=complete, select=select):
+                    handler.server.partial_hint = "capture", partial, pending, complete
+                    handler.pause_prefix_is_stable = lambda *_: select
+                    handler.pause_inflection_matches = lambda *_: select
+                    self.assertEqual(post(tag=tag), 200)
+                    self.assertEqual(final.call_args.kwargs["scheduled"], expected)
+                    self.assertEqual(post(tag=tag), 200)
+                    self.assertEqual(final.call_args.kwargs["scheduled"], ())
+
 
     @unittest.skipUnless(importlib.util.find_spec("numpy"), "requires numpy")
     def test_a_recording_resamples_the_same_from_memory_as_from_a_file(self):
