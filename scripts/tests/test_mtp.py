@@ -382,26 +382,35 @@ class DraftTests(unittest.TestCase):
 
         # An inserted old token puts the verified 48-token splice's bonus at old
         # position 56. The next normal draft must rejoin at 57 and keep all eight IDs.
-        model.config.eos_token_id = [87]
         older = list(range(1, 16))
         with patch.object(model.llm, "lm_head", side_effect=lambda h: ((h + 1) == mx.arange(128)).astype(mx.float32)), \
              patch("nemo_mtp.propose", next_token):
-            for wrong_at, depth, width in ((None, 8, 17), (57, 8, 8), (65, 8, 8), (35, 8, None), (None, 3, None)):
-                with self.subTest(splice_error=wrong_at, draft_depth=depth):
+            cases = ((None, 8, 17, 87), (None, 8, 17, 96), (57, 8, 8, 87),
+                     (65, 8, 8, 87), (35, 8, None, 87), (None, 3, None, 87))
+            for wrong_at, depth, width, terminal in cases:
+                with self.subTest(splice_error=wrong_at, draft_depth=depth, terminal=terminal):
+                    model.config.eos_token_id = [terminal]
                     offered = [*range(1, 7), 111, *range(7, 74)]
                     if wrong_at is not None:
                         offered[wrong_at] = 111
+                    stages = Stages()
                     model.llm.backbone.verification_batches.clear()
                     with patch("nemo_mtp.extend_verified_splice", wraps=nemo_mtp.extend_verified_splice) as resume:
                         result = verified_tokens(model, mx.zeros((2, 1)), None, depth, 100,
-                                                 offered, audio_seconds=28.1, alternates=[older])
-                        self.assertEqual(list(result), list(range(1, 88)))
+                                                 offered, stages=stages, audio_seconds=28.1, alternates=[older])
+                        self.assertEqual(list(result), list(range(1, terminal + 1)))
+                    batches = model.llm.backbone.verification_batches
+                    self.assertEqual(stages.counts.get("widened_after_splice", 0), int(width == 17))
                     if width is None:
                         resume.assert_not_called()
                     else:
                         resume.assert_called_once()
                         self.assertEqual(resume.call_args.args[:3], (list(range(57, 65)), offered, 57))
-                        self.assertIn(list(range(56, 57 + width)), model.llm.backbone.verification_batches)
+                        self.assertIn(list(range(56, 57 + width)), batches)
+                    if width == 17:
+                        self.assertIn(list(range(74, 87)), batches)
+                        if terminal == 96:
+                            self.assertIn(list(range(87, 96)), batches)
 
 
     def test_stage_clock_charges_each_interval_to_the_stage_that_ends_it(self):
