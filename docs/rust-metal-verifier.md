@@ -69,3 +69,36 @@ The release Nemo controller replayed the same 38 original WAVs in each arm. All 
 | Stop to formatted text | 93 / 109 / 111 ms | 483 / 584 / 1,015 ms |
 
 Each recording ran once per arm. Preview selection comes from the controller's recording triggers and can differ from the scheduled-preview benchmark above. The controller replay exercises audio finalization and text formatting with paste disabled.
+
+## Capture and replay target passes
+
+Point `NEMO_RUST_VERIFIER_CAPTURE_DIR` at an existing absolute directory in a
+test launcher that runs `scripts/mlx-runner.sh`. Run the recording controller
+with that launcher and the ordinary MLX model. The diagnostic requires the
+Rust worker and the optional MLX prompt bank to be disabled. It writes one
+directory per eligible final and skips previews. Capture has additional
+synchronization and disk writes, so use a separate visit for product timings.
+
+Each `.nvr1` file contains a complete request header and its row-major BF16
+embeddings. The matching JSON records the audio/prompt length, draft,
+MLX greedy IDs, first rejected draft position (zero-based), and target
+time through argmax. For a corrected pass, the payload reconstructs the full
+committed history for NVR1; the JSON also records how many new rows MLX
+scored against its live rolled-back cache. Keep both timings and references
+when checking corrected-history parity.
+
+Copy release builds to separate paths before rebuilding. The replay warms
+each fixture per arm, keeps the workers resident and rotates the arm order.
+Use the same bank directory for both native builds.
+
+```sh
+uv run --no-project scripts/replay-native-verifier.py \
+  --worker "$control" --worker "$candidate" --weights "$bank" \
+  --repeats 6 --output "$evidence/replay.json" "$terminal" "$rejection" "$correction"
+```
+
+Use `--mlx "$model"` in the locked helper's Python environment for an
+additional fresh-cache MLX pass on each identical tensor, with or without the
+native workers. Compare its IDs with the captured cached oracle separately
+on corrected inputs. The native trace can log per-command timing to stderr
+with `NEMO_RUST_VERIFIER_PROFILE=1`.

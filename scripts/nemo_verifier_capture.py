@@ -31,6 +31,8 @@ class Capture:
         rows, width = inputs.shape[1:]
         if width != 2688 or inputs.dtype != mx.bfloat16:
             raise ValueError("capture expected 2688-wide BF16 embeddings")
+        if rows > 512:
+            return
         heads = len(predictions)
         stem = self.directory / f"{self.index:02d}"
         with stem.with_suffix(".nvr1").open("wb") as stream:

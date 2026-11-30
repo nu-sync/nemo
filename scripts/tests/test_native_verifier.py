@@ -1,4 +1,7 @@
+import importlib.util
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,3 +46,32 @@ class VerifierTests(unittest.TestCase):
 
     def test_full_context_falls_back_without_returning_partial_text(self):
         self.assertIsNone(self.decode(511, [1], 4, [([1], [1, 2])]))
+
+
+@unittest.skipUnless(importlib.util.find_spec("mlx"), "requires the MLX helper environment")
+class CaptureTests(unittest.TestCase):
+    def test_later_recovery_replays_the_committed_input_and_accepted_proposal(self):
+        import mlx.core as mx
+        import numpy as np
+        from nemo_verifier_capture import Capture
+
+        def embed(ids):
+            return mx.broadcast_to(ids[:, None], (ids.size, 2688)).astype(mx.bfloat16)
+
+        lm = SimpleNamespace(backbone=SimpleNamespace(embeddings=embed))
+        with tempfile.TemporaryDirectory() as directory, mx.stream(mx.cpu):
+            prefix = embed(mx.array([100, 101]))
+            capture = Capture(directory, prefix, [99], 8.95)
+            offered = embed(mx.array([100, 101, 1, 2]))[None]
+            capture.save(lm, offered, [1, 2], [1, 7, 3], 5.0)
+            capture.save(lm, embed(mx.array([7, 3, 4]))[None], [3, 4], [3, 8, 9], 2.0, 7)
+            capture.save(lm, embed(mx.array([8]))[None], [], [99], 2.0, 8)
+
+            meta = json.loads((capture.directory / "02.json").read_text())
+            self.assertEqual(meta["committed_before"], [1, 7, 3])
+            self.assertEqual(meta["mlx_pass_rows"], 1)
+            self.assertEqual(meta["prefix_rows"], 6)
+            data = (capture.directory / "02.nvr1").read_bytes()
+            ids = mx.array(np.frombuffer(data[8:], dtype="<u2").reshape(6, 2688))
+            self.assertEqual(ids.view(mx.bfloat16)[:, 0].astype(mx.int32).tolist(),
+                             [100, 101, 1, 7, 3, 8])
