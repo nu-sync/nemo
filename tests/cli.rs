@@ -595,3 +595,44 @@ fn microphone_preference_survives_process_restarts_and_other_setting_updates() {
     let config: toml::Value = toml::from_str(&String::from_utf8(output.stdout).unwrap()).unwrap();
     assert!(config.get("microphone").is_none());
 }
+
+#[test]
+fn copy_last_reports_actual_clipboard_result() {
+    for response in [
+        "copied",
+        "empty",
+        "busy",
+        "clipboard-error",
+        "unknown command",
+    ] {
+        let output = with_control_reply("copy-last\n", response, &["copy-last"]);
+        assert_eq!(output.status.success(), response == "copied");
+        if output.status.success() {
+            assert_eq!(output.stdout, b"copied\n");
+        } else {
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains(response));
+        }
+    }
+}
+
+#[test]
+fn explicit_recording_commands_accept_only_the_requested_direction() {
+    for (wire, args, response, ok) in [
+        ("start\n", ["start"], "starting", true),
+        ("start\n", ["start"], "recording", true),
+        ("start\n", ["start"], "busy", false),
+        (
+            "start\n",
+            ["start"],
+            "microphone-permission-required",
+            false,
+        ),
+        ("stop\n", ["stop"], "stopping", true),
+        ("stop\n", ["stop"], "already-stopped", true),
+        ("stop\n", ["stop"], "unknown command", false),
+    ] {
+        let output = with_control_reply(wire, response, &args);
+        assert_eq!(output.status.success(), ok);
+    }
+}

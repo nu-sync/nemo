@@ -12,6 +12,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 static TRACKER: Mutex<Tracker> = Mutex::new(Tracker {
     last_id: 0,
     current: None,
+    last_finished: None,
 });
 
 /// The daemon's executable digest, shortened. The version alone cannot tell two
@@ -59,6 +60,7 @@ struct Dictation {
 struct Tracker {
     last_id: u64,
     current: Option<Dictation>,
+    last_finished: Option<(u64, &'static str)>,
 }
 
 impl Tracker {
@@ -88,6 +90,7 @@ impl Tracker {
             Ending::Canceled => ("canceled", None),
             Ending::Failed(error) => ("failed", Some(error)),
         };
+        self.last_finished = Some((dictation.id, outcome));
         let mut fields = json!({
             "outcome": outcome,
             "phase": dictation.phase.label(),
@@ -98,6 +101,16 @@ impl Tracker {
         }
         Some((dictation.id, fields))
     }
+}
+
+pub fn operation_status(activity: crate::readiness::Activity, can_copy_last: bool) -> Value {
+    let tracker = TRACKER.lock().unwrap();
+    json!({
+        "activity": activity,
+        "active_dictation_id": tracker.current.as_ref().map(|d| d.id),
+        "last_completed": tracker.last_finished.map(|(id, outcome)| json!({"id": id, "outcome": outcome})),
+        "can_copy_last": can_copy_last,
+    })
 }
 
 pub fn begin_dictation() {
@@ -209,7 +222,21 @@ mod tests {
         Tracker {
             last_id: 0,
             current: None,
+            last_finished: None,
         }
+    }
+
+    #[test]
+    fn last_completed_survives_the_next_recording_and_unrelated_work() {
+        let mut t = tracker();
+        t.begin(11);
+        t.finish(Ending::Delivered);
+        t.begin(12);
+        assert_eq!(t.last_finished, Some((11, "delivered")));
+        assert_eq!(t.current.as_ref().unwrap().id, 12);
+        t.finish(Ending::Failed("device unavailable".into()));
+        t.finish(Ending::Canceled);
+        assert_eq!(t.last_finished, Some((12, "failed")));
     }
 
     #[test]
