@@ -126,7 +126,11 @@ enum Command {
     /// Report readiness after an upgrade and open Setup & Repair if attention is needed.
     UpgradeStatus,
     /// Print the daemon's current state.
-    Status,
+    Status {
+        /// Print machine-readable activity, dictation IDs and recall availability.
+        #[arg(long)]
+        json: bool,
+    },
     /// Load the model ahead of the next dictation.
     Warm,
     /// Stop the daemon and release the model.
@@ -525,7 +529,14 @@ fn execute() -> Result<()> {
         Command::CopyLast => checked_control("copy-last", &["copied"]),
         Command::Toggle => remote("toggle"),
         Command::Cancel => remote("cancel"),
-        Command::Status => remote("status"),
+        Command::Status { json: false } => remote("status"),
+        Command::Status { json: true } => {
+            let response = control::send("status-json")?;
+            let snapshot: serde_json::Value = serde_json::from_str(&response)
+                .context("Expected structured status from the running Nemo app")?;
+            println!("{snapshot}");
+            Ok(())
+        }
         Command::UpgradeStatus => report_upgrade(&config),
         Command::Identity => remote("identity"),
         Command::Settings => remote("settings"),
@@ -1225,7 +1236,7 @@ fn run(mut config: Config) -> Result<()> {
                     "sha256": executable_sha256,
                 })
                 .to_string()
-            } else if command == "copy-last" {
+            } else if matches!(command, "copy-last" | "status-json") {
                 let (reply, receiver) = mpsc::channel();
                 if proxy
                     .send_event(Event::Control(command.into(), reply))
@@ -1832,6 +1843,11 @@ fn run(mut config: Config) -> Result<()> {
                 None
             }
             TaoEvent::UserEvent(Event::Control(command, reply)) => {
+                if command == "status-json" {
+                    let snapshot = telemetry::operation_status(state.activity(), last_dictation.is_some());
+                    let _ = reply.send(snapshot.to_string());
+                    return;
+                }
                 let response = match command.as_str() {
                     "copy-last" if matches!(state, State::Working { kind: WorkKind::Deliver, .. } | State::Canceling { .. }) => "busy",
                     "copy-last" => copy_dictation(&last_dictation),
