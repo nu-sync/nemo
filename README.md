@@ -87,6 +87,8 @@ Wait for the model download to finish, then:
 
 Keep the destination app focused until paste finishes. **Cancel** in Nemo’s menu discards the current operation. **Quit** closes Nemo and releases the model.
 
+Choose **Copy Last Dictation** from Nemo’s menu to copy your latest transcript again. Nemo keeps one transcript in memory until you quit.
+
 The menu bar dot is gray when idle, red when recording, and amber during setup or transcription. Left Option and Option used with another key keep their normal behavior.
 
 The indicator appears above the Dock on the display containing your pointer. It lets clicks pass through and keeps your destination app focused.

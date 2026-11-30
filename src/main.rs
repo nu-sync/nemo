@@ -230,7 +230,7 @@ enum Outcome {
     ModelLoaded,
     ModelDownloaded,
     Transcript(String, Instant),
-    Delivered,
+    DeliveryFinished(String, Result<()>),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WorkKind {
@@ -350,7 +350,7 @@ impl State {
                 (WorkKind::Warm, Ok(Outcome::ModelLoaded))
                     | (WorkKind::Download, Ok(Outcome::ModelDownloaded))
                     | (WorkKind::Transcribe, Ok(Outcome::Transcript(..)))
-                    | (WorkKind::Deliver, Ok(Outcome::Delivered))
+                    | (WorkKind::Deliver, Ok(Outcome::DeliveryFinished(..)))
                     | (
                         WorkKind::Warm
                             | WorkKind::Download
@@ -994,11 +994,19 @@ fn fail(set_status: &impl Fn(&str), message: String) {
 
 /// What a finished cancellation reports. A cancel can arrive after the paste happened.
 fn canceled_status(result: &Result<Outcome>) -> &'static str {
-    if matches!(result, Ok(Outcome::Delivered)) {
+    if matches!(result, Ok(Outcome::DeliveryFinished(_, Ok(())))) {
         "Transcript delivered"
     } else {
         "Canceled"
     }
+}
+
+/// Return true when the menu item should become available for the first time.
+fn remember_dictation(last: &mut Option<String>, text: String) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    last.replace(text).is_none()
 }
 
 /// What `audio_finalized` records. `preview_seconds` is always written: null says no
@@ -1057,6 +1065,7 @@ fn run(mut config: Config) -> Result<()> {
     let readiness_item = MenuItem::new("Checking readiness…", false, None);
     let toggle_item = MenuItem::new(format!("Record ({})", config.hotkey), true, None);
     let cancel_item = MenuItem::new("Cancel", false, None);
+    let copy_last_item = MenuItem::new("Copy Last Dictation", false, None);
     let warm_item = MenuItem::new("Load model", true, None);
     let download_item = MenuItem::new("Prepare selected model…", can_download, None);
     let settings_item = MenuItem::new("Settings…", true, None);
@@ -1071,6 +1080,7 @@ fn run(mut config: Config) -> Result<()> {
         &input_item,
         &toggle_item,
         &cancel_item,
+        &copy_last_item,
         &warm_item,
         &download_item,
         &settings_item,
@@ -1088,6 +1098,7 @@ fn run(mut config: Config) -> Result<()> {
     let readiness_id = readiness_item.id().clone();
     let toggle_id = toggle_item.id().clone();
     let cancel_id = cancel_item.id().clone();
+    let copy_last_id = copy_last_item.id().clone();
     let warm_id = warm_item.id().clone();
     let download_id = download_item.id().clone();
     let settings_id = settings_item.id().clone();
@@ -1118,6 +1129,8 @@ fn run(mut config: Config) -> Result<()> {
             "toggle"
         } else if event.id == cancel_id {
             "cancel"
+        } else if event.id == copy_last_id {
+            "copy-last"
         } else if event.id == warm_id {
             "warm"
         } else if event.id == download_id {
@@ -1283,6 +1296,21 @@ fn run(mut config: Config) -> Result<()> {
         let _ = indicator_proxy.send_event(Event::IndicatorAction(action));
     });
     let mut state = State::Idle;
+    let mut last_dictation = None;
+    let mut copy_after_delivery = false;
+    let remember = move |last: &mut Option<String>, text: String| {
+        if remember_dictation(last, text) {
+            copy_last_item.set_enabled(true);
+        }
+    };
+    let copy_dictation = |last: &Option<String>| {
+        if let Some(text) = last
+            && let Err(error) = output::copy_text(&objc2_foundation::NSString::from_str(text))
+        {
+            eprintln!("Cannot copy the last dictation: {error:#}");
+            output::sound("Basso");
+        }
+    };
     let recording_proxy = event_loop.create_proxy();
     let mut next_id = 0;
     let mut last_toggle = Instant::now() - Duration::from_secs(1);
@@ -1830,17 +1858,22 @@ fn run(mut config: Config) -> Result<()> {
                 if state.finish_cancellation(id, Completion::Worker) {
                     set_status(canceled_status(&result));
                     telemetry::finish_dictation(match &result {
-                        Ok(Outcome::Delivered) => telemetry::Ending::Delivered,
+                        Ok(Outcome::DeliveryFinished(_, Ok(()))) => telemetry::Ending::Delivered,
                         _ => telemetry::Ending::Canceled,
                     });
-                }
-                if let State::Working { id: current, canceled, kind: WorkKind::Warm | WorkKind::Download | WorkKind::Transcribe | WorkKind::Deliver } = &state
+                    if let Ok(Outcome::DeliveryFinished(text, Ok(()))) = result {
+                        remember(&mut last_dictation, text);
+                    }
+                    if std::mem::take(&mut copy_after_delivery) {
+                        copy_dictation(&last_dictation);
+                    }
+                } else if let State::Working { id: current, canceled, kind: WorkKind::Warm | WorkKind::Download | WorkKind::Transcribe | WorkKind::Deliver } = &state
                     && *current == id
                     && state.accepts_result(id, &result)
                 {
                     let canceled = canceled.clone();
                     match result {
-                            Ok(Outcome::Transcript(text, stopped)) => {
+                            Ok(Outcome::Transcript(mut transcript, stopped)) => {
                                 state = State::Working { id, canceled: canceled.clone(), kind: WorkKind::Deliver };
                                 telemetry::advance_dictation(telemetry::Phase::Delivery);
                                 let proxy = recording_proxy.clone();
@@ -1853,7 +1886,7 @@ fn run(mut config: Config) -> Result<()> {
                                 );
                                 let deliver = move |test: Option<&setup::Setup>| {
                                     let started = Instant::now();
-                                    let text = output::format_transcript(&text, remove_period);
+                                    let text = output::format_transcript(&transcript, remove_period);
                                     let result = output::deliver(text, target == setup::DeliveryTarget::FrontmostApp, &canceled)
                                         .and_then(|()| {
                                             if let Some(test) = test {
@@ -1865,7 +1898,8 @@ fn run(mut config: Config) -> Result<()> {
                                         "delivery_ms": started.elapsed().as_secs_f64() * 1000.0,
                                         "stop_to_dispatch_ms": stopped.elapsed().as_secs_f64() * 1000.0,
                                     }));
-                                    let _ = proxy.send_event(Event::Finished(id, result.map(|_| Outcome::Delivered)));
+                                    transcript.truncate(text.len());
+                                    let _ = proxy.send_event(Event::Finished(id, Ok(Outcome::DeliveryFinished(transcript, result))));
                                 };
                                 if target == setup::DeliveryTarget::Field {
                                     deliver(Some(&setup));
@@ -1876,13 +1910,25 @@ fn run(mut config: Config) -> Result<()> {
                             other => {
                                 state = State::Idle;
                                 match other {
-                                    Ok(Outcome::Delivered) => {
-                                        if testing_dictation && !config.paste && preferences.is_visible(Pane::Setup) {
-                                            setup.confirm_clipboard_test();
+                                    Ok(Outcome::DeliveryFinished(text, result)) => {
+                                        remember(&mut last_dictation, text);
+                                        if std::mem::take(&mut copy_after_delivery) {
+                                            copy_dictation(&last_dictation);
                                         }
-                                        set_status("Transcript delivered");
-                                        telemetry::finish_dictation(telemetry::Ending::Delivered);
-                                        sounds.play(config.sound_pack, sounds::Cue::Complete);
+                                        match result {
+                                            Ok(()) => {
+                                                if testing_dictation && !config.paste && preferences.is_visible(Pane::Setup) {
+                                                    setup.confirm_clipboard_test();
+                                                }
+                                                set_status("Transcript delivered");
+                                                telemetry::finish_dictation(telemetry::Ending::Delivered);
+                                                sounds.play(config.sound_pack, sounds::Cue::Complete);
+                                            }
+                                            Err(error) => {
+                                                setup.clear_test();
+                                                fail(&set_status, format!("{error:#}"));
+                                            }
+                                        }
                                     }
                                     Ok(Outcome::ModelLoaded) => set_status("Model loaded"),
                                     Ok(Outcome::ModelDownloaded) => {
@@ -1987,6 +2033,13 @@ fn run(mut config: Config) -> Result<()> {
                 let _ = std::process::Command::new("/usr/bin/open")
                     .arg(readiness::MICROPHONE_URL)
                     .spawn();
+            }
+            "copy-last" => {
+                if matches!(state, State::Working { kind: WorkKind::Deliver, .. } | State::Canceling { awaiting: Completion::Worker, .. }) {
+                    copy_after_delivery = true;
+                } else {
+                    copy_dictation(&last_dictation);
+                }
             }
             "cancel" => match state.request_cancel() {
                 CancelAction::StopWorker => {
@@ -2184,14 +2237,15 @@ mod indicator_tests {
         state.audio_finalized(4).unwrap();
         assert!(!state.accepts_result(3, &transcript));
         assert!(state.accepts_result(4, &transcript));
-        assert!(!state.accepts_result(4, &Ok(Outcome::Delivered)));
+        let delivered = Ok(Outcome::DeliveryFinished("hello".into(), Ok(())));
+        assert!(!state.accepts_result(4, &delivered));
         if let State::Working { kind, .. } = &mut state {
             *kind = WorkKind::Deliver;
         }
         assert!(!state.accepts_result(4, &transcript));
-        assert!(state.accepts_result(4, &Ok(Outcome::Delivered)));
+        assert!(state.accepts_result(4, &delivered));
         state.request_cancel();
-        assert!(!state.accepts_result(4, &Ok(Outcome::Delivered)));
+        assert!(!state.accepts_result(4, &delivered));
     }
 
     #[test]
@@ -2574,7 +2628,7 @@ mod worker_tests {
     #[test]
     fn a_cancel_that_loses_the_race_with_the_paste_says_so() {
         assert_eq!(
-            canceled_status(&Ok(Outcome::Delivered)),
+            canceled_status(&Ok(Outcome::DeliveryFinished("hi".into(), Ok(())))),
             "Transcript delivered"
         );
         assert_eq!(
@@ -2585,6 +2639,18 @@ mod worker_tests {
             canceled_status(&Err(anyhow::anyhow!("Canceled"))),
             "Canceled"
         );
+    }
+
+    #[test]
+    fn copy_last_dictation_becomes_available_once_and_keeps_the_latest_nonempty_text() {
+        let mut last = None;
+        assert!(!remember_dictation(&mut last, String::new()));
+        assert!(last.is_none());
+        assert!(remember_dictation(&mut last, "First".into()));
+        assert!(!remember_dictation(&mut last, String::new()));
+        assert_eq!(last.as_deref(), Some("First"));
+        assert!(!remember_dictation(&mut last, "Second".into()));
+        assert_eq!(last.as_deref(), Some("Second"));
     }
 
     #[test]
