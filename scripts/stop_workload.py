@@ -148,6 +148,13 @@ def wav_bytes(pcm, rate=CAPTURE_RATE):
     return output.getvalue()
 
 
+def recording_replay_wav(clip):
+    """Original 48 kHz PCM for nemo transcribe --replay-recording, which performs capture conversion."""
+    if "source" not in clip:
+        raise ValueError("recording replay needs the original source PCM from prepare(..., cache=None)")
+    return wav_bytes(clip["source"])
+
+
 def read_pcm(path, rate):
     with wave.open(str(path), "rb") as audio:
         if (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) != (1, 2, rate):

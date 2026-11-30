@@ -1,4 +1,5 @@
 import array
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -79,6 +80,27 @@ class StopWorkloadTests(unittest.TestCase):
         # `captured` mirrors these two expressions. If either changes, change it too.
         self.assertIn("(sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16", (ROOT / "src/audio.rs").read_text())
         self.assertIn("f32::from(*value) / 32_768.0", (ROOT / "src/replay.rs").read_text())
+
+    def test_recording_replay_wav_starts_from_source_and_produces_the_manifest_capture(self):
+        from unittest.mock import patch
+
+        # Include clipping limits and samples whose distinct input values all become zero.
+        source = array.array("h", [-32768, -100, -2, -1, 0, 1, 2, 100, 32767]) * 1600
+        expected = array.array("h", [-32767, -99, -1, 0, 0, 0, 1, 99, 32766]) * 1600
+        digest = hashlib.sha256(expected.tobytes()).hexdigest()
+        entry = {"id": "contract", "fixture": "sample", "suite": "short", "start_frame": 0,
+                 "end_frame": len(source) // workload.SCALE, "capture_sha256": digest}
+        with patch.object(workload, "capture_recordings", return_value={"sample": source}):
+            (clip,) = workload.prepare(Path("."), {"clips": [entry]}, {"sample": {}}, ("short",))
+
+        with wave.open(io.BytesIO(workload.recording_replay_wav(clip)), "rb") as audio:
+            self.assertEqual((audio.getframerate(), audio.getnchannels(), audio.getsampwidth()), (48000, 1, 2))
+            original = audio.readframes(audio.getnframes())
+        self.assertEqual(original, source.tobytes())
+        captured = workload.captured(array.array("h", original)).tobytes()
+        self.assertEqual(hashlib.sha256(captured).hexdigest(), clip["capture_sha256"])
+        with self.assertRaisesRegex(ValueError, "original source PCM"):
+            workload.recording_replay_wav({"pcm": clip["pcm"]})
 
     def test_wav_bytes_hold_the_samples_at_the_capture_rate(self):
         pcm = array.array("h", [1, -2, 3]).tobytes()
