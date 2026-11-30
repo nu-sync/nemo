@@ -345,13 +345,24 @@ impl Backend {
         }
     }
 
-    pub fn start_preview(&self, recording: &Arc<crate::audio::RecordingPreview>) {
-        let Some((index, samples, rate)) = recording.take_prefix() else {
+    pub fn start_preview(
+        &self,
+        recording: &Arc<crate::audio::RecordingPreview>,
+        work: crate::audio::RecordingWork,
+    ) {
+        let Some((index, samples, rate)) = recording.take_prefix(work) else {
             return;
         };
         let Ok(Some(base)) = self.process.endpoint() else {
             recording.finished();
             return;
+        };
+        let pause = matches!(work, crate::audio::RecordingWork::PausePreview { .. })
+            .then(|| recording.pause_tag(index));
+        let seed = if crate::audio::RecordingPreview::seeds_preview(index) {
+            recording.ready().for_frames(samples.len()).tokens
+        } else {
+            Vec::new()
         };
         let recording = Arc::downgrade(recording);
         let client = self.client.clone();
@@ -365,13 +376,21 @@ impl Backend {
                 .ok()
                 .filter(|_| recording.strong_count() > 0)
                 .and_then(|wav| {
-                    client
+                    let mut request = client
                         .post(format!("{base}/v1/audio/preview"))
                         .bearer_auth(key)
                         .header("content-type", "audio/wav")
                         .header(GPU_HOLD_HEADER, GPU_HOLD_MS)
                         .timeout(Duration::from_secs(3))
-                        .body(wav)
+                        .body(wav);
+                    if let Some(pause) = &pause {
+                        request = request.header("X-Nemo-Pause-Preview", pause);
+                    }
+                    if !seed.is_empty() {
+                        request =
+                            request.header("X-Nemo-Preview", serde_json::to_string(&seed).ok()?);
+                    }
+                    request
                         .send()
                         .and_then(|r| r.error_for_status())
                         .and_then(|r| r.json::<Preview>())
@@ -380,6 +399,7 @@ impl Backend {
                 .map(|preview| preview.tokens);
             if let Some(recording) = recording.upgrade() {
                 if let Some(tokens) = tokens
+                    && pause.is_none()
                     && tokens.len() <= crate::audio::RecordingPreview::token_limit(index)
                 {
                     recording.publish(index, tokens);
@@ -459,7 +479,7 @@ impl Backend {
         &mut self,
         audio: Vec<u8>,
         canceled: &AtomicBool,
-        hint: &[u32],
+        hint: &crate::audio::RecordingHint,
     ) -> Result<String> {
         let started = Instant::now();
         let mut audio_seconds = None;
@@ -505,8 +525,11 @@ impl Backend {
                 ))
                 .bearer_auth(&self.key)
                 .multipart(form);
-            if !hint.is_empty() {
-                request = request.header("X-Nemo-Preview", serde_json::to_string(hint)?);
+            if !hint.tokens.is_empty() {
+                request = request.header("X-Nemo-Preview", serde_json::to_string(&hint.tokens)?);
+            }
+            if let Some(pause) = &hint.pause {
+                request = request.header("X-Nemo-Pause-Preview", pause);
             }
             let response = request.send().context("Transcription request failed")?;
             let status = response.status();
@@ -549,7 +572,7 @@ impl Backend {
                 "total_ms": started.elapsed().as_secs_f64() * 1000.0,
                 "reused_model": reused_model,
                 "real_time_factor": real_time_factor,
-                "preview_tokens": hint.len(),
+                "preview_tokens": hint.tokens.len(),
             }),
         );
         result
@@ -799,7 +822,7 @@ mod tests {
         );
         assert!(backend.loaded());
         let error = backend
-            .transcribe(fake::wav(), &AtomicBool::new(false), &[])
+            .transcribe(fake::wav(), &AtomicBool::new(false), &Default::default())
             .unwrap_err();
         server.join().unwrap();
         assert!(error.to_string().contains("500"), "{error:#}");
@@ -814,7 +837,7 @@ mod tests {
     fn a_dictation_with_no_speech_is_not_an_engine_failure() {
         let (mut backend, server) = fake::engine(fake::NO_SPEECH);
         let error = backend
-            .transcribe(fake::wav(), &AtomicBool::new(false), &[])
+            .transcribe(fake::wav(), &AtomicBool::new(false), &Default::default())
             .unwrap_err();
         server.join().unwrap();
         assert_eq!(error.to_string(), "No speech recognized");
@@ -835,7 +858,7 @@ mod tests {
     fn invalid_audio_is_rejected_before_loading_weights() {
         let mut backend = Backend::new(Config::default(), Process::default()).unwrap();
         let error = backend
-            .transcribe(vec![0; 44], &AtomicBool::new(false), &[])
+            .transcribe(vec![0; 44], &AtomicBool::new(false), &Default::default())
             .unwrap_err();
         assert!(error.to_string().contains("readable WAV"));
         assert!(!at_fault(&error));
@@ -853,7 +876,9 @@ mod tests {
         println!("model load: {:.3}s", started.elapsed().as_secs_f64());
         for run in 1..=3 {
             let started = Instant::now();
-            let text = backend.transcribe(audio.clone(), &canceled, &[]).unwrap();
+            let text = backend
+                .transcribe(audio.clone(), &canceled, &Default::default())
+                .unwrap();
             assert_eq!(
                 text,
                 "The quick brown fox jumps over the lazy dog. This is a local speech recognition test on my laptop."

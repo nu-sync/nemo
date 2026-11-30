@@ -75,7 +75,7 @@ pub struct OpenMicrophone(#[allow(dead_code)] cpal::Stream);
 /// What Stop leaves of a recording, and what `audio_finalized` records about it.
 pub struct FinishedRecording {
     pub wav: Vec<u8>,
-    pub hint: Vec<u32>,
+    pub hint: RecordingHint,
     /// Seconds of audio covered by the preview the hint came from. `None` without a hint.
     pub preview_seconds: Option<usize>,
     pub trailing_quiet_ms: f64,
@@ -115,6 +115,10 @@ pub enum RecordingWork {
     /// The first audio arrived. Nothing has run for this recording yet.
     Started,
     Preview,
+    PausePreview {
+        frames: usize,
+        slot: usize,
+    },
     SpeechBoundary,
 }
 
@@ -124,8 +128,10 @@ pub enum RecordingWork {
 pub struct RecordingTriggers {
     heard_speech: bool,
     quiet_frames: usize,
+    offered_pause: bool,
     last_voice_frame: Option<usize>,
     last_job_frame: usize,
+    advanced_slot: Option<usize>,
 }
 
 impl RecordingTriggers {
@@ -139,7 +145,7 @@ impl RecordingTriggers {
         if start == end {
             return None;
         }
-        let preview = RecordingPreview::crosses_threshold(start, end, rate);
+        let scheduled = RecordingPreview::crosses_threshold(start, end, rate);
         let rate = rate as usize;
         // Hysteresis at about −40 / −48 dBFS keeps low-level noise from rearming a pause.
         let resumed = rms >= VOICE_RMS
@@ -150,18 +156,45 @@ impl RecordingTriggers {
         if rms >= VOICE_RMS {
             self.last_voice_frame = Some(end);
             self.heard_speech = true;
+            self.offered_pause = false;
             self.quiet_frames = 0;
         } else if rms < 0.004 {
             self.quiet_frames += end - start;
         } else {
             self.quiet_frames = 0;
         }
+        let early_pause =
+            self.heard_speech && !self.offered_pause && self.quiet_frames >= rate * 70 / 1000;
+        self.offered_pause |= early_pause;
         let pause = self.heard_speech && self.quiet_frames >= rate * 140 / 1000;
+        let next_slot = PREVIEW_SECONDS.partition_point(|seconds| seconds * rate <= end);
+        let advanced = self.advanced_slot;
+        if advanced.is_some_and(|slot| slot < next_slot) {
+            self.advanced_slot = None;
+        }
+        let can_advance = early_pause
+            && end >= 5 * rate
+            && end - self.last_job_frame >= rate * 350 / 1000
+            && advanced != Some(next_slot)
+            && PREVIEW_SECONDS
+                .get(next_slot)
+                .is_some_and(|seconds| *seconds <= 16 && seconds * rate - end >= rate * 150 / 1000);
         if pause {
             self.heard_speech = false;
         }
-        let work = if preview {
+        let work = if scheduled {
+            if advanced == next_slot.checked_sub(1) {
+                // If the pause preview was skipped because another preview was busy,
+                // let the worker pick up this slot at its original time.
+                return Some(RecordingWork::Preview);
+            }
             RecordingWork::Preview
+        } else if can_advance {
+            self.advanced_slot = Some(next_slot);
+            RecordingWork::PausePreview {
+                frames: end,
+                slot: next_slot,
+            }
         } else if start == 0 {
             RecordingWork::Started
         } else if (pause || resumed) && end > 8 * rate && end - self.last_job_frame >= rate / 2 {
@@ -179,6 +212,8 @@ pub struct RecordingPreview {
     samples: Weak<Mutex<Vec<f32>>>,
     sample_rate: u32,
     submitted: AtomicUsize,
+    id: usize,
+    latest_pause: AtomicUsize,
     in_flight: AtomicBool,
     tokens: [OnceLock<Vec<u32>>; PREVIEW_SECONDS.len()],
 }
@@ -188,9 +223,23 @@ pub struct RecordingPreview {
 pub struct ReadyPreview {
     standard: Option<(usize, Vec<u32>)>,
     before_24s: Option<(usize, Vec<u32>)>,
+    pause: Option<(usize, String)>,
+}
+
+#[derive(Default)]
+pub struct RecordingHint {
+    pub tokens: Vec<u32>,
+    pub pause: Option<String>,
 }
 
 impl ReadyPreview {
+    fn pause_for_frames(&self, frames: usize) -> Option<String> {
+        self.pause
+            .as_ref()
+            .filter(|(limit, _)| frames <= *limit)
+            .map(|(_, tag)| tag.clone())
+    }
+
     /// The offer that hints a recording of `frames`: the seconds of audio it covers and
     /// its tokens. `None` when no preview had finished.
     fn chosen(self, frames: usize) -> Option<(usize, Vec<u32>)> {
@@ -202,17 +251,25 @@ impl ReadyPreview {
         self.standard
     }
 
-    pub fn for_frames(self, frames: usize) -> Vec<u32> {
-        self.chosen(frames)
-            .map(|(_, tokens)| tokens)
-            .unwrap_or_default()
+    pub fn for_frames(self, frames: usize) -> RecordingHint {
+        let pause = self.pause_for_frames(frames);
+        RecordingHint {
+            tokens: self
+                .chosen(frames)
+                .map(|(_, tokens)| tokens)
+                .unwrap_or_default(),
+            pause,
+        }
     }
 }
 
 impl RecordingPreview {
     pub fn new(samples: &Arc<Mutex<Vec<f32>>>, sample_rate: u32) -> Arc<Self> {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
         Arc::new(Self {
             samples: Arc::downgrade(samples),
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            latest_pause: AtomicUsize::new(0),
             sample_rate,
             submitted: AtomicUsize::new(0),
             in_flight: AtomicBool::new(false),
@@ -228,7 +285,7 @@ impl RecordingPreview {
         })
     }
 
-    pub fn take_prefix(&self) -> Option<(usize, Vec<f32>, u32)> {
+    pub fn take_prefix(&self, work: RecordingWork) -> Option<(usize, Vec<f32>, u32)> {
         let submitted = self.submitted.load(Ordering::Relaxed);
         if submitted == PREVIEW_SECONDS.len() {
             return None;
@@ -236,7 +293,16 @@ impl RecordingPreview {
         let samples = self.samples.upgrade()?;
         let samples = samples.lock().unwrap();
         let rate = self.sample_rate as usize;
-        let available = PREVIEW_SECONDS.partition_point(|s| s * rate <= samples.len());
+        let (available, frames, pause) = match work {
+            RecordingWork::PausePreview { frames, slot } => (slot + 1, frames, true),
+            _ => {
+                let available = PREVIEW_SECONDS.partition_point(|s| s * rate <= samples.len());
+                let frames = available
+                    .checked_sub(1)
+                    .map_or(0, |slot| PREVIEW_SECONDS[slot] * rate);
+                (available, frames, false)
+            }
+        };
         if available <= submitted {
             return None;
         }
@@ -249,12 +315,9 @@ impl RecordingPreview {
             self.in_flight.store(false, Ordering::Release);
             return None;
         }
-        let index = available - 1;
-        Some((
-            index,
-            samples[..PREVIEW_SECONDS[index] * rate].to_vec(),
-            self.sample_rate,
-        ))
+        self.latest_pause
+            .store(if pause { available } else { 0 }, Ordering::Release);
+        Some((available - 1, samples[..frames].to_vec(), self.sample_rate))
     }
 
     /// The preview `take_prefix` handed out has been answered, or never will be.
@@ -287,8 +350,23 @@ impl RecordingPreview {
         let _ = self.tokens[index].set(tokens);
     }
 
+    pub fn pause_tag(&self, slot: usize) -> String {
+        format!("{}-{slot}", self.id)
+    }
+
+    pub fn seeds_preview(slot: usize) -> bool {
+        PREVIEW_SECONDS[slot] <= 16
+    }
+
     pub fn ready(&self) -> ReadyPreview {
-        let mut ready = ReadyPreview::default();
+        let mut ready = ReadyPreview {
+            pause: self
+                .latest_pause
+                .load(Ordering::Acquire)
+                .checked_sub(1)
+                .map(|slot| (15 * self.sample_rate as usize, self.pause_tag(slot))),
+            ..ReadyPreview::default()
+        };
         for (slot, seconds) in self.tokens.iter().zip(PREVIEW_SECONDS).rev() {
             if let Some(tokens) = slot.get() {
                 if seconds == 18 {
@@ -403,10 +481,14 @@ impl Recording {
             }
             let samples = self.samples.lock().unwrap();
             let wav = finish_samples(&samples, self.sample_rate)?;
+            let pause = preview.pause_for_frames(samples.len());
             let (preview_seconds, hint) = preview.chosen(samples.len()).unzip();
             Ok(FinishedRecording {
                 wav,
-                hint: hint.unwrap_or_default(),
+                hint: RecordingHint {
+                    tokens: hint.unwrap_or_default(),
+                    pause,
+                },
                 preview_seconds,
                 trailing_quiet_ms: trailing_quiet_ms(&samples, self.sample_rate),
             })
@@ -676,13 +758,27 @@ mod tests {
                     .map(|work| (frame + 1, work))
             })
             .collect();
-        use RecordingWork::{Preview, SpeechBoundary, Started};
-        // A boundary within half a second of a preview is not woken for: 1,301, 1,425 and 1,501.
+        use RecordingWork::{PausePreview, Preview, SpeechBoundary, Started};
+        // Pause previews can advance a slot. Their original trigger can still recover a skipped preview.
         let mut expected: Vec<_> = (2..=16).map(|second| (second * 100, Preview)).collect();
         expected.extend([
             (1, Started),
             (1_161, SpeechBoundary),
-            (1_365, SpeechBoundary),
+            (
+                1_338,
+                PausePreview {
+                    frames: 1_338,
+                    slot: 12,
+                },
+            ),
+            (
+                1_418,
+                PausePreview {
+                    frames: 1_418,
+                    slot: 13,
+                },
+            ),
+            (1_501, SpeechBoundary),
             (1_800, Preview),
             (2_400, Preview),
         ]);
@@ -707,42 +803,68 @@ mod tests {
     }
 
     #[test]
+    fn pause_preview_advances_one_slot_and_keeps_the_scheduled_hint_as_fallback() {
+        let rate = 100;
+        let samples = Arc::new(Mutex::new(vec![1.0; 760]));
+        let preview = RecordingPreview::new(&samples, rate);
+        let other = RecordingPreview::new(&samples, rate);
+        let slot = RecordingPreview::slot(8);
+        preview.publish(RecordingPreview::slot(7), vec![7]);
+        let work = RecordingWork::PausePreview { frames: 750, slot };
+        let (submitted, samples_at_pause, _) = preview.take_prefix(work).unwrap();
+        assert_eq!((submitted, samples_at_pause.len()), (slot, 750));
+        preview.finished();
+        let ready = preview.ready().for_frames(760);
+        assert_eq!(ready.tokens, vec![7]);
+        assert_eq!(ready.pause, Some(preview.pause_tag(slot)));
+        assert_ne!(ready.pause, Some(other.pause_tag(slot)));
+        assert!(preview.ready().for_frames(1501).pause.is_none());
+
+        samples.lock().unwrap().resize(800, 1.0);
+        assert!(preview.take_prefix(RecordingWork::Preview).is_none());
+        samples.lock().unwrap().resize(900, 1.0);
+        assert!(preview.take_prefix(RecordingWork::Preview).is_some());
+        assert!(preview.ready().for_frames(900).pause.is_none());
+    }
+
+    #[test]
     fn recording_offers_the_latest_available_prefix_and_keeps_the_newest_result() {
         let samples = Arc::new(Mutex::new(vec![1.0; 3]));
         let preview = RecordingPreview::new(&samples, 2);
-        assert!(preview.take_prefix().is_none());
+        assert!(preview.take_prefix(RecordingWork::Preview).is_none());
         samples.lock().unwrap().push(1.0);
-        let (first, prefix, rate) = preview.take_prefix().unwrap();
+        let (first, prefix, rate) = preview.take_prefix(RecordingWork::Preview).unwrap();
         assert_eq!((first, prefix.len(), rate), (0, 4, 2));
-        assert!(preview.take_prefix().is_none());
+        assert!(preview.take_prefix(RecordingWork::Preview).is_none());
         samples.lock().unwrap().resize(26, 2.0);
         assert!(
-            preview.take_prefix().is_none(),
+            preview.take_prefix(RecordingWork::Preview).is_none(),
             "the first preview is still being answered"
         );
         preview.finished();
-        let (latest, prefix, _) = preview.take_prefix().unwrap();
+        let (latest, prefix, _) = preview.take_prefix(RecordingWork::Preview).unwrap();
         assert_eq!((PREVIEW_SECONDS[latest], prefix.len()), (13, 26));
         preview.publish(latest, vec![3]);
         preview.publish(first, vec![1]);
         preview.finished();
-        assert_eq!(preview.ready().for_frames(26), [3]);
+        assert_eq!(preview.ready().for_frames(26).tokens, [3]);
         samples.lock().unwrap().resize(36, 3.0);
-        let (middle, prefix, _) = preview.take_prefix().unwrap();
+        let (middle, prefix, _) = preview.take_prefix(RecordingWork::Preview).unwrap();
         assert_eq!(prefix.len(), 36);
         assert_eq!(RecordingPreview::token_limit(middle), 64);
         preview.finished();
         samples.lock().unwrap().resize(50, 3.0);
-        let (last, prefix, _) = preview.take_prefix().unwrap();
+        let (last, prefix, _) = preview.take_prefix(RecordingWork::Preview).unwrap();
         assert_eq!(prefix.len(), 48);
         assert_eq!(RecordingPreview::token_limit(last), 80);
         preview.publish(last, vec![]);
-        assert_eq!(preview.ready().for_frames(50), [3]);
-        assert!(preview.take_prefix().is_none());
+        assert_eq!(preview.ready().for_frames(50).tokens, [3]);
+        assert!(preview.take_prefix(RecordingWork::Preview).is_none());
         assert!(
             RecordingPreview::new(&samples, 2)
                 .ready()
                 .for_frames(50)
+                .tokens
                 .is_empty()
         );
     }
@@ -758,19 +880,19 @@ mod tests {
         let missing = RecordingPreview::new(&samples, 2);
         missing.publish(eighteen, vec![1, 2, 3]);
         missing.publish(twelve, vec![1, 2]);
-        assert_eq!(missing.ready().for_frames(40), [1, 2]);
+        assert_eq!(missing.ready().for_frames(40).tokens, [1, 2]);
 
         let divergent = RecordingPreview::new(&samples, 2);
         divergent.publish(twelve, vec![1, 2]);
         divergent.publish(eighteen, vec![1, 7, 3]);
-        assert_eq!(divergent.ready().for_frames(40), [1, 2]);
+        assert_eq!(divergent.ready().for_frames(40).tokens, [1, 2]);
 
         // The rule is about the 12-second preview, whatever came between it and 18 seconds.
         let later = RecordingPreview::new(&samples, 2);
         later.publish(twelve, vec![1, 2]);
         later.publish(sixteen, vec![1, 9, 9]);
         later.publish(eighteen, vec![1, 2, 3]);
-        assert_eq!(later.ready().for_frames(40), [1, 2, 3]);
+        assert_eq!(later.ready().for_frames(40).tokens, [1, 2, 3]);
     }
 
     #[test]
@@ -780,13 +902,16 @@ mod tests {
         ready.publish(RecordingPreview::slot(12), vec![1, 2]);
         let before_extension = ready.ready();
         ready.publish(RecordingPreview::slot(18), vec![1, 2, 3]);
-        assert_eq!(before_extension.for_frames(47), [1, 2]);
-        assert_eq!(ready.ready().for_frames(47), [1, 2, 3]);
+        assert_eq!(before_extension.for_frames(47).tokens, [1, 2]);
+        assert_eq!(ready.ready().for_frames(47).tokens, [1, 2, 3]);
         let at_stop = ready.ready();
         samples.lock().unwrap().push(0.0);
         ready.publish(RecordingPreview::slot(24), vec![9, 8]);
-        assert_eq!(at_stop.for_frames(samples.lock().unwrap().len()), [1, 2]);
-        assert_eq!(ready.ready().for_frames(48), [9, 8]);
+        assert_eq!(
+            at_stop.for_frames(samples.lock().unwrap().len()).tokens,
+            [1, 2]
+        );
+        assert_eq!(ready.ready().for_frames(48).tokens, [9, 8]);
     }
 
     #[test]
@@ -802,10 +927,10 @@ mod tests {
         assert_eq!(preview.ready().chosen(47), Some((12, vec![1, 2])));
         preview.publish(RecordingPreview::slot(18), vec![1, 2, 3]);
         assert_eq!(preview.ready().chosen(47), Some((18, vec![1, 2, 3])));
-        assert_eq!(preview.ready().for_frames(47), [1, 2, 3]);
+        assert_eq!(preview.ready().for_frames(47).tokens, [1, 2, 3]);
         // At the 24-second boundary the 18-second offer gives way, with its seconds.
         assert_eq!(preview.ready().chosen(48), Some((12, vec![1, 2])));
-        assert_eq!(preview.ready().for_frames(48), [1, 2]);
+        assert_eq!(preview.ready().for_frames(48).tokens, [1, 2]);
         preview.publish(RecordingPreview::slot(24), vec![9, 8]);
         assert_eq!(preview.ready().chosen(48), Some((24, vec![9, 8])));
     }

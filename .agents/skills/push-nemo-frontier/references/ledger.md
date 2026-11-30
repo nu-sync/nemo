@@ -37,6 +37,7 @@ than one full pass at Stop, not doing the pass faster.
 | I-006 | Residency refresh at 1 s and one wired limit |  | Up to -46% on recordings that end more than 2 s after a preview (cost: the helper wakes once a second while loaded) |
 | I-007 | Stay loaded while the person is present, and reload on their return |  | Targets 29 of 34 cold starts in a week; reloaded 2.3 s after a simulated return (cost: about 25 GB held while the person is at the Mac) |
 | I-008 | Discarding a recording keeps the model load running |  | Targets 2 of 34 cold starts in a week |
+| I-017 | A preview at the last pause in speech |  | Controller replay p50/p95/p99 123/210/283 to 106/158/211 ms across 24 typical clips. All 38 raw and formatted transcripts matched the installed controller. Seeded whole-recording prototype used 7.8% less GPU energy on AC. |
 
 ## Tried and dropped
 
@@ -55,7 +56,6 @@ than one full pass at Stop, not doing the pass faster.
 
 | ID | Idea | Status | What is known | Next |
 | --- | --- | --- | --- | --- |
-| I-017 | A preview at the last pause in speech | proposed | -24% when it finishes before Stop; it takes about 243 ms | trailing_quiet_ms from the field, to see how often Stop comes late enough |
 | I-018 | Answer with the transcript made at the pause | proposed | Nothing runs at Stop; it matched 34 of 38 clips, with one wrong word | the maintainer's decision: it changes transcripts |
 | I-019 | Verify less at Stop | proposed | The pass re-checks audio a preview already checked | a way around the non-causal encoder, such as a bounded-context or chunked encoder |
 | I-020 | Keep a load running through a cancel during transcription | proposed | 2 dictations in a week | a cancel that does not hold the hotkey while the load finishes |

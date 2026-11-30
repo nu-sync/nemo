@@ -139,7 +139,7 @@ def sorted_padding(lm, positions):
     return max(0, -(-SORTED_MOE_ROWS // top_k) - positions) if top_k else 0
 
 
-def verified_preview(lm, embeddings, hint):
+def verified_preview(lm, embeddings, hint, checkpoint=None):
     cache, draft_cache = lm.make_cache(), [KVCache()]
     for layer in cache:
         if isinstance(layer, MambaCache):
@@ -147,7 +147,7 @@ def verified_preview(lm, embeddings, hint):
     inputs = mx.concatenate([embeddings[None], lm.backbone.embeddings(mx.array([hint]))], axis=1)
     # Same layers as lm.backbone, but the GPU starts on each 12-layer group while Python
     # builds the next one (bit-identical; 2-5 ms faster per pass on the M5 Max).
-    hidden = target_hidden(lm.backbone, inputs, cache)
+    hidden = target_hidden(lm.backbone, inputs, cache, checkpoint)
     predictions = mx.argmax(lm.lm_head(hidden[:, -(len(hint) + 1):])[0], axis=-1).tolist()
     accepted = next((i for i, t in enumerate(hint) if t != predictions[i]), len(hint))
     keep = len(embeddings) + accepted
@@ -189,7 +189,7 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
     state = None
     with mx.stream(generation_stream):
         if hint and len(embeddings) + k <= PREFILL_CHUNK:
-            state, hint = verified_preview(lm, embeddings, hint)
+            state, hint = verified_preview(lm, embeddings, hint, checkpoint=checkpoint)
             stages.mark("verify_hint")
         elif checkpoint is None and 0 < (filler := sorted_padding(lm, len(embeddings))) < max_tokens:
             # Verification keeps a filler token only where greedy decoding emits it anyway,

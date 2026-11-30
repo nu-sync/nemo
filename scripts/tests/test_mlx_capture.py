@@ -143,13 +143,32 @@ class MlxCaptureTests(unittest.TestCase):
                 thread.join()
                 self.assertLess(time.monotonic() - started, 2, "a waiting request ends the hold, and no hold outlasts its limit")
 
+    def test_stop_consumes_only_a_matching_pause_hint_with_enough_agreement(self):
+        from types import SimpleNamespace
+
+        handler = object.__new__(serve.Handler)
+        handler.headers = {"X-Nemo-Pause-Preview": "recording-1"}
+        old = [1] * 15
+        new = [2] * 10
+        handler.pause_prefix_is_stable = lambda before, after: after[0] == 2
+        for label, tokens, expected in (
+            ("recording-1", new, new),
+            ("recording-2", new, old),
+            ("recording-1", new[:-1], old),
+            ("recording-1", [3] * 10, old),
+        ):
+            with self.subTest(label=label, tokens=tokens):
+                handler.server = SimpleNamespace(partial_hint=(label, tokens))
+                self.assertEqual(handler.hint_at_stop(old), expected)
+                self.assertEqual(handler.hint_at_stop(old), old)
+
     def test_final_request_interrupts_an_active_preview(self):
         started = threading.Event()
 
         class Handler(serve.Handler):
             draft_head = True
 
-            def preview(self, path):
+            def preview(self, path, hint=()):
                 started.set()
                 deadline = time.monotonic() + 5
                 while time.monotonic() < deadline:
@@ -223,7 +242,7 @@ class MlxCaptureTests(unittest.TestCase):
 
         ending = {"value": None}
 
-        def tokens(model, audio, draft, depth, max_tokens, checkpoint=None, stages=None):
+        def tokens(model, audio, draft, depth, max_tokens, hint=(), checkpoint=None, stages=None):
             stages.mark("verify")
             yield 1
             if ending["value"] is not None:
@@ -233,6 +252,7 @@ class MlxCaptureTests(unittest.TestCase):
 
         handler = object.__new__(serve.Handler)
         handler.preview_checkpoint = lambda: None
+        handler.headers = {}
         model = SimpleNamespace(sample_rate=16000, config=SimpleNamespace(eos_token_id=[9]))
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]), \

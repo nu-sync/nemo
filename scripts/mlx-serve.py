@@ -290,7 +290,7 @@ class Handler(BaseHTTPRequestHandler):
         while time.perf_counter() < deadline and not select.select([self.server.socket], [], [], 0)[0]:
             mx.eval(work @ work)
 
-    def preview(self, path):
+    def preview(self, path, hint=()):
         from nemo_mtp import PREVIEW_TOKENS, audio_tokens
 
         print("[mlx-serve] preview started", flush=True)
@@ -304,7 +304,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.preview_checkpoint()
             for token in audio_tokens(self.model, audio, self.draft_head, self.draft, 2048,
-                                      checkpoint=self.preview_checkpoint, stages=stages):
+                                      hint=hint, checkpoint=self.preview_checkpoint, stages=stages):
                 if token in self.model.config.eos_token_id:
                     break
                 tokens.append(token)
@@ -315,9 +315,29 @@ class Handler(BaseHTTPRequestHandler):
             request = "preview interrupted"
             raise
         finally:
+            if request in ("preview", "preview interrupted") and (label := self.headers.get("X-Nemo-Pause-Preview")):
+                self.server.partial_hint = label, tokens
             stages.count(tokens=len(tokens))
             log_stages(request, stages, audio)
         return {"tokens": tokens}
+
+    def pause_prefix_is_stable(self, older, newer):
+        def letters(tokens):
+            text = self.model._tokenizer.decode(tokens, skip_special_tokens=True)
+            return "".join(char for char in text.casefold() if char.isalnum())
+
+        before, after = letters(older), letters(newer)
+        common = min(len(before), len(after), 48)
+        return before[:common] == after[:common]
+
+    def hint_at_stop(self, hint):
+        label, partial = getattr(self.server, "partial_hint", (None, []))
+        self.server.partial_hint = None, []
+        if (label and label == self.headers.get("X-Nemo-Pause-Preview")
+                and len(partial) >= max(8, (2 * len(hint) + 2) // 3)
+                and self.pause_prefix_is_stable(hint, partial)):
+            return partial
+        return hint
 
     def do_POST(self):
         wake_gpu = self.path.rstrip("/") == "/v1/gpu/wake"
@@ -351,6 +371,8 @@ class Handler(BaseHTTPRequestHandler):
                         any(type(t) is not int or not 0 <= t < vocab or
                             t in self.model.config.eos_token_id for t in hint)):
                     raise ValueError("invalid preview tokens")
+            if not preview:
+                hint = self.hint_at_stop(hint)
             body = self.rfile.read(size)
             wav = body if preview else extract_file(body, self.headers.get("Content-Type", ""))
         except (IndexError, ValueError) as error:
@@ -361,7 +383,7 @@ class Handler(BaseHTTPRequestHandler):
             # half a millisecond, and up to two on a slow write.
             rate = getattr(self.model, "sample_rate", None)
             with contextlib.nullcontext(wav) if is_capture(wav, rate) else as_file(wav) as source:
-                result = self.preview(source) if preview else {"text": transcribe(source, hint=hint)}
+                result = self.preview(source, hint) if preview else {"text": transcribe(source, hint=hint)}
             self.reply(200, result)
             if preview:
                 # The next request is the next preview or the recording itself.

@@ -76,13 +76,13 @@ pub fn transcribe(
     let elapsed_ms = stopped.elapsed().as_secs_f64() * 1_000.0;
     telemetry::emit(
         "recording_replay",
-        serde_json::json!({"stop_to_text_ms": elapsed_ms, "preview_tokens": hint.len(), "speech_boundary_submissions": speech_boundary_submissions}),
+        serde_json::json!({"stop_to_text_ms": elapsed_ms, "preview_tokens": hint.tokens.len(), "speech_boundary_submissions": speech_boundary_submissions}),
     );
     Ok(ReplayResult {
         text: raw,
         formatted,
         stop_to_text_ms: elapsed_ms,
-        preview_tokens: hint.len(),
+        preview_tokens: hint.tokens.len(),
     })
 }
 

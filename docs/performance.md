@@ -202,6 +202,27 @@ A hint cannot remove the pass that checks it. With one preview ending half a sec
 
 The scripts and results are in `artifacts/performance/pre-stop-20261129/`.
 
+## Seeded previews at speech pauses
+
+A 70 ms pause can advance the next preview through the 16-second slot.
+Each early preview uses the latest completed scheduled hint as a seed.
+An interrupted pause preview can still contribute tokens at Stop. The
+helper keeps the older hint if the new one is too short or changes the
+opening words. A per-recording preview identifier prevents tokens from a
+discarded or earlier recording from reaching the next request. The
+18- and 24-second previews keep their scheduled times, and the final
+decoder verifies all offered tokens against the full recording.
+
+In the continuous 24-clip prototype replay, p50/p95/p99 request time
+fell from 120/172/252 ms to 105/148/170 ms, with exact transcripts and
+7.8% lower measured GPU energy on AC. The integrated controller's
+silent `nemo transcribe --replay-recording` comparison measured
+123/210/283 ms on the installed baseline and 106/158/211 ms on the
+candidate for the same 24 typical clips. These distributions time the
+inference request. Controller replay does not operate the microphone or
+paste text. Evidence and the replay driver are in
+`artifacts/performance/controller-baseline-lMBzJv/`.
+
 ## Staying loaded while the person is at the Mac
 
 From November 22 to 29, 2026, the dictation log holds 449 dictations. In 34 of them (7.6%) the model was not loaded when recording began, and 11 (2.4%) were still waiting for it after Stop, for 137 to 4,705 ms. A load took 2.9 seconds at the median and 5.3 at the 90th percentile, and 20% of recordings are shorter than 3 seconds.
