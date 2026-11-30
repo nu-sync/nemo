@@ -149,6 +149,9 @@ git ignores.
 
 ## Report
 
+Use the [frontier PR benchmark table](../../../AGENTS.md#frontier-pr-benchmarks)
+when publishing a performance pull request.
+
 After each idea, and at the end of a session, give:
 
 ```
