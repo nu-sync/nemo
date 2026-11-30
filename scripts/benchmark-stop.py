@@ -61,7 +61,7 @@ import time
 
 import gpu_state
 from speech_corpus import DEFAULT_CORPUS, distribution
-from stop_workload import CAPTURE_RATE, SUITES, WORKLOAD, load_workload, prepare, wav_bytes
+from stop_workload import CAPTURE_RATE, SUITES, WORKLOAD, load_workload, prepare, recording_replay_wav, wav_bytes
 
 ROOT = Path(__file__).resolve().parents[1]
 # The daemon's recording previews and what it does with them: src/audio.rs, src/backend.rs.
@@ -973,7 +973,7 @@ def calibrate(args, side, clips, live, report):
     wavs = []
     for clip in clips:
         wavs.append(directory / f"{clip['id']}.wav")
-        wavs[-1].write_bytes(wav_bytes(clip["source"]))
+        wavs[-1].write_bytes(recording_replay_wav(clip))
     rows = []
     for index in range(args.calibrate):
         order = list(range(len(clips)))

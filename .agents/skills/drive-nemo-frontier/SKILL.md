@@ -76,6 +76,23 @@ p95 and p99, and a faster guard replay can check exact text. State the reused
 baseline, replay order, sample sizes and pacing. Run any additional arms the
 maintainer requests, and give the timing estimate before starting them.
 
+For a custom native recording replay, use the same input as
+`benchmark-stop.py --calibrate`. Pass a clip from `stop_workload.prepare(...,
+cache=None)` to `recording_replay_wav`. The Rust recorder converts those source
+samples once. Direct helper requests use the clip's already converted `pcm`.
+For a Rust comparison across worktrees, record the SHA-256 of each executable
+actually launched and its helper identity. A shared target directory can give
+both arms the same binary. Match the formatter setting and check raw and
+formatted outputs independently.
+
+For a 15–30 s change, screen the affected recording and a nearby control.
+Use `benchmark-stop.py --suite long` for a helper change. Use the Rust
+recorder when the proposed saving depends on which preview completes or
+expires. In the six-clip long suite, nearest-rank p95 and p99 both select
+the slowest clip. Name it and report all three percentiles with n=6. An
+additional set of excerpts selected before testing can show whether a
+saving extends beyond that clip.
+
 Keep a short evidence trail from the observation through the hypothesis, search
 source, probe and decision. Retain the counterexample that changed the design,
 along with result paths and the scope of each check. The

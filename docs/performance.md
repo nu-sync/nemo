@@ -1490,8 +1490,12 @@ use MLX's existing loader. The two projections matched stock in all
 review. This covers the projection outputs on those three full-audio inputs.
 [MLX matrix fragments](https://github.com/ml-explore/mlx/blob/36969c094354086e15d2a327a9c50feb20b9cf11/mlx/backend/metal/kernels/steel/gemm/nax.h#L25-L98)
 
-Each arm below replayed the same 24 recordings of 5–15 seconds at their
-original speed through the Rust controller on AC. Times are final inference
+Each arm below replayed 24 paired recordings of 5–15 seconds through the
+Rust controller on AC. A custom driver wrote the workload's captured PCM
+as the original WAV. Rust applied its capture conversion a second time,
+moving each remaining nonzero sample one more PCM step toward zero. These
+pairs measure the same perturbed input in both arms. The separate
+fixed-schedule helper benchmark used the manifest's captured PCM directly. Times are final inference
 requests. The first pair used the prototype and the second used the
 packaged helper code with the same projection kernel.
 
@@ -1522,11 +1526,10 @@ the first project-update verification took 117.7 ms in each candidate visit
 and 121.6–125.3 ms installed. Every visit returned the same transcript.
 [MLX Metal library cache](https://github.com/ml-explore/mlx/blob/36969c094354086e15d2a327a9c50feb20b9cf11/mlx/backend/metal/device.cpp#L826-L843)
 
-The revised preparation timing then passed a complete 38-clip replay.
+The revised preparation timing then passed all 38 perturbed recorder inputs.
 The installed comparison for typical clips came from the preceding
 candidate-first pair. The short and long controls came from an earlier
-quiet installed replay. Every raw and formatted result matched the frozen
-controller output. No field dictation overlapped these samples.
+quiet installed replay. Every raw and formatted result matched the controller reference on those inputs. No field dictation overlapped these samples.
 
 | Recording range | Clips | Installed request p50 / p95 / p99 | Revised request p50 / p95 / p99 |
 | --- | ---: | --- | --- |
@@ -1582,7 +1585,8 @@ are in `production-bits.json`, `embeddings.json`, `shape-prefix.json`,
 
 ## Recovering a rejected preview on 15–30 second recordings
 
-The 24.59 s field report took 361.0 ms on the M5 Max at `8d12dd9`.
+On the custom driver's twice-converted audio, the 24.59 s field report took
+361.0 ms on the M5 Max at `8d12dd9`.
 Encoding took 23.0 ms and the first full-audio check took 129.9 ms. The
 target accepted 31 of 74 preview tokens. Six subsequent rounds took
 another 200.2 ms. An additional 19.25 s library excerpt disagreed on
@@ -1595,8 +1599,9 @@ positions of its original location and exceeds the ordinary draft depth.
 The target verifies the proposals against the full recording. The number
 of recording previews and the retained model data stay the same.
 
-The Rust recording controller replayed all 38 frozen clips at their
-original speed. Every raw and formatted transcript matched. Each row
+The Rust controller replayed these 38 perturbed pairs at recording speed.
+Every raw and formatted result matched between arms. Formatting kept
+trailing periods during these visits. Each row
 reports inference time at p50 / p95 / p99. Within a six-clip suite,
 both tail percentiles select the slowest recording.
 
@@ -1614,7 +1619,7 @@ of active MLX allocations at the end of the separate paced benchmark.
 The first measured recording request was 82.1 and 81.5 ms respectively.
 
 Eighteen additional excerpts, chosen before testing the change, spanned
-15.40–29.85 s. The candidate ran between a traced control and a fresh
+15.40–29.85 s. This driver also applied the capture conversion twice. The candidate ran between a traced control and a fresh
 uninstrumented control. Their p50 / p95 / p99 were 201.6 / 326.3 / 326.3,
 196.4 / 275.1 / 275.1 and 196.8 / 324.8 / 324.8 ms, in that order.
 All 18 raw and formatted transcripts matched in both comparisons.
@@ -1633,7 +1638,7 @@ side, p50 / p95 / p99 were 178 / 319 / 320 ms for the control and
 different drafts from the Rust recorder. Both measurements stop at the
 inference response. Field Stop-to-dispatch requires an installed build.
 
-The final signed package repeated all 38 inputs, including a guard for
+The final signed package repeated the 38 perturbed inputs, including a guard for
 previews that exceed the verifier's context. Its short, typical and long
 p50 / p95 / p99 were 97.3 / 99.5 / 99.5, 90.9 / 108.8 / 111.7 and
 161.1 / 308.9 / 308.9 ms. Every raw and formatted transcript matched.
@@ -1651,8 +1656,8 @@ contains the four paired helper visits. The final package results are in
 
 ## A verified correction from an earlier long preview
 
-On the 24.59 s frozen recording, the 24 s preview differed from the full
-target at token 32. Two earlier completed previews contained the word
+On the twice-converted 24.59 s recording, the 24 s preview differed from
+the full target at token 32. Two earlier completed previews contained the word
 selected by the full target. The recorder can send up to four different
 earlier offers on recordings longer than 15 s and up to 30 s. After a
 rejection, the helper looks for an offer that matches every accepted
@@ -1660,16 +1665,14 @@ token and the correcting token. Three later tokens must identify a
 unique nearby return to the primary preview. Conflicting offers use the
 ordinary recovery path. The target verifies the resulting draft.
 
-The frozen recording supplied 42 proposals and finished in two recovery
-rounds. Six paced long recordings on the signed package took 160.7 /
+This recording supplied 42 proposals and finished in two recovery rounds. Six paced long recordings on the signed package took 160.7 /
 255.9 / 255.9 ms at p50 / p95 / p99, between control measurements of
 161.1 / 308.9 / 308.9 and 159.6 / 308.7 / 308.7 ms on `fbf98bb`.
 A separate candidate visit measured 161.6 / 258.2 / 258.2 ms. An
 additional 18 excerpts measured 196.4 / 275.1 / 275.1 ms on the
 control and 195.7 / 276.5 / 276.5 ms on the candidate. The paired 95%
 interval for the 1.4 ms tail difference on those excerpts was −4.7 to
-+2.0 ms. The 38 frozen and 18 additional raw and formatted results all
-matched.
++2.0 ms. All 38 and 18 paired raw and formatted results matched on the perturbed input.
 
 The package's 24 typical requests measured 91.3 / 108.2 / 111.7 ms,
 and eight short requests measured 96.3 / 99.7 / 99.7 ms. The first
@@ -1688,3 +1691,60 @@ after Stop. Local evidence is in
 `artifacts/performance/overnight-nov30/older-final-all/audited.json`,
 `older-reverse/audited.json`, `older-verified-holdout/audited.json`,
 `long-correction-trace/` and `older-energy/results.json`.
+
+## Checking the original recording samples
+
+The earlier custom recorder comparisons in the preceding three sections
+fed Rust audio that had already undergone capture conversion. To reproduce
+the frozen inputs, the recorder needs the source WAV. Rust then applies
+the conversion once. Direct helper measurements use the resulting PCM.
+The check below independently repeated the conversion in FP32 and matched
+the resulting frame digest to the workload manifest for every clip.
+
+Each signed binary and its packaged helper replayed all 38 recordings
+on AC. These are inference requests in milliseconds at p50 / p95 / p99.
+The recorder visits ran in the order `8d12dd9`, `0b5ac7f`, `fbf98bb`,
+then the installed `6446c11` binary from an isolated configuration.
+
+| Build | Under 5 s (n=8) | 5–15 s (n=24) | 15–30 s (n=6) |
+| --- | --- | --- | --- |
+| Installed `6446c11` | 97.7 / 103.4 / 103.4 | 96.7 / 134.8 / 135.1 | 197.5 / 330.6 / 330.6 |
+| Sparse expert projections `8d12dd9` | 91.8 / 99.6 / 99.6 | 92.7 / 129.0 / 129.5 | 180.2 / 323.9 / 323.9 |
+| Verified suffix `fbf98bb` | 92.8 / 100.2 / 100.2 | 92.0 / 128.3 / 129.5 | 180.4 / 273.5 / 273.5 |
+| Earlier long previews `0b5ac7f` | 94.6 / 100.0 / 100.0 | 92.8 / 129.4 / 129.5 | 179.7 / 272.0 / 272.0 |
+
+Every raw result matched the manifest text. All four builds produced the
+same formatted result with trailing-period removal enabled, and 36 of
+38 raw results exercised that setting. On `8d12dd9`, the 5.83 s incident
+handoff and 8.95 s design review set the typical tail. The 14.55 s
+design review took 111.2 ms.
+
+A separate six-clip visit bracketed both long changes with the starting
+build. Its first and last tail requests took 319.5 and 322.7 ms. Suffix
+recovery took 273.8 ms and adding earlier drafts took 271.6 ms. Both
+the 17.95 s incident handoff and 24.59 s field report benefited from
+suffix recovery. On the complete 38-clip visits, the incremental tail
+difference from earlier drafts was −1.5 ms (paired 95% interval −2.6 to
++3.4 ms). The earlier roughly 50 ms incremental result applies to the
+twice-converted field-report recording.
+
+The four full recorder reports, source identities and formatter checks
+are in `artifacts/performance/overnight-nov30/native-all-{installed,start,suffix,earlier}/`.
+The four-arm long comparison is in `native-long-order/results.json`.
+
+On a separate traced visit, all nine source recordings had their expected
+PCM digest at the helper's HTTP boundary. River restoration, project
+update and design review took 15.5, 16.3 and 17.0 ms to encode.
+Their first full-audio verification passes took 86.1, 88.4 and 90.2 ms.
+All offered tokens matched and there were no recovery rounds. The
+5.83 s incident and 8.95 s design excerpts each needed one recovery round,
+costing 42.2 and 30.5 ms on the traced starting build.
+
+For the three terminal previews, the two routed-expert projections were
+timed on 261, 275 and 289 actual positions, each with six routes. Across
+all 23 layers, the first projection took 24.1–24.7 ms with the installed
+operator and 22.1–22.9 ms with the sparse register implementation.
+The second took 24.0–24.3 ms and 22.1–22.7 ms respectively. Each timing
+is the median of seven alternating evaluations on captured inputs.
+All 517,334,400 BF16 output values matched bit for bit.
+See `native-projections.json` and `native-recovery-long/stages.json`.
