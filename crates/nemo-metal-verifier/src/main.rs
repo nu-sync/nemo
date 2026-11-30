@@ -11,6 +11,7 @@ use std::{
     io::{self, Read, Write},
     path::Path,
     ptr::NonNull,
+    time::Instant,
 };
 
 type Metal<T> = Retained<ProtocolObject<T>>;
@@ -23,6 +24,7 @@ struct Verifier {
     pipelines: HashMap<String, Metal<dyn MTLComputePipelineState>>,
     weights: HashMap<String, Buffer>,
     blocks: Vec<u8>,
+    profile: bool,
 }
 fn size(x: usize, y: usize, z: usize) -> MTLSize {
     MTLSize {
@@ -67,6 +69,7 @@ impl Verifier {
             pipelines: HashMap::new(),
             weights: HashMap::new(),
             blocks,
+            profile: std::env::var_os("NEMO_RUST_VERIFIER_PROFILE").is_some(),
         };
         let options = MTLCompileOptions::new();
         options.setLanguageVersion(MTLLanguageVersion::Version4_0);
@@ -217,14 +220,24 @@ impl Verifier {
         e.dispatchThreadgroups_threadsPerThreadgroup(size(n / 8, r.div_ceil(8), 1), size(32, 1, 1));
         Ok(out)
     }
-    fn command<T>(&self, work: impl FnOnce(&Encoder) -> Result<T>) -> Result<T> {
+    fn command<T>(&self, stage: &str, work: impl FnOnce(&Encoder) -> Result<T>) -> Result<T> {
         autoreleasepool(|_| {
+            let started = self.profile.then(Instant::now);
             let cmd = self.queue.commandBuffer().context("command buffer")?;
             let enc = cmd.computeCommandEncoder().context("encoder")?;
             let value = work(&enc)?;
             enc.endEncoding();
             cmd.commit();
+            let submitted = started.map(|_| Instant::now());
             cmd.waitUntilCompleted();
+            if let (Some(started), Some(submitted)) = (started, submitted) {
+                eprintln!(
+                    "[nvr1] {stage} submit_ms={:.3} wait_ms={:.3} gpu_ms={:.3}",
+                    (submitted - started).as_secs_f64() * 1000.0,
+                    submitted.elapsed().as_secs_f64() * 1000.0,
+                    (cmd.GPUEndTime() - cmd.GPUStartTime()) * 1000.0,
+                );
+            }
             if let Some(e) = cmd.error() {
                 bail!("Metal command failed: {e}")
             }
@@ -232,163 +245,170 @@ impl Verifier {
         })
     }
     fn forward(&self, bytes: &[u8], r: usize, heads: usize) -> Result<Vec<u8>> {
+        if self.profile {
+            eprintln!("[nvr1] pass rows={r} heads={heads}");
+        }
         let mut hidden = self.buffer(bytes)?;
         for (i, kind) in self.blocks.iter().enumerate() {
-            hidden = self.command(|e| {
-                let w = |key: &str| &self.weights[&format!("{i}.{key}")];
-                let linear =
-                    |x: &Buffer, key: &str, k, n| self.linear(e, x, &format!("{i}.{key}"), r, k, n);
-                let x = self.scratch(r * 2688 * 2)?;
-                self.run(
-                    e,
-                    "norm",
-                    &[&hidden, w("norm"), &x],
-                    &[2688],
-                    size(r * 672, 1, 1),
-                    size(672, 1, 1),
-                );
-                let y = match kind {
-                    b'M' => {
-                        let projected = linear(&x, "in", 2688, 10304)?;
-                        let conv = self.scratch(r * 6144 * 2)?;
-                        self.run(
-                            e,
-                            "convolution",
-                            &[&projected, w("conv"), w("bias"), &conv],
-                            &[],
-                            size(6144, r, 1),
-                            size(64, 1, 1),
-                        );
-                        let scan = self.scratch(r * 4096 * 2)?;
-                        self.run(
-                            e,
-                            "scan",
-                            &[&conv, &projected, w("a"), w("dt"), w("skip"), &scan],
-                            &[r as u32],
-                            size(32, 64, 64),
-                            size(32, 8, 1),
-                        );
-                        let gate = self.scratch(r * 4096 * 2)?;
-                        self.run(
-                            e,
-                            "gate_norm",
-                            &[&scan, &projected, w("gate_norm"), &gate],
-                            &[],
-                            size(8 * 32, r, 1),
-                            size(32, 1, 1),
-                        );
-                        linear(&gate, "out", 4096, 2688)?
-                    }
-                    b'*' => {
-                        let q = linear(&x, "q", 2688, 4096)?;
-                        let k = linear(&x, "k", 2688, 256)?;
-                        let v = linear(&x, "v", 2688, 256)?;
-                        let att = self.scratch(r * 4096 * 2)?;
-                        self.run(
-                            e,
-                            "attention",
-                            &[&q, &k, &v, &att],
-                            &[],
-                            size(32 * 32, r, 1),
-                            size(32, 1, 1),
-                        );
-                        linear(&att, "o", 4096, 2688)?
-                    }
-                    b'E' => {
-                        let rows = r * 6;
-                        let ids = self.scratch(rows * 4)?;
-                        let scores = self.scratch(rows * 4)?;
-                        let offsets = self.scratch(512)?;
-                        let inverse = self.scratch(rows * 4)?;
-                        self.run(
-                            e,
-                            "route",
-                            &[&x, w("router"), w("correction"), &ids, &scores],
-                            &[],
-                            size(r * 128, 1, 1),
-                            size(128, 1, 1),
-                        );
-                        self.run(
-                            e,
-                            "bucket",
-                            &[&ids, &offsets, &inverse],
-                            &[rows as u32],
-                            size(128, 1, 1),
-                            size(32, 1, 1),
-                        );
-                        let packed = self.scratch(rows * 2688 * 2)?;
-                        self.run(
-                            e,
-                            "pack",
-                            &[&x, &inverse, &packed],
-                            &[],
-                            size(2688, rows, 1),
-                            size(64, 1, 1),
-                        );
-                        let project = |key: &str, inp: &Buffer, n: usize| -> Result<Buffer> {
-                            let out = self.scratch(rows * n * 2)?;
+            hidden = self.command(
+                std::str::from_utf8(std::slice::from_ref(kind)).unwrap(),
+                |e| {
+                    let w = |key: &str| &self.weights[&format!("{i}.{key}")];
+                    let linear = |x: &Buffer, key: &str, k, n| {
+                        self.linear(e, x, &format!("{i}.{key}"), r, k, n)
+                    };
+                    let x = self.scratch(r * 2688 * 2)?;
+                    self.run(
+                        e,
+                        "norm",
+                        &[&hidden, w("norm"), &x],
+                        &[2688],
+                        size(r * 672, 1, 1),
+                        size(672, 1, 1),
+                    );
+                    let y = match kind {
+                        b'M' => {
+                            let projected = linear(&x, "in", 2688, 10304)?;
+                            let conv = self.scratch(r * 6144 * 2)?;
                             self.run(
                                 e,
-                                key,
-                                &[
-                                    inp,
-                                    w(key),
-                                    w(&format!("{key}.scales")),
-                                    w(&format!("{key}.factor")),
-                                    &offsets,
-                                    &out,
-                                ],
-                                &[rows as u32],
-                                size(n / 64 * 32, rows.min(rows.div_ceil(32) + 127) * 2, 2),
-                                size(32, 2, 2),
+                                "convolution",
+                                &[&projected, w("conv"), w("bias"), &conv],
+                                &[],
+                                size(6144, r, 1),
+                                size(64, 1, 1),
                             );
-                            Ok(out)
-                        };
-                        let up = project("fc1", &packed, 1856)?;
-                        self.run(
-                            e,
-                            "relu2",
-                            &[&up],
-                            &[],
-                            size(rows * 1856, 1, 1),
-                            size(128, 1, 1),
-                        );
-                        let down = project("fc2", &up, 2688)?;
-                        let shared = linear(&x, "up", 2688, 3712)?;
-                        self.run(
-                            e,
-                            "relu2",
-                            &[&shared],
-                            &[],
-                            size(r * 3712, 1, 1),
-                            size(128, 1, 1),
-                        );
-                        let shared = linear(&shared, "down", 3712, 2688)?;
-                        let out = self.scratch(r * 2688 * 2)?;
-                        self.run(
-                            e,
-                            "combine",
-                            &[&down, &inverse, &scores, &shared, &hidden, &out],
-                            &[],
-                            size(2688, r, 1),
-                            size(64, 1, 1),
-                        );
-                        return Ok(out);
-                    }
-                    _ => unreachable!(),
-                };
-                self.run(
-                    e,
-                    "residual",
-                    &[&y, &hidden],
-                    &[],
-                    size(r * 2688, 1, 1),
-                    size(128, 1, 1),
-                );
-                Ok(y)
-            })?;
+                            let scan = self.scratch(r * 4096 * 2)?;
+                            self.run(
+                                e,
+                                "scan",
+                                &[&conv, &projected, w("a"), w("dt"), w("skip"), &scan],
+                                &[r as u32],
+                                size(32, 64, 64),
+                                size(32, 8, 1),
+                            );
+                            let gate = self.scratch(r * 4096 * 2)?;
+                            self.run(
+                                e,
+                                "gate_norm",
+                                &[&scan, &projected, w("gate_norm"), &gate],
+                                &[],
+                                size(8 * 32, r, 1),
+                                size(32, 1, 1),
+                            );
+                            linear(&gate, "out", 4096, 2688)?
+                        }
+                        b'*' => {
+                            let q = linear(&x, "q", 2688, 4096)?;
+                            let k = linear(&x, "k", 2688, 256)?;
+                            let v = linear(&x, "v", 2688, 256)?;
+                            let att = self.scratch(r * 4096 * 2)?;
+                            self.run(
+                                e,
+                                "attention",
+                                &[&q, &k, &v, &att],
+                                &[],
+                                size(32 * 32, r, 1),
+                                size(32, 1, 1),
+                            );
+                            linear(&att, "o", 4096, 2688)?
+                        }
+                        b'E' => {
+                            let rows = r * 6;
+                            let ids = self.scratch(rows * 4)?;
+                            let scores = self.scratch(rows * 4)?;
+                            let offsets = self.scratch(512)?;
+                            let inverse = self.scratch(rows * 4)?;
+                            self.run(
+                                e,
+                                "route",
+                                &[&x, w("router"), w("correction"), &ids, &scores],
+                                &[],
+                                size(r * 128, 1, 1),
+                                size(128, 1, 1),
+                            );
+                            self.run(
+                                e,
+                                "bucket",
+                                &[&ids, &offsets, &inverse],
+                                &[rows as u32],
+                                size(128, 1, 1),
+                                size(32, 1, 1),
+                            );
+                            let packed = self.scratch(rows * 2688 * 2)?;
+                            self.run(
+                                e,
+                                "pack",
+                                &[&x, &inverse, &packed],
+                                &[],
+                                size(2688, rows, 1),
+                                size(64, 1, 1),
+                            );
+                            let project = |key: &str, inp: &Buffer, n: usize| -> Result<Buffer> {
+                                let out = self.scratch(rows * n * 2)?;
+                                self.run(
+                                    e,
+                                    key,
+                                    &[
+                                        inp,
+                                        w(key),
+                                        w(&format!("{key}.scales")),
+                                        w(&format!("{key}.factor")),
+                                        &offsets,
+                                        &out,
+                                    ],
+                                    &[rows as u32],
+                                    size(n / 64 * 32, rows.min(rows.div_ceil(32) + 127) * 2, 2),
+                                    size(32, 2, 2),
+                                );
+                                Ok(out)
+                            };
+                            let up = project("fc1", &packed, 1856)?;
+                            self.run(
+                                e,
+                                "relu2",
+                                &[&up],
+                                &[],
+                                size(rows * 1856, 1, 1),
+                                size(128, 1, 1),
+                            );
+                            let down = project("fc2", &up, 2688)?;
+                            let shared = linear(&x, "up", 2688, 3712)?;
+                            self.run(
+                                e,
+                                "relu2",
+                                &[&shared],
+                                &[],
+                                size(r * 3712, 1, 1),
+                                size(128, 1, 1),
+                            );
+                            let shared = linear(&shared, "down", 3712, 2688)?;
+                            let out = self.scratch(r * 2688 * 2)?;
+                            self.run(
+                                e,
+                                "combine",
+                                &[&down, &inverse, &scores, &shared, &hidden, &out],
+                                &[],
+                                size(2688, r, 1),
+                                size(64, 1, 1),
+                            );
+                            return Ok(out);
+                        }
+                        _ => unreachable!(),
+                    };
+                    self.run(
+                        e,
+                        "residual",
+                        &[&y, &hidden],
+                        &[],
+                        size(r * 2688, 1, 1),
+                        size(128, 1, 1),
+                    );
+                    Ok(y)
+                },
+            )?;
         }
-        let ids = self.command(|e| {
+        let ids = self.command("head", |e| {
             let norm = self.scratch(r * 2688 * 2)?;
             self.run(
                 e,
