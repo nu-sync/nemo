@@ -153,8 +153,12 @@ impl Player {
 mod tests {
     use super::*;
 
+    // NSSound initializes a shared macOS file-type cache during player construction.
+    static SOUND_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn bundled_marimba_decodes_with_the_expected_recording_cues() {
+        let _guard = SOUND_TEST.lock().unwrap();
         let player = Player::new().unwrap();
         assert!((player.marimba.start.duration() - 0.580).abs() < 0.005);
         assert!((player.marimba.stop.duration() - 0.788).abs() < 0.005);
@@ -162,6 +166,7 @@ mod tests {
 
     #[test]
     fn bundled_packs_decode_all_three_auditioned_cues() {
+        let _guard = SOUND_TEST.lock().unwrap();
         let player = Player::new().unwrap();
         for (pack, durations) in [
             (SoundPack::HandyMarimba, [0.580, 0.788, 0.520]),
@@ -179,6 +184,7 @@ mod tests {
 
     #[test]
     fn unavailable_macos_pack_falls_back_for_every_cue() {
+        let _guard = SOUND_TEST.lock().unwrap();
         let mut player = Player::new().unwrap();
         player.macos = None;
         for cue in [Cue::Start, Cue::Stop, Cue::Complete] {
