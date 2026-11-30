@@ -448,6 +448,43 @@ class DraftTests(unittest.TestCase):
         for predictions in (None, old_target[:6]):
             self.assertIs(supported_recovery_draft(natural, offered, 1, 8, 100, 24, {1}, predictions), natural)
 
+    def test_shifted_six_uses_original_source_positions_for_each_supported_extra_id(self):
+        from nemo_mtp import supported_recovery_draft
+
+        natural = list(range(10, 18))
+        for prefix, accepted in (([2, 3, 4], 3), ([2, 3, 4, 5, 6, 7, 8], 3)):
+            offered = prefix + natural[-6:] + list(range(30, 65))
+            expected_end = accepted + 1 + len(natural)
+            source_end = len(prefix) + 6
+            self.assertNotEqual(source_end, expected_end)
+            old_targets = offered.copy()
+            old_targets[source_end + 13] = 222
+            result = supported_recovery_draft(natural, offered, accepted, 8, 100, 48, {1}, old_targets, True)
+            self.assertEqual(result, natural + list(range(30, 43)))
+            self.assertIs(supported_recovery_draft(natural, offered, accepted, 8, 100, 24, {1}, old_targets), natural)
+
+    def test_unsupported_or_ambiguous_shift_preserves_every_ordinary_mtp_token(self):
+        from nemo_mtp import supported_recovery_draft
+
+        natural = list(range(10, 18))
+        offered = [2, 3, 4, *natural[-6:], *range(30, 65)]
+        wrong_first_extra = offered.copy()
+        wrong_first_extra[9] = 222
+        duplicate = offered + natural[-6:]
+        for old, predictions in ((offered, wrong_first_extra), (duplicate, duplicate), (offered, offered[:11])):
+            self.assertIs(supported_recovery_draft(natural, old, 3, 8, 100, 48, {1}, predictions, True), natural)
+        eos = natural[:-1] + [1]
+        self.assertIs(supported_recovery_draft(eos, offered, 3, 8, 100, 48, {1}, offered, True), eos)
+
+    def test_an_exact_same_position_proposal_keeps_priority_with_duplicate_substrings(self):
+        from nemo_mtp import supported_recovery_draft
+
+        natural = list(range(10, 18))
+        offered = [2, 99, *natural, *range(30, 65), *natural[-6:]]
+        expected = supported_recovery_draft(natural, offered, 1, 8, 100, 48, {1}, offered)
+        self.assertEqual(len(expected), 48)
+        self.assertEqual(supported_recovery_draft(natural, offered, 1, 8, 100, 48, {1}, offered, True), expected)
+
     def test_old_target_disagreement_vetoes_or_clips_at_the_first_unconfirmed_extra_id(self):
         from nemo_mtp import supported_recovery_draft
 
