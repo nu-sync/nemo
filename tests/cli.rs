@@ -615,3 +615,24 @@ fn copy_last_reports_actual_clipboard_result() {
         }
     }
 }
+
+#[test]
+fn explicit_recording_commands_accept_only_the_requested_direction() {
+    for (wire, args, response, ok) in [
+        ("start\n", ["start"], "starting", true),
+        ("start\n", ["start"], "recording", true),
+        ("start\n", ["start"], "busy", false),
+        (
+            "start\n",
+            ["start"],
+            "microphone-permission-required",
+            false,
+        ),
+        ("stop\n", ["stop"], "stopping", true),
+        ("stop\n", ["stop"], "already-stopped", true),
+        ("stop\n", ["stop"], "unknown command", false),
+    ] {
+        let output = with_control_reply(wire, response, &args);
+        assert_eq!(output.status.success(), ok);
+    }
+}

@@ -113,6 +113,10 @@ enum Command {
         #[arg(long)]
         confirm_launch: bool,
     },
+    /// Begin a recording. Repeating this while recording keeps the same session.
+    Start,
+    /// Finish a recording. Repeating this leaves the microphone stopped.
+    Stop,
     /// Start recording, or stop and transcribe.
     Toggle,
     /// Copy the latest remembered dictation to the clipboard.
@@ -527,6 +531,8 @@ fn execute() -> Result<()> {
         }
         Command::Run => run(config),
         Command::CopyLast => checked_control("copy-last", &["copied"]),
+        Command::Start => checked_control("start", &["starting", "recording"]),
+        Command::Stop => checked_control("stop", &["stopping", "already-stopped"]),
         Command::Toggle => remote("toggle"),
         Command::Cancel => remote("cancel"),
         Command::Status { json: false } => remote("status"),
@@ -1236,7 +1242,7 @@ fn run(mut config: Config) -> Result<()> {
                     "sha256": executable_sha256,
                 })
                 .to_string()
-            } else if matches!(command, "copy-last" | "status-json") {
+            } else if matches!(command, "copy-last" | "status-json" | "start" | "stop") {
                 let (reply, receiver) = mpsc::channel();
                 if proxy
                     .send_event(Event::Control(command.into(), reply))
@@ -1369,6 +1375,7 @@ fn run(mut config: Config) -> Result<()> {
     };
     let recording_proxy = event_loop.create_proxy();
     let mut next_id = 0;
+    let mut stop_on_open = None;
     let mut last_toggle = Instant::now() - Duration::from_secs(1);
     let shortcut = config.hotkey.clone();
     let render_controls = move |state: &State,
@@ -1584,6 +1591,7 @@ fn run(mut config: Config) -> Result<()> {
                 let _ = proxy.send_event(Event::RuntimePrepared(result));
             });
         }
+        let mut start_reply = None;
         let action = match event {
             TaoEvent::UserEvent(Event::IndicatorAction(action)) => {
                 action.command(state.indicator_phase()).map(str::to_owned)
@@ -1848,13 +1856,33 @@ fn run(mut config: Config) -> Result<()> {
                     let _ = reply.send(snapshot.to_string());
                     return;
                 }
-                let response = match command.as_str() {
-                    "copy-last" if matches!(state, State::Working { kind: WorkKind::Deliver, .. } | State::Canceling { .. }) => "busy",
-                    "copy-last" => copy_dictation(&last_dictation),
-                    _ => "unknown command",
-                };
-                let _ = reply.send(response.into());
-                return;
+                match (command.as_str(), &state) {
+                    ("start", State::Idle) => {
+                        start_reply = Some(reply);
+                        Some("start".into())
+                    }
+                    ("stop", State::Recording { .. }) => {
+                        let _ = reply.send("stopping".into());
+                        Some("stop".into())
+                    }
+                    _ => {
+                        let response = match (command.as_str(), &state) {
+                            ("start", State::Starting { id, .. }) if stop_on_open != Some(*id) => "starting",
+                            ("start", State::Recording { .. }) => "recording",
+                            ("start", _) => "busy",
+                            ("stop", State::Starting { id, .. }) => {
+                                stop_on_open = Some(*id);
+                                "stopping"
+                            }
+                            ("stop", _) => "already-stopped",
+                            ("copy-last", State::Working { kind: WorkKind::Deliver, .. } | State::Canceling { .. }) => "busy",
+                            ("copy-last", _) => copy_dictation(&last_dictation),
+                            _ => "unknown command",
+                        };
+                        let _ = reply.send(response.into());
+                        return;
+                    }
+                }
             }
             TaoEvent::UserEvent(Event::Action(action)) => Some(action),
             TaoEvent::UserEvent(Event::RecordingStarted(id, result)) => {
@@ -1889,7 +1917,7 @@ fn run(mut config: Config) -> Result<()> {
                             }
                     }
                 }
-                None
+                (stop_on_open.take() == Some(id) && matches!(state, State::Recording { .. })).then(|| "stop".into())
             }
             TaoEvent::NewEvents(tao::event::StartCause::ResumeTimeReached { .. }) => match &state {
                 State::Recording { started, .. }
@@ -2159,11 +2187,11 @@ fn run(mut config: Config) -> Result<()> {
                 };
                 set_status("Downloading model");
             }
-            "toggle" | "shortcut-toggle" | "setup-start" | "stop" => {
+            "toggle" | "shortcut-toggle" | "setup-start" | "start" | "stop" => {
                 if action == "stop" && !matches!(state, State::Recording { .. }) {
                     return;
                 }
-                if action != "stop" && last_toggle.elapsed() < Duration::from_millis(200) {
+                if !matches!(action.as_str(), "start" | "stop") && last_toggle.elapsed() < Duration::from_millis(200) {
                     return;
                 }
                 last_toggle = Instant::now();
@@ -2177,6 +2205,9 @@ fn run(mut config: Config) -> Result<()> {
                         telemetry::begin_dictation();
                         let permissions = permissions::Snapshot::current();
                         if !permissions.recording_allowed() {
+                            if let Some(reply) = start_reply {
+                                let _ = reply.send("microphone-permission-required".into());
+                            }
                             preferences.show(Pane::Setup);
                             set_status("Enable Microphone");
                             telemetry::finish_dictation(telemetry::Ending::Failed(
@@ -2189,6 +2220,9 @@ fn run(mut config: Config) -> Result<()> {
                         let canceled = Arc::new(AtomicBool::new(false));
                         let _ = jobs.send(prepare(&preload_canceled));
                         state = State::Starting { id, canceled };
+                        if let Some(reply) = start_reply {
+                            let _ = reply.send("starting".into());
+                        }
                         set_status("Opening microphone");
                         let proxy = recording_proxy.clone();
                         let seconds = config.max_recording_seconds;
