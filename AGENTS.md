@@ -1,5 +1,9 @@
 # Repository Guidelines
 
+## Model Scope
+
+Nemo's speech recognition is built around **NVIDIA Nemotron 3.5 Transcribe 30B-A4B**. Keep inference changes and performance experiments on this model. Optimize how Nemo runs it, including work performed during recording. Switching to a different speech recognition model, including Nemotron Speech Streaming, is outside the project's scope. [Model manifest](models/manifest.json)
+
 ## Project Inspiration
 
 Nemo is heavily inspired by [Handy](https://github.com/cjpais/Handy). Use [research-handy](.agents/skills/research-handy/SKILL.md) to find features in its docs and trace their implementation when building additional features.
