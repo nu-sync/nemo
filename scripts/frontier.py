@@ -89,6 +89,8 @@ def summary_of(results, output):
     """What the outer loop needs from one run."""
     comparison, verdict = results["comparison"], results.get("verdict") or {}
     low, high = comparison["total"]["interval"]
+    quality = results.get("quality") or {}
+    unverified = set(quality.get("unstable") or []) | set(quality.get("unaccepted") or [])
     return {"stage": stage_of(results), "started": results.get("started"), "output": output,
             "commit": (results.get("revision") or {}).get("commit"),
             "speed": verdict.get("speed", "not judged"),
@@ -97,7 +99,8 @@ def summary_of(results, output):
             **{f"{rank}_percent": round(100 * (comparison[rank]["ratio"] - 1), 1)
                for rank in ("p50", "p95", "p99") if rank in comparison},
             "noise_percent": round(100 * (results.get("noise") or {}).get("total", 0), 1),
-            "transcripts_changed": len((results.get("quality") or {}).get("changed") or {})}
+            "transcripts_changed": len(quality.get("changed") or {}),
+            **({"unverified_transcripts": len(unverified)} if unverified else {})}
 
 
 def attach(idea, results, output):
@@ -111,6 +114,8 @@ def attach(idea, results, output):
     if run["transcripts_changed"]:
         return (f"{run['transcripts_changed']} transcripts changed. Stop: that is the maintainer's decision, "
                 "however much time it saves.")
+    if run.get("unverified_transcripts"):
+        return "Verify exact transcripts against a stable, accepted reference before using this run."
     recent = [entry["speed"] for entry in idea["runs"][-PATIENCE:]]
     if len(recent) == PATIENCE and "faster" not in recent:
         return f"{PATIENCE} runs in a row without a gain. Drop it, or say what has changed before another."
@@ -133,10 +138,12 @@ def unmet(idea, evidence, accepted):
         return ("a run changed transcripts. Keeping it needs the maintainer's decision: pass "
                 "--maintainer-accepted once they have given it")
     real = [run for run in idea["runs"] if run["stage"] == "real-time"]
-    if any(run["speed"] == "faster" for run in real):
+    if any(run["speed"] == "faster" and not run.get("unverified_transcripts") for run in real):
         return None
     if (evidence or "").strip():
         return None
+    if real and real[-1].get("unverified_transcripts"):
+        return "its real-time run needs exact transcripts from a stable, accepted reference"
     if real:
         return f"its real-time run was {real[-1]['speed']}, not faster"
     return ("no real-time run is attached, and only real-time runs count against the goal. For a change "
