@@ -2085,3 +2085,43 @@ excerpts. The recorder inputs, raw text and formatted text matched on
 all 24. The clips come from six source recordings. The 24.15 s and
 28.10 s river excerpts set the merged p95 and p99. See
 `artifacts/performance/overnight-nov30/pooled-long-installed.json`.
+
+## Reuse the pause suffix after verifying its correction
+
+On the 5.83 s incident recording, the full-audio model emits “checked.”
+The scheduled draft already contains that word, and the completed pause
+draft contains the continuation. Nemo can skip the ordinary 12-token
+MTP rollout when the two drafts corroborate the suffix and the first
+target scores support every proposed token. It verifies the same width
+with the full target. The score check kept ordinary recovery in both
+deliberate wrong-word controls.
+
+Two paced visits in opposite orders replayed the same 24 original
+5–15 s clips. The request percentiles were:
+
+| Order | Stock p50 / p95 / p99 | Candidate p50 / p95 / p99 |
+| --- | --- | --- |
+| Stock first | 93.24 / 130.85 / 132.41 ms | 93.31 / 118.21 / 129.12 ms |
+| Candidate first | 92.34 / 130.63 / 131.18 ms | 92.22 / 118.73 / 128.95 ms |
+
+Pooling the two visits lowered p50 / p95 / p99 by 0.18 / 12.13 / 3.30 ms.
+The paired clip-resampling intervals were [−1.45, +0.42],
+[−12.43, +0.52] and [−12.13, −0.34] ms. All 38 standard recordings
+matched in raw and formatted text. Across the same typical clips,
+whole-recording device GPU power moved by +0.02 W with stock first and
+−0.63 W with the candidate first. Sampled median helper footprint moved
+by −5.4 and +3.4 MB. Both cold candidate visits reached first text in
+2.46–2.48 s. The comparable stock visit took 2.47 s, and the opening stock
+visit took 5.00 s. All four returned the same text.
+
+With the first short request in the same position, short-clip p99 was
+111.36 versus 113.92 ms in stock-first order and 116.77 versus 117.03 ms
+in candidate-first order. The optimization only runs on 5–15 s audio.
+The 24.59 s field-report guard moved from 257.7 to 261.5 ms in
+stock-first order and from 257.5 to 254.1 ms in candidate-first order.
+The 28.10 s river guard moved from 357.1 to 353.5 ms in the first order.
+Every raw and formatted transcript and selected preview length matched.
+The measured ranks and resource samples are under
+`artifacts/performance/overnight-nov30/`, in `followup-ranks.json`,
+`followup-085550`, `followup-short-reverse`, `followup-first-use`,
+`followup-long-native` and `followup-field-report-reverse`.
