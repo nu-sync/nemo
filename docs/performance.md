@@ -1799,6 +1799,73 @@ The field report took 270.8, 268.8, 272.1 and 269.5 ms. Every visit
 returned the same two raw and formatted transcripts. See
 `native-cold-tail-bracket/results.json`.
 
+A closing original-source register visit confirmed the comparison in the
+opposite order. The installed request took 96.7 / 134.8 / 135.1 ms on the
+24 typical clips. The first sparse-kernel visit took 92.7 / 129.0 / 129.5
+ms and the closing visit took 91.9 / 128.8 / 130.4 ms. Other experiments
+ran between these visits. All 24 raw and formatted results matched.
+The paired 95% intervals on the closing differences were −4.9 to −3.3 ms
+at p50, −6.9 to −4.4 ms at p95 and −6.7 to −4.4 ms at p99.
+See `artifacts/performance/overnight-nov30/native-register-reverse.json`.
+
+## Verify a longer recovery draft after the first rejected token
+
+The full verifier already computes one greedy prediction at every offered
+position. Predictions after a rejection depend on the old prefix. They can
+suggest more tokens to check. Only the next full target pass can emit them
+under the corrected prefix.
+
+For a 5–30 second final request at the default draft depth of eight, Nemo
+keeps the ordinary MTP proposals. If those proposals match the selected
+preview, it can append consecutive IDs that the first target predicted at
+those positions. On a long recording, a unique six-token match also lets
+the suffix start up to four positions earlier or later. After all 48 tokens
+of an older splice verify, one more such extension can use the ordinary
+next eight proposals. A missing witness, an ambiguous match or a different
+configured draft depth keeps the original recovery schedule.
+
+In controlled replays on original audio, the shifted match reduced the
+17.95 s incident and 19.25 s library from four recovery passes to two.
+The five passes on the 28.1 s river became four after a verified 48-token
+splice. In a deliberately wrong continuation after that splice, an
+unconditional rejoin added a sixth pass and about 33 ms. Checking both
+the eight ordinary proposals and the first target's scores retained five
+passes. Another altered continuation cost 44 ms when the shifted match
+was used alone. Requiring the existing target predictions removed that
+penalty. All emitted tokens still went through greedy full-audio verification.
+
+Two paired real-time passes of the six-clip long helper suite reduced
+total request time 4.5% (paired 95% interval 0.3–8.8%) and p95 and
+p99 each fell 5.7% (0.7–12.8%). The median moved less than 0.1%.
+The local evidence is in
+`artifacts/performance/overnight-nov30/{combined-long-paced,native-combined-positive,native-combined-river}`
+and `resume-verified-splice/guard-first/audit.json`.
+
+On 38 original captures through the signed Rust recorder, all raw and
+formatted transcripts matched. The 36 inputs ending in a period also
+exercised the installed formatter. The six 15–30 s requests moved from
+180.7 / 272.3 / 272.3 ms on the preceding memory-saving build to
+179.8 / 254.2 / 254.2 ms with longer verified recovery. Incident handoff
+fell 36.5 ms and field report fell 15.2 ms. On 24 typical recordings,
+92.6 / 129.5 / 132.3 became 93.6 / 129.1 / 130.8 ms. On eight short
+recordings, 93.1 / 100.2 / 100.2 became 93.2 / 100.4 / 100.4 ms.
+
+The 7.04 s incident clip moved from 85.9 to 100.1 ms on that visit
+despite an identical 17-token preview. It crossed the median rank. In
+a recovery, stock, recovery replay it took 85.7, 88.1 and 86.3 ms.
+The ordinary median control measured 92.4, 91.8 and 92.2 ms. All six
+raw and formatted responses matched. See `native-recovery-median-bracket`.
+
+During the full visits, median process footprint was 25.91 GB in both
+arms and device GPU power averaged 11.84 and 11.83 W. A separate
+four-visit comparison on the 24.59 s field report used the same signed
+Rust controller and recording window. Each order saved 16.6 ms on the
+request. The Python process used 0.29 and 0.20 fewer CPU joules. Device
+GPU energy fell 0.35 and 2.36 J. Device CPU plus GPU energy moved
+−11.49 and +7.15 J, with 11.00 J between stock visits. The inference
+and per-process energy results are in `native-combined-all` and
+`mtp-compact-gemv/field-pid-combined-product` in the same local directory.
+
 ## A rejected comma sets the tail on 18 longer recordings
 
 Eighteen further excerpts span 15.40–29.85 seconds. They contain 413.6
@@ -1817,6 +1884,28 @@ contained the correction. In a traced visit, reusing one of them verified
 all 48 proposed tokens in the next round. Local evidence is in
 `artifacts/performance/overnight-nov30/native-additional-{start,suffix}`
 and `native-extended-tail-trace`.
+
+On another complete visit to these 18 original excerpts, the shipped older
+preview splice (`0b5ac7f`) took 203.9 / 374.2 / 374.2 ms. It removed a
+further 43 ms on the slowest recording and all 18 transcripts still
+matched. The interval for the tail difference across excerpts was −43.0 to
++1.2 ms. The six-clip frozen set and this set measure different recordings.
+See `artifacts/performance/overnight-nov30/native-extended-builds.json`.
+
+The longer verified recovery measured 202.1 / 354.2 / 354.2 ms on those
+18 excerpts, down from 203.9 / 374.2 / 374.2 ms. Seventeen of the 18
+exercised trailing-period removal. Every raw and formatted result matched.
+
+Combining the six original long recordings and the 18 extra excerpts
+distinguishes the two tail ranks. Each build used the same signed helper
+for both visits. The 24-clip p50 / p95 / p99 was 192.7 / 324.9 / 470.0 ms
+on the sparse-register build, 197.3 / 276.4 / 374.2 ms on the first
+older-draft build and 192.6 / 254.4 / 354.2 ms with longer recovery.
+The 19.25 s library set p95 before this change. Two distinct river excerpts
+of 24.15 and 28.10 s now set p95 and p99. Eleven of the 24 excerpts come
+from that source. The extended 18 share 10.71 s with the original long
+six and 39.68 s with all 38 standard clips. This is a fixed replay of
+six source recordings. See `native-combined-extended` and `pooled-long.json`.
 
 A separate probe preserved the original eight-bit codes for dense ASR
 and Mamba projections and decoded them during the multiplication.

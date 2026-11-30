@@ -313,7 +313,7 @@ def sorted_padding(lm, positions):
     return max(0, -(-SORTED_MOE_ROWS // top_k) - positions) if top_k else 0
 
 
-def verified_preview(lm, embeddings, hint, checkpoint=None, eos=()):
+def verified_preview(lm, embeddings, hint, checkpoint=None, eos=(), first_pass=None, min_rejected=17):
     cache, draft_cache = lm.make_cache(), [KVCache()]
     for layer in cache:
         if isinstance(layer, MambaCache):
@@ -325,6 +325,10 @@ def verified_preview(lm, embeddings, hint, checkpoint=None, eos=()):
     predictions = mx.argmax(lm.lm_head(hidden[:, -(len(hint) + 1):])[0], axis=-1).tolist()
     accepted = next((i for i, t in enumerate(hint) if t != predictions[i]), len(hint))
     current = predictions[accepted]
+    if first_pass is not None and current not in eos and len(hint) - accepted >= min_rejected:
+        # The ordinary argmax already synchronized these IDs. Downstream IDs were
+        # conditioned on the original rejected hint, so they can only choose a draft.
+        first_pass.extend(predictions)
     # A terminal target prediction ends the request before any decode cache is read.
     if current in eos:
         return (None, None, None, current), hint[:accepted]
@@ -354,7 +358,8 @@ def prefill(lm, embeddings, checkpoint):
 
 
 def unique_anchor(tokens, suffix, expected_end):
-    matches = [start + 3 for start in range(len(tokens) - 2) if tokens[start:start + 3] == suffix]
+    width = len(suffix)
+    matches = [end for end in range(width, len(tokens) + 1) if tokens[end - width:end] == suffix]
     if len(matches) == 1 and abs(matches[0] - expected_end) <= 4:
         return matches[0]
     return None
@@ -397,6 +402,60 @@ def alternate_draft(offered, alternates, confirmed, depth, remaining):
     return chosen
 
 
+def extend_recovery_draft(proposals, offered, accepted, depth, remaining, limit, eos):
+    """Spend another full MTP breadth only after the selected suffix matches the natural draft."""
+    start = accepted + 1
+    size = min(len(offered) - start, remaining - 1, limit)
+    if not proposals or proposals[-1] in eos or size - len(proposals) < depth:
+        return proposals
+    if offered[start:start + len(proposals)] != proposals:
+        return proposals
+    return offered[start:start + size]
+
+
+def supported_suffix_length(offered, first_pass, start, limit, eos):
+    """Count the consecutive offered IDs the original verifier predicted at these same positions."""
+    end = min(len(offered), start + limit)
+    if not first_pass or len(first_pass) < end:
+        return 0
+    position = start
+    while position < end and offered[position] == first_pass[position] and offered[position] not in eos:
+        position += 1
+    return position - start
+
+
+def extend_verified_splice(proposals, offered, start, remaining, first_pass):
+    """Extend the ordinary MTP draft from the original offer after a fully verified splice."""
+    if (not proposals or len(first_pass or ()) != len(offered) + 1
+            or offered[start:start + len(proposals)] != proposals):
+        return proposals
+    # Keep a supported EOS eligible. The verifier trims the combined draft at its first EOS.
+    width = supported_suffix_length(offered, first_pass, start, min(24, remaining - 1), ())
+    return offered[start:start + width] if width > len(proposals) else proposals
+
+
+def supported_recovery_draft(proposals, offered, accepted, depth, remaining, limit, eos, first_pass, allow_shift=False):
+    """Keep the full MTP proposal and append a suffix corroborated by its original target positions."""
+    if not first_pass:
+        return proposals
+    end = accepted + 1 + len(proposals)
+    candidate = extend_recovery_draft(proposals, offered, accepted, depth, remaining, limit, eos)
+    if candidate is proposals:
+        if not allow_shift or len(proposals) != depth or depth < 6 or proposals[-1] in eos:
+            return proposals
+        join = unique_anchor(offered, proposals[-6:], end)
+        if join is None or join == end:
+            return proposals
+        end = join
+        extra_limit = min(limit, remaining - 1) - len(proposals)
+        candidate = proposals + offered[end:end + max(0, extra_limit)]
+    width = len(candidate) - len(proposals)
+    if width < depth:
+        return proposals
+    count = supported_suffix_length(offered, first_pass, end, width, eos)
+    return candidate[:len(proposals) + count] if count >= depth else proposals
+
+
 def punctuation_draft(tokenizer, offered, accepted, actual, remaining):
     """Offer the old suffix with the first word recased for the new punctuation."""
     period, comma = tokenizer.convert_tokens_to_ids([".", ","])
@@ -430,10 +489,14 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
     k = min(len(hint), limit, max_tokens - 1)
     hint = list(hint[:k])
     offered = hint
+    long_recording = 15 < audio_seconds <= 30
+    first_pass = [] if checkpoint is None and depth == 8 and 5 <= audio_seconds <= 30 else None
     state = None
     with mx.stream(generation_stream):
         if hint and len(embeddings) + k <= PREFILL_CHUNK:
-            state, hint = verified_preview(lm, embeddings, hint, checkpoint=checkpoint, eos=eos if checkpoint is None else ())
+            state, hint = verified_preview(lm, embeddings, hint, checkpoint=checkpoint,
+                                           eos=eos if checkpoint is None else (), first_pass=first_pass,
+                                           min_rejected=8 if long_recording else 17)
             stages.mark("verify_hint")
         elif checkpoint is None and 0 < (filler := sorted_padding(lm, len(embeddings))) < max_tokens:
             # Verification keeps a filler token only where greedy decoding emits it anyway,
@@ -447,7 +510,6 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
     stages.count(hint_offered=k, hint_accepted=len(hint))
     rejected = k - len(hint)
     typical = 5 <= audio_seconds <= 15 and 3 <= len(hint) <= k <= PREVIEW_TOKENS
-    long_recording = 15 < audio_seconds <= 30
     # A long draft can disagree at the first word and still contain the rest.
     # Reanchor only after an ordinary target round verifies a unique three-token match.
     recover_hint = checkpoint is None and k <= fit and rejected >= 8 and (typical or long_recording)
@@ -469,6 +531,7 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
         if initial_draft:
             stages.count(alternate_proposals=len(initial_draft))
     first_recovery = True
+    splice_start = None
     while remaining and current not in eos:
         # The caller handled the tokens yielded so far.
         stages.mark("emit")
@@ -481,6 +544,9 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
                 proposals = initial_draft
             elif recover_hint:
                 proposals = reanchor_hint(offered, confirmed, depth, remaining)
+            extend = (first_recovery and recover_hint and not proposals
+                      and (long_recording or rejected - 1 >= 2 * depth))
+            full_older_splice = first_recovery and long_recording and len(proposals) == 48 and bool(first_pass)
             first_recovery = False
             if proposals:
                 recover_hint = False
@@ -494,12 +560,25 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
                     draft_hidden = lm.mtp(embedding, draft_hidden[:, -1:], draft_cache)
             if draft_tokens:
                 proposals = mx.stack(draft_tokens).tolist()
+            if splice_start is not None:
+                extended = extend_verified_splice(proposals, offered, splice_start, remaining, first_pass)
+                if extended is not proposals:
+                    stages.count(resumed_splice_extra=len(extended) - len(proposals))
+                    proposals = extended
+                splice_start = None
             stages.mark("draft")
             # Keep the original verification batch shape when a draft hits EOS.
             for i, token in enumerate(proposals):
                 if token in eos:
                     proposals = proposals[:i + 1]
                     break
+            if extend:
+                limit = 48 if long_recording else 24
+                extended = supported_recovery_draft(
+                    proposals, offered, len(hint), depth, remaining, limit, eos, first_pass, allow_shift=long_recording)
+                if extended is not proposals:
+                    stages.count(agreement_extra=len(extended) - len(proposals))
+                    proposals = extended
 
             for layer in cache:
                 if isinstance(layer, MambaCache):
@@ -523,6 +602,9 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
             if widened and accepted < 8:
                 depth = 8
                 widened = False
+            if full_older_splice and accepted == 48:
+                # The fully verified splice and its bonus locate the next old position.
+                splice_start = unique_anchor(offered, output[-3:], len(confirmed) + len(output))
             if recover_hint:
                 confirmed.extend(output)
             # The round that ends the transcript needs no caches for a next round.

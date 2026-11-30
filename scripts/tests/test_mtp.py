@@ -341,6 +341,30 @@ class DraftTests(unittest.TestCase):
                                              audio_seconds=21, alternates=[older])
                     self.assertEqual(list(tokens), list(range(1, 18)))
 
+        # An inserted old token puts the verified 48-token splice's bonus at old
+        # position 56. The next normal draft must rejoin at 57 and keep all eight IDs.
+        model.config.eos_token_id = [87]
+        older = list(range(1, 16))
+        with patch.object(model.llm, "lm_head", side_effect=lambda h: ((h + 1) == mx.arange(128)).astype(mx.float32)), \
+             patch("nemo_mtp.propose", next_token):
+            for wrong_at, depth, width in ((None, 8, 17), (57, 8, 8), (65, 8, 8), (35, 8, None), (None, 3, None)):
+                with self.subTest(splice_error=wrong_at, draft_depth=depth):
+                    offered = [*range(1, 7), 111, *range(7, 74)]
+                    if wrong_at is not None:
+                        offered[wrong_at] = 111
+                    model.llm.backbone.verification_batches.clear()
+                    with patch("nemo_mtp.extend_verified_splice", wraps=nemo_mtp.extend_verified_splice) as resume:
+                        result = verified_tokens(model, mx.zeros((2, 1)), None, depth, 100,
+                                                 offered, audio_seconds=28.1, alternates=[older])
+                        self.assertEqual(list(result), list(range(1, 88)))
+                    if width is None:
+                        resume.assert_not_called()
+                    else:
+                        resume.assert_called_once()
+                        self.assertEqual(resume.call_args.args[:3], (list(range(57, 65)), offered, 57))
+                        self.assertIn(list(range(56, 57 + width)), model.llm.backbone.verification_batches)
+
+
     def test_stage_clock_charges_each_interval_to_the_stage_that_ends_it(self):
         import nemo_mtp
 
@@ -410,6 +434,117 @@ class DraftTests(unittest.TestCase):
                         prefill.assert_not_called()
                         verify.assert_called_once()
                         self.assertEqual(verify.call_args.args[2], offered[:expected])
+
+    def test_agreed_mtp_suffix_preserves_the_original_draft_and_respects_both_limits(self):
+        from nemo_mtp import extend_recovery_draft
+
+        natural = list(range(10, 18))
+        offered = [2, 99, *range(10, 70)]
+        for limit, remaining, width in ((24, 100, 24), (48, 100, 48), (48, 18, 17)):
+            with self.subTest(limit=limit, remaining=remaining):
+                result = extend_recovery_draft(natural, offered, 1, 8, remaining, limit, {1})
+                self.assertEqual(result, offered[2:2 + width])
+                self.assertEqual(result[:8], natural)
+
+    def test_an_eos_shifted_suffix_or_insufficient_extra_depth_keeps_the_ordinary_proposal(self):
+        from nemo_mtp import extend_recovery_draft
+
+        natural = list(range(10, 18))
+        offered = [2, 99, *range(10, 70)]
+        shifted = offered.copy()
+        shifted[7] = 200
+        for draft, old, remaining in ((natural, shifted, 100), ([*natural[:-1], 1], offered, 100),
+                                      (natural, offered[:17], 100), (natural, offered, 16), ([], offered, 100)):
+            with self.subTest(draft=draft, remaining=remaining):
+                self.assertIs(extend_recovery_draft(draft, old, 1, 8, remaining, 24, {1}), draft)
+        widened = offered[2:14]
+        self.assertIs(extend_recovery_draft(widened, offered[:24], 1, 12, 100, 24, {1}), widened)
+        self.assertEqual(extend_recovery_draft(widened, offered[:26], 1, 12, 100, 24, {1}), offered[2:26])
+
+    def test_old_target_ids_only_gate_additional_mtp_positions(self):
+        from nemo_mtp import supported_recovery_draft
+
+        natural = list(range(10, 18))
+        offered = [4, 99, *range(10, 70)]
+        old_target = offered.copy()
+        old_target[1:10] = [200] * 9
+        self.assertEqual(supported_recovery_draft(natural, offered, 1, 8, 100, 24, {1}, old_target), offered[2:26])
+        for predictions in (None, old_target[:6]):
+            self.assertIs(supported_recovery_draft(natural, offered, 1, 8, 100, 24, {1}, predictions), natural)
+
+    def test_shifted_six_uses_original_source_positions_for_each_supported_extra_id(self):
+        from nemo_mtp import supported_recovery_draft
+
+        natural = list(range(10, 18))
+        for prefix, accepted in (([2, 3, 4], 3), ([2, 3, 4, 5, 6, 7, 8], 3)):
+            offered = prefix + natural[-6:] + list(range(30, 65))
+            expected_end = accepted + 1 + len(natural)
+            source_end = len(prefix) + 6
+            self.assertNotEqual(source_end, expected_end)
+            old_targets = offered.copy()
+            old_targets[source_end + 13] = 222
+            result = supported_recovery_draft(natural, offered, accepted, 8, 100, 48, {1}, old_targets, True)
+            self.assertEqual(result, natural + list(range(30, 43)))
+            self.assertIs(supported_recovery_draft(natural, offered, accepted, 8, 100, 24, {1}, old_targets), natural)
+
+    def test_unsupported_or_ambiguous_shift_preserves_every_ordinary_mtp_token(self):
+        from nemo_mtp import supported_recovery_draft
+
+        natural = list(range(10, 18))
+        offered = [2, 3, 4, *natural[-6:], *range(30, 65)]
+        wrong_first_extra = offered.copy()
+        wrong_first_extra[9] = 222
+        duplicate = offered + natural[-6:]
+        for old, predictions in ((offered, wrong_first_extra), (duplicate, duplicate), (offered, offered[:11])):
+            self.assertIs(supported_recovery_draft(natural, old, 3, 8, 100, 48, {1}, predictions, True), natural)
+        eos = natural[:-1] + [1]
+        self.assertIs(supported_recovery_draft(eos, offered, 3, 8, 100, 48, {1}, offered, True), eos)
+
+    def test_an_exact_same_position_proposal_keeps_priority_with_duplicate_substrings(self):
+        from nemo_mtp import supported_recovery_draft
+
+        natural = list(range(10, 18))
+        offered = [2, 99, *natural, *range(30, 65), *natural[-6:]]
+        expected = supported_recovery_draft(natural, offered, 1, 8, 100, 48, {1}, offered)
+        self.assertEqual(len(expected), 48)
+        self.assertEqual(supported_recovery_draft(natural, offered, 1, 8, 100, 48, {1}, offered, True), expected)
+
+    def test_old_target_disagreement_vetoes_or_clips_at_the_first_unconfirmed_extra_id(self):
+        from nemo_mtp import supported_recovery_draft
+
+        natural = list(range(10, 18))
+        offered = [4, 99, *range(10, 70)]
+        for supported_extra in (0, 4, 7, 8, 17):
+            with self.subTest(supported_extra=supported_extra):
+                old_target = offered.copy()
+                first_wrong = 2 + len(natural) + supported_extra
+                old_target[first_wrong] = 999
+                result = supported_recovery_draft(natural, offered, 1, 8, 100, 48, {1}, old_target)
+                if supported_extra < 8:
+                    self.assertIs(result, natural)
+                else:
+                    self.assertEqual(result, offered[2:first_wrong])
+
+    def test_verified_splice_retains_the_full_mtp_draft_when_either_witness_disagrees(self):
+        from nemo_mtp import extend_verified_splice
+
+        offered = list(range(100, 176))
+        start = 57
+        draft = offered[start:start + 8]
+        for mismatch in (start, start + 7, start + 8):
+            old_scores = [*offered, 11]
+            old_scores[mismatch] = 99
+            self.assertIs(extend_verified_splice(draft, offered, start, 100, old_scores), draft)
+        wrong_mtp = [99, *draft[1:]]
+        self.assertIs(extend_verified_splice(wrong_mtp, offered, start, 100, [*offered, 11]), wrong_mtp)
+        for absent in (None, [], offered[:-1]):
+            self.assertIs(extend_verified_splice(draft, offered, start, 100, absent), draft)
+        old_scores = [*offered, 11]
+        old_scores[start + 9] = 99
+        self.assertEqual(extend_verified_splice(draft, offered, start, 100, old_scores), offered[start:start + 9])
+        self.assertIs(extend_verified_splice(draft, offered, start, 9, [*offered, 11]), draft)
+        self.assertEqual(extend_verified_splice(draft, offered, start, 11, [*offered, 11]), offered[start:start + 10])
+
 
     def test_recovery_suffix_must_have_a_unique_nearby_anchor_and_extend_the_draft(self):
         from nemo_mtp import reanchor_hint
