@@ -54,6 +54,19 @@ class ColdLoaderTests(unittest.TestCase):
 
         self.assertIs(serve.finish_nemotron_load(model, Path("/local/model"), evaluate), tokenizer)
 
+    def test_ordinary_readiness_leaves_timestamp_weights_attached_for_alignment(self):
+        class TimestampModel(TokenizerModel):
+            def parameters(self):
+                return {"llm": self.arrays, "ctc_timestamp": self.ctc_timestamp}
+
+        model = TimestampModel(lambda loaded, path: loaded)
+        model.ctc_timestamp = {"decoder": object()}
+        original = model.ctc_timestamp
+        evaluate = Mock()
+        self.assertIs(serve.finish_nemotron_load(model, Path("/local/model"), evaluate), model)
+        evaluate.assert_called_once_with({"llm": model.arrays})
+        self.assertIs(model.parameters()["ctc_timestamp"], original)
+
     def test_weight_and_tokenizer_exceptions_retain_stock_precedence(self):
         model = TokenizerModel(Mock(side_effect=ValueError("invalid audio token")))
         evaluate = Mock(side_effect=OSError("bad checkpoint"))

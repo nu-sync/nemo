@@ -77,6 +77,10 @@ def finish_nemotron_load(model, path, evaluate):
     # The hook sets the two Python tokenizers and validates the audio token. The
     # main thread only touches this snapshot of already assigned weight arrays.
     parameters = model.parameters()
+    # The optional alignment head keeps its strictly assigned lazy weights.
+    # Ordinary dictation uses only the acoustic encoder and language model.
+    if getattr(model, "ctc_timestamp", None) is not None:
+        parameters.pop("ctc_timestamp", None)
     model.eval()
     hook = type(model).post_load_hook
     with ThreadPoolExecutor(max_workers=1) as pool:
