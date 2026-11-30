@@ -1748,3 +1748,53 @@ The second took 24.0–24.3 ms and 22.1–22.7 ms respectively. Each timing
 is the median of seven alternating evaluations on captured inputs.
 All 517,334,400 BF16 output values matched bit for bit.
 See `native-projections.json` and `native-recovery-long/stages.json`.
+
+## Prepare the tokenizers while the local model loads
+
+The managed Nemotron checkpoint builds two local tokenizers and validates its
+audio token after assigning the weights. The helper can run that upstream hook
+while MLX evaluates the already assigned parameter arrays. Both must finish
+before Rust sees a ready helper.
+
+On an M5 Max with a warm filesystem cache and new helper processes, the
+reverse-order control and candidate took 2.59 and 2.05 s from launch to the
+first unhinted text. The first stock visit in the other order took 5.32 s.
+Eight additional visits included the recording wake and one second of
+recording time after readiness. Median time from launch to first text was
+3.53 s with serial loading and 2.99 s with both operations in progress.
+Both orders used the same launcher, Python environment, lockfile and model.
+
+The native cold-recording probe starts the Rust worker and capture concurrently.
+It uses original fixture PCM, simulates the observed 125 ms microphone opening
+time and stops the clock at formatted stdout. In the first 500 ms recording
+the serial and overlapping loaders took 1.66 and 1.02 s after Stop.
+Running the overlapping loader first gave 1.14 s for the candidate and
+1.44 s for stock. At 1 s of capture the second visit order gave 0.54 and
+0.98 s respectively. The 2 s and 5 s recordings gave both loaders time
+to finish before Stop. In the
+historical field log, eight of 434 delivered MLX dictations still had a cold
+load outstanding after audio finalization. They lasted 1.34–3.15 s. All 196
+typical recordings in that history had completed any cold load by then.
+
+All 38 original-source recordings returned their exact frozen transcripts.
+Thirty-six exercised final-period removal, with identical formatted output.
+The 24 warm 5–15 s requests measured 92.3 / 128.5 / 129.8 ms. Memory after the
+first unhinted text was the same 24.62 GB of active MLX buffers. In the
+eight recording-wake visits median process lifetime physical peaks were
+26.650 GB for stock and 26.647 GB for the candidate. Per-visit device CPU
+plus GPU energy through first text and worker completion ranged from 43.2
+to 56.1 J for stock and from 42.4 to 46.6 J for the candidate. The
+unhinted reverse-order visits used median CPU / GPU energy of 26.3 / 18.9 J
+and 24.3 / 18.8 J respectively.
+
+The same-path cold visits, receipt of first text, resource counters and
+original-source results are under
+`artifacts/performance/overnight-nov30/{cold-load-research/production,cold-stop-research,native-cold-priority}`.
+
+One complete six-clip visit raised the long p99 from 272.0 to 282.9 ms
+on the 17.95 s incident handoff. Four more paced visits to that recording
+and the 24.59 s field report used candidate, stock, stock and candidate
+in order. The incident request took 271.7, 275.3, 271.9 and 273.9 ms.
+The field report took 270.8, 268.8, 272.1 and 269.5 ms. Every visit
+returned the same two raw and formatted transcripts. See
+`native-cold-tail-bracket/results.json`.
