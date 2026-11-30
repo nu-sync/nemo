@@ -74,7 +74,8 @@ HOLD_MS = 2500
 # How the daemon starts the helper: src/network.rs.
 HELPER_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 SANDBOX = ROOT / "scripts/local-only.sb"
-IDENTITY_FILES = ("mlx-runner.sh", "mlx-serve.py", "mlx-serve.py.lock", "nemo_mtp.py", "nemo_registers.py")
+IDENTITY_FILES = ("mlx-runner.sh", "mlx-serve.py", "mlx-serve.py.lock", "nemo_mtp.py", "nemo_registers.py",
+                  "nemo_prefix.py", "nemo_prefix_storage.py", "nemo_prepare_prompt_banks.py")
 PERCENTILES = ("p50", "p95", "p99")
 JUDGED = ("total", *PERCENTILES)
 MEASURES = (("typical", "Typical clip"), ("total", "Total time"), *((name, name) for name in PERCENTILES))

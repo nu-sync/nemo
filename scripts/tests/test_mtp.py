@@ -2,7 +2,7 @@ import importlib.util
 from pathlib import Path
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -10,6 +10,125 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 @unittest.skipUnless(importlib.util.find_spec("mlx_audio"), "requires the MLX helper environment")
 class DraftTests(unittest.TestCase):
+    def test_missing_prefix_module_releases_lease_and_uses_stock(self):
+        from contextlib import contextmanager
+        import nemo_mtp
+
+        events = []
+
+        @contextmanager
+        def acquire(total):
+            events.append(("acquire", total))
+            try:
+                yield ("borrowed tensors",), False
+            finally:
+                events.append(("release", total))
+
+        scores = [91]
+        with patch.dict(sys.modules, {"nemo_prefix": None}), \
+             patch.object(nemo_mtp, "_prefix_provider", SimpleNamespace(acquire=acquire)), \
+             patch.object(nemo_mtp, "verified_preview", return_value="ordinary") as ordinary:
+            self.assertEqual(nemo_mtp._verified_final_with_prefix(object(), [2], [5], first_pass=scores),
+                             "ordinary")
+        self.assertEqual(events, [("acquire", 2), ("release", 2)])
+        self.assertEqual(scores, [91])
+        self.assertIs(ordinary.call_args.kwargs["first_pass"], scores)
+
+    def test_prefix_allocation_or_type_failure_uses_fresh_stock_caches(self):
+        from contextlib import nullcontext
+        import nemo_mtp
+        import nemo_prefix
+
+        provider = SimpleNamespace(acquire=lambda _: nullcontext(((), False)))
+        for failure in (MemoryError, TypeError):
+            with self.subTest(failure=failure):
+                failed_cache, fresh_cache = [], []
+                lm, embedding = MagicMock(), MagicMock()
+                lm.make_cache.side_effect = (failed_cache, fresh_cache)
+                scores = [91]
+                with patch.object(nemo_mtp, "_prefix_provider", provider), \
+                     patch.object(nemo_prefix, "matches", return_value=True), \
+                     patch.object(nemo_prefix, "run_target", side_effect=failure) as shortened, \
+                     patch.object(nemo_mtp, "mx") as mx, \
+                     patch.object(nemo_mtp, "KVCache") as drafts, patch.object(nemo_mtp, "target_hidden") as stock:
+                    mx.argmax.return_value.tolist.return_value = [11, 12]
+                    state, accepted = nemo_mtp._verified_final_with_prefix(lm, embedding, [5], eos=(11,),
+                                                                          first_pass=scores)
+                self.assertEqual((state, accepted), ((None, None, None, 11), []))
+                self.assertIs(shortened.call_args.args[2], failed_cache)
+                self.assertIs(stock.call_args.args[2], fresh_cache)
+                self.assertEqual(drafts.call_count, 2)
+                self.assertEqual(scores, [91])
+
+    def test_failed_prefix_repair_discards_its_scores_before_ordinary_retry(self):
+        from contextlib import nullcontext
+        import nemo_mtp
+        import nemo_prefix
+
+        scores = [91]
+        provider = SimpleNamespace(acquire=lambda _: nullcontext((("borrowed tensors",), False)))
+        result = object()
+
+        def broken(lm, embeddings, hint, checkpoint, eos, first_pass, min_rejected, prefix):
+            first_pass.append(17)
+            raise RuntimeError("incomplete rollback")
+
+        def stock(*args, first_pass, **kwargs):
+            self.assertEqual(first_pass, [91])
+            first_pass.append(23)
+            return result
+
+        with patch.object(nemo_mtp, "_prefix_provider", provider), \
+             patch.object(nemo_prefix, "matches", return_value=True), \
+             patch.object(nemo_mtp, "_verify", side_effect=broken) as shortened, \
+             patch.object(nemo_mtp, "verified_preview", side_effect=stock) as ordinary:
+            self.assertIs(nemo_mtp._verified_final_with_prefix(object(), [2], [5], first_pass=scores), result)
+        shortened.assert_called_once()
+        ordinary.assert_called_once()
+        self.assertEqual(scores, [91, 23])
+
+    def test_completed_prefix_lease_publishes_scores_and_one_use(self):
+        from contextlib import contextmanager
+        import nemo_mtp
+        import nemo_prefix
+
+        events = []
+        scores = []
+
+        @contextmanager
+        def acquire(total):
+            events.append(("acquire", total))
+            yield ("borrowed tensors",), True
+            events.append(("release", total))
+
+        provider = SimpleNamespace(acquire=acquire, applied=lambda n: events.append(("applied", n)))
+        result = object()
+
+        def verified(lm, embeddings, hint, checkpoint, eos, first_pass, min_rejected, prefix):
+            first_pass.append(13)
+            return result
+
+        with patch.object(nemo_mtp, "_prefix_provider", provider), \
+             patch.object(nemo_prefix, "matches", return_value=True), \
+             patch.object(nemo_mtp, "_verify", side_effect=verified), \
+             patch.object(nemo_mtp, "verified_preview", side_effect=AssertionError("unexpected fallback")):
+            self.assertIs(nemo_mtp._verified_final_with_prefix(object(), [2], [5], first_pass=scores), result)
+        self.assertEqual(scores, [13])
+        self.assertEqual(events, [("acquire", 2), ("release", 2), ("applied", 2)])
+
+    def test_changed_prompt_witness_uses_ordinary_verifier_before_seeding(self):
+        from contextlib import nullcontext
+        import nemo_mtp
+        import nemo_prefix
+
+        provider = SimpleNamespace(acquire=lambda _: nullcontext((("another prompt",), True)))
+        with patch.object(nemo_mtp, "_prefix_provider", provider), \
+             patch.object(nemo_prefix, "matches", return_value=False), \
+             patch.object(nemo_mtp, "_verify", side_effect=AssertionError("borrowed an incompatible state")), \
+             patch.object(nemo_mtp, "verified_preview", return_value="ordinary") as ordinary:
+            self.assertEqual(nemo_mtp._verified_final_with_prefix(object(), [2], [5]), "ordinary")
+        ordinary.assert_called_once()
+
     def test_recording_prepares_registers_once_and_keeps_stock_on_failure(self):
         import nemo_mtp
 

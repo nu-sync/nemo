@@ -45,6 +45,9 @@ const RUNTIME_FILES: &[&str] = &[
     "mlx-runner.sh",
     "nemo_mtp.py",
     "nemo_registers.py",
+    "nemo_prefix.py",
+    "nemo_prefix_storage.py",
+    "nemo_prepare_prompt_banks.py",
 ];
 
 /// Hash the helper files packaged into `Contents/Resources/runtime`.
