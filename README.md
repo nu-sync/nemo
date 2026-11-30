@@ -89,6 +89,8 @@ Keep the destination app focused until paste finishes. **Cancel** in Nemo’s me
 
 Click Nemo’s menu-bar dot or run `nemo menu` to open the menu. Choose **Copy Last Dictation** to copy your latest transcript again. Nemo keeps one transcript in memory until you quit.
 
+Agents can run `nemo start` and `nemo stop` to control recording. Use `nemo status --json` to match the recording ID with its delivery outcome. Run `nemo copy-last` to recover the latest transcript directly to the clipboard. The [autonomous operations skill](.agents/skills/operate-nemo/SKILL.md) includes an acoustic acceptance check.
+
 The menu bar dot is gray when idle, red when recording, and amber during setup or transcription. Left Option and Option used with another key keep their normal behavior.
 
 The indicator appears above the Dock on the display containing your pointer. It lets clicks pass through and keeps your destination app focused.
