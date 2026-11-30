@@ -2074,3 +2074,14 @@ forms matched. One of 37 captured offer pairs admitted the rule. The
 full 24-clip percentile comparison and resource checks remain open.
 See `artifacts/performance/overnight-nov30/canonical-post-rejection/`
 and `native-target-correction/`.
+
+## Direct comparison with the installed build on all 24 long clips
+
+Across 24 recordings lasting 15–30 seconds, the original-source replay
+measured 200.9 / 330.6 / 486.2 ms at p50 / p95 / p99 on installed
+revision `6446c11` and 192.6 / 254.4 / 354.2 ms on the merged recovery
+build. Each result pools the six standard clips and 18 additional
+excerpts. The recorder inputs, raw text and formatted text matched on
+all 24. The clips come from six source recordings. The 24.15 s and
+28.10 s river excerpts set the merged p95 and p99. See
+`artifacts/performance/overnight-nov30/pooled-long-installed.json`.
