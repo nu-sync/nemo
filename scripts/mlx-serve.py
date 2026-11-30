@@ -71,6 +71,51 @@ def weights(argument):
     raise SystemExit(f"mlx-serve: no NVFP4 weights at {MANAGED}; run: nemo backend setup mlx-audio")
 
 
+def finish_nemotron_load(model, path, evaluate):
+    from concurrent.futures import ThreadPoolExecutor
+
+    # The hook sets the two Python tokenizers and validates the audio token. The
+    # main thread only touches this snapshot of already assigned weight arrays.
+    parameters = model.parameters()
+    model.eval()
+    hook = type(model).post_load_hook
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            tokenized = pool.submit(hook, model, path)
+        except RuntimeError:  # A worker could not start. Finish the ordinary serial load.
+            evaluate(parameters)
+            return hook(model, path)
+        evaluate(parameters)
+        return tokenized.result()
+
+
+def load_local_model(path, default_load):
+    from mlx_audio.utils import load_config
+
+    path = Path(path)
+    config = load_config(path)
+    if (config.get("model_type") != "nemo_speechlm"
+            or config.get("architectures") != ["Nemotron3_5TranscribeForConditionalGeneration"]
+            or config.get("config_schema") or (path / "packed_manifest.json").is_file()):
+        return default_load(path, strict=True)
+
+    import mlx.core as mx
+    from mlx_audio.quantization.modelopt import prepare_modelopt_weights
+    from mlx_audio.stt.models.nemotron_transcribe import Model, ModelConfig
+    from mlx_audio.utils import apply_quantization, load_weights
+
+    # Same strict local checkpoint pipeline as mlx-audio at 93cfb9ff. Sanitizing
+    # first also establishes whether the checkpoint contains the alignment head.
+    config["model_path"] = str(path)
+    model = Model(ModelConfig.from_dict(config))
+    tensors = prepare_modelopt_weights(load_weights(path), config, path)
+    tensors = model.sanitize(tensors)
+    apply_quantization(model, config, tensors, model.model_quant_predicate)
+    model.load_weights(list(tensors.items()), strict=True)
+    del tensors
+    return finish_nemotron_load(model, path, mx.eval)
+
+
 def parse(argv):
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--host", default="127.0.0.1")
@@ -457,7 +502,7 @@ def main():
         from nemo_mtp import prepare_routed_kernels
 
         Thread(target=prepare_routed_kernels, daemon=True).start()
-    Handler.model = load(str(path), strict=True)
+    Handler.model = load_local_model(path, load)
     if Handler.draft:
         from nemo_mtp import SingleWindowEncoder, prepare_draft_head
 
