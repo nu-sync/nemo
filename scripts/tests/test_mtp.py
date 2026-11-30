@@ -293,6 +293,30 @@ class DraftTests(unittest.TestCase):
         self.assertIn("prefill", stages.ms)
         self.assertEqual((stages.counts["hint_offered"], stages.counts["passes"]), (0, 3))
 
+        # The first draft word is wrong. One ordinary target round establishes
+        # a unique match, after which a long recording can reuse the rest.
+        model.config.eos_token_id = [17]
+        offered = [29, *range(2, 17)]
+
+        def next_token(hidden, _draft, _head):
+            return (hidden[0, 0] + 1).astype(mx.int32)
+
+        def scores(hidden):
+            return ((hidden + 1) == mx.arange(32)).astype(mx.float32)
+
+        with patch.object(model.llm, "lm_head", side_effect=scores), patch("nemo_mtp.propose", next_token):
+            for seconds, reuses in ((15, False), (15.1, True), (30, True), (30.1, False)):
+                with self.subTest(recovery_seconds=seconds):
+                    model.llm.backbone.verification_batches.clear()
+                    tokens = verified_tokens(model, mx.zeros((2, 1)), None, 3, 24, offered, audio_seconds=seconds)
+                    self.assertEqual(list(tokens), list(range(1, 18)))
+                    self.assertEqual(list(range(5, 17)) in model.llm.backbone.verification_batches, reuses)
+
+            # The offer could not fit in the prefill and the target never scored it.
+            with patch("nemo_mtp.reanchor_hint", wraps=nemo_mtp.reanchor_hint) as reanchor:
+                tokens = verified_tokens(model, mx.zeros((511, 1)), None, 3, 24, offered, audio_seconds=20)
+                self.assertEqual(list(tokens), list(range(1, 18)))
+                reanchor.assert_not_called()
 
     def test_stage_clock_charges_each_interval_to_the_stage_that_ends_it(self):
         import nemo_mtp
