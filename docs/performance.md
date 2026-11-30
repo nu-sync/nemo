@@ -1841,6 +1841,25 @@ The local evidence is in
 `artifacts/performance/overnight-nov30/{combined-long-paced,native-combined-positive,native-combined-river}`
 and `resume-verified-splice/guard-first/audit.json`.
 
+On 38 original captures through the signed Rust recorder, all raw and
+formatted transcripts matched. The 36 inputs ending in a period also
+exercised the installed formatter. The six 15–30 s requests moved from
+180.7 / 272.3 / 272.3 ms on the preceding memory-saving build to
+179.8 / 254.2 / 254.2 ms with longer verified recovery. Incident handoff
+fell 36.5 ms and field report fell 15.2 ms. On 24 typical recordings,
+92.6 / 129.5 / 132.3 became 93.6 / 129.1 / 130.8 ms. On eight short
+recordings, 93.1 / 100.2 / 100.2 became 93.2 / 100.4 / 100.4 ms.
+
+During the full visits, median process footprint was 25.91 GB in both
+arms and device GPU power averaged 11.84 and 11.83 W. A separate
+four-visit comparison on the 24.59 s field report used the same signed
+Rust controller and recording window. Each order saved 16.6 ms on the
+request. The Python process used 0.29 and 0.20 fewer CPU joules. Device
+GPU energy fell 0.35 and 2.36 J. Device CPU plus GPU energy moved
+−11.49 and +7.15 J, with 11.00 J between stock visits. The inference
+and per-process energy results are in `native-combined-all` and
+`mtp-compact-gemv/field-pid-combined-product` in the same local directory.
+
 ## A rejected comma sets the tail on 18 longer recordings
 
 Eighteen further excerpts span 15.40–29.85 seconds. They contain 413.6
