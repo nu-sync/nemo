@@ -2246,3 +2246,20 @@ provisional. The 24-clip candidate visit averaged
 loaded in 2.05 s. These absolute values have no matched stock resource
 window in this visit. See `transcribe-frontier-nov30/wider-long-24` and
 `transcribe-frontier-nov30/wider-rank-stock`.
+
+## Evict the M5 Max verifier prefix after each eligible final
+
+I-063 reuses the 56 fixed leading prompt positions of the pinned Nemotron 3.5 Transcribe 30B-A4B. On 53 distinct native 5–15 s recording inputs, the most frequent verifier lengths were 154 and 193 (four each), followed by 191, 192 and 265 (three each). These were field-shaped endings and frozen original recordings. Under scheduled-preview pacing, all 24 typical clips had different lengths. Normal field telemetry does not identify the final token offer selected inside the helper.
+
+The experiment compared 129 tensors on each of 77 reconstructible calls. Three static banks passed the full verifier and cache comparisons at 44 of 48 lengths. The 289-position negative control differed in 4,051,696 words across 97 tensors. At lengths 146, 150 and 152, the saved prefix matched but the suffix diverged. All four use the ordinary verifier. The signed implementation also passed 184 comparisons of the downstream hidden states, logits, greedy decisions and repaired caches with actual or altered inputs.
+
+| M5 Max final inference requests | Installed p50 / p95 / p99 | Opt-in p50 / p95 / p99 |
+| --- | ---: | ---: |
+| 24 typical clips × 4 real-time paired rounds, n=96 per arm | 109.49 / 161.71 / 244.14 ms | 102.29 / 155.10 / 241.26 ms |
+| 3 field-shaped native recordings × 2 orders, n=6 per arm | 136.42 / 164.94 / 164.94 ms | 129.27 / 156.78 / 156.78 ms |
+
+Stock/candidate visit order reversed each round. Total time fell 2.74% (95% paired clip-bootstrap interval 1.85–3.67%). The 7.73 s recipe and 10.87 s field-report clips set p95 and p99. All 80/96 scored admissions joined their worker, evicted the file-backed pages and released the temporary buffer. Native capture and formatting matched the stored raw and formatted outputs on 38/38 original recordings. The optimization applied to 15/24 native typical recordings. In the smaller native comparison, the 286-position river request improved by 7.92 and 8.16 ms in opposite orders. Six requests give the same maximum for p95 and p99.
+
+A synchronous copy took 6.99% longer in a paired paced replay. Starting the read after Stop during encoding saved 3.56% and 2.83% in two prototype runs. One native prototype window produced a 195.08 ms river request with 0.01 ms exposed waiting for the bank. The signed candidate took 156.22 and 156.78 ms on that clip.
+
+Explicit preparation generated 46.94 MB of files in 11.7 s from 21.58 GB of authenticated local weights. Four helper loads per arm had medians of 1,586 ms installed and 1,939 ms enabled. Two pairs of whole-recording visits changed mean CPU power by −0.19 and +0.22 W, GPU power by +0.11 and −0.27 W, and the sampled median helper footprint by +6.45 and −10.57 MiB. Each admitted final allocated a temporary 15.65 MB buffer. The feature requires explicit preparation and an opt-in launcher. [Preparation and benchmark commands](benchmarking.md#benchmark-the-opt-in-prompt-prefix)
