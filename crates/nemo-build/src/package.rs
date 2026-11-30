@@ -17,9 +17,39 @@ pub struct Options {
     pub sign_identity: Option<String>,
 }
 
-pub fn signing_identity(existing: &Path) -> Result<Option<String>> {
-    if !existing.exists() {
+fn available_identities() -> Result<String> {
+    crate::run(Command::new("/usr/bin/security").args(["find-identity", "-v", "-p", "codesigning"]))
+}
+
+fn identities(list: &str) -> impl Iterator<Item = (&str, &str)> {
+    list.lines().filter_map(|line| {
+        let hash = line.split_whitespace().nth(1)?;
+        let (_, name) = line.split_once('"')?;
+        let (name, _) = name.rsplit_once('"')?;
+        (hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some((hash, name))
+    })
+}
+
+fn first_install_identity(list: &str) -> Result<Option<String>> {
+    let mut candidates =
+        identities(list).filter(|(_, name)| name.starts_with("Apple Development:"));
+    let Some((hash, name)) = candidates.next() else {
+        eprintln!(
+            "Using ad hoc signing. Changed builds may need new microphone and Accessibility grants."
+        );
         return Ok(None);
+    };
+    ensure!(
+        candidates.next().is_none(),
+        "Multiple Apple Development identities. Choose one with NEMO_SIGN_IDENTITY or select ad hoc signing with NEMO_SIGN_IDENTITY=-."
+    );
+    eprintln!("Signing Nemo with {name}");
+    Ok(Some(hash.to_owned()))
+}
+
+pub fn signing_identity(existing: &Path) -> Result<Option<String>> {
+    if !existing.try_exists()? {
+        return first_install_identity(&available_identities()?);
     }
     let details = Command::new("/usr/bin/codesign")
         .args(["-dv", "--verbose=4"])
@@ -34,27 +64,132 @@ pub fn signing_identity(existing: &Path) -> Result<Option<String>> {
         .lines()
         .find_map(|line| line.strip_prefix("Authority="))
     else {
+        eprintln!(
+            "Installed Nemo uses ad hoc signing. Changed builds may need permission approval again."
+        );
         return Ok(None);
     };
-    let identities = crate::run(Command::new("/usr/bin/security").args([
-        "find-identity",
-        "-v",
-        "-p",
-        "codesigning",
-    ]))?;
-    for line in identities.lines() {
-        if line.contains(&format!("\"{authority}\""))
-            && let Some(hash) = line
-                .split_whitespace()
-                .nth(1)
-                .filter(|hash| hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
-        {
+    for (hash, name) in identities(&available_identities()?) {
+        if name == authority {
             return Ok(Some(hash.to_owned()));
         }
     }
     anyhow::bail!(
         "The installed app's signing certificate is unavailable. Set NEMO_SIGN_IDENTITY to a usable identity"
     )
+}
+
+fn dependencies(source: &Path, native: &Path) -> Result<Vec<(String, PathBuf)>> {
+    let mut result = Vec::new();
+    let dependencies = crate::run(Command::new("/usr/bin/otool").arg("-L").arg(source))?;
+    for line in dependencies.lines().skip(1) {
+        let dependency = line.trim().split(" (").next().unwrap_or_default();
+        if dependency.starts_with("/System/") || dependency.starts_with("/usr/lib/") {
+            continue;
+        }
+        let dependency_name = Path::new(dependency)
+            .file_name()
+            .context("Runtime dependency has no filename")?;
+        if Some(dependency_name) == source.file_name() {
+            continue;
+        }
+        let candidates = [
+            PathBuf::from(dependency),
+            source.parent().unwrap().join(dependency_name),
+            native.join(dependency_name),
+            Path::new("/opt/homebrew/lib").join(dependency_name),
+        ];
+        let resolved = candidates
+            .into_iter()
+            .find(|path| path.is_file())
+            .with_context(|| format!("Cannot resolve {dependency} used by {}", source.display()))?;
+        result.push((dependency.to_owned(), resolved));
+    }
+    Ok(result)
+}
+
+// Cover every source copied into the bundle outside the binary and the helper receipt.
+pub fn bundle_inputs(root: &Path, native: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut files = std::collections::BTreeMap::new();
+    for name in [
+        "LICENSE",
+        "assets/sounds/Handy-MIT.txt",
+        "models/manifest.json",
+        "scripts/entitlements.plist",
+        "vendor/NeMo-Speech.cpp/LICENSE",
+        "vendor/NeMo-Speech.cpp/NOTICE",
+        "vendor/NeMo-Speech.cpp/THIRD_PARTY_NOTICES.md",
+    ] {
+        files.insert(name.to_owned(), root.join(name));
+    }
+    if root.join("models/LICENSE").is_file() {
+        files.insert("models/LICENSE".into(), root.join("models/LICENSE"));
+    }
+    let mut pending = vec![native.join("nemo-speech")];
+    while let Some(path) = pending.pop() {
+        let name = format!(
+            "runtime/{}",
+            path.file_name()
+                .context("Missing runtime filename")?
+                .to_string_lossy()
+        );
+        if files.contains_key(&name) {
+            continue;
+        }
+        pending.extend(
+            dependencies(&path, native)?
+                .into_iter()
+                .map(|(_, path)| path),
+        );
+        files.insert(name, path);
+    }
+    let mut digest = Sha256::new();
+    for (name, path) in files {
+        digest.update(name.as_bytes());
+        digest.update([0]);
+        digest.update(crate::sha256(&path)?);
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+pub fn signer_matches(app: &Path, requested: &str) -> Result<bool> {
+    if requested == "-" {
+        let result = Command::new("/usr/bin/codesign")
+            .args(["-dv", "--verbose=4"])
+            .arg(app)
+            .output()?;
+        return Ok(result.status.success()
+            && String::from_utf8_lossy(&result.stderr)
+                .lines()
+                .any(|line| line == "Signature=adhoc"));
+    }
+    // Test the installed leaf certificate, including when two keys have the same display name.
+    let list;
+    let hash = if requested.len() == 40 && requested.bytes().all(|b| b.is_ascii_hexdigit()) {
+        requested
+    } else {
+        list = available_identities()?;
+        let mut matches = identities(&list).filter(|(_, name)| name.contains(requested));
+        let Some((hash, _)) = matches.next() else {
+            return Ok(false);
+        };
+        ensure!(
+            matches.next().is_none(),
+            "Ambiguous signing identity. Set NEMO_SIGN_IDENTITY to the certificate fingerprint."
+        );
+        hash
+    };
+    Ok(Command::new("/usr/bin/codesign")
+        .args([
+            "--verify",
+            "-R",
+            &format!("=certificate leaf = H\"{hash}\""),
+        ])
+        .arg(app)
+        .output()?
+        .status
+        .success())
 }
 
 pub fn build(options: &Options) -> Result<PathBuf> {
@@ -123,32 +258,13 @@ pub fn build(options: &Options) -> Result<PathBuf> {
             .with_context(|| format!("Cannot copy {}", source.display()))?;
         let mode = fs::metadata(&destination)?.permissions().mode();
         fs::set_permissions(&destination, fs::Permissions::from_mode(mode | 0o200))?;
-        let dependencies = crate::run(Command::new("/usr/bin/otool").arg("-L").arg(&source))?;
         let mut changes = Command::new("/usr/bin/install_name_tool");
         let mut changed = false;
-        for line in dependencies.lines().skip(1) {
-            let dependency = line.trim().split(" (").next().unwrap_or_default();
-            if dependency.starts_with("/System/") || dependency.starts_with("/usr/lib/") {
-                continue;
-            }
-            let dependency_name = Path::new(dependency)
+        for (dependency, resolved) in dependencies(&source, &native)? {
+            let dependency_name = resolved
                 .file_name()
-                .context("Runtime dependency has no filename")?;
-            if dependency_name == name {
-                continue;
-            }
-            let candidates = [
-                PathBuf::from(dependency),
-                source.parent().unwrap().join(dependency_name),
-                native.join(dependency_name),
-                Path::new("/opt/homebrew/lib").join(dependency_name),
-            ];
-            let resolved = candidates
-                .into_iter()
-                .find(|path| path.is_file())
-                .with_context(|| {
-                    format!("Cannot resolve {dependency} used by {}", source.display())
-                })?;
+                .context("Dependency has no name")?
+                .to_owned();
             queue.push(resolved);
             changes.arg("-change").arg(dependency).arg(format!(
                 "@loader_path/{}",
@@ -226,7 +342,7 @@ pub fn build(options: &Options) -> Result<PathBuf> {
     fs::write(
         contents.join("Resources/install-receipt.json"),
         serde_json::to_vec_pretty(
-            &serde_json::json!({"source_sha256":source_sha256,"runtime_sha256":runtime_sha256,"version":options.version}),
+            &serde_json::json!({"source_sha256":source_sha256,"runtime_sha256":runtime_sha256,"bundle_inputs":bundle_inputs(&options.root,&native)?,"version":options.version}),
         )?,
     )?;
     sign(
@@ -293,7 +409,7 @@ mod tests {
         let output = build(&Options {
             root: root.path().to_owned(),
             binary,
-            native_dir: native,
+            native_dir: native.clone(),
             output: root.path().join("Nemo.app"),
             version: "9.8.7".into(),
             sign_identity: Some("-".into()),
@@ -308,6 +424,16 @@ mod tests {
             receipt["runtime_sha256"],
             crate::runtime_sha256(root.path()).unwrap()
         );
+        assert_eq!(
+            receipt["bundle_inputs"],
+            bundle_inputs(root.path(), &native).unwrap()
+        );
+        fs::write(root.path().join("models/manifest.json"), b"changed").unwrap();
+        assert_ne!(
+            receipt["bundle_inputs"],
+            bundle_inputs(root.path(), &native).unwrap()
+        );
+        assert!(signer_matches(&output, "-").unwrap());
         assert_eq!(receipt["version"], "9.8.7");
         crate::install::verify(&output).unwrap();
         let runtime = output.join("Contents/Resources/runtime");
@@ -328,5 +454,23 @@ mod tests {
         )
         .unwrap();
         assert!(crate::install::verify(&output).is_err());
+    }
+}
+
+#[cfg(test)]
+mod signing_tests {
+    use super::*;
+    #[test]
+    fn first_install_selects_only_an_unambiguous_development_identity() {
+        let hash = "1".repeat(40);
+        let dev = format!("1) {hash} \"Apple Development: Local\"");
+        let distribution = format!("2) {hash} \"Developer ID Application: Local\"");
+        assert!(first_install_identity("").unwrap().is_none());
+        assert!(first_install_identity(&distribution).unwrap().is_none());
+        assert_eq!(
+            first_install_identity(&format!("{dev}\n{distribution}")).unwrap(),
+            Some(hash)
+        );
+        assert!(first_install_identity(&format!("{dev}\n{dev}")).is_err());
     }
 }

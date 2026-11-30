@@ -113,9 +113,19 @@ See [advanced configuration](docs/development.md#configure) for shortcuts, recor
 
 ## Update
 
+From a clean checkout on `main`, run:
+
+```sh
+cargo xtask upgrade
+```
+
+This fetches `origin/main`, fast-forwards the checkout, builds Nemo, and confirms the new app is running. Your selected engine, weights, and settings are reused. The command reports the running app’s microphone and Accessibility grants and opens Setup & Repair if needed. To pick up the command in an older checkout, run `git pull --ff-only` once.
+
+On a fresh install Nemo uses a single available Apple Development identity automatically. A Mac without a suitable identity can build and run Nemo with ad hoc signing. macOS may require new grants after its executable changes. The standard upgrade stops before replacing an app with an incompatible identity. Use `cargo xtask upgrade --allow-permission-reset` only when you choose to accept that change. [Source upgrade and signing details](docs/development.md#safe-upgrades)
+
 With a signed prebuilt Nemo.app, choose **Setup & Repair → Install from File** and select the app. You can use the same action to reinstall. Nemo verifies the bundle, waits for an idle session, and checks that the replacement starts. For a command-line installation of a prebuilt app, use `nemo install --from /path/to/Nemo.app`.
 
-For an update from source, finish your current dictation, then run:
+If you originally installed the Cargo launcher directly from GitHub and have no checkout, update that launcher with:
 
 ```sh
 cargo install --locked --force --git https://github.com/nu-sync/nemo.git nemo-dictate

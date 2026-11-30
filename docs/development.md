@@ -15,7 +15,7 @@ A signed receipt records the original Cargo executable's SHA-256. Re-running the
 | `NEMO_DATA_DIR` | Absolute directory for configuration, models, logs, and build cache. |
 | `NEMO_APP_PATH` | Absolute destination ending in `.app`; defaults to `~/Applications/Nemo.app`. |
 | `NEMO_RUNTIME` | Override the inference executable when generating default configuration. |
-| `NEMO_SIGN_IDENTITY` | Explicit signing identity for packaging. Reuse the installed signing identity for local updates; a first unsigned build uses ad hoc signing. |
+| `NEMO_SIGN_IDENTITY` | Explicit signing identity for packaging. Overrides automatic selection. New installs prefer an available Apple Development identity. Updates reuse the installed authority. |
 
 For an isolated bootstrap test, set **both** `NEMO_DATA_DIR` and `NEMO_APP_PATH`. Changing only the data directory still uses the normal app destination. The launcher and installer forward data/runtime overrides when opening or restoring the app.
 
@@ -139,6 +139,13 @@ cargo run --locked -- preview-indicator --output artifacts/indicator-preview
 This previews Recording → Transcribing → hidden using the same native panel as dictation, feeds a synthetic sound envelope into the recording waveform, saves initial and successive PNGs of both visible states, and checks that their animation frames differ. It also checks panel visibility, the Transcribing label, first-click button behavior, stop/cancel callback routing, duplicate-click suppression, foreground-app preservation, and that hidden panels stop scheduling animation. It exits automatically without starting the daemon, opening the microphone, playing sounds, loading a model, or changing configuration. Omit `--output` to preview without saving images. Use this check when an audible dictation test would be disruptive; it does not verify the microphone, shortcut, transcription, or paste path.
 
 ### Safe upgrades
+
+For routine source upgrades, run `cargo xtask upgrade` on a clean `main` branch. It fetches the configured origin’s main branch and accepts only a fast-forward. A feature branch, uncommitted work, or local-only commits leave the running app alone. After a busy-app refusal, finish dictating and rerun the same command. Use `cargo xtask install` for an intentional build from local edits.
+
+Rerun the same upgrade after an interruption. A matching verified app and requested signer reuse the existing installation, including its running process and backup history. Two upgrades targeting the same checkout or app cannot run together. Replacement of an existing app uses an atomic filesystem exchange and keeps the prior bundle in the backups folder. If the installer itself is killed during launch confirmation, the next run checks the installed build again. The retained previous app is available for manual recovery if that build cannot start.
+
+On the first install, one available Apple Development identity is selected automatically. To choose among multiple certificates, set `NEMO_SIGN_IDENTITY` to the desired certificate fingerprint from `security find-identity -v -p codesigning`. Upgrades reuse the installed signing authority when its private key is available. Without an identity, ad hoc builds work, but a changed executable may need new microphone and Accessibility grants. To transition an existing installation to a chosen identity, run `NEMO_SIGN_IDENTITY=<fingerprint> cargo xtask upgrade --allow-permission-reset` once. Subsequent upgrades can reuse that identity.
+
 
 The installer copies and verifies the candidate before stopping an idle app, rejects upgrades during recording/transcription/downloads, retains the previous bundle in `~/Applications/.Nemo.backups/`, and restores it if replacement, signature verification, or launch fails. The daemon checks the safe-quit request on its event loop so a newly started recording cannot race the installer. An idle running app is reopened after a successful upgrade. Quit older versions that lack safe-quit support manually before installing. The configuration and model directory are retained.
 

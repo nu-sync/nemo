@@ -119,6 +119,8 @@ enum Command {
     Cancel,
     /// Open the running daemon's settings.
     Settings,
+    /// Report readiness after an upgrade and open Setup & Repair if attention is needed.
+    UpgradeStatus,
     /// Print the daemon's current state.
     Status,
     /// Load the model ahead of the next dictation.
@@ -518,6 +520,7 @@ fn execute() -> Result<()> {
         Command::Toggle => remote("toggle"),
         Command::Cancel => remote("cancel"),
         Command::Status => remote("status"),
+        Command::UpgradeStatus => report_upgrade(&config),
         Command::Identity => remote("identity"),
         Command::Settings => remote("settings"),
         Command::Warm => remote("warm"),
@@ -733,6 +736,42 @@ fn execute() -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn report_upgrade(config: &Config) -> Result<()> {
+    use readiness::{Activity, Blocker, Readiness};
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let state = loop {
+        let state: Readiness = serde_json::from_str(&control::send("readiness")?)?;
+        if (state.activity != Activity::Checking
+            && !state.blockers.contains(&Blocker::CheckingMicrophones))
+            || Instant::now() >= deadline
+        {
+            break state;
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    let grants: serde_json::Value = serde_json::from_str(&control::send("permissions")?)?;
+    println!(
+        "{} · microphone {} · Accessibility {} · engine {}",
+        state.summary(),
+        grants["microphone"].as_str().unwrap_or("unknown"),
+        if grants["accessibility"] == true {
+            "granted"
+        } else {
+            "unavailable"
+        },
+        config.backend.profile()
+    );
+    if state
+        .blockers
+        .iter()
+        .any(|b| *b != Blocker::CheckingMicrophones)
+        || (config.paste && grants["accessibility"] == false)
+    {
+        remote("setup")?;
+    }
+    Ok(())
 }
 
 fn remote(command: &str) -> Result<()> {

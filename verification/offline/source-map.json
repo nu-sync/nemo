@@ -1,6 +1,6 @@
 {
   "src/main.rs": {
-    "sha256": "998049c21a7e6c7ccf2d30ae9e791463d72ce473904639915455d34a0f3e8f3b",
+    "sha256": "1ba33a92539b9e6ce48aa8d7ee47b8436eb2ec0db2ac864bbe3ffda64b043f3d",
     "symbols": "run; Job::Download; recording worker",
     "mapping": "ChooseStartup, LockSuccess/Failure, BeginDownload, DropDownloadHelper, ReapDownloadHelper, Record"
   },

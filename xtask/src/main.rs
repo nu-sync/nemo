@@ -1,4 +1,5 @@
 mod privacy;
+mod upgrade;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
@@ -40,6 +41,12 @@ enum Task {
         #[arg(long)]
         no_launch: bool,
     },
+    /// Fast-forward a clean main checkout, then build, install and check the running app.
+    Upgrade {
+        /// Permit an identity change that may require new macOS grants.
+        #[arg(long)]
+        allow_permission_reset: bool,
+    },
     /// Prepare native tools, download the model, and install Nemo.
     Setup,
     /// Download or resume the pinned model files.
@@ -80,7 +87,10 @@ fn execute() -> Result<()> {
         Task::Package { output } => {
             let binary = timed("Build", build)?;
             let destination = destination(None)?;
-            let options = package_options(&root, binary, output, &destination)?;
+            let mut options = package_options(&root, binary, output)?;
+            if options.sign_identity.is_none() {
+                options.sign_identity = package::signing_identity(&destination)?;
+            }
             println!(
                 "{}",
                 timed("Package", || package::build(&options))?.display()
@@ -97,6 +107,9 @@ fn execute() -> Result<()> {
             allow_permission_reset,
             !no_launch,
         ),
+        Task::Upgrade {
+            allow_permission_reset,
+        } => upgrade::run_upgrade(&root, allow_permission_reset),
         Task::Setup => {
             native::prepare_tools()?;
             timed("Runtime", || native::build(&root))?;
@@ -241,7 +254,6 @@ fn package_options(
     root: &Path,
     binary: PathBuf,
     requested: Option<PathBuf>,
-    destination: &Path,
 ) -> Result<package::Options> {
     let metadata: Value = serde_json::from_str(&output(cargo().args([
         "metadata",
@@ -264,10 +276,7 @@ fn package_options(
         native_dir: root.join("vendor/NeMo-Speech.cpp/build/metal-server/bin"),
         output: requested.unwrap_or_else(|| root.join("dist/Nemo.app")),
         version,
-        sign_identity: match env::var("NEMO_SIGN_IDENTITY") {
-            Ok(identity) => Some(identity),
-            Err(_) => package::signing_identity(destination)?,
-        },
+        sign_identity: env::var("NEMO_SIGN_IDENTITY").ok(),
     })
 }
 
@@ -278,18 +287,25 @@ fn install_checkout(
     launch: bool,
 ) -> Result<()> {
     let binary = timed("Build", build)?;
-    let options = package_options(root, binary.clone(), None, &destination)?;
-    if env::var_os("NEMO_SIGN_IDENTITY").is_none()
-        && receipt_matches(
-            &destination,
-            &nemo_build::sha256(&binary)?,
-            &nemo_build::runtime_sha256(root)?,
-            &options.version,
-        )
-    {
+    let mut options = package_options(root, binary.clone(), None)?;
+    if receipt_matches(
+        &destination,
+        &nemo_build::sha256(&binary)?,
+        &nemo_build::runtime_sha256(root)?,
+        &options.version,
+        &package::bundle_inputs(root, &options.native_dir)?,
+    ) && match &options.sign_identity {
+        Some(requested) => package::signer_matches(&destination, requested)?,
+        None => true,
+    } {
         install::verify(&destination)?;
         println!("Installed payload is current: {}", destination.display());
     } else {
+        if options.sign_identity.is_none() {
+            options.sign_identity = package::signing_identity(&destination)?;
+        }
+        let staging = tempfile::tempdir()?;
+        options.output = staging.path().join("Nemo.app");
         let source = timed("Package", || package::build(&options))?;
         timed("Install", || {
             install::install_with(
@@ -307,6 +323,12 @@ fn install_checkout(
                     }
                 },
             )
+        }).map_err(|error| {
+            if error.is::<install::SigningIdentityChanged>() {
+                error.context("To accept new macOS grants on a source upgrade, rerun cargo xtask upgrade --allow-permission-reset. For a local build use cargo xtask install --allow-permission-reset")
+            } else {
+                error
+            }
         })?;
         println!("Installed {}", destination.display());
         return Ok(());
@@ -318,7 +340,7 @@ fn install_checkout(
     Ok(())
 }
 
-fn receipt_matches(app: &Path, hash: &str, runtime: &str, version: &str) -> bool {
+fn receipt_matches(app: &Path, hash: &str, runtime: &str, version: &str, inputs: &str) -> bool {
     fs::read(app.join("Contents/Resources/install-receipt.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -326,6 +348,7 @@ fn receipt_matches(app: &Path, hash: &str, runtime: &str, version: &str) -> bool
             receipt["source_sha256"] == hash
                 && receipt["runtime_sha256"] == runtime
                 && receipt["version"] == version
+                && receipt["bundle_inputs"] == inputs
         })
 }
 
@@ -447,32 +470,43 @@ mod tests {
         fs::create_dir_all(receipt.parent().unwrap()).unwrap();
         fs::write(
             receipt,
-            "{\"source_sha256\":\"new-binary\",\"runtime_sha256\":\"new-runtime\",\"version\":\"0.2.0\"}",
+            "{\"source_sha256\":\"new-binary\",\"runtime_sha256\":\"new-runtime\",\"version\":\"0.2.0\",\"bundle_inputs\":\"native+assets\"}",
         )
         .unwrap();
         assert!(receipt_matches(
             temporary.path(),
             "new-binary",
             "new-runtime",
-            "0.2.0"
+            "0.2.0",
+            "native+assets"
+        ));
+        assert!(!receipt_matches(
+            temporary.path(),
+            "new-binary",
+            "new-runtime",
+            "0.2.0",
+            "changed native library"
         ));
         assert!(!receipt_matches(
             temporary.path(),
             "old-binary",
             "new-runtime",
-            "0.2.0"
+            "0.2.0",
+            "native+assets"
         ));
         assert!(!receipt_matches(
             temporary.path(),
             "new-binary",
             "old-runtime",
-            "0.2.0"
+            "0.2.0",
+            "native+assets"
         ));
         assert!(!receipt_matches(
             temporary.path(),
             "new-binary",
             "new-runtime",
-            "0.1.0"
+            "0.1.0",
+            "native+assets"
         ));
     }
 }

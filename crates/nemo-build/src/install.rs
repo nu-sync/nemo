@@ -250,6 +250,15 @@ fn stop_idle(destination: &Path, execute: &Executor<'_>) -> Result<bool> {
         return Ok(false);
     }
     let executable = destination.join("Contents/MacOS/nemo");
+    let reply = execute(Command::new(&executable).arg("identity"))
+        .context("Cannot identify the running app. Quit the older Nemo when idle and retry.")?;
+    let identity = serde_json::from_str(&reply).context("Unexpected running app identity")?;
+    validate_identity(
+        &identity,
+        &executable.canonicalize()?,
+        &crate::sha256(&executable)?,
+    )
+    .context("Cannot safely stop this app using the selected data directory")?;
     let state = execute(Command::new(&executable).arg("status"))?;
     ensure!(
         !matches!(
@@ -287,6 +296,19 @@ impl Drop for InstallLock {
             libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
         }
     }
+}
+
+// Both paths are on the destination volume. macOS exchanges the directory entries in
+// one operation, so an interruption cannot leave the installed app path empty.
+fn swap_bundles(left: &Path, right: &Path) -> Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let left = CString::new(left.as_os_str().as_bytes())?;
+    let right = CString::new(right.as_os_str().as_bytes())?;
+    if unsafe { libc::renamex_np(left.as_ptr(), right.as_ptr(), libc::RENAME_SWAP) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("Cannot atomically exchange Nemo bundles");
+    }
+    Ok(())
 }
 
 pub fn install(options: &Options) -> Result<Option<PathBuf>> {
@@ -370,11 +392,15 @@ fn install_execute(
         None
     };
     let was_running = stop_idle(&destination, execute)?;
+    let mut published = false;
     let result = (|| {
         if let Some(backup) = &backup {
-            fs::rename(&destination, backup)?;
+            fs::rename(&staged, backup)?;
+            swap_bundles(backup, &destination)?;
+        } else {
+            fs::rename(&staged, &destination)?;
         }
-        fs::rename(&staged, &destination)?;
+        published = true;
         verify_with(&destination, execute)?;
         if was_running && options.launch {
             open_with(&destination, execute)?;
@@ -385,13 +411,14 @@ fn install_execute(
     if let Err(error) = result {
         let rollback = (|| -> Result<()> {
             if let Some(backup) = &backup {
-                if backup.exists() {
-                    if destination.exists() {
-                        fs::rename(&destination, temporary.path().join("failed.app"))?;
-                    }
-                    fs::rename(backup, &destination)?;
+                if published {
+                    swap_bundles(backup, &destination)?;
                 }
-            } else if destination.exists() {
+                // Move the rejected candidate under the temporary directory for cleanup.
+                if backup.exists() {
+                    fs::rename(backup, temporary.path().join("failed.app"))?;
+                }
+            } else if published {
                 fs::rename(&destination, temporary.path().join("failed.app"))?;
             }
             if was_running && destination.exists() {
@@ -509,6 +536,66 @@ mod tests {
     }
 
     #[test]
+    fn interruption_during_confirmation_retains_both_verified_bundles() {
+        const FIXTURE: &str = "NEMO_TEST_INTERRUPTED_INSTALL";
+        if let Some(root) = std::env::var_os(FIXTURE) {
+            install_with(&options(Path::new(&root)), |_| std::process::exit(77)).unwrap();
+            panic!("Confirmation callback did not run");
+        }
+        let root = tempfile::tempdir().unwrap();
+        let fixture = options(root.path());
+        app(&fixture.source, "2", "computer.nemo.dictate");
+        app(&fixture.destination, "1", "computer.nemo.dictate");
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "install::tests::interruption_during_confirmation_retains_both_verified_bundles",
+            ])
+            .env(FIXTURE, root.path())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(77));
+        assert_eq!(version(&fixture.destination), "2");
+        verify(&fixture.destination).unwrap();
+        let backup = fs::read_dir(fixture.destination.parent().unwrap().join(".Nemo.backups"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(version(&backup), "1");
+        verify(&backup).unwrap();
+    }
+
+    fn running_identity(app: &Path) -> Result<String> {
+        let executable = app.join("Contents/MacOS/nemo");
+        Ok(
+            serde_json::json!({"pid":123, "executable":executable.canonicalize()?,
+            "sha256":crate::sha256(&executable)?})
+            .to_string(),
+        )
+    }
+
+    #[test]
+    fn mismatched_control_socket_cannot_stop_another_app() {
+        let root = tempfile::tempdir().unwrap();
+        let opts = options(root.path());
+        app(&opts.destination, "1", "computer.nemo.dictate");
+        app(&opts.source, "2", "computer.nemo.dictate");
+        let execute = |cmd: &mut Command| {
+            if cmd.get_program() == "/bin/ps" {
+                return Ok(format!(
+                    "123 {}",
+                    opts.destination.join("Contents/MacOS/nemo").display()
+                ));
+            }
+            assert_eq!(cmd.get_args().next().unwrap(), "identity");
+            running_identity(&opts.source)
+        };
+        assert!(stop_idle(&opts.destination, &execute).is_err());
+    }
+
+    #[test]
     fn a_recording_started_after_preflight_prevents_replacement() {
         let root = tempfile::tempdir().unwrap();
         let options = options(root.path());
@@ -524,6 +611,9 @@ mod tests {
                     "123 {}\n",
                     options.destination.join("Contents/MacOS/nemo").display()
                 ));
+            }
+            if args == ["identity"] {
+                return running_identity(&options.destination);
             }
             if args == ["status"] {
                 return Ok("Ready".into());
@@ -564,6 +654,9 @@ mod tests {
                         options.destination.join("Contents/MacOS/nemo").display()
                     )
                 });
+            }
+            if args == ["identity"] {
+                return running_identity(&options.destination);
             }
             if args == ["status"] {
                 return Ok("Ready".into());
