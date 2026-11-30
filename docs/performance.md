@@ -1989,7 +1989,10 @@ including river restoration and project update. Design review at 289
 positions differed in 4,051,696 words across 97 tensors. A matching
 preview at 279 positions would have admitted it. The final-length guard
 selected the original verifier and all raw, formatted and rollback checks
-passed. The measurements are in
+passed. On the 24 typical recordings, applying a hypothetical 12 ms
+saving only to the two canonical inputs certified with this file leaves
+all three ranks unchanged. The 5.83 s incident that set p99 has 153
+positions and falls outside this bank's eligible geometry. The measurements are in
 `artifacts/performance/overnight-nov30/normal-prefix-integration/evidence.md`.
 
 The two-channel state-space scan passed the 38-clip original-audio replay.
@@ -2031,3 +2034,43 @@ inside the final helper than the two stock visits. Every visit verified
 the same IDs and used 24 draft heads and three recovery rounds. Earlier
 traces put Stop inside an in-flight preview layer group. See
 `artifacts/performance/overnight-nov30/native-early4-tail-trace/`.
+
+## Complete-recording quality on the merged recovery build
+
+The signed Rust recorders replayed all twelve complete original WAVs,
+one build at a time on AC. They span 1–300 seconds and contain 906 seconds
+of speech. Installed revision `6446c11` and the product source merged
+in `9f205f7` produced identical raw and formatted text on every recording.
+Against the synthesis references each made nine substitutions, two
+deletions and two insertions over 2,312 words, for 0.562% word error.
+The exact-text comparison also covers punctuation, which normalized word
+error rate omits. See `artifacts/performance/overnight-nov30/full-source-wer.json`.
+
+Across these full runs, median sampled Python process footprint fell
+from 26.352 to 26.142 GB. Average device-wide GPU power was 6.261 W
+installed and 6.310 W on the merged build. Each arm ran once. The
+two-second footprint sampling caught the installed river final earlier
+in that request, so the difference between sampled maxima cannot
+establish a peak-memory saving. See `mtp-compact-gemv/full-source-resources.md`
+in the same local directory.
+
+## Waiting for the target to confirm the earlier word
+
+On the 5.83 s incident, the first full-audio pass supplies “checked”
+before recovery begins. The two completed previews agree on the next
+ten IDs. The selected ending and its period complete an ordinary 12-ID
+proposal. A scratch helper also required the existing first-pass
+predictions to support all 12. The normal target then verified every ID
+in the same width as stock. This saved 12 MTP predictions and 11 recurrent
+updates. In 36 fixed requests, all target IDs, cache offsets, raw text
+and formatted text matched. Checking only the two previews added a
+round and about 20 ms on each of two wrong later words. The stricter
+rule retained ordinary recovery for both.
+
+In a normal paced recording with the saved merged reference, the incident
+request fell from 130.81 to 120.65 ms. The 8.95 s design control moved
+from 129.10 to 129.54 ms. Both source recordings and both transcript
+forms matched. One of 37 captured offer pairs admitted the rule. The
+full 24-clip percentile comparison and resource checks remain open.
+See `artifacts/performance/overnight-nov30/canonical-post-rejection/`
+and `native-target-correction/`.
