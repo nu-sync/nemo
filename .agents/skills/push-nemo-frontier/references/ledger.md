@@ -16,6 +16,7 @@ before predictions were kept, so they have none.
 | Request, sparse expert projections `8d12dd9` (24 clips) | 92.7 ms | 129.0 ms | 129.5 ms |
 | Request, verified earlier drafts `0b5ac7f` (24 clips) | 92.8 ms | 129.4 ms | 129.5 ms |
 | Request, concurrent tokenizer loading `f929bfc` (24 clips) | 92.3 ms | 128.5 ms | 129.8 ms |
+| Request, longer verified recovery, 24 original 5–15 s clips | 93.6 ms | 129.1 ms | 130.8 ms |
 | Request, installed field build `f5c6d3e0b153` (4 dictations) | 131.5 ms | 202.7 ms | 202.7 ms |
 | Time outside inference in those dictations | 1.75 ms | 2.05 ms | 2.05 ms |
 | Stop to paste dispatch in those dictations | 133.3 ms | 204.7 ms | 204.7 ms |
@@ -23,6 +24,12 @@ before predictions were kept, so they have none.
 Several field dictations coincided with benchmark activity. At four samples
 the tail measures the slowest dictation. The observed overhead leaves about
 48 ms for inference within the 50 ms dispatch target.
+
+On the 24 original-source long excerpts, the first sparse-register build
+took 192.7 / 324.9 / 470.0 ms. Longer verified recovery took
+192.6 / 254.4 / 354.2 ms across the same 24 raw and formatted transcripts.
+The two tail ranks now select different river excerpts. The six recordings
+in the standard long guard took 179.8 / 254.2 / 254.2 ms.
 
 The earlier 96.4 / 116.8 / 117.2 ms installed replay fed the recorder
 samples that had already undergone capture conversion. The rows above use

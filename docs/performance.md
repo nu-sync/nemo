@@ -1892,6 +1892,21 @@ matched. The interval for the tail difference across excerpts was −43.0 to
 +1.2 ms. The six-clip frozen set and this set measure different recordings.
 See `artifacts/performance/overnight-nov30/native-extended-builds.json`.
 
+The longer verified recovery measured 202.1 / 354.2 / 354.2 ms on those
+18 excerpts, down from 203.9 / 374.2 / 374.2 ms. Seventeen of the 18
+exercised trailing-period removal. Every raw and formatted result matched.
+
+Combining the six original long recordings and the 18 extra excerpts
+distinguishes the two tail ranks. Each build used the same signed helper
+for both visits. The 24-clip p50 / p95 / p99 was 192.7 / 324.9 / 470.0 ms
+on the sparse-register build, 197.3 / 276.4 / 374.2 ms on the first
+older-draft build and 192.6 / 254.4 / 354.2 ms with longer recovery.
+The 19.25 s library set p95 before this change. Two distinct river excerpts
+of 24.15 and 28.10 s now set p95 and p99. Eleven of the 24 excerpts come
+from that source. The extended 18 share 10.71 s with the original long
+six and 39.68 s with all 38 standard clips. This is a fixed replay of
+six source recordings. See `native-combined-extended` and `pooled-long.json`.
+
 A separate probe preserved the original eight-bit codes for dense ASR
 and Mamba projections and decoded them during the multiplication.
 All 85,693,760 BF16 outputs matched. The 32 ASR projections took 1.600 ms
