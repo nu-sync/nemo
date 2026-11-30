@@ -359,11 +359,7 @@ impl Backend {
         };
         let pause = matches!(work, crate::audio::RecordingWork::PausePreview { .. })
             .then(|| recording.pause_tag(index));
-        let seed = if crate::audio::RecordingPreview::seeds_preview(index) {
-            recording.ready().for_frames(samples.len()).tokens
-        } else {
-            Vec::new()
-        };
+        let seed = recording.seed_for(index);
         let recording = Arc::downgrade(recording);
         let client = self.client.clone();
         let key = self.key.clone();
@@ -527,6 +523,12 @@ impl Backend {
                 .multipart(form);
             if !hint.tokens.is_empty() {
                 request = request.header("X-Nemo-Preview", serde_json::to_string(&hint.tokens)?);
+            }
+            if !hint.alternates.is_empty() {
+                request = request.header(
+                    "X-Nemo-Alternate-Previews",
+                    serde_json::to_string(&hint.alternates)?,
+                );
             }
             if let Some(pause) = &hint.pause {
                 request = request.header("X-Nemo-Pause-Preview", pause);

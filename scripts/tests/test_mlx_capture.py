@@ -224,7 +224,7 @@ class MlxCaptureTests(unittest.TestCase):
         import io
         import json
 
-        def decode(model, audio, draft, depth, max_tokens, hint, stages):
+        def decode(model, audio, draft, depth, max_tokens, hint, stages, alternates=()):
             stages.mark("verify")
             stages.count(passes=1)
             return "text"
@@ -351,7 +351,7 @@ class MlxCaptureTests(unittest.TestCase):
     def test_a_capture_recording_reaches_the_decoder_from_memory_and_other_audio_from_a_file(self):
         received = []
 
-        def decode(source, max_tokens=2048, hint=()):
+        def decode(source, max_tokens=2048, hint=(), alternates=()):
             received.append((type(source), os.path.exists(source) if isinstance(source, str) else None, hint))
             return "text"
 
@@ -382,6 +382,45 @@ class MlxCaptureTests(unittest.TestCase):
                 server.shutdown()
                 thread.join()
         self.assertEqual(received, [(bytes, None, []), (str, True, [])])
+
+    def test_alternates_are_bounded_and_belong_to_one_final_request(self):
+        import io
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        handler = object.__new__(serve.Handler)
+        handler.draft_head = True
+        handler.server = SimpleNamespace()
+        handler.model = Mock(sample_rate=16000)
+        handler.model.llm.lm_head.weight.shape = (100,)
+        handler.model.config.eos_token_id = [99]
+        handler.reply = Mock()
+        handler.preview = Mock(return_value={"tokens": [3]})
+        handler.hold_gpu = Mock()
+
+        def post(alternates=None, preview=False):
+            body = b"wav" if preview else b'--x\r\nContent-Disposition: form-data; name="file"\r\n\r\nwav\r\n--x--\r\n'
+            handler.path = "/v1/audio/preview" if preview else "/v1/audio/transcriptions"
+            handler.headers = {"Content-Length": str(len(body)), "Content-Type": "multipart/form-data; boundary=x",
+                               "X-Nemo-Preview": "[1,2]"}
+            if alternates is not None:
+                handler.headers["X-Nemo-Alternate-Previews"] = json.dumps(alternates)
+            handler.rfile = io.BytesIO(body)
+            handler.do_POST()
+            return handler.reply.call_args.args[0]
+
+        with patch.object(serve, "transcribe", return_value="text") as final:
+            self.assertEqual(post([[1, 3]]), 200)
+            self.assertEqual(final.call_args.kwargs, {"hint": [1, 2], "alternates": [[1, 3]]})
+            self.assertEqual(post([[99]], preview=True), 200)
+            self.assertEqual(handler.preview.call_args.args[1], [1, 2])
+            self.assertEqual(post(), 200)
+            self.assertEqual(final.call_args.kwargs, {"hint": [1, 2], "alternates": ()})
+            for malformed in (42, [[]] * 5, [[1] * 81], [2], [[-1]], [[True]], [[99]], [[100]]):
+                with self.subTest(alternates=malformed):
+                    self.assertEqual(post(malformed), 400)
+            self.assertEqual(final.call_count, 2)
 
     @unittest.skipUnless(importlib.util.find_spec("numpy"), "requires numpy")
     def test_a_recording_resamples_the_same_from_memory_as_from_a_file(self):

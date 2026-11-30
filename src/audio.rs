@@ -86,6 +86,7 @@ pub struct FinishedRecording {
 /// 5-15 second recordings, against previews at 2, 4, 8 and 12 seconds. Then the 18- and
 /// 24-second previews, which have rules of their own.
 const PREVIEW_SECONDS: [usize; 17] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 24];
+type PreviewSlots = [OnceLock<Vec<u32>>; PREVIEW_SECONDS.len()];
 
 pub type RecordingCallback = Arc<dyn Fn(Weak<RecordingPreview>, RecordingWork) + Send + Sync>;
 
@@ -229,14 +230,15 @@ pub struct RecordingPreview {
     id: usize,
     latest_pause: AtomicUsize,
     in_flight: AtomicBool,
-    tokens: [OnceLock<Vec<u32>>; PREVIEW_SECONDS.len()],
+    tokens: Arc<PreviewSlots>,
 }
 
 /// Offers that had finished when the user pressed Stop.
 #[derive(Default)]
 pub struct ReadyPreview {
-    standard: Option<(usize, Vec<u32>)>,
-    before_24s: Option<(usize, Vec<u32>)>,
+    slots: Option<Arc<PreviewSlots>>,
+    published: [bool; PREVIEW_SECONDS.len()],
+    sample_rate: usize,
     pause: Option<(usize, String)>,
 }
 
@@ -244,36 +246,55 @@ pub struct ReadyPreview {
 pub struct RecordingHint {
     pub tokens: Vec<u32>,
     pub pause: Option<String>,
+    pub alternates: Vec<Vec<u32>>,
 }
 
 impl ReadyPreview {
-    fn pause_for_frames(&self, frames: usize) -> Option<String> {
-        self.pause
-            .as_ref()
+    fn for_frames_with_seconds(self, frames: usize) -> (Option<usize>, RecordingHint) {
+        let pause = self
+            .pause
             .filter(|(limit, _)| frames <= *limit)
-            .map(|(_, tag)| tag.clone())
-    }
-
-    /// The offer that hints a recording of `frames`: the seconds of audio it covers and
-    /// its tokens. `None` when no preview had finished.
-    fn chosen(self, frames: usize) -> Option<(usize, Vec<u32>)> {
-        if let Some((limit, tokens)) = self.before_24s
-            && frames < limit
-        {
-            return Some((18, tokens));
+            .map(|(_, tag)| tag);
+        let mut hint = RecordingHint {
+            pause,
+            ..Default::default()
+        };
+        let mut offers = PREVIEW_SECONDS
+            .iter()
+            .enumerate()
+            .rev()
+            .filter_map(|(slot, &seconds)| {
+                // Stream shutdown can append a final buffer past the 24 s boundary.
+                if !self.published[slot] || (seconds == 18 && frames >= 24 * self.sample_rate) {
+                    return None;
+                }
+                Some((seconds, self.slots.as_ref()?[slot].get()?))
+            });
+        let Some((seconds, primary)) = offers.next() else {
+            return (None, hint);
+        };
+        hint.tokens = primary.clone();
+        if frames > 15 * self.sample_rate && frames <= 30 * self.sample_rate {
+            for (_, older) in offers {
+                // A correction must leave eight rejected primary tokens and three later
+                // IDs in the older draft for the helper to rejoin the primary suffix.
+                let difference = primary.iter().zip(older).position(|(a, b)| a != b);
+                if older.len() >= 8
+                    && difference.is_some_and(|i| primary.len() - i >= 8 && older.len() - i >= 4)
+                    && !hint.alternates.contains(older)
+                {
+                    hint.alternates.push(older.clone());
+                    if hint.alternates.len() == 4 {
+                        break;
+                    }
+                }
+            }
         }
-        self.standard
+        (Some(seconds), hint)
     }
 
     pub fn for_frames(self, frames: usize) -> RecordingHint {
-        let pause = self.pause_for_frames(frames);
-        RecordingHint {
-            tokens: self
-                .chosen(frames)
-                .map(|(_, tokens)| tokens)
-                .unwrap_or_default(),
-            pause,
-        }
+        self.for_frames_with_seconds(frames).1
     }
 }
 
@@ -379,31 +400,31 @@ impl RecordingPreview {
         format!("{}-{slot}", self.id)
     }
 
-    pub fn seeds_preview(slot: usize) -> bool {
-        PREVIEW_SECONDS[slot] <= 16
+    pub fn seed_for(&self, slot: usize) -> Vec<u32> {
+        if PREVIEW_SECONDS[slot] > 16 {
+            return Vec::new();
+        }
+        self.tokens[..slot]
+            .iter()
+            .rev()
+            .find_map(OnceLock::get)
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn ready(&self) -> ReadyPreview {
-        let mut ready = ReadyPreview {
+        // Retain the immutable token vectors without keeping the recording or its
+        // microphone callback alive. A publication after this snapshot cannot enter it.
+        ReadyPreview {
+            slots: Some(self.tokens.clone()),
+            published: std::array::from_fn(|slot| self.tokens[slot].get().is_some()),
+            sample_rate: self.sample_rate as usize,
             pause: self
                 .latest_pause
                 .load(Ordering::Acquire)
                 .checked_sub(1)
                 .map(|slot| (15 * self.sample_rate as usize, self.pause_tag(slot))),
-            ..ReadyPreview::default()
-        };
-        for (slot, seconds) in self.tokens.iter().zip(PREVIEW_SECONDS).rev() {
-            if let Some(tokens) = slot.get() {
-                if seconds == 18 {
-                    // Stream shutdown can append a final buffer past the 24 s boundary.
-                    ready.before_24s = Some((24 * self.sample_rate as usize, tokens.clone()));
-                } else {
-                    ready.standard = Some((seconds, tokens.clone()));
-                    break;
-                }
-            }
         }
-        ready
     }
 }
 
@@ -506,14 +527,10 @@ impl Recording {
             }
             let samples = self.samples.lock().unwrap();
             let wav = finish_samples(&samples, self.sample_rate)?;
-            let pause = preview.pause_for_frames(samples.len());
-            let (preview_seconds, hint) = preview.chosen(samples.len()).unzip();
+            let (preview_seconds, hint) = preview.for_frames_with_seconds(samples.len());
             Ok(FinishedRecording {
                 wav,
-                hint: RecordingHint {
-                    tokens: hint.unwrap_or_default(),
-                    pause,
-                },
+                hint,
                 preview_seconds,
                 trailing_quiet_ms: trailing_quiet_ms(&samples, self.sample_rate),
             })
@@ -986,21 +1003,88 @@ mod tests {
     fn the_hint_at_stop_names_the_seconds_of_audio_its_preview_covered() {
         let samples = Arc::new(Mutex::new(vec![0.0; 47]));
         let preview = RecordingPreview::new(&samples, 2);
-        assert_eq!(preview.ready().chosen(47), None);
+        let chosen = |frames| {
+            let (seconds, hint) = preview.ready().for_frames_with_seconds(frames);
+            seconds.map(|seconds| (seconds, hint.tokens))
+        };
+        assert_eq!(chosen(47), None);
         preview.publish(RecordingPreview::slot(9), vec![1]);
         preview.publish(RecordingPreview::slot(12), vec![1, 2]);
-        assert_eq!(preview.ready().chosen(47), Some((12, vec![1, 2])));
+        assert_eq!(chosen(47), Some((12, vec![1, 2])));
         // An 18-second offer that does not extend the 12-second one is not the hint.
         preview.publish(RecordingPreview::slot(18), vec![1, 7, 3]);
-        assert_eq!(preview.ready().chosen(47), Some((12, vec![1, 2])));
+        assert_eq!(chosen(47), Some((12, vec![1, 2])));
         preview.publish(RecordingPreview::slot(18), vec![1, 2, 3]);
-        assert_eq!(preview.ready().chosen(47), Some((18, vec![1, 2, 3])));
+        assert_eq!(chosen(47), Some((18, vec![1, 2, 3])));
         assert_eq!(preview.ready().for_frames(47).tokens, [1, 2, 3]);
         // At the 24-second boundary the 18-second offer gives way, with its seconds.
-        assert_eq!(preview.ready().chosen(48), Some((12, vec![1, 2])));
+        assert_eq!(chosen(48), Some((12, vec![1, 2])));
         assert_eq!(preview.ready().for_frames(48).tokens, [1, 2]);
         preview.publish(RecordingPreview::slot(24), vec![9, 8]);
-        assert_eq!(preview.ready().chosen(48), Some((24, vec![9, 8])));
+        assert_eq!(chosen(48), Some((24, vec![9, 8])));
+    }
+
+    #[test]
+    fn long_stop_keeps_four_distinct_earlier_corrections_from_its_recording() {
+        let samples = Arc::new(Mutex::new(vec![1.0; 60]));
+        let preview = RecordingPreview::new(&samples, 2);
+        let primary: Vec<u32> = (1..=20).collect();
+        let corrected = |token| {
+            let mut older = primary[..12].to_vec();
+            older[2] = token;
+            older
+        };
+        for seconds in 4..=10 {
+            // Two slots produced the same complete draft.
+            preview.publish(
+                RecordingPreview::slot(seconds),
+                corrected(seconds.min(9) as u32 + 20),
+            );
+        }
+        preview.publish(RecordingPreview::slot(11), primary[..12].to_vec());
+        let mut provisional_end = primary[..12].to_vec();
+        provisional_end[11] = 99;
+        preview.publish(RecordingPreview::slot(12), provisional_end);
+        preview.publish(RecordingPreview::slot(14), primary.clone());
+        assert_eq!(preview.seed_for(RecordingPreview::slot(16)), primary);
+        assert!(preview.seed_for(RecordingPreview::slot(18)).is_empty());
+        assert!(preview.seed_for(RecordingPreview::slot(24)).is_empty());
+
+        let expected = [corrected(29), corrected(28), corrected(27), corrected(26)];
+        assert!(preview.ready().for_frames(30).alternates.is_empty());
+        assert_eq!(preview.ready().for_frames(31).alternates, expected);
+        assert_eq!(preview.ready().for_frames(60).alternates, expected);
+        assert!(preview.ready().for_frames(61).alternates.is_empty());
+
+        let at_stop = preview.ready();
+        preview.publish(RecordingPreview::slot(13), corrected(40));
+        let owner = Arc::downgrade(&preview);
+        drop(preview);
+        assert!(owner.upgrade().is_none());
+        let hint = at_stop.for_frames(40);
+        assert_eq!(hint.tokens, primary);
+        assert_eq!(hint.alternates, expected);
+        assert!(
+            RecordingPreview::new(&samples, 2)
+                .ready()
+                .for_frames(40)
+                .alternates
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_expired_eighteen_second_offer_cannot_supply_a_long_stop_correction() {
+        let samples = Arc::new(Mutex::new(vec![1.0; 50]));
+        let preview = RecordingPreview::new(&samples, 2);
+        let primary: Vec<u32> = (1..=30).collect();
+        let mut older = primary[..23].to_vec();
+        older[15] = 99;
+        preview.publish(RecordingPreview::slot(12), primary[..15].to_vec());
+        preview.publish(RecordingPreview::slot(18), older.clone());
+        assert_eq!(preview.ready().for_frames(47).tokens, older);
+        preview.publish(RecordingPreview::slot(24), primary);
+        assert!(preview.ready().for_frames(48).alternates.is_empty());
     }
 
     #[test]

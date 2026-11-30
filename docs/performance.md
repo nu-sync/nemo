@@ -1648,3 +1648,43 @@ recovery rounds. `i040-full/audited.json` contains the Rust comparison,
 power, memory and field-overlap check. `i040-paced-four/results.json`
 contains the four paired helper visits. The final package results are in
 `i040-final-all/audited.json` and the energy visits in `recovery-energy/results.json`.
+
+## A verified correction from an earlier long preview
+
+On the 24.59 s frozen recording, the 24 s preview differed from the full
+target at token 32. Two earlier completed previews contained the word
+selected by the full target. The recorder can send up to four different
+earlier offers on recordings longer than 15 s and up to 30 s. After a
+rejection, the helper looks for an offer that matches every accepted
+token and the correcting token. Three later tokens must identify a
+unique nearby return to the primary preview. Conflicting offers use the
+ordinary recovery path. The target verifies the resulting draft.
+
+The frozen recording supplied 42 proposals and finished in two recovery
+rounds. Six paced long recordings on the signed package took 160.7 /
+255.9 / 255.9 ms at p50 / p95 / p99, between control measurements of
+161.1 / 308.9 / 308.9 and 159.6 / 308.7 / 308.7 ms on `fbf98bb`.
+A separate candidate visit measured 161.6 / 258.2 / 258.2 ms. An
+additional 18 excerpts measured 196.4 / 275.1 / 275.1 ms on the
+control and 195.7 / 276.5 / 276.5 ms on the candidate. The paired 95%
+interval for the 1.4 ms tail difference on those excerpts was −4.7 to
++2.0 ms. The 38 frozen and 18 additional raw and formatted results all
+matched.
+
+The package's 24 typical requests measured 91.3 / 108.2 / 111.7 ms,
+and eight short requests measured 96.3 / 99.7 / 99.7 ms. The first
+request took 81.4 ms, compared with 81.6 ms on the control. Median
+sampled helper footprints were 26.12 and 26.09 GB, and average device
+GPU power was 11.60 and 11.76 W. In four fixed 650 ms windows on the
+affected long recording, median CPU energy fell from 2.05 to 1.65 J
+and GPU energy from 18.62 to 16.41 J. A control recording used
+11.73 and 11.72 GPU J. The recorder shares its existing token vectors
+through finalization. The request can temporarily carry four additional
+arrays of up to 64 token IDs. It schedules the same recording previews.
+
+The Rust recorder selects the earlier offers. Its paced replay exercises
+that selection, including the 24 s expiry and publications that finish
+after Stop. Local evidence is in
+`artifacts/performance/overnight-nov30/older-final-all/audited.json`,
+`older-reverse/audited.json`, `older-verified-holdout/audited.json`,
+`long-correction-trace/` and `older-energy/results.json`.
