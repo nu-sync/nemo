@@ -115,6 +115,8 @@ enum Command {
     },
     /// Start recording, or stop and transcribe.
     Toggle,
+    /// Copy the latest remembered dictation to the clipboard.
+    CopyLast,
     /// Discard the current recording or transcription.
     Cancel,
     /// Open the running daemon's settings.
@@ -206,6 +208,7 @@ enum ModelCommand {
 enum Event {
     IndicatorAction(indicator::Action),
     Action(String),
+    Control(String, mpsc::Sender<String>),
     SettingsChanged(settings::Change),
     SetupAction(setup::Action),
     UpdateFinished(Result<Option<PathBuf>>),
@@ -519,6 +522,7 @@ fn execute() -> Result<()> {
             unreachable!()
         }
         Command::Run => run(config),
+        Command::CopyLast => checked_control("copy-last", &["copied"]),
         Command::Toggle => remote("toggle"),
         Command::Cancel => remote("cancel"),
         Command::Status => remote("status"),
@@ -782,6 +786,16 @@ fn report_upgrade(config: &Config) -> Result<()> {
     {
         remote("setup")?;
     }
+    Ok(())
+}
+
+fn checked_control(command: &str, successes: &[&str]) -> Result<()> {
+    let response = control::send(command)?;
+    anyhow::ensure!(
+        successes.contains(&response.as_str()),
+        "{command}: {response}"
+    );
+    println!("{response}");
     Ok(())
 }
 
@@ -1211,6 +1225,18 @@ fn run(mut config: Config) -> Result<()> {
                     "sha256": executable_sha256,
                 })
                 .to_string()
+            } else if command == "copy-last" {
+                let (reply, receiver) = mpsc::channel();
+                if proxy
+                    .send_event(Event::Control(command.into(), reply))
+                    .is_err()
+                {
+                    "stopping".into()
+                } else {
+                    receiver
+                        .recv_timeout(Duration::from_secs(2))
+                        .unwrap_or_else(|_| "unresponsive".into())
+                }
             } else if command == "quit-idle" {
                 let (reply, receiver) = mpsc::channel();
                 if proxy.send_event(Event::QuitIfIdle(reply)).is_err() {
@@ -1320,11 +1346,14 @@ fn run(mut config: Config) -> Result<()> {
         }
     };
     let copy_dictation = |last: &Option<String>| {
-        if let Some(text) = last
-            && let Err(error) = output::copy_text(&objc2_foundation::NSString::from_str(text))
-        {
-            eprintln!("Cannot copy the last dictation: {error:#}");
-            output::sound("Basso");
+        let Some(text) = last else { return "empty" };
+        match output::copy_text(&objc2_foundation::NSString::from_str(text)) {
+            Ok(()) => "copied",
+            Err(error) => {
+                eprintln!("Cannot copy the last dictation: {error:#}");
+                output::sound("Basso");
+                "clipboard-error"
+            }
         }
     };
     let recording_proxy = event_loop.create_proxy();
@@ -1801,6 +1830,15 @@ fn run(mut config: Config) -> Result<()> {
             TaoEvent::UserEvent(Event::SettingsChanged(settings::Change::PreviewSound(cue))) => {
                 sounds.play(config.sound_pack, cue);
                 None
+            }
+            TaoEvent::UserEvent(Event::Control(command, reply)) => {
+                let response = match command.as_str() {
+                    "copy-last" if matches!(state, State::Working { kind: WorkKind::Deliver, .. } | State::Canceling { .. }) => "busy",
+                    "copy-last" => copy_dictation(&last_dictation),
+                    _ => "unknown command",
+                };
+                let _ = reply.send(response.into());
+                return;
             }
             TaoEvent::UserEvent(Event::Action(action)) => Some(action),
             TaoEvent::UserEvent(Event::RecordingStarted(id, result)) => {

@@ -595,3 +595,23 @@ fn microphone_preference_survives_process_restarts_and_other_setting_updates() {
     let config: toml::Value = toml::from_str(&String::from_utf8(output.stdout).unwrap()).unwrap();
     assert!(config.get("microphone").is_none());
 }
+
+#[test]
+fn copy_last_reports_actual_clipboard_result() {
+    for response in [
+        "copied",
+        "empty",
+        "busy",
+        "clipboard-error",
+        "unknown command",
+    ] {
+        let output = with_control_reply("copy-last\n", response, &["copy-last"]);
+        assert_eq!(output.status.success(), response == "copied");
+        if output.status.success() {
+            assert_eq!(output.stdout, b"copied\n");
+        } else {
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains(response));
+        }
+    }
+}
