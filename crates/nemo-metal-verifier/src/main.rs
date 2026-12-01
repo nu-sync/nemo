@@ -8,7 +8,8 @@ use objc2_metal::*;
 use std::{
     collections::HashMap,
     fs,
-    io::{self, Read, Write},
+    io::{self, BufReader, Read, Write},
+    os::fd::{AsFd, AsRawFd},
     path::Path,
     ptr::NonNull,
     time::Instant,
@@ -16,6 +17,7 @@ use std::{
 
 mod cache;
 mod mlx_dense;
+mod resident;
 
 use cache::{Cache, Layer, Mamba, Window};
 
@@ -698,7 +700,26 @@ fn main() -> Result<()> {
         .nth(1)
         .context("expected prepared target weights")?;
     let engine = Verifier::new(Path::new(&path))?;
-    let (mut rx, mut tx) = (io::stdin().lock(), io::stdout().lock());
+    let residency = std::env::var_os("NEMO_RUST_VERIFIER_RESIDENCY")
+        .is_some_and(|value| value == "1")
+        .then(|| {
+            let mut expanded: Vec<_> = engine.weights.iter().collect();
+            expanded.sort_by_key(|(key, _)| *key);
+            let mut packed: Vec<_> = engine.packed_shared.iter().collect();
+            packed.sort_by_key(|(key, _)| *key);
+            // Prefer packed weights when available. The expanded copies also
+            // serve as fallbacks for shapes outside the packed dispatch.
+            let selected = expanded
+                .into_iter()
+                .filter(|(key, _)| !engine.packed_shared.contains_key(*key))
+                .map(|(_, buffer)| buffer)
+                .chain(packed.into_iter().flat_map(|(_, buffers)| buffers));
+            resident::Weights::attach(&engine.device, &engine.queue, selected)
+        })
+        .transpose()?;
+    let input = fs::File::from(io::stdin().as_fd().try_clone_to_owned()?);
+    let mut rx = BufReader::new(input);
+    let mut tx = io::stdout().lock();
     let cached = std::env::args_os()
         .nth(2)
         .is_some_and(|arg| arg == "--cached");
@@ -706,6 +727,11 @@ fn main() -> Result<()> {
     tx.flush()?;
     let mut cache = Cache::new(&engine.blocks);
     loop {
+        if let Some(residency) = &residency
+            && rx.buffer().is_empty()
+        {
+            residency.wait_for_request(rx.get_ref().as_raw_fd())?;
+        }
         let mut header = [0u8; 8];
         if rx.read(&mut header[..1])? == 0 {
             return Ok(());
