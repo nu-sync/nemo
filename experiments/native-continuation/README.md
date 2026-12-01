@@ -94,7 +94,18 @@ For the initial expert wave arm, append `patches/expert-waves-initial-only.patch
 
 ## Reuse an interrupted scheduled preview
 
-Build the controller from this branch with `cargo build --release --locked`. Compare both replay arms with that controller. Stage the continuation helper with `--scheduled-partial` to let an interrupted scheduled preview extend the final native offer. The controller names the preview only for the Rust/Metal profile. The helper can extend its offer with tokens already verified against that recording's preview audio. The Rust target verifies the entire offer against the final audio. Both offer sizes must fit the existing admission geometry, and a declined native attempt falls back using the original published hint.
+The measured stock and Rust arms share one controller with the ordinary helper embedded for bootstrap. Build that configuration in a separate controller checkout, then stage the experimental helper from this branch.
+
+```sh
+git worktree add --detach "$replay_controller_source" HEAD
+git -C "$replay_controller_source" restore --source=6f056e3 --worktree -- \
+  scripts/mlx-serve.py scripts/nemo_mtp.py
+cargo build --release --locked --manifest-path "$replay_controller_source/Cargo.toml"
+```
+
+Pass the resulting controller to the stager and use it in both replay arms. Stage the continuation helper with `--scheduled-partial` to let an interrupted scheduled preview extend the final native offer. The controller names the preview only for the Rust/Metal profile. The helper can extend its offer with tokens already verified against that recording's preview audio. The Rust target verifies the entire offer against the final audio. Both offer sizes must fit the existing admission geometry, and a declined native attempt falls back using the original published hint.
+
+The release rebuild matched all 17 Mach-O sections of the controller used in the replay. The complete file hash varies with link metadata, so each run's receipt records the hash of the controller it actually used.
 
 Omit `--scheduled-partial` to isolate the handoff while retaining the same controller, helper and native worker. To compare with ordinary MLX, configure `rust_metal = false` and use the pinned stock runtime on that same controller. Keep stage timing disabled for both paced measurements. The helper's `scheduled partial` marker reports an aligned snapshot. Use the actual native offer, target scores and EOS to determine whether it was used.
 
