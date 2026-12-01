@@ -95,7 +95,9 @@ class LauncherTests(unittest.TestCase):
             "NEMO_RUST_VERIFIER_MLX_SSM_ASYNC": "1",
             "NEMO_RUST_VERIFIER_PREPARED_PREFIX": str(self.foreign),
             "NEMO_RUST_VERIFIER_PREPARED_ROWS": "161",
+            "NEMO_RUST_VERIFIER_PREPARED_GEOMETRY": "1",
             "NEMO_PREFILL_STATE_TRACE": str(self.private),
+            "NEMO_PREFILL_VERIFY_GEOMETRY": "1",
             "NEMO_RUST_VERIFIER_MLX_SSM_DENSE": "1",
             "NEMO_RUST_VERIFIER_REQUIRE_PREFIX": "0",
             "NEMO_MLX_SCRIPT": str(self.foreign),
@@ -124,13 +126,13 @@ class LauncherTests(unittest.TestCase):
 
     def stage(self, name, *, pinned=False, trace=None, mlxc=None, mlx=None, dense=False,
               no_stage_timing=True, repair_only=False, native_mamba=False, prepared=None,
-              async_ssm=False):
+              async_ssm=False, prepared_geometry=False):
         out = self.root / name
         with (patch.object(profile, "bank_model_identity", return_value={}),
               patch.object(profile, "SCRIPTS", self.runtime_source)):
             profile.stage(out, self.worker, profile.digest(self.worker), trace,
                           self.qualified, self.control, self.worker, pinned, mlxc, mlx, dense,
-                          no_stage_timing, repair_only, native_mamba, prepared, async_ssm)
+                          no_stage_timing, repair_only, native_mamba, prepared, async_ssm, prepared_geometry)
         return out
 
     def run_launcher(self, launcher, poisoned=False):
@@ -173,6 +175,7 @@ class LauncherTests(unittest.TestCase):
             self.assertNotIn("NEMO_RUST_VERIFIER_MLX_SSM_ASYNC", environment)
             self.assertNotIn("NEMO_RUST_VERIFIER_PREPARED_PREFIX", environment)
             self.assertNotIn("NEMO_RUST_VERIFIER_PREPARED_ROWS", environment)
+            self.assertNotIn("NEMO_RUST_VERIFIER_PREPARED_GEOMETRY", environment)
 
     def test_explicit_pinned_and_trace_settings_remain_selected(self):
         trace = self.root / "explicit trace"
@@ -246,6 +249,7 @@ class LauncherTests(unittest.TestCase):
         selected = self.assert_same_environment(out / "run-helper.sh")
         self.assertEqual(selected["NEMO_RUST_VERIFIER_PREPARED_PREFIX"], str(prefix))
         self.assertEqual(selected["NEMO_RUST_VERIFIER_PREPARED_ROWS"], "160,197,199,229,231,289")
+        self.assertNotIn("NEMO_RUST_VERIFIER_PREPARED_GEOMETRY", selected)
         self.assertNotIn("NEMO_PREFILL_STATE_TRACE", selected)
         stock = self.assert_same_environment(out / "terminal-control.sh")
         self.assertNotIn("NEMO_RUST_VERIFIER_PREPARED_PREFIX", stock)
@@ -256,6 +260,25 @@ class LauncherTests(unittest.TestCase):
         missing = self.run_launcher(out / "run-helper.sh")
         self.assertEqual(missing.returncode, 78)
         self.assertIn(str(prefix), missing.stderr)
+
+    def test_geometry_prefill_uses_its_own_mode_and_scrubs_diagnostic_settings(self):
+        mlx = self.root / "libmlx.dylib"
+        mlxc = self.root / "libmlxc.dylib"
+        prefix = self.root / "fixed-prefix.bf16"
+        for asset in (mlx, mlxc, prefix):
+            asset.write_text(asset.name)
+        self.poison["NEMO_RUST_VERIFIER_PREPARED_GEOMETRY"] = "0"
+        out = self.stage("geometry", mlxc=(mlxc, profile.digest(mlxc)), mlx=(mlx, profile.digest(mlx)),
+                         repair_only=True, prepared=(prefix, profile.digest(prefix)), prepared_geometry=True)
+        selected = self.assert_same_environment(out / "run-helper.sh")
+        self.assertEqual(selected["NEMO_RUST_VERIFIER_PREPARED_GEOMETRY"], "1")
+        self.assertEqual(selected["NEMO_RUST_VERIFIER_PREPARED_PREFIX"], str(prefix))
+        self.assertNotIn("NEMO_RUST_VERIFIER_PREPARED_ROWS", selected)
+        self.assertNotIn("NEMO_PREFILL_VERIFY_GEOMETRY", selected)
+        self.assertNotIn("NEMO_PREFILL_STATE_TRACE", selected)
+        receipt = json.loads((out / "identities.json").read_text())
+        self.assertTrue(receipt["prepared_geometry"])
+        self.assertIsNone(receipt["prepared_prefill_rows"])
 
     def test_async_ssm_seal_leaves_prepared_prefill_an_independent_choice(self):
         mlx = self.root / "libmlx.dylib"

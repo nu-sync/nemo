@@ -1,0 +1,870 @@
+diff --git a/src/cache.rs b/src/cache.rs
+--- a/src/cache.rs
++++ b/src/cache.rs
+@@ -7,6 +7,7 @@
+     pub layers: Vec<Layer>,
+     start: usize,
+     end: usize,
++    prepared_prefill: bool,
+ }
+ 
+ pub(crate) enum Layer {
+@@ -29,6 +30,7 @@
+     pub prefix: usize,
+     pub keep: usize,
+     pub rejected: bool,
++    pub rewind_native_prefill: bool,
+ }
+ 
+ impl Cache {
+@@ -44,7 +46,15 @@
+                 .collect(),
+             start: 0,
+             end: 0,
++            prepared_prefill: false,
+         }
++    }
++
++    pub fn seed_prefix(&mut self, rows: usize) {
++        assert!(self.end == 0);
++        self.start = rows;
++        self.end = rows;
++        self.prepared_prefill = true;
+     }
+ 
+     pub fn advance(&mut self, prefix: usize, rows: usize) -> Result<Window> {
+@@ -53,10 +63,15 @@
+             "invalid cache rollback"
+         );
+         ensure!(prefix + rows <= 512, "cached context exceeds 512 rows");
++        let rewind_native_prefill = self.prepared_prefill && self.end > self.start;
++        if rewind_native_prefill {
++            self.prepared_prefill = false;
++        }
+         let window = Window {
+             prefix,
+             keep: prefix - self.start,
+             rejected: prefix != self.end,
++            rewind_native_prefill,
+         };
+         self.start = prefix;
+         self.end = prefix + rows;
+diff --git a/src/cached_ssd.rs b/src/cached_ssd.rs
+--- a/src/cached_ssd.rs
++++ b/src/cached_ssd.rs
+@@ -95,6 +95,10 @@
+             Ok("1") => Ok(Self::All),
+             _ => bail!("NEMO_RUST_VERIFIER_MLX_SSM must be 0, repair, or 1"),
+         }
++    }
++
++    pub(crate) fn repair_only(&self) -> bool {
++        matches!(self, Self::Repair)
+     }
+ 
+     pub(crate) fn applies(&self, window: Window) -> bool {
+@@ -259,14 +263,15 @@
+             ensure!(status == 0, "pinned MLX Mamba input projection failed");
+         }
+ 
++        let prewound = window.rewind_native_prefill && window.keep != 0;
+         let initial = prior.and_then(|prior| {
+-            if window.rejected {
++            if window.rejected && !prewound {
+                 prior.initial.clone()
+             } else {
+                 Some(prior.end.clone())
+             }
+         });
+-        let replay = prior.filter(|_| window.rejected && window.keep > 0);
++        let replay = prior.filter(|_| window.rejected && window.keep > 0 && !prewound);
+         let rolled = replay.map(|_| self.scratch(state_bytes)).transpose()?;
+         let out = self.scratch(r * 4096 * 2)?;
+         let end = self.scratch(state_bytes)?;
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -21,6 +21,7 @@
+ mod mlx_expert;
+ mod mlx_sdpa;
+ mod mlx_short_sdpa;
++mod prepared_prefix;
+ mod resident;
+ 
+ use cache::{Cache, Layer, Mamba, Window};
+@@ -46,6 +47,7 @@
+ 
+ struct BlockState<'a> {
+     layer: Option<&'a mut Layer>,
++    prepared: Option<&'a prepared_prefix::Boundary>,
+     sdpa_trace: &'a mut Vec<(&'static str, Buffer)>,
+ }
+ 
+@@ -363,10 +365,22 @@
+         k: usize,
+         n: usize,
+     ) -> Result<Buffer> {
++        self.linear_for_plan(e, x, key, [r, r], k, n)
++    }
++
++    fn linear_for_plan(
++        &self,
++        e: &Encoder,
++        x: &Buffer,
++        key: &str,
++        [r, plan_rows]: [usize; 2],
++        k: usize,
++        n: usize,
++    ) -> Result<Buffer> {
+         let out = self.scratch(r * n * 2)?;
+         // Match MLX's wide-vector path and the row range in which both
+         // shared matrices use one NAX K partition. Attention K/V may split K.
+-        if (r > 128 || (2..25).contains(&r))
++        if (plan_rows > 128 || (2..25).contains(&plan_rows))
+             && let Some([weight, scales, factor]) = self.packed_projections.get(key)
+         {
+             let input = self.scratch(r * k * 4)?;
+@@ -380,8 +394,8 @@
+                 size(128, 1, 1),
+             );
+             let dense = self.mlx_dense.as_ref().expect("packed NVFP4 requires MLX");
+-            let partitions = if r >= 25 {
+-                mlx_dense::quantized_split_k(r, k, n)
++            let partitions = if plan_rows >= 25 {
++                mlx_dense::quantized_split_k(plan_rows, k, n)
+             } else {
+                 1
+             };
+@@ -451,13 +465,18 @@
+         e: &Encoder,
+         hidden: &Buffer,
+         i: usize,
+-        r: usize,
++        [r, plan_rows]: [usize; 2],
+         window: Window,
+-        BlockState { layer, sdpa_trace }: BlockState<'_>,
++        BlockState {
++            layer,
++            prepared,
++            sdpa_trace,
++        }: BlockState<'_>,
+     ) -> Result<Buffer> {
+         let w = |key: &str| &self.weights[&format!("{i}.{key}")];
+-        let linear =
+-            |x: &Buffer, key: &str, k, n| self.linear(e, x, &format!("{i}.{key}"), r, k, n);
++        let linear = |x: &Buffer, key: &str, k, n| {
++            self.linear_for_plan(e, x, &format!("{i}.{key}"), [r, plan_rows], k, n)
++        };
+         let x = self.block_norm(e, hidden, i, r)?;
+         let y = match self.blocks[i] {
+             b'M' => {
+@@ -469,7 +488,14 @@
+                 let mut history = None;
+                 let dummy = &self.weights["one"];
+                 let state_bytes = 64 * 64 * 128 * 4;
+-                if let Some(prior) = hold.as_deref().and_then(Option::as_ref) {
++                if let Some(prepared_prefix::Boundary::Mamba {
++                    state,
++                    history: tail,
++                }) = prepared
++                {
++                    initial = Some(state.clone());
++                    history = Some(tail.clone());
++                } else if let Some(prior) = hold.as_deref().and_then(Option::as_ref) {
+                     initial = if !window.rejected {
+                         Some(prior.end.clone())
+                     } else if window.keep == 0 {
+@@ -577,7 +603,13 @@
+                 output
+             }
+             b'*' => {
+-                let inputs = self.attention_inputs(e, x, i, r, window.prefix, layer)?;
++                let inputs = self.attention_inputs(
++                    e,
++                    x,
++                    i,
++                    [r, plan_rows, window.prefix],
++                    (layer, prepared),
++                )?;
+                 let att = self.scratch(r * 4096 * 2)?;
+                 let sdpa = self
+                     .mlx_dense
+@@ -611,18 +643,17 @@
+                         sdpa_trace,
+                     )?;
+                 }
+-                self.attention_output(e, i, r, &att, sdpa_trace)?
++                self.attention_output(e, i, [r, plan_rows], &att, sdpa_trace)?
+             }
+             b'E' => {
+-                let short = self
+-                    .short_expert
+-                    .as_ref()
+-                    .filter(|_| window.prefix > 0 && r > 1 && r <= mlx_expert::MAX_ROWS);
++                let short = self.short_expert.as_ref().filter(|_| {
++                    prepared.is_none() && window.prefix > 0 && r > 1 && r <= mlx_expert::MAX_ROWS
++                });
+                 let rows = r * 6;
+                 let ids = self.scratch(rows * 4)?;
+                 let scores = self.scratch(rows * 4)?;
+                 let precise_router = self.mlx_dense.as_ref().filter(|_| {
+-                    (r > 128 || short.is_some())
++                    (plan_rows > 128 || short.is_some())
+                         && std::env::var_os("NEMO_RUST_VERIFIER_PACKED_SHARED").is_some()
+                 });
+                 if let Some(mlx) = precise_router {
+@@ -780,18 +811,34 @@
+         e: &Encoder,
+         norm: Buffer,
+         i: usize,
+-        r: usize,
+-        prefix: usize,
+-        layer: Option<&mut Layer>,
++        [r, plan_rows, prefix]: [usize; 3],
++        (layer, prepared): (Option<&mut Layer>, Option<&prepared_prefix::Boundary>),
+     ) -> Result<AttentionInputs> {
+-        let q = self.linear(e, &norm, &format!("{i}.q"), r, 2688, 4096)?;
+-        let k = self.linear(e, &norm, &format!("{i}.k"), r, 2688, 256)?;
+-        let v = self.linear(e, &norm, &format!("{i}.v"), r, 2688, 256)?;
++        let projection =
++            |key, n| self.linear_for_plan(e, &norm, &format!("{i}.{key}"), [r, plan_rows], 2688, n);
++        let q = projection("q", 4096)?;
++        let k = projection("k", 256)?;
++        let v = projection("v", 256)?;
+         let (keys, values) = if let Some(Layer::Attention(slot)) = layer {
+             if slot.is_none() {
+                 *slot = Some((self.scratch(512 * 256 * 2)?, self.scratch(512 * 256 * 2)?));
+             }
+             let (keys, values) = slot.as_ref().expect("attention cache allocated");
++            if let Some(prepared_prefix::Boundary::Attention {
++                keys: saved_k,
++                values: saved_v,
++            }) = prepared
++            {
++                self.run(
++                    e,
++                    "append_kv",
++                    &[saved_k, saved_v, keys, values],
++                    &[0],
++                    size(prepared_prefix::ROWS * 256, 1, 1),
++                    size(64, 1, 1),
++                );
++            }
++
+             self.run(
+                 e,
+                 "append_kv",
+@@ -861,11 +908,11 @@
+         &self,
+         e: &Encoder,
+         i: usize,
+-        r: usize,
++        [r, plan_rows]: [usize; 2],
+         att: &Buffer,
+         trace: &mut Vec<(&'static str, Buffer)>,
+     ) -> Result<Buffer> {
+-        let output = self.linear(e, att, &format!("{i}.o"), r, 4096, 2688)?;
++        let output = self.linear_for_plan(e, att, &format!("{i}.o"), [r, plan_rows], 4096, 2688)?;
+         if i == 5 && self.sdpa_trace.is_some() {
+             // Residual addition modifies output in place, so retain the pre-residual values.
+             let projected = self.scratch(r * 2688 * 2)?;
+@@ -899,7 +946,11 @@
+         i: usize,
+         r: usize,
+         window: Window,
+-        BlockState { layer, sdpa_trace }: BlockState<'_>,
++        BlockState {
++            layer,
++            prepared: _,
++            sdpa_trace,
++        }: BlockState<'_>,
+     ) -> Result<(Buffer, Submission)> {
+         let mlx = self
+             .short_sdpa
+@@ -907,7 +958,7 @@
+             .context("pinned SDPA for 3..=8 rows requires NEMO_RUST_VERIFIER_MLX_C")?;
+         let (inputs, before) = self.submit(|e| {
+             let norm = self.block_norm(e, hidden, i, r)?;
+-            self.attention_inputs(e, norm, i, r, window.prefix, layer)
++            self.attention_inputs(e, norm, i, [r, r, window.prefix], (layer, None))
+         })?;
+         before.command.waitUntilCompleted();
+         before.check()?;
+@@ -918,13 +969,49 @@
+             if i == 5 && self.sdpa_trace.is_some() {
+                 self.capture_attention(e, hidden, &inputs, &att, (r, window.prefix), sdpa_trace)?;
+             }
+-            let output = self.attention_output(e, i, r, &att, sdpa_trace)?;
++            let output = self.attention_output(e, i, [r, r], &att, sdpa_trace)?;
+             self.add_residual(e, &output, hidden, r);
+             if i == 5 && self.sdpa_trace.is_some() {
+                 sdpa_trace.push(("out", output.clone()));
+             }
+             Ok(output)
+         })
++    }
++
++    fn rewind_prepared_prefix(&self, cache: &mut Cache, keep: usize) -> Result<()> {
++        let (_, submission) = self.submit(|e| {
++            for (i, layer) in cache.layers.iter_mut().enumerate() {
++                let Layer::Mamba(Some(prior)) = layer else {
++                    continue;
++                };
++                let boundary = prior
++                    .initial
++                    .as_ref()
++                    .context("missing seeded Mamba state")?;
++                let end = self.scratch(64 * 64 * 128 * 4)?;
++                let dummy = &self.weights["one"];
++                self.run(
++                    e,
++                    "scan",
++                    &[
++                        &prior.convolution,
++                        &prior.scan_parameters,
++                        &self.weights[&format!("{i}.skip")],
++                        dummy,
++                        boundary,
++                        &end,
++                    ],
++                    &[keep as u32, 1, 0, 1],
++                    size(32, 64, 64),
++                    size(32, 8, 1),
++                );
++                prior.end = end;
++            }
++            Ok(())
++        })?;
++        submission.command.waitUntilCompleted();
++        submission.check()?;
++        Ok(())
+     }
+ 
+     fn forward(
+@@ -934,9 +1021,17 @@
+         heads: usize,
+         mut cache: Option<&mut Cache>,
+         window: Window,
++        prepared: Option<&prepared_prefix::Plan>,
+     ) -> Result<(Buffer, Buffer)> {
+         if self.profile {
+             eprintln!("[nvr1] pass rows={r} heads={heads}");
++        }
++        let plan_rows = r + prepared.map_or(0, |_| prepared_prefix::ROWS);
++        if window.rewind_native_prefill && window.rejected && window.keep > 0 {
++            self.rewind_prepared_prefix(
++                cache.as_deref_mut().context("missing prepared cache")?,
++                window.keep,
++            )?;
+         }
+         let mut sdpa_trace = Vec::new();
+         let block_trace = std::env::var_os("NEMO_RUST_VERIFIER_TRACE_BLOCKS");
+@@ -951,7 +1046,7 @@
+                 .mlx_dense
+                 .as_ref()
+                 .is_some_and(|dense| dense.sdpa.is_some());
+-        let pinned_ssd = cache.is_some() && self.cached_ssd.applies(window);
++        let pinned_ssd = prepared.is_none() && cache.is_some() && self.cached_ssd.applies(window);
+         let mut start = 0;
+         while start < self.blocks.len() {
+             let mut end = (start + BLOCKS_PER_COMMAND).min(self.blocks.len());
+@@ -990,6 +1085,7 @@
+                             window,
+                             BlockState {
+                                 layer,
++                                prepared: None,
+                                 sdpa_trace: &mut sdpa_trace,
+                             },
+                         )?
+@@ -1011,10 +1107,11 @@
+                         encoder,
+                         &hidden,
+                         index,
+-                        r,
++                        [r, plan_rows],
+                         window,
+                         BlockState {
+                             layer,
++                            prepared: prepared.map(|plan| &plan.layers[index]),
+                             sdpa_trace: &mut sdpa_trace,
+                         },
+                     )?;
+@@ -1107,6 +1204,42 @@
+                 std::slice::from_raw_parts(norm.contents().as_ptr().cast(), norm.length())
+             };
+             fs::write(Path::new(dir).join("normalized"), bytes)?;
++        }
++        if (window.prefix == 0 || prepared.is_some())
++            && let Some(cache) = cache
++            && let Some(trace) = std::env::var_os("NEMO_PREFILL_STATE_TRACE")
++        {
++            let dir = Path::new(&trace);
++            for (index, layer) in cache.layers.iter().enumerate() {
++                let write = |label: &str, buffer: &Buffer, length: usize| -> Result<()> {
++                    ensure!(length <= buffer.length(), "invalid prefill trace length");
++                    let bytes = unsafe {
++                        std::slice::from_raw_parts(buffer.contents().as_ptr().cast(), length)
++                    };
++                    fs::write(dir.join(format!("{index:02}.{label}")), bytes)?;
++                    Ok(())
++                };
++                match layer {
++                    Layer::Mamba(Some(state)) => {
++                        write("end.f32", &state.end, state.end.length())?;
++                        write(
++                            "projection.bf16",
++                            &state.projection,
++                            state.projection.length(),
++                        )?;
++                        write(
++                            "convolution.bf16",
++                            &state.convolution,
++                            state.convolution.length(),
++                        )?;
++                    }
++                    Layer::Attention(Some((keys, values))) => {
++                        write("keys.bf16", keys, plan_rows * 256 * 2)?;
++                        write("values.bf16", values, plan_rows * 256 * 2)?;
++                    }
++                    _ => (),
++                }
++            }
+         }
+         Ok((ids, norm))
+     }
+@@ -1139,6 +1272,11 @@
+     let mode = std::env::args_os().nth(2);
+     let hidden = mode.as_deref().is_some_and(|arg| arg == "--cached-hidden");
+     let cached = hidden || mode.as_deref().is_some_and(|arg| arg == "--cached");
++    let prepared_bank = if cached {
++        prepared_prefix::Bank::load(&engine)?
++    } else {
++        None
++    };
+     tx.write_all(if hidden {
+         b"NVR3"
+     } else if cached {
+@@ -1165,26 +1303,57 @@
+             (1..=512).contains(&rows) && (1..=rows).contains(&heads),
+             "invalid verifier request"
+         );
+-        let window = if cached {
++        let prefix = if cached {
+             let mut prefix = [0u8; 4];
+             rx.read_exact(&mut prefix)?;
+-            let prefix = u32::from_le_bytes(prefix) as usize;
++            u32::from_le_bytes(prefix) as usize
++        } else {
++            0
++        };
++        let mut x = vec![0; rows * 2688 * 2];
++        rx.read_exact(&mut x)?;
++        let prepared = if prefix == 0 {
++            prepared_bank
++                .as_ref()
++                .and_then(|bank| bank.lookup(&x, rows, heads))
++        } else {
++            None
++        };
++        let skip = prepared.map_or(0, |_| prepared_prefix::ROWS);
++        let window = if cached {
+             if prefix == 0 {
+                 cache = Cache::new(&engine.blocks);
+-            }
+-            cache.advance(prefix, rows)?
++                if skip != 0 {
++                    cache.seed_prefix(skip);
++                }
++            }
++            cache.advance(prefix + skip, rows - skip)?
+         } else {
+             Window::default()
+         };
+-        let mut x = vec![0; rows * 2688 * 2];
+-        rx.read_exact(&mut x)?;
+-        let (ids, norm) = engine.forward(&x, rows, heads, cached.then_some(&mut cache), window)?;
++        if prepared.is_some() {
++            eprintln!("[nvr3-prefix] applied rows={rows} heads={heads}");
++        }
++        let (ids, norm) = engine.forward(
++            &x[skip * 2688 * 2..],
++            rows - skip,
++            heads,
++            cached.then_some(&mut cache),
++            window,
++            prepared,
++        )?;
+         // GPU writes are complete and the Metal buffers use shared storage.
+         let ids = unsafe { std::slice::from_raw_parts(ids.contents().as_ptr().cast(), heads * 4) };
+         tx.write_all(ids)?;
+         if hidden {
++            if let Some(prepared) = prepared {
++                tx.write_all(&prepared.normalized)?;
++            }
+             let state = unsafe {
+-                std::slice::from_raw_parts(norm.contents().as_ptr().cast(), rows * 2688 * 2)
++                std::slice::from_raw_parts(
++                    norm.contents().as_ptr().cast(),
++                    (rows - skip) * 2688 * 2,
++                )
+             };
+             tx.write_all(state)?;
+         }
+diff --git a/src/prepared_prefix.rs b/src/prepared_prefix.rs
+new file mode 100644
+--- /dev/null
++++ b/src/prepared_prefix.rs
+@@ -0,0 +1,353 @@
++//! Shape-checked immutable first-56-row continuation state.
++use crate::{Buffer, Cache, Layer, Verifier, Window, mlx_dense, size};
++use anyhow::{Context, Result, ensure};
++use objc2_metal::{MTLBuffer, MTLCommandBuffer};
++use std::{
++    collections::{BTreeMap, BTreeSet, HashMap},
++    fs,
++};
++
++pub(crate) const ROWS: usize = 56;
++pub(crate) const BYTES: usize = ROWS * 2688 * 2;
++const KV_BYTES: usize = ROWS * 256 * 2;
++const STATE_BYTES: usize = 64 * 64 * 128 * 4;
++
++pub(crate) enum Boundary {
++    Mamba { state: Buffer, history: Buffer },
++    Attention { keys: Buffer, values: Buffer },
++    Expert,
++}
++
++pub(crate) struct Plan {
++    pub layers: Vec<Boundary>,
++    pub normalized: Vec<u8>,
++}
++
++#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
++struct Signature {
++    split_k: [usize; 5],
++    attention_keys_aligned: bool,
++}
++
++impl Signature {
++    fn for_rows(rows: usize) -> Option<Self> {
++        // The full pass and resumed suffix use the regular unaligned query
++        // variants. Shared and attention projections retain original splits.
++        if !(129..=336).contains(&rows)
++            || rows.is_multiple_of(64)
++            || (rows - ROWS).is_multiple_of(64)
++        {
++            return None;
++        }
++        Some(Self {
++            split_k: [
++                (2688, 4096),
++                (2688, 256),
++                (4096, 2688),
++                (2688, 3712),
++                (3712, 2688),
++            ]
++            .map(|(k, n)| mlx_dense::quantized_split_k(rows, k, n)),
++            attention_keys_aligned: rows.is_multiple_of(32),
++        })
++    }
++}
++
++fn geometry_shapes() -> BTreeMap<Signature, Vec<usize>> {
++    let mut classes = BTreeMap::<Signature, Vec<usize>>::new();
++    for rows in 129..=336 {
++        if let Some(signature) = Signature::for_rows(rows) {
++            classes.entry(signature).or_default().push(rows);
++        }
++    }
++    classes
++}
++
++pub(crate) struct Bank {
++    embeddings: Vec<u8>,
++    shapes: HashMap<usize, usize>,
++    signatures: HashMap<Signature, usize>,
++    unique: Vec<Plan>,
++}
++
++fn bytes(buffer: &Buffer, length: usize) -> &[u8] {
++    assert!(length <= buffer.length());
++    // The owned Metal buffers have completed and remain immutable during this borrow.
++    unsafe { std::slice::from_raw_parts(buffer.contents().as_ptr().cast(), length) }
++}
++
++impl Plan {
++    fn prepare(engine: &Verifier, embeddings: &[u8], rows: usize) -> Result<Self> {
++        let mut payload = vec![0; rows * 2688 * 2];
++        payload[..BYTES].copy_from_slice(embeddings);
++        let mut cache = Cache::new(&engine.blocks);
++        cache.advance(0, rows)?;
++        let (_, normalized) =
++            engine.forward(&payload, rows, 1, Some(&mut cache), Window::default(), None)?;
++        let normalized = bytes(&normalized, BYTES).to_vec();
++
++        let (layers, submission) = engine.submit(|e| {
++            cache
++                .layers
++                .into_iter()
++                .enumerate()
++                .map(|(index, layer)| {
++                    Ok(match layer {
++                        Layer::Mamba(Some(mamba)) => {
++                            let dummy = &engine.weights["one"];
++                            let state = engine.scratch(STATE_BYTES)?;
++                            engine.run(
++                                e,
++                                "scan",
++                                &[
++                                    &mamba.convolution,
++                                    &mamba.scan_parameters,
++                                    &engine.weights[&format!("{index}.skip")],
++                                    dummy,
++                                    dummy,
++                                    &state,
++                                ],
++                                &[ROWS as u32, 0, 0, 1],
++                                size(32, 64, 64),
++                                size(32, 8, 1),
++                            );
++                            let history = engine.scratch(3 * 6144 * 2)?;
++                            engine.run(
++                                e,
++                                "keep_history",
++                                &[&mamba.history, &mamba.projection, &history],
++                                &[ROWS as u32],
++                                size(6144, 3, 1),
++                                size(64, 1, 1),
++                            );
++                            Boundary::Mamba { state, history }
++                        }
++                        Layer::Attention(Some((keys, values))) => {
++                            let copy = |input: &Buffer| -> Result<Buffer> {
++                                let prefix = engine.scratch(KV_BYTES)?;
++                                engine.run(
++                                    e,
++                                    "copy_tail",
++                                    &[input, &prefix],
++                                    &[],
++                                    size(KV_BYTES / 2, 1, 1),
++                                    size(64, 1, 1),
++                                );
++                                Ok(prefix)
++                            };
++                            Boundary::Attention {
++                                keys: copy(&keys)?,
++                                values: copy(&values)?,
++                            }
++                        }
++                        Layer::Expert => Boundary::Expert,
++                        _ => anyhow::bail!("missing prepared prefix layer {index}"),
++                    })
++                })
++                .collect::<Result<Vec<_>>>()
++        })?;
++        submission.command.waitUntilCompleted();
++        submission.check()?;
++        Ok(Self { layers, normalized })
++    }
++
++    fn matches_exactly(&self, other: &Self) -> bool {
++        self.normalized == other.normalized
++            && self
++                .layers
++                .iter()
++                .zip(&other.layers)
++                .all(|(a, b)| match (a, b) {
++                    (
++                        Boundary::Mamba {
++                            state: a,
++                            history: ah,
++                        },
++                        Boundary::Mamba {
++                            state: b,
++                            history: bh,
++                        },
++                    ) => {
++                        bytes(a, STATE_BYTES) == bytes(b, STATE_BYTES)
++                            && bytes(ah, ah.length()) == bytes(bh, bh.length())
++                    }
++                    (
++                        Boundary::Attention {
++                            keys: a,
++                            values: av,
++                        },
++                        Boundary::Attention {
++                            keys: b,
++                            values: bv,
++                        },
++                    ) => {
++                        bytes(a, KV_BYTES) == bytes(b, KV_BYTES)
++                            && bytes(av, KV_BYTES) == bytes(bv, KV_BYTES)
++                    }
++                    (Boundary::Expert, Boundary::Expert) => true,
++                    _ => false,
++                })
++    }
++}
++
++impl Bank {
++    pub(crate) fn load(engine: &Verifier) -> Result<Option<Self>> {
++        let Some(path) = std::env::var_os("NEMO_RUST_VERIFIER_PREPARED_PREFIX") else {
++            return Ok(None);
++        };
++        ensure!(
++            engine.cached_ssd.repair_only(),
++            "prepared prefix expects repair-only MLX bridge"
++        );
++        let embeddings = fs::read(path).context("prepared-prefix embeddings")?;
++        ensure!(embeddings.len() == BYTES, "invalid prepared prefix shape");
++        let mut bank = Self {
++            embeddings,
++            shapes: HashMap::new(),
++            signatures: HashMap::new(),
++            unique: Vec::new(),
++        };
++        let geometry = std::env::var_os("NEMO_RUST_VERIFIER_PREPARED_GEOMETRY")
++            .is_some_and(|flag| flag == "1");
++        if geometry {
++            ensure!(
++                std::env::var_os("NEMO_RUST_VERIFIER_PREPARED_ROWS").is_none(),
++                "choose geometry or explicit lengths for prepared prefix"
++            );
++            let classes = geometry_shapes();
++            for (&signature, rows) in &classes {
++                let representative = rows[rows.len() / 2];
++                let index = bank.prepare(engine, representative)?;
++                bank.signatures.insert(signature, index);
++                eprintln!(
++                    "[nvr3-prefix] representative={representative} class_shapes={} bank={index}",
++                    rows.len()
++                );
++            }
++            if std::env::var_os("NEMO_PREFILL_VERIFY_GEOMETRY").is_some_and(|flag| flag == "1") {
++                let mut verified = 0;
++                for (signature, rows) in classes {
++                    let expect = &bank.unique[bank.signatures[&signature]];
++                    for rows in rows {
++                        let candidate = Plan::prepare(engine, &bank.embeddings, rows)?;
++                        ensure!(
++                            expect.matches_exactly(&candidate),
++                            "prepared geometry mismatch for rows={rows} signature={signature:?}"
++                        );
++                        verified += 1;
++                    }
++                }
++                eprintln!("[nvr3-prefix] verified all {verified} geometry shapes");
++            }
++        } else {
++            let shapes = std::env::var("NEMO_RUST_VERIFIER_PREPARED_ROWS")
++                .context("prepared prefix requires original scoring lengths")?;
++            let shapes = shapes
++                .split(',')
++                .map(str::parse::<usize>)
++                .collect::<Result<BTreeSet<_>, _>>()?;
++            for rows in shapes {
++                ensure!(
++                    (129..=512).contains(&rows)
++                        && !rows.is_multiple_of(64)
++                        && !(rows - ROWS).is_multiple_of(64),
++                    "unsupported prepared-prefix dispatch length {rows}"
++                );
++                let index = bank.prepare(engine, rows)?;
++                bank.shapes.insert(rows, index);
++            }
++        }
++        eprintln!(
++            "[nvr3-prefix] prepared shapes={} signatures={} exact_banks={}",
++            bank.shapes.len(),
++            bank.signatures.len(),
++            bank.unique.len()
++        );
++        Ok(Some(bank))
++    }
++
++    fn prepare(&mut self, engine: &Verifier, rows: usize) -> Result<usize> {
++        let prepared = Plan::prepare(engine, &self.embeddings, rows)?;
++        let index = self
++            .unique
++            .iter()
++            .position(|plan| plan.matches_exactly(&prepared));
++        Ok(index.unwrap_or_else(|| {
++            let index = self.unique.len();
++            self.unique.push(prepared);
++            index
++        }))
++    }
++
++    pub(crate) fn lookup(&self, embeddings: &[u8], rows: usize, heads: usize) -> Option<&Plan> {
++        if rows < ROWS + heads || !embeddings.starts_with(&self.embeddings) {
++            return None;
++        }
++        self.shapes
++            .get(&rows)
++            .or_else(|| self.signatures.get(&Signature::for_rows(rows)?))
++            .map(|&index| &self.unique[index])
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn geometry_classes_cover_the_pinned_range_without_replay_lengths() {
++        let classes = geometry_shapes();
++        assert_eq!(classes.len(), 6);
++        assert_eq!(classes.values().map(Vec::len).sum::<usize>(), 202);
++        let held = Signature::for_rows(161).unwrap();
++        let lengths = &classes[&held];
++        assert_ne!(lengths[lengths.len() / 2], 161);
++        assert_eq!(Signature::for_rows(261), Some(held));
++        assert_ne!(Signature::for_rows(153), Some(held));
++        assert_ne!(Signature::for_rows(160), Signature::for_rows(158));
++        assert!(Signature::for_rows(184).is_none());
++        assert!(Signature::for_rows(192).is_none());
++        assert!(Signature::for_rows(337).is_none());
++    }
++
++    #[test]
++    fn exact_shape_and_prefix_bytes_are_required_for_admission() {
++        let bank = Bank {
++            embeddings: vec![0; BYTES],
++            shapes: HashMap::from([(160, 0)]),
++            signatures: HashMap::new(),
++            unique: vec![Plan {
++                layers: Vec::new(),
++                normalized: Vec::new(),
++            }],
++        };
++        let mut input = vec![0; 160 * 2688 * 2];
++        input[BYTES] = 1;
++        assert!(bank.lookup(&input, 160, 19).is_some());
++        assert!(bank.lookup(&input, 160, 105).is_none());
++        assert!(bank.lookup(&input, 161, 19).is_none());
++        input[BYTES - 1] = 1;
++        assert!(bank.lookup(&input, 160, 19).is_none());
++    }
++
++    #[test]
++    fn seeded_cache_uses_absolute_context_and_rewinds_only_the_initial_batch() {
++        let mut cache = Cache::new(&[]);
++        cache.seed_prefix(ROWS);
++        let initial = cache.advance(ROWS, 231 - ROWS).unwrap();
++        assert!(!initial.rewind_native_prefill);
++        let repair = cache.advance(200, 9).unwrap();
++        assert!(repair.rewind_native_prefill && repair.rejected);
++        assert_eq!(repair.keep, 200 - ROWS);
++        let second = cache.advance(202, 9).unwrap();
++        assert!(!second.rewind_native_prefill && second.rejected);
++        assert_eq!(second.keep, 2);
++
++        let mut cache = Cache::new(&[]);
++        cache.seed_prefix(ROWS);
++        cache.advance(ROWS, 197 - ROWS).unwrap();
++        let full_accept = cache.advance(197, 3).unwrap();
++        assert!(!full_accept.rejected);
++        assert_eq!(full_accept.keep, 197 - ROWS);
++    }
++}
