@@ -97,6 +97,7 @@ class LauncherTests(unittest.TestCase):
             "NEMO_RUST_VERIFIER_VECTOR_PREFILL_SCAN": "1",
             "NEMO_RUST_VERIFIER_PREPARED_EXPERT_WAVES": "1",
             "NEMO_RUST_VERIFIER_TRACE_EXPERT_WAVES": str(self.private),
+            "NEMO_RUST_SCHEDULED_PARTIAL": "1",
             "NEMO_MAMBA_FAULT_TEST_BUILD": "1",
             "NEMO_RUST_VERIFIER_PREPARED_PREFIX": str(self.foreign),
             "NEMO_RUST_VERIFIER_PREPARED_ROWS": "161",
@@ -132,14 +133,15 @@ class LauncherTests(unittest.TestCase):
     def stage(self, name, *, pinned=False, trace=None, mlxc=None, mlx=None, dense=False,
               no_stage_timing=True, repair_only=False, native_mamba=False, prepared=None,
               async_ssm=False, prepared_geometry=False, in_stream_store=False,
-              vector_prefill_scan=False, prepared_expert_waves=False):
+              vector_prefill_scan=False, prepared_expert_waves=False, scheduled_partial=False):
         out = self.root / name
         with (patch.object(profile, "bank_model_identity", return_value={}),
               patch.object(profile, "SCRIPTS", self.runtime_source)):
             profile.stage(out, self.worker, profile.digest(self.worker), trace,
                           self.qualified, self.control, self.worker, pinned, mlxc, mlx, dense,
                           no_stage_timing, repair_only, native_mamba, prepared, async_ssm,
-                          prepared_geometry, in_stream_store, vector_prefill_scan, prepared_expert_waves)
+                          prepared_geometry, in_stream_store, vector_prefill_scan,
+                          prepared_expert_waves, scheduled_partial)
         return out
 
     def run_launcher(self, launcher, poisoned=False):
@@ -184,6 +186,7 @@ class LauncherTests(unittest.TestCase):
             self.assertNotIn("NEMO_RUST_VERIFIER_VECTOR_PREFILL_SCAN", environment)
             self.assertNotIn("NEMO_RUST_VERIFIER_PREPARED_EXPERT_WAVES", environment)
             self.assertNotIn("NEMO_RUST_VERIFIER_TRACE_EXPERT_WAVES", environment)
+            self.assertNotIn("NEMO_RUST_SCHEDULED_PARTIAL", environment)
             self.assertNotIn("NEMO_RUST_VERIFIER_PREPARED_PREFIX", environment)
             self.assertNotIn("NEMO_RUST_VERIFIER_PREPARED_ROWS", environment)
             self.assertNotIn("NEMO_RUST_VERIFIER_PREPARED_GEOMETRY", environment)
@@ -307,6 +310,16 @@ class LauncherTests(unittest.TestCase):
         self.assertNotIn("NEMO_RUST_VERIFIER_PREPARED_EXPERT_WAVES",
                          self.assert_same_environment(out / "terminal-control.sh"))
         self.assertTrue(json.loads((out / "identities.json").read_text())["prepared_expert_waves"])
+
+    def test_scheduled_partial_is_an_independent_candidate_only_option(self):
+        self.poison["NEMO_RUST_SCHEDULED_PARTIAL"] = "0"
+        out = self.stage("scheduled partial", scheduled_partial=True)
+        candidate = self.assert_same_environment(out / "run-helper.sh")
+        self.assertEqual(candidate["NEMO_RUST_SCHEDULED_PARTIAL"], "1")
+        self.assertNotIn("NEMO_RUST_VERIFIER_PREPARED_EXPERT_WAVES", candidate)
+        self.assertNotIn("NEMO_RUST_SCHEDULED_PARTIAL",
+                         self.assert_same_environment(out / "terminal-control.sh"))
+        self.assertTrue(json.loads((out / "identities.json").read_text())["scheduled_partial"])
 
     def test_async_ssm_seal_leaves_prepared_prefill_an_independent_choice(self):
         mlx = self.root / "libmlx.dylib"

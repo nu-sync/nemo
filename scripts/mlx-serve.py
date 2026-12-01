@@ -259,15 +259,15 @@ def log_stages(request, stages, audio):
             "total_ms": sum(stages.ms.values()), "ms": stages.ms, "counts": stages.counts}), flush=True)
 
 
-def transcribe(path, max_tokens=2048, hint=(), alternates=(), scheduled=()):
+def transcribe(path, max_tokens=2048, hint=(), alternates=(), scheduled=(), native_hint=()):
     """Return the greedy ASR transcript for one request."""
     if Handler.prefix_bank is not None:
         with Handler.prefix_bank.final(path, hint, max_tokens):
-            return transcribe_final(path, max_tokens, hint, alternates, scheduled)
-    return transcribe_final(path, max_tokens, hint, alternates, scheduled)
+            return transcribe_final(path, max_tokens, hint, alternates, scheduled, native_hint)
+    return transcribe_final(path, max_tokens, hint, alternates, scheduled, native_hint)
 
 
-def transcribe_final(path, max_tokens, hint, alternates, scheduled):
+def transcribe_final(path, max_tokens, hint, alternates, scheduled, native_hint):
     stages = stage_clock() if Handler.draft_head is not None else None
     model = Handler.model
     prepared = None
@@ -287,11 +287,11 @@ def transcribe_final(path, max_tokens, hint, alternates, scheduled):
         from nemo_mtp import transcribe as transcribe_with_shortlist
 
         stages.mark("audio_embed" if prepared is not None else "resample")
-        decode = (Handler.rust_tokens.transcribe if Handler.rust_tokens is not None
-                  else transcribe_with_shortlist)
-        text = decode(
-            model, audio, Handler.draft_head, Handler.draft, max_tokens, hint, stages, alternates, scheduled
-        )
+        args = model, audio, Handler.draft_head, Handler.draft, max_tokens, hint, stages, alternates, scheduled
+        if Handler.rust_tokens is not None:
+            text = Handler.rust_tokens.transcribe(*args)
+        else:
+            text = transcribe_with_shortlist(*args, native_hint=native_hint)
         log_stages("final", stages, audio)
         return text
     result = Handler.model.generate(
@@ -373,6 +373,8 @@ class Handler(BaseHTTPRequestHandler):
     def preview(self, path, hint=()):
         from nemo_mtp import PREVIEW_TOKENS, audio_tokens
 
+        scheduled_label = self.headers.get("X-Nemo-Scheduled-Preview")
+        self.server.scheduled_partial_hint = None
         print("[mlx-serve] preview started", flush=True)
         self.preview_checkpoint()
         if PREVIEW_FFT and self.rust_audio is not None:
@@ -398,6 +400,8 @@ class Handler(BaseHTTPRequestHandler):
             request = "preview"
         except PreviewInterrupted:
             request = "preview interrupted"
+            if scheduled_label and tokens:
+                self.server.scheduled_partial_hint = scheduled_label, tuple(tokens)
             raise
         finally:
             if request in ("preview", "preview interrupted") and label:
@@ -442,6 +446,18 @@ class Handler(BaseHTTPRequestHandler):
             # both the prefix and any proposals from the interrupted round.
             return partial + pending
         return hint
+
+    def scheduled_partial_at_stop(self, hint):
+        partial = getattr(self.server, "scheduled_partial_hint", None)
+        self.server.scheduled_partial_hint = None
+        label = self.headers.get("X-Nemo-Scheduled-Preview")
+        if not label or self.headers.get("X-Nemo-Pause-Preview"):
+            return ()
+        tokens = partial[1] if partial and label == partial[0] else ()
+        aligned = len(tokens) > len(hint) >= 8 and tokens[:len(hint)] == tuple(hint)
+        print(f"[mlx-serve] scheduled partial verified={len(tokens)} seed={len(hint)} usable={int(aligned)}",
+              flush=True)
+        return tokens if aligned else ()
 
     def validate_preview(self, tokens):
         vocab = self.model.llm.lm_head.weight.shape[0]
@@ -489,6 +505,7 @@ class Handler(BaseHTTPRequestHandler):
                 scheduled = hint
                 tag, _, pending, complete = getattr(self.server, "partial_hint", (None, [], [], False))
                 hint = self.hint_at_stop(hint)
+                native_hint = self.scheduled_partial_at_stop(hint)
                 witness = (scheduled if tag and tag == self.headers.get("X-Nemo-Pause-Preview")
                            and complete and not pending and hint is not scheduled else ())
             body = self.rfile.read(size)
@@ -504,7 +521,8 @@ class Handler(BaseHTTPRequestHandler):
                 if preview:
                     result = self.preview(source, hint)
                 else:
-                    result = {"text": transcribe(source, hint=hint, alternates=alternates, scheduled=witness)}
+                    result = {"text": transcribe(source, hint=hint, alternates=alternates,
+                                                 scheduled=witness, native_hint=native_hint)}
             self.reply(200, result)
             if preview:
                 # The next request is the next preview or the recording itself.

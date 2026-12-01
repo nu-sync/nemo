@@ -26,6 +26,7 @@ SOFTWARE.
 # Target layer traversal adapted from mlx-lm's nemotron_h.py, Copyright © 2025 Apple Inc. (MIT).
 from functools import cache
 import json
+import os
 import platform
 import sys
 from threading import Thread
@@ -610,8 +611,21 @@ def _native_continuation(verifier, model, embeddings, hint, max_tokens, stages, 
     return result
 
 
+def _scheduled_native_hint(verifier, embeddings, hint, native_hint, max_tokens):
+    if not native_hint or os.environ.get("NEMO_RUST_SCHEDULED_PARTIAL") != "1":
+        return hint
+    # The same request would already have been native. Do not widen a request
+    # beyond the verified context or admit one that would have used ordinary MLX.
+    for offer in (hint, native_hint):
+        width = len(offer)
+        if (not 0 < width <= 512 - len(embeddings) or width != _offer_length(embeddings, offer, max_tokens)
+                or len(embeddings) + width not in verifier.admission.rows):
+            return hint
+    return native_hint
+
+
 def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkpoint=None,
-                    stages=NO_STAGES, audio_seconds=0.0, pending=None, alternates=(), scheduled=()):
+                    stages=NO_STAGES, audio_seconds=0.0, pending=None, alternates=(), scheduled=(), native_hint=()):
     if max_tokens == 0:
         return
     args = (model, embeddings, draft, depth, max_tokens, hint, checkpoint,
@@ -620,7 +634,10 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
     if verifier is not None and checkpoint is None:
         result = None
         if getattr(verifier, "continuation", False):
-            result = _native_continuation(verifier, model, embeddings, hint, max_tokens, stages, args)
+            offer = _scheduled_native_hint(verifier, embeddings, hint, native_hint, max_tokens)
+            native_args = (model, embeddings, draft, depth, max_tokens, offer, checkpoint,
+                           stages, audio_seconds, pending, alternates, scheduled)
+            result = _native_continuation(verifier, model, embeddings, offer, max_tokens, stages, native_args)
         elif hint and len(embeddings) < 512:
             result = verifier.decode(model, embeddings, hint, max_tokens)
         if result is not None:
@@ -828,7 +845,7 @@ def _verified_tokens(model, embeddings, draft, depth, max_tokens, hint, checkpoi
 
 
 def audio_tokens(model, audio, draft, depth, max_tokens, hint=(), checkpoint=None,
-                 stages=NO_STAGES, pending=None, alternates=(), scheduled=()):
+                 stages=NO_STAGES, pending=None, alternates=(), scheduled=(), native_hint=()):
     prompt = resolve_prompt("asr", None, None, None, model.config.audio_locator_tag)
     # The helper keeps one wired limit for its lifetime (mlx-serve.py main), so requests do
     # not raise and restore it.
@@ -841,12 +858,14 @@ def audio_tokens(model, audio, draft, depth, max_tokens, hint=(), checkpoint=Non
     stages.encoded(embeddings)
     seconds = getattr(audio, "size", 0) / model.sample_rate if hint and checkpoint is None else 0.0
     yield from verified_tokens(model, embeddings, draft, depth, max_tokens, hint, checkpoint, stages,
-                               seconds, pending, alternates, scheduled)
+                               seconds, pending, alternates, scheduled, native_hint)
 
 
-def transcribe(model, audio, draft, depth, max_tokens, hint=(), stages=NO_STAGES, alternates=(), scheduled=()):
+def transcribe(model, audio, draft, depth, max_tokens, hint=(), stages=NO_STAGES, alternates=(),
+               scheduled=(), native_hint=()):
     decoder = StreamingDetokenizer(model._tokenizer, skip_special_tokens=False)
-    for token in audio_tokens(model, audio, draft, depth, max_tokens, hint, stages=stages, alternates=alternates, scheduled=scheduled):
+    for token in audio_tokens(model, audio, draft, depth, max_tokens, hint, stages=stages,
+                              alternates=alternates, scheduled=scheduled, native_hint=native_hint):
         if token in model.config.eos_token_id:
             break
         decoder.add_token(token)

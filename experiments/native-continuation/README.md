@@ -92,6 +92,12 @@ To stage the combined arm, apply `patches/vector-prefill.patch` after `patches/g
 
 For the initial expert wave arm, append `patches/expert-waves-initial-only.patch` after the vector prefill patch and expect worker SHA-256 `80ed6657b7ffcdb23553eaf4c853c56ecd90d5b1ecc59bf5731696e5ef03c25c`. Add `--prepared-expert-waves` when staging this arm. The worker groups expert launches on prepared initial passes. Cache repair and ordinary initial misses use the existing path. The held check matched 22 BF16 outputs, raw expert projection tensors, and 729 retained tensors. The resident initial-score study saved 1.787 and 1.809 ms at the paired median across both visit orders, with 40 scores per arm and order.
 
+## Reuse an interrupted scheduled preview
+
+Build the controller from this branch with `cargo build --release --locked`. Compare both replay arms with that controller. Stage the continuation helper with `--scheduled-partial` to let an interrupted scheduled preview extend the final native offer. The controller names the preview only for the Rust/Metal profile. The helper can extend its offer with tokens already verified against that recording's preview audio. The Rust target verifies the entire offer against the final audio. Both offer sizes must fit the existing admission geometry, and a declined native attempt falls back using the original published hint.
+
+Omit `--scheduled-partial` to isolate the handoff while retaining the same controller, helper and native worker. To compare with ordinary MLX, configure `rust_metal = false` and use the pinned stock runtime on that same controller. Keep stage timing disabled for both paced measurements. The helper's `scheduled partial` marker reports an aligned snapshot. Use the actual native offer, target scores and EOS to determine whether it was used.
+
 ## Resident short-attention diagnostic
 
 Use `patches/short-sdpa-resident-event.patch` alone as the boundary patch on `exact-dense`. The recorded worker SHA-256 is `fec427e891a4777015eeeb48c3ed74774b9e6fbe7702a72f2a86d232e29ebf17`. The held-input diagnostic selects `NEMO_RUST_VERIFIER_MLX_SSM=repair` and `NEMO_RUST_VERIFIER_SDPA_RESIDENT=event`. On the two frozen three-row repair inputs, score and hidden bytes matched and the paired median savings were 0.750 and 1.962 ms across the two visit orders.

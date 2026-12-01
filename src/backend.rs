@@ -404,6 +404,11 @@ impl Backend {
         };
         let pause = matches!(work, crate::audio::RecordingWork::PausePreview { .. })
             .then(|| recording.pause_tag(index));
+        let scheduled_partial = if self.runtime_profile() == config::SpeechProfile::RustMetal {
+            recording.track_scheduled_preview(pause.is_none().then_some(index))
+        } else {
+            None
+        };
         let seed = recording.seed_for(index);
         let recording = Arc::downgrade(recording);
         let client = self.client.clone();
@@ -426,6 +431,9 @@ impl Backend {
                         .body(wav);
                     if let Some(pause) = &pause {
                         request = request.header("X-Nemo-Pause-Preview", pause);
+                    }
+                    if let Some(tag) = &scheduled_partial {
+                        request = request.header("X-Nemo-Scheduled-Preview", tag);
                     }
                     if !seed.is_empty() {
                         request =
@@ -578,6 +586,11 @@ impl Backend {
             }
             if let Some(pause) = &hint.pause {
                 request = request.header("X-Nemo-Pause-Preview", pause);
+            }
+            if self.runtime_profile() == config::SpeechProfile::RustMetal
+                && let Some(tag) = &hint.scheduled_partial
+            {
+                request = request.header("X-Nemo-Scheduled-Preview", tag);
             }
             let response = request.send().context("Transcription request failed")?;
             let status = response.status();

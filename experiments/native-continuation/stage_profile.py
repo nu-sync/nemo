@@ -101,7 +101,7 @@ def prefix(original, path, scripts):
 def stage(out, worker, expected, trace, profile, control, controller, pinned_draft, mlxc,
           combined_mlx, dense_ssm, no_stage_timing, repair_only_ssm=False, native_mamba_dense=False,
           prepared_prefill=None, async_ssm=False, prepared_geometry=False, in_stream_store=False,
-          vector_prefill_scan=False, prepared_expert_waves=False):
+          vector_prefill_scan=False, prepared_expert_waves=False, scheduled_partial=False):
     seal = json.loads((profile / "identities.json").read_text())
     launcher = profile / "runner.sh"
     runner = Path(seal["runner"])
@@ -180,6 +180,8 @@ def stage(out, worker, expected, trace, profile, control, controller, pinned_dra
         replacement += "\nexport NEMO_RUST_VERIFIER_VECTOR_PREFILL_SCAN=1"
     if prepared_expert_waves:
         replacement += "\nexport NEMO_RUST_VERIFIER_PREPARED_EXPERT_WAVES=1"
+    if scheduled_partial:
+        replacement += "\nexport NEMO_RUST_SCHEDULED_PARTIAL=1"
     if trace is not None:
         replacement += "\n" + environment("export NEMO_NVR3_TRACE_DIR=", trace)
     candidate_exec = f'exec {shlex.quote(str(out / "profile.sh"))} "$@"'
@@ -222,6 +224,7 @@ def stage(out, worker, expected, trace, profile, control, controller, pinned_dra
                "prepared_geometry": prepared_geometry,
                "vector_prefill_scan": vector_prefill_scan,
                "prepared_expert_waves": prepared_expert_waves,
+               "scheduled_partial": scheduled_partial,
                "prepared_prefill_rows": (PREPARED_ROWS
                                          if prepared_prefill is not None and not prepared_geometry else None),
                "stage_timing": not no_stage_timing,
@@ -256,6 +259,7 @@ def main():
     parser.add_argument("--prepared-geometry", action="store_true")
     parser.add_argument("--vector-prefill-scan", action="store_true")
     parser.add_argument("--prepared-expert-waves", action="store_true")
+    parser.add_argument("--scheduled-partial", action="store_true")
     parser.add_argument("--repair-only-ssm", action="store_true")
     parser.add_argument("--no-stage-timing", action="store_true")
     args = parser.parse_args()
@@ -311,7 +315,7 @@ def main():
           args.controller.resolve(strict=True), args.pinned_draft, mlxc, combined_mlx,
           args.dense_ssm, args.no_stage_timing, args.repair_only_ssm, args.native_mamba_dense,
           prepared_prefill, args.async_ssm, args.prepared_geometry, args.in_stream_ssm_store,
-          args.vector_prefill_scan, args.prepared_expert_waves)
+          args.vector_prefill_scan, args.prepared_expert_waves, args.scheduled_partial)
 
 
 if __name__ == "__main__":
