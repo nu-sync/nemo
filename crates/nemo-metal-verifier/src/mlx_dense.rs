@@ -1,5 +1,6 @@
 // Dispatch parameters follow MLX 0.32.4 mlx/backend/metal/matmul.cpp and
 // kernels/steel/gemm/params.h (Copyright © Apple Inc., MIT).
+// Vocabulary reduction follows primitives.cpp ArgReduce::eval_gpu.
 use crate::{Buffer, Encoder, Metal, size};
 use anyhow::{Context, Result};
 use objc2_foundation::{NSString, NSURL};
@@ -38,6 +39,7 @@ struct GemmParams {
 
 pub(crate) struct Dense {
     library: Metal<dyn MTLLibrary>,
+    argmax: Metal<dyn MTLComputePipelineState>,
     pipelines: RefCell<HashMap<Kernel, Metal<dyn MTLComputePipelineState>>>,
 }
 
@@ -48,8 +50,15 @@ impl Dense {
         let library = device
             .newLibraryWithURL_error(&url)
             .map_err(|error| anyhow::anyhow!("MLX metallib: {error}"))?;
+        let argmax = library
+            .newFunctionWithName(&NSString::from_str("argmax_bfloat16"))
+            .context("missing MLX BF16 argmax")?;
+        let argmax = device
+            .newComputePipelineStateWithFunction_error(&argmax)
+            .map_err(|error| anyhow::anyhow!("MLX BF16 argmax: {error}"))?;
         Ok(Self {
             library,
+            argmax,
             pipelines: RefCell::new(HashMap::new()),
         })
     }
@@ -95,6 +104,37 @@ impl Dense {
                 entry.insert(pipeline).clone()
             }
         })
+    }
+
+    pub(crate) fn argmax(
+        &self,
+        encoder: &Encoder,
+        logits: &Buffer,
+        ids: &Buffer,
+        rows: usize,
+        width: usize,
+    ) {
+        // Reduce one contiguous vocabulary axis for each scored row.
+        let group = width
+            .div_ceil(4)
+            .min(self.argmax.maxTotalThreadsPerThreadgroup())
+            .next_multiple_of(32);
+        let shape = rows as i32;
+        let input_stride = width as i64;
+        let one = 1i64;
+        let ndim = 1usize;
+        encoder.setComputePipelineState(&self.argmax);
+        unsafe {
+            encoder.setBuffer_offset_atIndex(Some(logits), 0, 0);
+            encoder.setBuffer_offset_atIndex(Some(ids), 0, 1);
+            encoder.setBytes_length_atIndex(NonNull::from(&shape).cast(), 4, 2);
+            for (index, value) in [(3, &input_stride), (4, &one), (6, &one)] {
+                encoder.setBytes_length_atIndex(NonNull::from(value).cast(), 8, index);
+            }
+            encoder.setBytes_length_atIndex(NonNull::from(&ndim).cast(), 8, 5);
+            encoder.setBytes_length_atIndex(NonNull::from(&width).cast(), 8, 7);
+        }
+        encoder.dispatchThreads_threadsPerThreadgroup(size(group, rows, 1), size(group, 1, 1));
     }
 
     pub(crate) fn dispatch(

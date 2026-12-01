@@ -583,14 +583,18 @@ impl Verifier {
             e.dispatchThreads_threadsPerThreadgroup(size(heads * 2688, 1, 1), size(64, 1, 1));
             let logits = self.linear(e, &tail, "head", heads, 2688, 131072)?;
             let ids = self.scratch(heads * 4)?;
-            self.run(
-                e,
-                "greedy",
-                &[&logits, &ids],
-                &[],
-                size(heads, 1, 1),
-                size(1, 1, 1),
-            );
+            if let Some(mlx) = &self.mlx_dense {
+                mlx.argmax(e, &logits, &ids, heads, 131072);
+            } else {
+                self.run(
+                    e,
+                    "greedy",
+                    &[&logits, &ids],
+                    &[],
+                    size(heads, 1, 1),
+                    size(1, 1, 1),
+                );
+            }
             Ok(ids)
         })?;
         let waiting = self.profile.then(Instant::now);
