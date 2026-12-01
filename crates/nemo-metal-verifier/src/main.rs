@@ -115,7 +115,7 @@ impl Verifier {
         for (source, names, key) in [
             (
                 include_str!("verify.metal").to_owned(),
-                "linear norm convolution scan keep_history append_kv gate_norm attention route bucket pack combine relu2 residual greedy copy_tail cast_f32 scale_bf16",
+                "linear norm convolution scan_parameters scan keep_history append_kv gate_norm attention route bucket pack combine relu2 residual greedy copy_tail cast_f32 scale_bf16",
                 "",
             ),
             (
@@ -391,9 +391,7 @@ impl Verifier {
                             "scan",
                             &[
                                 &prior.convolution,
-                                &prior.projection,
-                                w("a"),
-                                w("dt"),
+                                &prior.scan_parameters,
                                 w("skip"),
                                 dummy,
                                 prior.initial.as_ref().unwrap_or(dummy),
@@ -432,6 +430,15 @@ impl Verifier {
                     size(6144, r, 1),
                     size(64, 1, 1),
                 );
+                let scan_parameters = self.scratch(r * 64 * 8)?;
+                self.run(
+                    e,
+                    "scan_parameters",
+                    &[&projected, w("a"), w("dt"), &scan_parameters],
+                    &[],
+                    size(64, r, 1),
+                    size(64, 1, 1),
+                );
                 let scan = self.scratch(r * 4096 * 2)?;
                 let end = hold
                     .is_some()
@@ -442,9 +449,7 @@ impl Verifier {
                     "scan",
                     &[
                         &conv,
-                        &projected,
-                        w("a"),
-                        w("dt"),
+                        &scan_parameters,
                         w("skip"),
                         &scan,
                         initial.as_ref().unwrap_or(dummy),
@@ -473,6 +478,7 @@ impl Verifier {
                     *slot = Some(Mamba {
                         projection: projected,
                         convolution: conv,
+                        scan_parameters,
                         history: history.map_or_else(|| self.buffer(&[0; 3 * 6144 * 2]), Ok)?,
                         initial,
                         end: end.expect("state allocated for cached pass"),

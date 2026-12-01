@@ -76,8 +76,18 @@ kernel void convolution(device const bfloat *projected, device const bfloat *w,
     y[t * 6144 + c] = bfloat(z / (1 + exp(-z)));
 }
 
-kernel void scan(device const bfloat *conv, device const bfloat *projected, device const bfloat *a,
-                 device const bfloat *bias, device const bfloat *skip, device bfloat *y,
+// MLX-Audio's compute_dt_decay prepares a single pair per row and head.
+kernel void scan_parameters(device const bfloat *projected, device const bfloat *a,
+                            device const bfloat *bias, device float2 *out,
+                            uint2 p [[thread_position_in_grid]]) {
+    float z = float(projected[p.y * 10304 + 10240 + p.x]) + float(bias[p.x]);
+    float dt = max(z, 0.f) + log(1.f + exp(-abs(z)));
+    float decay = exp(-float(bfloat(exp(float(a[p.x])))) * dt);
+    out[p.y * 64 + p.x] = float2(dt, decay);
+}
+
+kernel void scan(device const bfloat *conv, device const float2 *parameters,
+                 device const bfloat *skip, device bfloat *y,
                  device const float *initial, device float *final_state,
                  constant uint4 &p, uint3 pos [[thread_position_in_grid]]) {
     uint lane = pos.x, d = pos.y, h = pos.z;
@@ -87,9 +97,8 @@ kernel void scan(device const bfloat *conv, device const bfloat *projected, devi
         for (uint j = 0; j < 4; j++)
             state[j] = initial[offset + j];
     for (uint t = 0; t < p.x; t++) {
-        float z = float(projected[t * 10304 + 10240 + h]) + float(bias[h]);
-        float dt = max(z, 0.f) + log(1.f + exp(-abs(z)));
-        float decay = exp(-float(bfloat(exp(float(a[h])))) * dt);
+        float2 step = parameters[t * 64 + h];
+        float dt = step.x, decay = step.y;
         float x = float(conv[t * 6144 + h * 64 + d]);
         float sum = 0;
         for (uint j = 0; j < 4; j++) {
