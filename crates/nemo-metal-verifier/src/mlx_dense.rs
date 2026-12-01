@@ -1,6 +1,8 @@
 // Dispatch parameters follow MLX 0.32.4 mlx/backend/metal/matmul.cpp and
 // kernels/steel/gemm/params.h (Copyright © Apple Inc., MIT).
 // Vocabulary reduction follows primitives.cpp ArgReduce::eval_gpu.
+// Packed NVFP4 projection parameters follow quantized.cpp.
+
 use crate::{Buffer, Encoder, Metal, size};
 use anyhow::{Context, Result};
 use objc2_foundation::{NSString, NSURL};
@@ -40,6 +42,7 @@ struct GemmParams {
 struct Shared {
     matrix: Metal<dyn MTLComputePipelineState>,
     vectors: Vec<Metal<dyn MTLComputePipelineState>>,
+    split: Option<[Metal<dyn MTLComputePipelineState>; 2]>,
 }
 
 pub(crate) struct Dense {
@@ -50,7 +53,12 @@ pub(crate) struct Dense {
 }
 
 impl Dense {
-    pub(crate) fn load(device: &Metal<dyn MTLDevice>, path: &Path, packed: bool) -> Result<Self> {
+    pub(crate) fn load(
+        device: &Metal<dyn MTLDevice>,
+        path: &Path,
+        packed: bool,
+        packed_attention: bool,
+    ) -> Result<Self> {
         let path = NSString::from_str(path.to_str().context("invalid MLX metallib path")?);
         let url = NSURL::fileURLWithPath(&path);
         let library = device
@@ -82,7 +90,19 @@ impl Dense {
                         ))
                     })
                     .collect::<Result<_>>()?;
-                Ok::<_, anyhow::Error>(Shared { matrix, vectors })
+                let split = packed_attention
+                    .then(|| -> Result<_> {
+                        Ok([
+                            load("nvfp4_qmm_t_splitk_float_gs_16_b_4_alN_true")?,
+                            load("steel_gemm_splitk_accum_float32_float32")?,
+                        ])
+                    })
+                    .transpose()?;
+                Ok::<_, anyhow::Error>(Shared {
+                    matrix,
+                    vectors,
+                    split,
+                })
             })
             .transpose()?;
         Ok(Self {
@@ -165,6 +185,45 @@ impl Dense {
             encoder.setBytes_length_atIndex(NonNull::from(&width).cast(), 8, 7);
         }
         encoder.dispatchThreads_threadsPerThreadgroup(size(group, rows, 1), size(group, 1, 1));
+    }
+
+    pub(crate) fn split_projection(
+        &self,
+        e: &Encoder,
+        [x, w, scales, intermediate, output]: [&Buffer; 5],
+        [rows, inputs, columns, partitions]: [usize; 4],
+    ) {
+        let [split, reduce] = self
+            .shared
+            .as_ref()
+            .and_then(|shared| shared.split.as_ref())
+            .expect("packed attention split-K pipelines loaded");
+        let stride = rows * columns;
+        e.setComputePipelineState(split);
+        unsafe {
+            for (index, b) in [w, scales, x, intermediate].into_iter().enumerate() {
+                e.setBuffer_offset_atIndex(Some(b), 0, index);
+            }
+            for (index, value) in [inputs, columns, rows, inputs / partitions, stride]
+                .into_iter()
+                .enumerate()
+            {
+                e.setBytes_length_atIndex(NonNull::from(&(value as i32)).cast(), 4, 4 + index);
+            }
+        }
+        e.dispatchThreadgroups_threadsPerThreadgroup(
+            size(columns.div_ceil(32), rows.div_ceil(32), partitions),
+            size(32, 2, 2),
+        );
+        e.setComputePipelineState(reduce);
+        unsafe {
+            e.setBuffer_offset_atIndex(Some(intermediate), 0, 0);
+            e.setBuffer_offset_atIndex(Some(output), 0, 1);
+            for (index, value) in [partitions, stride, columns].into_iter().enumerate() {
+                e.setBytes_length_atIndex(NonNull::from(&(value as i32)).cast(), 4, 2 + index);
+            }
+        }
+        e.dispatchThreads_threadsPerThreadgroup(size(columns, rows, 1), size(32, 4, 1));
     }
 
     pub(crate) fn shared_projection(
@@ -270,5 +329,27 @@ impl Dense {
         };
         encoder.dispatchThreadgroups_threadsPerThreadgroup(grid, group);
         Ok(())
+    }
+}
+
+// Follow MLX quantized.cpp qmm_splitk for group-16 transposed weights.
+pub(crate) fn quantized_split_k(rows: usize, inputs: usize, columns: usize) -> usize {
+    let tiles = rows.div_ceil(32) * columns.div_ceil(32);
+    let max_parts = (512 / tiles).max(1).min(inputs / 32);
+    (1..=max_parts)
+        .rev()
+        .find(|parts| inputs.is_multiple_of(parts * 32))
+        .unwrap_or(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quantized_split_k;
+
+    #[test]
+    fn split_k_uses_whole_quantization_and_matrix_tiles() {
+        assert_eq!(quantized_split_k(160, 2688, 4096), 1);
+        assert_eq!(quantized_split_k(160, 2688, 256), 12);
+        assert_eq!(quantized_split_k(197, 2688, 256), 7);
     }
 }

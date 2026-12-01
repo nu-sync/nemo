@@ -159,19 +159,27 @@ Cached replay currently exercises the native recurrent formulation on short
 batches. Upstream MLX chooses its SSD formulation for a multi-row cached
 batch. The regular helper continues to use NVR1 and MLX recovery.
 
-## Opt into packed shared-expert projections
+## Opt into packed NVFP4 projections
 
-Use the same locked helper Python environment and model profile used to
-prepare the original bank. Run `scripts/prepare-rust-verifier.py --shared-projections-only PATH`
-to export a packed sidecar without rebuilding the expanded bank. Set
+Use the locked helper Python environment and the same model profile as the
+base bank. Run `scripts/prepare-rust-verifier.py --packed-projections-only PATH`
+to export packed shared-expert and attention projections. A shared-expert
+only sidecar is still available with `--shared-projections-only`. Set
 `NEMO_RUST_VERIFIER_PACKED_SHARED=PATH` in the experimental launcher alongside
 the base bank and pinned MLX metallib. The worker checks that the sidecar and
 base bank identify the same checkpoint.
 
-The sidecar adds about 246 MiB of resident weights while the worker retains
-the expanded weights for shapes outside these packed dispatches. Inputs of
-2–24 rows use the pinned wide-vector kernel and inputs above 128 rows use the
-pinned NAX matrix kernel. Other sizes still use the existing projection.
+Inputs of 2–24 rows use the pinned wide-vector kernel. Inputs above 128 rows
+use the pinned NAX matrix kernel or its split-K and FP32 accumulation
+kernels, following MLX's partition rule. The other sizes use the expanded
+weights. The full sidecar occupies about 322 MiB, including 75 MiB for
+attention projections. The worker still loads the expanded fallback weights.
+
+In two paced visits over eight typical recordings on the M5 Max, the resident
+hybrid with the full sidecar measured 103/125/125 ms p50/p95/p99
+Stop-to-formatted-text. Pinned MLX measured 93/111/111 ms on the same clips.
+All 16 raw and formatted transcripts matched, and all 16 hybrid finals
+completed through Rust. The hybrid still exceeded the 5 ms parity tolerance.
 
 ## Opt into Metal weight residency
 

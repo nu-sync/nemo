@@ -57,7 +57,7 @@ struct Verifier {
     weights: HashMap<String, Buffer>,
     blocks: Vec<u8>,
     profile: bool,
-    packed_shared: HashMap<String, [Buffer; 3]>,
+    packed_projections: HashMap<String, [Buffer; 3]>,
     mlx_dense: Option<mlx_dense::Dense>,
 }
 fn size(x: usize, y: usize, z: usize) -> MTLSize {
@@ -98,8 +98,18 @@ impl Verifier {
             "unsupported block layout"
         );
         let packed = std::env::var_os("NEMO_RUST_VERIFIER_PACKED_SHARED");
+        let packed_attention = packed
+            .as_ref()
+            .is_some_and(|dir| Path::new(dir).join("attention").is_file());
         let mlx_dense = std::env::var_os("NEMO_RUST_VERIFIER_MLX_METALLIB")
-            .map(|path| mlx_dense::Dense::load(&device, Path::new(&path), packed.is_some()))
+            .map(|path| {
+                mlx_dense::Dense::load(
+                    &device,
+                    Path::new(&path),
+                    packed.is_some(),
+                    packed_attention,
+                )
+            })
             .transpose()?;
         let mut this = Self {
             device,
@@ -108,7 +118,7 @@ impl Verifier {
             weights: HashMap::new(),
             blocks,
             mlx_dense,
-            packed_shared: HashMap::new(),
+            packed_projections: HashMap::new(),
             profile: std::env::var_os("NEMO_RUST_VERIFIER_PROFILE").is_some(),
         };
         let options = MTLCompileOptions::new();
@@ -208,29 +218,36 @@ impl Verifier {
                 "packed shared projections and base bank must come from the same checkpoint"
             );
             for (i, kind) in this.blocks.iter().enumerate() {
-                if *kind == b'E' {
-                    for key in ["up", "down"] {
-                        let key = format!("{i}.{key}");
-                        let load = |extension, bytes| {
-                            let file = packed.join(format!("{key}.{extension}"));
-                            let data =
-                                fs::read(&file).with_context(|| file.display().to_string())?;
-                            ensure!(
-                                data.len() == bytes,
-                                "invalid packed weight {}",
-                                file.display()
-                            );
-                            this.buffer(&data)
-                        };
-                        this.packed_shared.insert(
-                            key.clone(),
-                            [
-                                load("w", 3712 * 2688 / 2)?,
-                                load("scales", 3712 * 2688 / 16)?,
-                                load("global", 4)?,
-                            ],
+                let keys: &[&str] = match *kind {
+                    b'E' => &["up", "down"],
+                    b'*' if packed_attention => &["q", "k", "v", "o"],
+                    _ => &[],
+                };
+                for key in keys {
+                    let elements = match *key {
+                        "k" | "v" => 256 * 2688,
+                        "q" | "o" => 4096 * 2688,
+                        _ => 3712 * 2688,
+                    };
+                    let key = format!("{i}.{key}");
+                    let load = |extension, bytes| {
+                        let file = packed.join(format!("{key}.{extension}"));
+                        let data = fs::read(&file).with_context(|| file.display().to_string())?;
+                        ensure!(
+                            data.len() == bytes,
+                            "invalid packed weight {}",
+                            file.display()
                         );
-                    }
+                        this.buffer(&data)
+                    };
+                    this.packed_projections.insert(
+                        key.clone(),
+                        [
+                            load("w", elements / 2)?,
+                            load("scales", elements / 16)?,
+                            load("global", 4)?,
+                        ],
+                    );
                 }
             }
         }
@@ -281,9 +298,9 @@ impl Verifier {
     ) -> Result<Buffer> {
         let out = self.scratch(r * n * 2)?;
         // Match MLX's wide-vector path and the row range in which both
-        // shared matrices use one NAX K partition.
+        // shared matrices use one NAX K partition. Attention K/V may split K.
         if (r > 128 || (2..25).contains(&r))
-            && let Some([weight, scales, factor]) = self.packed_shared.get(key)
+            && let Some([weight, scales, factor]) = self.packed_projections.get(key)
         {
             let input = self.scratch(r * k * 4)?;
             let projected = self.scratch(r * n * 4)?;
@@ -295,10 +312,22 @@ impl Verifier {
                 size(r * k, 1, 1),
                 size(128, 1, 1),
             );
-            self.mlx_dense
-                .as_ref()
-                .expect("packed NVFP4 requires MLX")
-                .shared_projection(e, [&input, weight, scales, &projected], [r, k, n]);
+            let dense = self.mlx_dense.as_ref().expect("packed NVFP4 requires MLX");
+            let partitions = if r >= 25 {
+                mlx_dense::quantized_split_k(r, k, n)
+            } else {
+                1
+            };
+            if partitions > 1 {
+                let intermediate = self.scratch(partitions * r * n * 4)?;
+                dense.split_projection(
+                    e,
+                    [&input, weight, scales, &intermediate, &projected],
+                    [r, k, n, partitions],
+                );
+            } else {
+                dense.shared_projection(e, [&input, weight, scales, &projected], [r, k, n]);
+            }
             self.run(
                 e,
                 "scale_bf16",
@@ -705,13 +734,13 @@ fn main() -> Result<()> {
         .then(|| {
             let mut expanded: Vec<_> = engine.weights.iter().collect();
             expanded.sort_by_key(|(key, _)| *key);
-            let mut packed: Vec<_> = engine.packed_shared.iter().collect();
+            let mut packed: Vec<_> = engine.packed_projections.iter().collect();
             packed.sort_by_key(|(key, _)| *key);
             // Prefer packed weights when available. The expanded copies also
             // serve as fallbacks for shapes outside the packed dispatch.
             let selected = expanded
                 .into_iter()
-                .filter(|(key, _)| !engine.packed_shared.contains_key(*key))
+                .filter(|(key, _)| !engine.packed_projections.contains_key(*key))
                 .map(|(_, buffer)| buffer)
                 .chain(packed.into_iter().flat_map(|(_, buffers)| buffers));
             resident::Weights::attach(&engine.device, &engine.queue, selected)

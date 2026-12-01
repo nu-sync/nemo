@@ -30,7 +30,10 @@ def write_launcher(directory, weights):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--shared-projections-only", action="store_true",
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--packed-projections-only", action="store_true",
+                      help="export packed shared-expert and attention projections")
+    mode.add_argument("--shared-projections-only", action="store_true",
                         help="export only the packed shared-expert sidecar")
     args = parser.parse_args()
     if args.output.exists():
@@ -54,21 +57,27 @@ def main():
             ).hexdigest(),
         }
         (root / "source.json").write_text(json.dumps(identity))
-        if args.shared_projections_only:
+        if args.shared_projections_only or args.packed_projections_only:
             for index, layer in enumerate(model.backbone.layers):
-                if layer.block_type != "E":
+                if layer.block_type == "E":
+                    shared = layer.mixer.shared_experts
+                    projections = (("up", shared.up_proj), ("down", shared.down_proj))
+                elif layer.block_type == "*" and args.packed_projections_only:
+                    projections = ((key, getattr(layer.mixer, key + "_proj")) for key in "qkvo")
+                else:
                     continue
-                shared = layer.mixer.shared_experts
-                for name, projection in (("up", shared.up_proj), ("down", shared.down_proj)):
+                for name, projection in projections:
                     if (projection.mode != "nvfp4" or projection._quantize_activations
                             or projection.group_size != 16 or projection.bits != 4
                             or projection._scale_name != "weight_scale_2"
                             or "pre_quant_scale" in projection or "bias" in projection):
-                        raise ValueError(f"Unsupported packed shared projection {index}.{name}")
+                        raise ValueError(f"Unsupported packed projection {index}.{name}")
                     key = f"{index}.{name}"
                     write(key + ".w", projection.weight)
                     write(key + ".scales", projection.scales)
                     write(key + ".global", projection.global_scale.astype(mx.float32))
+            if args.packed_projections_only:
+                (root / "attention").touch()
             root.rename(args.output)
             return
 
