@@ -78,14 +78,16 @@ def replay(captures, workers, mlx, repeats, chained):
     """Alternate resident arms without skipping a cache transition."""
     passes = {}
     previous = None
+    expected_prefix = 0
     for path, meta, rows, heads, payload in captures:
         prefix = rows - meta["mlx_pass_rows"] if chained else 0
         width_bytes = 2688 * 2
         start = prefix * width_bytes
-        if chained and (prefix < 0 or heads > rows - prefix
-                        or (prefix and (previous is None or payload[:start] != previous[:start]))):
+        if chained and (prefix != expected_prefix or heads > rows - prefix
+                        or (prefix and payload[:start] != previous[:start])):
             raise ValueError(f"Missing or incompatible committed history: {path}")
         previous = payload
+        expected_prefix = rows - heads + 1 + meta["accepted"]
         arms = {}
         for name, worker in workers.items():
             def score(worker=worker, rows=rows, heads=heads, payload=payload, prefix=prefix, start=start):
@@ -124,7 +126,7 @@ def main():
     parser.add_argument("--cached-worker", action="append", type=Path, default=[])
     parser.add_argument("--chain", action="store_true", help="replay a complete sequence in each capture directory")
     parser.add_argument("--weights", type=Path)
-    parser.add_argument("--mlx", type=Path, help="provisioned MLX profile for a matched full pass")
+    parser.add_argument("--mlx", type=Path, help="provisioned MLX profile for matched scoring")
     parser.add_argument("--repeats", type=int, default=6)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("captures", nargs="+", type=Path)
