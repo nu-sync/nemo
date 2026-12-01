@@ -82,6 +82,12 @@ The asynchronous short-repair experiment applies `patches/async-core.patch` afte
 
 Prepared prefill is separately selectable. Repeat `--boundary-patch` with `experiments/native-continuation/patches/prepared-prefill.patch` after the native Mamba patch and expect worker SHA-256 `ea6ad91a4edeef8eaceaac0bd5c0db599972357c1dfc96a2598c82ff03aeb603`. Stage with the two preceding projection flags, `--prepared-prefill-prefix "$fixed_prefix_bf16"`, and `--prepared-prefill-prefix-sha256 fb9e0e82ae23057e20f9510fbf632fae66b9abf0d541491b3f7f0d26bcbd397b`. The six admitted shapes are 160, 197, 199, 229, 231, and 289 rows. They share three banks retaining 149,483,520 bytes (142.56 MiB) with the common prefix input. This count excludes object overhead and transient startup allocations.
 
+## Resident short-attention diagnostic
+
+Use `patches/short-sdpa-resident-event.patch` alone as the boundary patch on `exact-dense`. The recorded worker SHA-256 is `fec427e891a4777015eeeb48c3ed74774b9e6fbe7702a72f2a86d232e29ebf17`. The held-input diagnostic selects `NEMO_RUST_VERIFIER_MLX_SSM=repair` and `NEMO_RUST_VERIFIER_SDPA_RESIDENT=event`. On the two frozen three-row repair inputs, score and hidden bytes matched and the paired median savings were 0.750 and 1.962 ms across the two visit orders.
+
+The event patch remains a separate diagnostic. The six-row field repair and composition with asynchronous Mamba still need measurement. Its raw Metal shared event is outside the pinned MLX error handler. If a producer fails before signaling, the outer worker timeout can retire it. An internal signal escape needs a tracked completion signal or an injected-failure check.
+
 The stager snapshots the helper scripts and model manifest in the candidate directory. Both launchers start with the account home and the controller's fixed executable search path, then apply the staged settings. Diagnostic tracing and pinned-draft mode require explicit staging options.
 
 The native worker and its dylibs remain at the absolute paths recorded in the receipt. The entry point reports a missing or unreadable required asset and exits before starting the helper. The receipt records byte digests for verification before replay.

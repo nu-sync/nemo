@@ -1,0 +1,394 @@
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -10,6 +10,6 @@
+ libc = "0.2"
+ objc2 = "0.6"
+ objc2-foundation = { version = "0.3", default-features = false, features = ["NSString", "NSURL"] }
+-objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLAllocation", "MTLArgument", "MTLBuffer", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue", "MTLComputeCommandEncoder", "MTLComputePipeline", "MTLDevice", "MTLFunctionConstantValues", "MTLLibrary", "MTLResource", "MTLResidencySet", "MTLTypes", "objc2-core-foundation"] }
++objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLAllocation", "MTLArgument", "MTLBuffer", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue", "MTLComputeCommandEncoder", "MTLComputePipeline", "MTLDevice", "MTLEvent", "MTLFunctionConstantValues", "MTLLibrary", "MTLResource", "MTLResidencySet", "MTLTypes", "objc2-core-foundation"] }
+ 
+ [workspace]
+diff --git a/build.rs b/build.rs
+--- a/build.rs
++++ b/build.rs
+@@ -7,6 +7,7 @@
+     let object = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR")).join("cached_ssd.o");
+     println!("cargo:rerun-if-env-changed=NEMO_MLX_ROOT");
+     println!("cargo:rerun-if-changed=src/cached_ssd.cc");
++    println!("cargo:rerun-if-changed=src/short_sdpa_resident.h");
+     let status = Command::new("xcrun")
+         .args([
+             "clang++",
+@@ -19,6 +20,8 @@
+         .arg(&object)
+         .arg("-I")
+         .arg(mlx.join("include"))
++        .arg("-I")
++        .arg(mlx.join("include/metal_cpp"))
+         .status()
+         .expect("start xcrun clang++");
+     assert!(status.success(), "compile the cached SSD bridge");
+diff --git a/src/cached_ssd.cc b/src/cached_ssd.cc
+--- a/src/cached_ssd.cc
++++ b/src/cached_ssd.cc
+@@ -6,6 +6,7 @@
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstring>
++#include "short_sdpa_resident.h"
+ 
+ namespace ml = mlx::core;
+ using ml::array;
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -52,10 +52,16 @@
+ struct Submission {
+     command: Metal<dyn MTLCommandBuffer>,
+     profile: Option<(f64, usize)>,
++    short_dependencies: Option<(Metal<dyn MTLCommandBuffer>, Metal<dyn MTLSharedEvent>)>,
+ }
+ 
+ impl Submission {
+     fn check(&self) -> Result<()> {
++        if let Some((producer, _event)) = &self.short_dependencies
++            && let Some(error) = producer.error()
++        {
++            bail!("short attention producer failed: {error}");
++        }
+         if let Some(error) = self.command.error() {
+             bail!("Metal command failed: {error}");
+         }
+@@ -422,12 +428,27 @@
+         Ok(out)
+     }
+     fn submit<T>(&self, work: impl FnOnce(&Encoder) -> Result<T>) -> Result<(T, Submission)> {
++        self.submit_with_event(None, None, work)
++    }
++
++    fn submit_with_event<T>(
++        &self,
++        before: Option<(&ProtocolObject<dyn MTLEvent>, u64)>,
++        after: Option<(&ProtocolObject<dyn MTLEvent>, u64)>,
++        work: impl FnOnce(&Encoder) -> Result<T>,
++    ) -> Result<(T, Submission)> {
+         autoreleasepool(|_| {
+             let started = self.profile.then(Instant::now);
+             let command = self.queue.commandBuffer().context("command buffer")?;
++            if let Some((event, value)) = before {
++                command.encodeWaitForEvent_value(event, value);
++            }
+             let encoder = command.computeCommandEncoder().context("encoder")?;
+             let value = work(&encoder)?;
+             encoder.endEncoding();
++            if let Some((event, value)) = after {
++                command.encodeSignalEvent_value(event, value);
++            }
+             command.commit();
+             let profile = started.map(|started| {
+                 (
+@@ -435,7 +456,14 @@
+                     self.device.currentAllocatedSize(),
+                 )
+             });
+-            Ok((value, Submission { command, profile }))
++            Ok((
++                value,
++                Submission {
++                    command,
++                    profile,
++                    short_dependencies: None,
++                },
++            ))
+         })
+     }
+     fn block(
+@@ -897,26 +925,53 @@
+             .short_sdpa
+             .as_ref()
+             .context("pinned SDPA for 3..=8 rows requires NEMO_RUST_VERIFIER_MLX_C")?;
+-        let (inputs, before) = self.submit(|e| {
+-            let norm = self.block_norm(e, hidden, i, r)?;
+-            self.attention_inputs(e, norm, i, r, window.prefix, layer)
+-        })?;
+-        before.command.waitUntilCompleted();
+-        before.check()?;
+-        before.log("short attention projections");
++        let event = mlx
++            .uses_events()
++            .then(|| {
++                self.device
++                    .newSharedEvent()
++                    .context("create short-attention shared event")
++            })
++            .transpose()?;
++        let metal_event: Option<&ProtocolObject<dyn MTLEvent>> = event
++            .as_ref()
++            .map(|event| ProtocolObject::from_ref(&**event));
++        let (inputs, before) =
++            self.submit_with_event(None, metal_event.map(|event| (event, 1)), |e| {
++                let norm = self.block_norm(e, hidden, i, r)?;
++                self.attention_inputs(e, norm, i, r, window.prefix, layer)
++            })?;
++        if event.is_none() {
++            before.command.waitUntilCompleted();
++            before.check()?;
++            before.log("short attention projections");
++        }
+         let att = self.scratch(r * 4096 * 2)?;
+-        mlx.dispatch(inputs.with_output(&att), r, window.prefix)?;
+-        self.submit(|e| {
+-            if i == 5 && self.sdpa_trace.is_some() {
+-                self.capture_attention(e, hidden, &inputs, &att, (r, window.prefix), sdpa_trace)?;
+-            }
+-            let output = self.attention_output(e, i, r, &att, sdpa_trace)?;
+-            self.add_residual(e, &output, hidden, r);
+-            if i == 5 && self.sdpa_trace.is_some() {
+-                sdpa_trace.push(("out", output.clone()));
+-            }
+-            Ok(output)
+-        })
++        mlx.dispatch(inputs.with_output(&att), r, window.prefix, event.as_deref())?;
++        let (output, mut after) =
++            self.submit_with_event(metal_event.map(|event| (event, 2)), None, |e| {
++                if i == 5 && self.sdpa_trace.is_some() {
++                    self.capture_attention(
++                        e,
++                        hidden,
++                        &inputs,
++                        &att,
++                        (r, window.prefix),
++                        sdpa_trace,
++                    )?;
++                }
++                let output = self.attention_output(e, i, r, &att, sdpa_trace)?;
++                self.add_residual(e, &output, hidden, r);
++                if i == 5 && self.sdpa_trace.is_some() {
++                    sdpa_trace.push(("out", output.clone()));
++                }
++                Ok(output)
++            })?;
++        if let Some(event) = event {
++            // Keep the event and the producing command through final asynchronous readback.
++            after.short_dependencies = Some((before.command, event));
++        }
++        Ok((output, after))
+     }
+ 
+     fn forward(
+diff --git a/src/mlx_short_sdpa.rs b/src/mlx_short_sdpa.rs
+--- a/src/mlx_short_sdpa.rs
++++ b/src/mlx_short_sdpa.rs
+@@ -10,6 +10,20 @@
+ use objc2_metal::MTLBuffer;
+ 
+ use crate::{Buffer, mlx_sdpa::SCALE};
++use objc2::runtime::ProtocolObject;
++use objc2_metal::MTLSharedEvent;
++
++unsafe extern "C" {
++    fn nemo_short_sdpa_resident(
++        rows: i32,
++        prefix: i32,
++        q: *mut c_void,
++        k: *mut c_void,
++        v: *mut c_void,
++        output: *mut c_void,
++        event: *mut c_void,
++    ) -> i32;
++}
+ 
+ #[repr(C)]
+ #[derive(Clone, Copy)]
+@@ -111,6 +125,8 @@
+     api: Api,
+     stream: Owned,
+     _library: Library,
++    resident: bool,
++    events: bool,
+ }
+ 
+ impl ShortSdpa {
+@@ -132,11 +148,18 @@
+             api.mlx_stream_free,
+         );
+         ensure!(!stream.0.0.is_null(), "open MLX GPU stream");
++        let mode = std::env::var("NEMO_RUST_VERIFIER_SDPA_RESIDENT").unwrap_or_default();
+         Ok(Self {
+             api,
+             stream,
+             _library: library,
++            resident: mode == "1" || mode == "event",
++            events: mode == "event",
+         })
++    }
++
++    pub(crate) fn uses_events(&self) -> bool {
++        self.events
+     }
+ 
+     // The native command producing the shared buffers has already completed.
+@@ -145,11 +168,30 @@
+         [q, k, v, output]: [&Buffer; 4],
+         rows: usize,
+         prefix: usize,
++        event: Option<&ProtocolObject<dyn MTLSharedEvent>>,
+     ) -> Result<()> {
+         ensure!(
+             (3..=8).contains(&rows) && rows + prefix <= 512,
+             "unsupported short SDPA shape"
+         );
++        if self.resident {
++            let metal = |buffer: &Buffer| objc2::rc::Retained::as_ptr(buffer).cast_mut().cast();
++            let status = unsafe {
++                nemo_short_sdpa_resident(
++                    rows as i32,
++                    prefix as i32,
++                    metal(q),
++                    metal(k),
++                    metal(v),
++                    metal(output),
++                    event.map_or(ptr::null_mut(), |event| {
++                        ptr::from_ref(event).cast_mut().cast()
++                    }),
++                )
++            };
++            ensure!(status == 0, "device-resident short SDPA failed");
++            return Ok(());
++        }
+         let q = self.input(q, [1, rows as i32, 32, 128])?;
+         let k = self.input(k, [1, (rows + prefix) as i32, 2, 128])?;
+         let v = self.input(v, [1, (rows + prefix) as i32, 2, 128])?;
+diff --git a/src/short_sdpa_resident.h b/src/short_sdpa_resident.h
+new file mode 100644
+--- /dev/null
++++ b/src/short_sdpa_resident.h
+@@ -0,0 +1,127 @@
++#include "mlx/backend/metal/device.h"
++#include "mlx/primitives.h"
++
++#include <stdexcept>
++
++namespace nemo_short_sdpa {
++namespace mx = mlx::core;
++
++const char* CopyLayoutSource = R"(
++#include <metal_stdlib>
++using namespace metal;
++kernel void nemo_sdpa_row_major(device const ushort* input [[buffer(0)]],
++                               device ushort* output [[buffer(1)]],
++                               constant uint* strides [[buffer(2)]],
++                               uint index [[thread_position_in_grid]]) {
++    uint d = index % 128;
++    uint head = (index / 128) % 32;
++    uint row = index / (32 * 128);
++    output[index] = input[row * strides[0] + head * strides[1] + d * strides[2]];
++}
++)";
++
++NS::SharedPtr<MTL::ComputePipelineState> make_copy_pipeline(MTL::Device* device) {
++  NS::Error* error = nullptr;
++  auto library = NS::TransferPtr(device->newLibrary(
++      NS::String::string(CopyLayoutSource, NS::UTF8StringEncoding), nullptr, &error));
++  if (!library) throw std::runtime_error("compile short SDPA output copy");
++  auto function = NS::TransferPtr(library->newFunction(
++      NS::String::string("nemo_sdpa_row_major", NS::UTF8StringEncoding)));
++  auto pipeline = NS::TransferPtr(device->newComputePipelineState(function.get(), &error));
++  if (!pipeline) throw std::runtime_error("create short SDPA output pipeline");
++  return pipeline;
++}
++
++// The pinned Metal allocator uses the MTLBuffer object as its allocation handle.
++// Retain each external buffer through all graph work that references it.
++auto external_data(MTL::Buffer* buffer) {
++  auto retained = NS::RetainPtr(buffer);
++  return mx::allocator::Data(mx::allocator::Buffer(buffer),
++      [retained](mx::allocator::Buffer) {});
++}
++
++mx::array heads_first(MTL::Buffer* buffer, int rows, int heads, mx::Stream stream) {
++  if (buffer->length() < size_t(rows * heads * 128 * 2)) {
++    throw std::runtime_error("short SDPA input buffer smaller than its declared shape");
++  }
++  auto row_major = mx::array(external_data(buffer), {1, rows, heads, 128}, mx::bfloat16);
++  return mx::transpose(row_major, {0, 2, 1, 3}, stream);
++}
++
++class WriteRows final : public mx::UnaryPrimitive {
++ public:
++  WriteRows(mx::Stream stream, MTL::Buffer* destination, MTL::SharedEvent* event)
++      : mx::UnaryPrimitive(stream), destination_(NS::RetainPtr(destination)),
++        event_(NS::RetainPtr(event)) {}
++
++  const char* name() const override { return "NemoShortSdpaWriteRows"; }
++
++  void eval_cpu(const std::vector<mx::array>&, mx::array&) override {
++    throw std::runtime_error("short SDPA output requires Metal");
++  }
++
++  void eval_gpu(const std::vector<mx::array>& inputs, mx::array& output) override {
++    const auto& input = inputs.at(0);
++    const auto& strides = input.strides();
++    const auto size = output.size();
++    if (strides.size() != 4 || destination_->length() != output.nbytes()) {
++      throw std::runtime_error("short SDPA output geometry differs");
++    }
++    const uint32_t layout[] = {
++        static_cast<uint32_t>(strides[1]),
++        static_cast<uint32_t>(strides[2]),
++        static_cast<uint32_t>(strides[3]),
++    };
++    output.set_data(external_data(destination_.get()));
++    static const auto pipeline = make_copy_pipeline(mx::metal::device(stream().device).mtl_device());
++    auto& encoder = mx::metal::get_command_encoder(stream());
++    encoder.set_compute_pipeline_state(pipeline.get());
++    encoder.set_input_array(input, 0);
++    encoder.set_output_array(output, 1);
++    encoder.set_bytes(layout, 3, 2);
++    encoder.dispatch_threads(MTL::Size(size, 1, 1), MTL::Size(128, 1, 1));
++    if (event_) {
++      encoder.end_encoding();
++      encoder.get_command_buffer()->encodeSignalEvent(event_.get(), 2);
++    }
++  }
++
++ private:
++  NS::SharedPtr<MTL::Buffer> destination_;
++  NS::SharedPtr<MTL::SharedEvent> event_;
++};
++}  // namespace nemo_short_sdpa
++
++extern "C" int nemo_short_sdpa_resident(
++    int rows, int prefix, void* query, void* keys, void* values, void* destination,
++    void* event_handle) noexcept {
++  namespace mx = mlx::core;
++  using nemo_short_sdpa::heads_first;
++  try {
++    const auto stream = mx::default_stream(mx::Device::gpu);
++    auto* event = static_cast<MTL::SharedEvent*>(event_handle);
++    const auto q = heads_first(static_cast<MTL::Buffer*>(query), rows, 32, stream);
++    const auto k = heads_first(static_cast<MTL::Buffer*>(keys), rows + prefix, 2, stream);
++    const auto v = heads_first(static_cast<MTL::Buffer*>(values), rows + prefix, 2, stream);
++    constexpr float Scale = 0.08838834764831845f;
++    auto attended = mx::fast::scaled_dot_product_attention(
++        q, k, v, Scale, "causal", std::nullopt, std::nullopt, false, stream);
++    auto transposed = mx::transpose(attended, {0, 2, 1, 3}, stream);
++    auto output = mx::array(transposed.shape(), mx::bfloat16,
++        std::make_shared<nemo_short_sdpa::WriteRows>(
++            stream, static_cast<MTL::Buffer*>(destination), event),
++        {transposed});
++    if (event != nullptr) {
++      auto& encoder = mx::metal::get_command_encoder(stream);
++      encoder.end_encoding();
++      encoder.get_command_buffer()->encodeWait(event, 1);
++      mx::async_eval({output});
++    } else {
++      mx::eval(output);
++    }
++    return 0;
++  } catch (const std::exception& error) {
++    std::fprintf(stderr, "[resident-sdpa] %s\n", error.what());
++    return 1;
++  }
++}
