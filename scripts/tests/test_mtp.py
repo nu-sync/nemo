@@ -10,6 +10,79 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 @unittest.skipUnless(importlib.util.find_spec("mlx_audio"), "requires the MLX helper environment")
 class DraftTests(unittest.TestCase):
+    def test_failed_native_continuation_discards_partial_tokens_and_counters(self):
+        import nemo_mtp
+        from nemo_cached_verifier import ContinuationDeclined
+
+        model = SimpleNamespace(llm=SimpleNamespace(lm_head=SimpleNamespace(weight=SimpleNamespace(shape=(100,)))),
+                                config=SimpleNamespace(eos_token_id=[99]))
+        guard = MagicMock()
+        guard.admits.return_value = True
+        worker = SimpleNamespace(continuation=True, closed=False, admission=guard, pinned_draft=True)
+        stages = nemo_mtp.Stages()
+
+        def decode(*args, native=None):
+            if native is not None:
+                stages.count(proposed=4)
+                yield 7
+                raise ContinuationDeclined("pass_limit")
+            stages.count(proposed=1)
+            yield from (8, 99)
+
+        with (patch.object(nemo_mtp, "_native_verifier", worker),
+              patch.object(nemo_mtp, "_verified_tokens", side_effect=decode) as verify):
+            result = list(nemo_mtp.verified_tokens(model, range(130), None, 8, 5, [4], stages=stages))
+        self.assertEqual(result, [8, 99])
+        self.assertEqual(stages.counts, {"proposed": 1})
+        self.assertEqual(verify.call_count, 2)
+        guard.admits.assert_called_once_with(range(130), 1)
+
+    def test_native_continuation_bypasses_initial_shape_and_stays_out_of_previews(self):
+        import nemo_mtp
+
+        guard = MagicMock()
+        guard.admits.return_value = False
+        worker = SimpleNamespace(continuation=True, closed=False, admission=guard, pinned_draft=True)
+        with (patch.object(nemo_mtp, "_native_verifier", worker),
+              patch.object(nemo_mtp, "_verified_tokens", return_value=iter(())) as verify):
+            list(nemo_mtp.verified_tokens(None, range(130), None, 8, 5, [4], checkpoint=lambda: None))
+            list(nemo_mtp.verified_tokens(None, range(130), None, 8, 5, []))
+            list(nemo_mtp.verified_tokens(None, range(130), None, 8, 5, [4]))
+        self.assertEqual(verify.call_count, 3)
+        guard.admits.assert_called_once_with(range(130), 1)
+
+    def test_pinned_draft_builds_mlx_state_only_for_a_nonterminal_rust_decision(self):
+        import mlx.core as mx
+        import nemo_mtp
+
+        with mx.stream(mx.cpu):
+            audio = mx.ones((3, 4), mx.bfloat16)
+            hidden = mx.ones((1, 4, 4), mx.bfloat16)
+            lm = SimpleNamespace(
+                make_cache=MagicMock(return_value=[]),
+                backbone=SimpleNamespace(embeddings=lambda ids: mx.ones((1, ids.size, 4), mx.bfloat16)),
+                finish_verification=MagicMock(),
+                mtp=object(),
+            )
+            native = SimpleNamespace(pinned_draft=True, score_hidden=MagicMock(),
+                                     record_round=MagicMock(), record_pinned=MagicMock())
+            with (patch.object(nemo_mtp, "target_hidden", return_value=hidden) as shadow,
+                  patch.object(nemo_mtp, "KVCache", return_value=SimpleNamespace(state=())),
+                  patch.object(nemo_mtp, "draft_tail", return_value=hidden) as draft):
+                native.score_hidden.return_value = ((7, 99), None)
+                terminal, accepted = nemo_mtp._verify(lm, audio, [7], None, [99], None, 17, native=native)
+                self.assertEqual((terminal[-1], accepted), (99, [7]))
+                shadow.assert_not_called()
+                draft.assert_not_called()
+
+                native.score_hidden.return_value = ((8, 99), None)
+                partial, accepted = nemo_mtp._verify(lm, audio, [7], None, [99], None, 17, native=native)
+                self.assertEqual((partial[-1], accepted), (8, []))
+                shadow.assert_called_once()
+                lm.finish_verification.assert_called_once_with([], 3, 1)
+                draft.assert_called_once()
+                self.assertEqual(native.record_pinned.call_args.args[1], 4)
+
     def test_missing_prefix_module_releases_lease_and_uses_stock(self):
         from contextlib import contextmanager
         import nemo_mtp

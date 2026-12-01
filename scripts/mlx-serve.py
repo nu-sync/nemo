@@ -608,6 +608,9 @@ def main():
             except (AttributeError, ImportError, OSError, RuntimeError, ValueError) as error:
                 print(f"[rust-tokens] unavailable: {error}", flush=True)
         nemo_mtp._native_verifier = configured(path, tokens=Handler.rust_tokens)
+        if (getattr(nemo_mtp._native_verifier, "continuation", False)
+                and (trace := os.environ.get("NEMO_NVR3_TRACE_DIR"))):
+            nemo_mtp._continuation_capture_dir = Path(trace).resolve(strict=True)
     directory = os.environ.get("NEMO_MLX_PREFIX_BANK_DIR")
     if directory and not COMPILE and Handler.draft == 8 and Handler.draft_head is not None:
         try:

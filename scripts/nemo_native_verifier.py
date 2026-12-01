@@ -162,4 +162,15 @@ def configured(model_dir, *, tokens=None):
     admission = None
     if not native_recovery and os.environ.get("NEMO_RUST_VERIFIER_REQUIRE_PREFIX") == "1":
         admission = FixedPrefixAdmission.configured()
+    if os.environ.get("NEMO_RUST_VERIFIER_CACHED_RECOVERY") == "1":
+        from nemo_cached_verifier import CachedVerifier
+
+        if admission is None:
+            raise ValueError("Rust continuation requires the qualified fixed-prefix admission")
+        try:
+            return CachedVerifier(executable, weights, admission,
+                                  pinned_draft=os.environ.get("NEMO_RUST_VERIFIER_PINNED_DRAFT") == "1")
+        except (OSError, RuntimeError):
+            print("[rust-verifier] continuation fallback reason=startup", file=sys.stderr, flush=True)
+            return None
     return NativeVerifier(executable, weights, native_recovery, admission=admission, tokens=tokens)

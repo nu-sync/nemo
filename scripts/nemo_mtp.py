@@ -25,7 +25,9 @@ SOFTWARE.
 """
 # Target layer traversal adapted from mlx-lm's nemotron_h.py, Copyright © 2025 Apple Inc. (MIT).
 from functools import cache
+import json
 import platform
+import sys
 from threading import Thread
 import time
 
@@ -317,6 +319,7 @@ def sorted_padding(lm, positions):
 # keeps ordinary and preview requests independent of the optional numerical path.
 _native_verifier = None
 _verifier_capture_dir = None
+_continuation_capture_dir = None
 _prefix_model = None
 _prefix_provider = None
 
@@ -358,25 +361,33 @@ def verified_preview(lm, embeddings, hint, checkpoint=None, eos=(), first_pass=N
     return _verify(lm, embeddings, hint, checkpoint, eos, first_pass, min_rejected, capture=capture)
 
 
-def _verify(lm, embeddings, hint, checkpoint, eos, first_pass, min_rejected, prefix=None, capture=None):
-    cache, draft_cache = lm.make_cache(), [KVCache()]
-    for layer in cache:
+def _verify(lm, embeddings, hint, checkpoint, eos, first_pass, min_rejected, prefix=None,
+            capture=None, native=None):
+    pinned = native is not None and native.pinned_draft
+    cache = lm.make_cache() if native is None or pinned else None
+    draft_cache = [KVCache()]
+    for layer in cache or ():
         if isinstance(layer, MambaCache):
             layer.recording = True
     inputs = mx.concatenate([embeddings[None], lm.backbone.embeddings(mx.array([hint]))], axis=1)
     # Same layers as lm.backbone, but the GPU starts on each 12-layer group while Python
     # builds the next one (bit-identical; 2-5 ms faster per pass on the M5 Max).
     started = time.perf_counter() if capture is not None else 0
-    if prefix is None:
+    if native is not None:
+        predictions, hidden = native.score_hidden(inputs, len(hint) + 1, prefix=0)
+    elif prefix is None:
         hidden = target_hidden(lm.backbone, inputs, cache, checkpoint, _registers_ready and checkpoint is None)
     else:
         kernel, tensors, pin_kv = prefix
         hidden, layers = kernel.run_target(lm, inputs, cache, tensors, pin_kv, target_hidden)
-    predictions = mx.argmax(lm.lm_head(hidden[:, -(len(hint) + 1):])[0], axis=-1).tolist()
+    if native is None:
+        predictions = mx.argmax(lm.lm_head(hidden[:, -(len(hint) + 1):])[0], axis=-1).tolist()
     if capture is not None:
         capture.save(lm, inputs, hint, predictions, (time.perf_counter() - started) * 1000)
     accepted = next((i for i, t in enumerate(hint) if t != predictions[i]), len(hint))
     current = predictions[accepted]
+    if native is not None:
+        native.record_round(len(hint), accepted, current in eos)
     if first_pass is not None and current not in eos and len(hint) - accepted >= min_rejected:
         # The ordinary argmax already synchronized these IDs. Downstream IDs were
         # conditioned on the original rejected hint, so they can only choose a draft.
@@ -385,13 +396,19 @@ def _verify(lm, embeddings, hint, checkpoint, eos, first_pass, min_rejected, pre
     if current in eos:
         return (None, None, None, current), hint[:accepted]
     keep = len(embeddings) + accepted
-    if prefix is None:
-        lm.finish_verification(cache, keep, len(hint) - accepted)
-    else:
-        kernel.finish_verification(layers, cache, keep, len(hint) - accepted)
+    if pinned:
+        pinned_started = time.perf_counter()
+        hidden = target_hidden(lm.backbone, inputs, cache, checkpoint, _registers_ready and checkpoint is None)
+    if cache is not None:
+        if prefix is None:
+            lm.finish_verification(cache, keep, len(hint) - accepted)
+        else:
+            kernel.finish_verification(layers, cache, keep, len(hint) - accepted)
     shifted = mx.concatenate([inputs[:, 1:keep], lm.backbone.embeddings(mx.array([[current]]))], axis=1)
     tail = draft_tail(lm.mtp, shifted, hidden[:, :keep], draft_cache)
-    mx.eval(tail, [layer.state for layer in cache], draft_cache[0].state)
+    mx.eval(tail, [layer.state for layer in cache or ()], draft_cache[0].state)
+    if pinned:
+        native.record_pinned(pinned_started, inputs.shape[1])
     return (cache, draft_cache, tail, current), hint[:accepted]
 
 
@@ -544,20 +561,80 @@ def completed_pause_draft(offered, scheduled, accepted, current, width, remainin
     return offered[start:]
 
 
+def _offer_length(embeddings, hint, max_tokens):
+    fit = PREFILL_CHUNK - len(embeddings)
+    return min(len(hint), max(PREVIEW_TOKENS, min(80, fit)), max_tokens - 1)
+
+
+def _native_continuation(verifier, model, embeddings, hint, max_tokens, stages, args):
+    from nemo_cached_verifier import CachedRequest, ContinuationDeclined
+
+    if not hint:
+        print("[rust-verifier] no hint", file=sys.stderr, flush=True)
+        return None
+    if verifier.closed:
+        print("[rust-verifier] continuation fallback reason=worker_closed", file=sys.stderr, flush=True)
+        return None
+    offer = min(len(hint), 512 - len(embeddings), max_tokens - 1)
+    if offer <= 0 or not verifier.admission.admits(embeddings, offer):
+        print("[rust-verifier] prefix bypass", file=sys.stderr, flush=True)
+        return None
+    if offer != _offer_length(embeddings, hint, max_tokens):
+        print("[rust-verifier] continuation fallback reason=initial_context", file=sys.stderr, flush=True)
+        return None
+    attempt = CachedRequest(verifier, model.llm.lm_head.weight.shape[0])
+    previous = (stages.ms.copy(), stages.counts.copy(), stages.last) if isinstance(stages, Stages) else None
+    reason = None
+    try:
+        result = list(_verified_tokens(*args, native=attempt))
+        if not result or result[-1] not in model.config.eos_token_id:
+            raise ContinuationDeclined("token_limit")
+    except ContinuationDeclined as error:
+        reason = str(error)
+    except (ImportError, OSError, RuntimeError, TypeError, ValueError) as error:
+        reason = "timeout" if isinstance(error, TimeoutError) else "worker_or_target_error"
+        verifier.close()
+    print("[rust-verifier] continuation trace " + json.dumps(attempt.trace),
+          file=sys.stderr, flush=True)
+    if reason is not None:
+        if previous is not None:
+            stages.ms, stages.counts, stages.last = previous
+        print(f"[rust-verifier] continuation fallback reason={reason}", file=sys.stderr, flush=True)
+        return None
+    stages.count(rust_target_passes=attempt.scored,
+                 pinned_draft_passes=sum(mark["target_hidden_source"] == "mlx" for mark in attempt.trace),
+                 pinned_draft_rows=sum(mark.get("pinned_draft_rows", 0) for mark in attempt.trace))
+    route = "final" if attempt.scored == 1 else "continuation final"
+    print(f"[rust-verifier] {route} passes={attempt.scored} ids={len(result)}",
+          file=sys.stderr, flush=True)
+    return result
+
+
 def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkpoint=None,
                     stages=NO_STAGES, audio_seconds=0.0, pending=None, alternates=(), scheduled=()):
     if max_tokens == 0:
         return
-    if _native_verifier is not None and checkpoint is None and hint and len(embeddings) < 512:
-        result = _native_verifier.decode(model, embeddings, hint, max_tokens)
+    args = (model, embeddings, draft, depth, max_tokens, hint, checkpoint,
+            stages, audio_seconds, pending, alternates, scheduled)
+    verifier = _native_verifier
+    if verifier is not None and checkpoint is None:
+        result = None
+        if getattr(verifier, "continuation", False):
+            result = _native_continuation(verifier, model, embeddings, hint, max_tokens, stages, args)
+        elif hint and len(embeddings) < 512:
+            result = verifier.decode(model, embeddings, hint, max_tokens)
         if result is not None:
             yield from result
             return
+    yield from _verified_tokens(*args)
+
+
+def _verified_tokens(model, embeddings, draft, depth, max_tokens, hint, checkpoint,
+                     stages, audio_seconds, pending, alternates, scheduled, *, native=None):
     lm = model.llm
     eos = model.config.eos_token_id
     fit = PREFILL_CHUNK - len(embeddings)
-    limit = max(PREVIEW_TOKENS, min(80, fit))
-    k = min(len(hint), limit, max_tokens - 1)
+    k = _offer_length(embeddings, hint, max_tokens)
     hint = list(hint[:k])
     offered = hint
     long_recording = 15 < audio_seconds <= 30
@@ -565,10 +642,11 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
     first_pass = [] if checkpoint is None and depth == 8 and 5 <= audio_seconds <= 30 else None
     state = None
     capture = None
-    if _verifier_capture_dir is not None and checkpoint is None and hint and len(embeddings) + k <= 512:
+    capture_dir = _continuation_capture_dir if native is not None else _verifier_capture_dir
+    if capture_dir is not None and checkpoint is None and hint and len(embeddings) + k <= 512:
         from nemo_verifier_capture import Capture
 
-        capture = Capture(_verifier_capture_dir, embeddings, eos, audio_seconds)
+        capture = Capture(capture_dir, embeddings, eos, audio_seconds)
     with mx.stream(generation_stream):
         if hint and len(embeddings) + k <= PREFILL_CHUNK:
             verify = verified_preview
@@ -576,10 +654,17 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
                     and _routes_ready and _registers_ready):
                 verify = _verified_final_with_prefix
             options = {"capture": capture} if capture is not None else {}
+            if native is not None:
+                verify = _verify
+                options["native"] = native
             state, hint = verify(lm, embeddings, hint, checkpoint=checkpoint,
                                  eos=eos if checkpoint is None else (), first_pass=first_pass,
                                  min_rejected=8 if long_recording or require_scores else 17, **options)
             stages.mark("verify_hint")
+        elif native is not None:
+            from nemo_cached_verifier import ContinuationDeclined
+
+            raise ContinuationDeclined("initial_context")
         elif checkpoint is None and 0 < (filler := sorted_padding(lm, len(embeddings))) < max_tokens:
             # Verification keeps a filler token only where greedy decoding emits it anyway,
             # and never more of them than the token limit allows.
@@ -617,6 +702,8 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
     if witness and require_scores and supported_suffix_length(offered, first_pass, len(hint) + 1, depth, eos) != depth:
         witness = []
     first_recovery = True
+    committed_rows = len(embeddings) + len(hint)
+    pinned = native is not None and native.pinned_draft
     widen_next = False
     splice_start = None
     while remaining and current not in eos:
@@ -674,7 +761,7 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
                     stages.count(agreement_extra=len(extended) - len(proposals))
                     proposals = extended
 
-            for layer in cache:
+            for layer in cache or ():
                 if isinstance(layer, MambaCache):
                     layer.recording = True
             inputs = lm.backbone.embeddings(mx.array([[current, *proposals]]))
@@ -683,10 +770,14 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
             if pending is not None:
                 pending[:] = proposals[:-1] if proposals and proposals[-1] in eos else proposals
             started = time.perf_counter() if capture is not None else 0
-            hidden = target_hidden(lm.backbone, inputs, cache, checkpoint)
+            if native is not None:
+                predictions, hidden = native.score_hidden(inputs, inputs.shape[1], prefix=committed_rows)
+            else:
+                hidden = target_hidden(lm.backbone, inputs, cache, checkpoint)
             if pending is not None:
                 pending.clear()
-            predictions = mx.argmax(lm.lm_head(hidden)[0], axis=-1).tolist()
+            if native is None:
+                predictions = mx.argmax(lm.lm_head(hidden)[0], axis=-1).tolist()
             if capture is not None:
                 capture.save(lm, inputs, proposals, predictions, (time.perf_counter() - started) * 1000, current)
             stages.mark("verify")
@@ -696,6 +787,8 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
                     break
                 accepted += 1
             output = predictions[:accepted + 1]
+            if native is not None:
+                native.record_round(len(proposals), accepted, any(token in eos for token in output))
             if depth == 8 and resumed_width >= 16 and accepted == resumed_width:
                 # One wider rollout after the target proves the resumed suffix.
                 widen_next = True
@@ -709,11 +802,19 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
                 confirmed.extend(output)
             # The round that ends the transcript needs no caches for a next round.
             if not (len(output) >= remaining or any(token in eos for token in output)):
-                lm.finish_verification(cache, len(output), len(proposals) - accepted)
+                if native is not None:
+                    committed_rows += len(output)
+                if pinned:
+                    pinned_started = time.perf_counter()
+                    hidden = target_hidden(lm.backbone, inputs, cache, checkpoint)
+                if cache is not None:
+                    lm.finish_verification(cache, len(output), len(proposals) - accepted)
                 draft_cache[0].trim(draft_cache[0].offset - offset)
                 draft_hidden = draft_tail(lm.mtp, lm.backbone.embeddings(mx.array([output])),
                                           hidden[:, :len(output)], draft_cache)
-                mx.eval(draft_hidden, [layer.state for layer in cache], draft_cache[0].state)
+                mx.eval(draft_hidden, [layer.state for layer in cache or ()], draft_cache[0].state)
+                if pinned:
+                    native.record_pinned(pinned_started, inputs.shape[1])
             stages.mark("repair")
             stages.count(passes=1, proposed=len(proposals), accepted=accepted)
         for current in output:
