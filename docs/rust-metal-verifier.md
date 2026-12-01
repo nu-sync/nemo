@@ -119,3 +119,22 @@ reading greedy IDs. Groups keep their buffer dependencies through Metal's
 tracked resources. The optional stderr profile reports submission time,
 GPU command time, Metal allocations sampled at submission, and the final
 host wait.
+
+## Repeated controller replay after the submission and BF16 ports
+
+On November 30, 2026, the 128 GiB M5 Max replayed the 24 typical original
+WAVs twice per arm with reversed arm and clip order. This used the same
+NVFP4 checkpoint and ordinary cached MLX fallback. All 48 raw and all
+48 formatted outputs matched. Rust completed 46 finals directly, and both
+visits fell back to MLX on the 8.95 s design-review clip.
+
+| Boundary, 48 requests per arm | MLX p50 / p95 / p99 | Hybrid p50 / p95 / p99 |
+| --- | ---: | ---: |
+| Final request | 92 / 110 / 111 ms | 185 / 237 / 256 ms |
+| Stop to formatted text | 92 / 110 / 112 ms | 185 / 238 / 256 ms |
+
+Each percentile gap exceeded the 5 ms tolerance in both visits. The
+design-review regression still differs at draft position 10 in native
+scoring. MLX recovery preserves exact text in the hybrid path. Corrected
+history fixtures exercise the scored IDs, while native cache rollback remains
+open. These measurements end before delivery.
