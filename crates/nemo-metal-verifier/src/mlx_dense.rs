@@ -1,0 +1,159 @@
+// Dispatch parameters follow MLX 0.32.4 mlx/backend/metal/matmul.cpp and
+// kernels/steel/gemm/params.h (Copyright © Apple Inc., MIT).
+use crate::{Buffer, Encoder, Metal, size};
+use anyhow::{Context, Result};
+use objc2_foundation::{NSString, NSURL};
+use objc2_metal::*;
+use std::{cell::RefCell, collections::HashMap, path::Path, ptr::NonNull};
+
+const THIN: &str = "steel_gemm_thin_nax_nt_bfloat16_um2_un2_sm1_sn1_ks4";
+const REGULAR: &str = "steel_gemm_fused_nax_nt_bfloat16_bfloat16_bm64_bn128_bk256_wm2_wn4";
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct Kernel {
+    thin: bool,
+    aligned_rows: bool,
+    aligned_columns: bool,
+    aligned_inputs: bool,
+}
+
+#[repr(C)]
+struct GemmParams {
+    m: i32,
+    n: i32,
+    k: i32,
+    lda: i32,
+    ldb: i32,
+    ldd: i32,
+    tiles_n: i32,
+    tiles_m: i32,
+    batch_stride_a: i64,
+    batch_stride_b: i64,
+    batch_stride_d: i64,
+    swizzle_log: i32,
+    k_iterations: i32,
+    batch_ndim: i32,
+    padding: i32,
+}
+
+pub(crate) struct Dense {
+    library: Metal<dyn MTLLibrary>,
+    pipelines: RefCell<HashMap<Kernel, Metal<dyn MTLComputePipelineState>>>,
+}
+
+impl Dense {
+    pub(crate) fn load(device: &Metal<dyn MTLDevice>, path: &Path) -> Result<Self> {
+        let path = NSString::from_str(path.to_str().context("invalid MLX metallib path")?);
+        let url = NSURL::fileURLWithPath(&path);
+        let library = device
+            .newLibraryWithURL_error(&url)
+            .map_err(|error| anyhow::anyhow!("MLX metallib: {error}"))?;
+        Ok(Self {
+            library,
+            pipelines: RefCell::new(HashMap::new()),
+        })
+    }
+
+    fn pipeline(
+        &self,
+        device: &Metal<dyn MTLDevice>,
+        key: Kernel,
+    ) -> Result<Metal<dyn MTLComputePipelineState>> {
+        use std::collections::hash_map::Entry;
+
+        Ok(match self.pipelines.borrow_mut().entry(key) {
+            Entry::Occupied(entry) => entry.get().clone(),
+            Entry::Vacant(entry) => {
+                let values = MTLFunctionConstantValues::new();
+                let constants = [
+                    (100, false),
+                    (110, false),
+                    (200, key.aligned_rows),
+                    (201, key.aligned_columns),
+                    (202, key.aligned_inputs),
+                ];
+                for (index, value) in constants
+                    .into_iter()
+                    .chain((!key.thin).then_some((10, false)))
+                {
+                    unsafe {
+                        values.setConstantValue_type_atIndex(
+                            NonNull::from(&value).cast(),
+                            MTLDataType::Bool,
+                            index,
+                        )
+                    }
+                }
+                let name = if key.thin { THIN } else { REGULAR };
+                let function = self
+                    .library
+                    .newFunctionWithName_constantValues_error(&NSString::from_str(name), &values)
+                    .map_err(|error| anyhow::anyhow!("{name}: {error}"))?;
+                let pipeline = device
+                    .newComputePipelineStateWithFunction_error(&function)
+                    .map_err(|error| anyhow::anyhow!("{name}: {error}"))?;
+                entry.insert(pipeline).clone()
+            }
+        })
+    }
+
+    pub(crate) fn dispatch(
+        &self,
+        device: &Metal<dyn MTLDevice>,
+        encoder: &Encoder,
+        [x, weights, output]: [&Buffer; 3],
+        [rows, inputs, columns]: [usize; 3],
+    ) -> Result<()> {
+        // MLX's transposed BF16 weight paths for the M5 Max (applegpu_g17s).
+        let thin = rows <= 64;
+        let (bm, bn, bk) = if thin { (32, 32, 64) } else { (64, 128, 256) };
+        let tm = rows.div_ceil(bm);
+        let tn = columns.div_ceil(bn);
+        let key = Kernel {
+            thin,
+            aligned_rows: rows.is_multiple_of(bm),
+            aligned_columns: columns.is_multiple_of(bn),
+            aligned_inputs: inputs.is_multiple_of(bk),
+        };
+        let pipeline = self.pipeline(device, key)?;
+        let params = GemmParams {
+            m: rows as i32,
+            n: columns as i32,
+            k: inputs as i32,
+            lda: inputs as i32,
+            ldb: inputs as i32,
+            ldd: columns as i32,
+            tiles_n: tn as i32,
+            tiles_m: tm as i32,
+            batch_stride_a: 0,
+            batch_stride_b: 0,
+            batch_stride_d: (rows * columns) as i64,
+            swizzle_log: if thin { 0 } else { 2 },
+            k_iterations: if thin {
+                inputs.div_ceil(bk).div_ceil(4)
+            } else {
+                inputs / bk
+            } as i32,
+            batch_ndim: 1,
+            padding: 0,
+        };
+        encoder.setComputePipelineState(&pipeline);
+        unsafe {
+            for (index, buffer) in [(0, x), (1, weights), (3, output)] {
+                encoder.setBuffer_offset_atIndex(Some(buffer), 0, index);
+            }
+            encoder.setBytes_length_atIndex(
+                NonNull::from(&params).cast(),
+                std::mem::size_of_val(&params),
+                4,
+            );
+        }
+        let (grid, group) = if thin {
+            (size(tm * tn, 1, 1), size(128, 1, 1))
+        } else {
+            (size(tn * 4, tm.div_ceil(4), 1), size(32, 4, 2))
+        };
+        encoder.dispatchThreadgroups_threadsPerThreadgroup(grid, group);
+        Ok(())
+    }
+}

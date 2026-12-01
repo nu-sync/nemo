@@ -14,6 +14,8 @@ use std::{
     time::Instant,
 };
 
+mod mlx_dense;
+
 type Metal<T> = Retained<ProtocolObject<T>>;
 type Buffer = Metal<dyn MTLBuffer>;
 type Encoder = Metal<dyn MTLComputeCommandEncoder>;
@@ -50,6 +52,7 @@ struct Verifier {
     weights: HashMap<String, Buffer>,
     blocks: Vec<u8>,
     profile: bool,
+    mlx_dense: Option<mlx_dense::Dense>,
 }
 fn size(x: usize, y: usize, z: usize) -> MTLSize {
     MTLSize {
@@ -88,12 +91,16 @@ impl Verifier {
             blocks == b"MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME",
             "unsupported block layout"
         );
+        let mlx_dense = std::env::var_os("NEMO_RUST_VERIFIER_MLX_METALLIB")
+            .map(|path| mlx_dense::Dense::load(&device, Path::new(&path)))
+            .transpose()?;
         let mut this = Self {
             device,
             queue,
             pipelines: HashMap::new(),
             weights: HashMap::new(),
             blocks,
+            mlx_dense,
             profile: std::env::var_os("NEMO_RUST_VERIFIER_PROFILE").is_some(),
         };
         let options = MTLCompileOptions::new();
@@ -229,6 +236,13 @@ impl Verifier {
     ) -> Result<Buffer> {
         let out = self.scratch(r * n * 2)?;
         let scale = self.weights.get(&format!("{key}.scale"));
+        if r > 1
+            && scale.is_none()
+            && let Some(dense) = &self.mlx_dense
+        {
+            dense.dispatch(&self.device, e, [x, &self.weights[key], &out], [r, k, n])?;
+            return Ok(out);
+        }
         e.setComputePipelineState(&self.pipelines["linear"]);
         let params = [r as u32, k as u32, n as u32, scale.is_some() as u32];
         unsafe {
