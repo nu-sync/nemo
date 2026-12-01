@@ -62,7 +62,8 @@ def prefix(original, path, scripts):
     (path / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
 
 
-def stage(out, worker, expected, trace, profile, control, controller, pinned_draft, mlxc):
+def stage(out, worker, expected, trace, profile, control, controller, pinned_draft, mlxc,
+          combined_mlx):
     seal = json.loads((profile / "identities.json").read_text())
     launcher = profile / "runner.sh"
     for path, value in ((launcher, seal["launcher_sha256"]),
@@ -73,6 +74,9 @@ def stage(out, worker, expected, trace, profile, control, controller, pinned_dra
     if mlxc is not None:
         library, expected_library = mlxc
         assert digest(library) == expected_library, f"identity mismatch: {library}"
+    if combined_mlx is not None:
+        mlx_runtime, expected_runtime = combined_mlx
+        assert digest(mlx_runtime) == expected_runtime, f"identity mismatch: {mlx_runtime}"
     assert worker.is_file() and worker.stat().st_mode & 0o111
     out.mkdir()
     script = launcher.read_text()
@@ -101,6 +105,9 @@ def stage(out, worker, expected, trace, profile, control, controller, pinned_dra
     if mlxc is not None:
         replacement += "\nexport NEMO_RUST_VERIFIER_PINNED_SDPA=1"
         replacement += "\n" + environment("export NEMO_RUST_VERIFIER_MLX_C=", library)
+    if combined_mlx is not None:
+        replacement += "\nexport NEMO_RUST_VERIFIER_PINNED_SHORT_EXPERTS=1"
+        replacement += "\nexport NEMO_RUST_VERIFIER_MLX_SSM=1"
     if trace is not None:
         replacement += "\n" + environment("export NEMO_NVR3_TRACE_DIR=", trace)
     outer = outer.replace(original_worker, replacement).replace(str(launcher),
@@ -114,10 +121,13 @@ def stage(out, worker, expected, trace, profile, control, controller, pinned_dra
              out / "prefix-bank/receipt.json")
     if mlxc is not None:
         files += (library,)
+    if combined_mlx is not None:
+        files += (mlx_runtime,)
     receipt = {"qualified_profile_receipt": str(profile),
                "protocol": "NVR2" if pinned_draft else "NVR3",
                "target_hidden": "pinned_mlx" if pinned_draft else "rust",
                "pinned_sdpa": mlxc is not None,
+               "pinned_short_experts_and_ssd": combined_mlx is not None,
                "experimental_trace": str(trace) if trace else None,
                "sha256": {str(path): digest(path) for path in files}}
     (out / "identities.json").write_text(json.dumps(receipt, indent=2) + "\n")
@@ -129,21 +139,44 @@ def main():
     parser.add_argument("--profile-receipt", type=Path, required=True)
     parser.add_argument("--control-launcher", type=Path, required=True)
     parser.add_argument("--controller", type=Path, required=True)
-    parser.add_argument("--worker", type=Path, required=True)
-    parser.add_argument("--worker-sha256", default=ARCHIVED_SHA)
+    worker_source = parser.add_mutually_exclusive_group(required=True)
+    worker_source.add_argument("--worker", type=Path)
+    worker_source.add_argument("--build-receipt", type=Path)
+    parser.add_argument("--worker-sha256")
     parser.add_argument("--trace-dir", type=Path)
     parser.add_argument("--pinned-draft", action="store_true")
     parser.add_argument("--pinned-sdpa-mlxc", type=Path)
     parser.add_argument("--pinned-sdpa-mlxc-sha256")
+    parser.add_argument("--combined-mlx-dylib", type=Path)
+    parser.add_argument("--combined-mlx-dylib-sha256")
     args = parser.parse_args()
+    if args.build_receipt:
+        receipt = json.loads(args.build_receipt.read_text())
+        args.worker = Path(receipt["worker"])
+        if args.worker_sha256 and args.worker_sha256 != receipt["worker_sha256"]:
+            parser.error("--worker-sha256 disagrees with the build receipt")
+        args.worker_sha256 = receipt["worker_sha256"]
+        if receipt["variant"] == "combined":
+            if args.combined_mlx_dylib or args.combined_mlx_dylib_sha256:
+                parser.error("the build receipt already identifies the combined MLX dylib")
+            args.combined_mlx_dylib = Path(receipt["mlx_dylib"])
+            args.combined_mlx_dylib_sha256 = receipt["mlx_dylib_sha256"]
+        if receipt["variant"] != "archived" and not args.pinned_sdpa_mlxc:
+            parser.error("the native arithmetic variant needs the pinned MLX C library")
     if bool(args.pinned_sdpa_mlxc) != bool(args.pinned_sdpa_mlxc_sha256):
         parser.error("pinned SDPA needs both the MLX C library and its SHA-256")
+    if bool(args.combined_mlx_dylib) != bool(args.combined_mlx_dylib_sha256):
+        parser.error("the combined worker needs both libmlx.dylib and its SHA-256")
+    if args.combined_mlx_dylib and not args.pinned_sdpa_mlxc:
+        parser.error("the combined worker also needs the pinned MLX C library")
     mlxc = ((args.pinned_sdpa_mlxc.resolve(strict=True), args.pinned_sdpa_mlxc_sha256)
             if args.pinned_sdpa_mlxc else None)
-    stage(args.output.absolute(), args.worker.resolve(strict=True), args.worker_sha256,
+    combined_mlx = ((args.combined_mlx_dylib.resolve(strict=True), args.combined_mlx_dylib_sha256)
+                    if args.combined_mlx_dylib else None)
+    stage(args.output.absolute(), args.worker.resolve(strict=True), args.worker_sha256 or ARCHIVED_SHA,
           args.trace_dir.resolve(strict=True) if args.trace_dir else None,
           args.profile_receipt.resolve(strict=True), args.control_launcher.resolve(strict=True),
-          args.controller.resolve(strict=True), args.pinned_draft, mlxc)
+          args.controller.resolve(strict=True), args.pinned_draft, mlxc, combined_mlx)
 
 
 if __name__ == "__main__":

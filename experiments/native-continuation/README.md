@@ -47,3 +47,23 @@ CARGO_TARGET_DIR="$PWD/target/cached-continuation-sdpa" \
 ```
 
 For this arm, set `--worker` to the patched binary and pass its `--worker-sha256`, the pinned MLX C library via `--pinned-sdpa-mlxc`, and its `--pinned-sdpa-mlxc-sha256` when staging. On the reference system the patch rebuilt as `6f00f476c9c67c790b37dc4a950face4240289c2fb2d76d70724e8345e4a6c47`. The pinned MLX C library used for the short-path measurements had SHA-256 `972d6885834590bd941a19d81d84c626ef8fd16d8da8dc8b00d62ebd5958dad6`.
+
+## Combined native arithmetic
+
+The combined worker builds on the pinned attention variant with a pinned expert projection and cached SSD bridge. Its frozen verifier matched pinned greedy IDs on 20 saved passes in both repeats. A live scheduled draft still diverged on its second repair while yielding the same final IDs. These results keep the worker in research.
+
+```sh
+uv run --no-project python experiments/native-continuation/build_worker.py \
+  "$native_build_dir" --variant combined --mlx-root "$pinned_mlx_package" \
+  --expect-worker-sha256 db3c32f94a284946d21fa6fa4856eee84599d4ef7d728b4b75115971de92728f
+uv run --no-project python experiments/native-continuation/stage_profile.py \
+  "$candidate_runtime_dir" \
+  --profile-receipt "$qualified_receipt_directory" \
+  --control-launcher "$qualified_outer_launcher" \
+  --controller "$nemo_release_binary" \
+  --build-receipt "$native_build_dir/worker.json" \
+  --pinned-sdpa-mlxc "$pinned_mlx_c_library" \
+  --pinned-sdpa-mlxc-sha256 972d6885834590bd941a19d81d84c626ef8fd16d8da8dc8b00d62ebd5958dad6
+```
+
+The first command applies the two retained patches and records every compiled source fingerprint, the linked MLX library, and the rebuilt worker SHA in `worker.json`. The second consumes that receipt and stages the combined settings. To test a boundary fix against this same integration, pass `--boundary-patch` and that candidate's expected worker SHA to the build step. Point replay at the new staging directory's `run-helper.sh`.

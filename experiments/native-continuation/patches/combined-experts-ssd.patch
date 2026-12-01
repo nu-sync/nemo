@@ -1,0 +1,912 @@
+diff --git a/build.rs b/build.rs
+new file mode 100644
+--- /dev/null
++++ b/build.rs
+@@ -0,0 +1,31 @@
++use std::{env, path::PathBuf, process::Command};
++
++fn main() {
++    let mlx = PathBuf::from(
++        env::var_os("NEMO_MLX_ROOT").expect("NEMO_MLX_ROOT must point to the pinned MLX package"),
++    );
++    let object = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR")).join("cached_ssd.o");
++    println!("cargo:rerun-if-env-changed=NEMO_MLX_ROOT");
++    println!("cargo:rerun-if-changed=src/cached_ssd.cc");
++    let status = Command::new("xcrun")
++        .args([
++            "clang++",
++            "-std=c++20",
++            "-O2",
++            "-c",
++            "src/cached_ssd.cc",
++            "-o",
++        ])
++        .arg(&object)
++        .arg("-I")
++        .arg(mlx.join("include"))
++        .status()
++        .expect("start xcrun clang++");
++    assert!(status.success(), "compile the cached SSD bridge");
++    let lib = mlx.join("lib");
++    println!("cargo:rustc-link-arg={}", object.display());
++    println!("cargo:rustc-link-search=native={}", lib.display());
++    println!("cargo:rustc-link-lib=dylib=mlx");
++    println!("cargo:rustc-link-lib=dylib=c++");
++    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib.display());
++}
+diff --git a/src/cached_ssd.cc b/src/cached_ssd.cc
+new file mode 100644
+--- /dev/null
++++ b/src/cached_ssd.cc
+@@ -0,0 +1,196 @@
++// Port of mlx_audio/lm/models/ssm.py at 93cfb9ff (mlx-lm 0.31.3).
++// The pinned file credits Apple Inc. and the Cartesia SSD implementation.
++#include "mlx/mlx.h"
++#include "mlx/fast.h"
++#include <algorithm>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++
++namespace ml = mlx::core;
++using ml::array;
++constexpr int heads = 64, hidden = 64, groups = 8, state_dim = 128;
++constexpr int conv_width = 6144, proj_width = 10304, repeats = heads / groups;
++constexpr int step_size = 256;
++
++array bf16(const uint16_t* data, ml::Shape shape) {
++    return ml::view(array(data, std::move(shape), ml::uint16), ml::bfloat16);
++}
++
++array conv_group(const array& conv, int rows, int start, int width, int n, int d) {
++    return ml::astype(ml::reshape(
++        ml::slice(conv, {0, 0, start}, {1, rows, start + width}),
++        {1, rows, n, d}), ml::float32);
++}
++
++const auto compute_dt = ml::compile([](const std::vector<array>& inputs) {
++    return std::vector<array>{ml::logaddexp(ml::astype(inputs[0], ml::float32) + inputs[1], array(0.0f))};
++});
++
++const auto compute_initial_dt = ml::compile([](const std::vector<array>& inputs) {
++    auto dt = ml::logaddexp(ml::astype(inputs[0], ml::float32) + inputs[1], array(0.0f));
++    return std::vector<array>{dt, ml::exp(-ml::exp(inputs[2]) * dt)};
++});
++
++const char* single_source = R"(
++    const uint head = thread_position_in_grid.z;
++    const uint group = head / 8;
++    const uint d = thread_position_in_grid.y;
++    const uint lane = thread_position_in_threadgroup.x;
++    const uint offset = (head * 64 + d) * 128;
++    const float delta = dt[head];
++    const float a = -fast::exp(static_cast<float>(A_log[head]));
++    const float decay = fast::exp(a * delta);
++    const float x = X[head * 64 + d];
++    float acc = 0.0f;
++    for (uint i = 0; i < 4; ++i) {
++        const uint s = lane * 4 + i;
++        const uint group_s = group * 128 + s;
++        const float dB_by_x = x * delta * B[group_s];
++        const float value = decay * state_in[offset + s] + dB_by_x;
++        state_out[offset + s] = value;
++        acc += value * C[group_s];
++    }
++    acc = simd_sum(acc);
++    if (thread_index_in_simdgroup == 0)
++        out[head * 64 + d] = acc + x * D[head];
++)";
++
++const char* initial_source = R"(
++    const int length = static_cast<int>(sequence_length[0]);
++    const uint head = thread_position_in_grid.z;
++    const uint group = head / 8;
++    const uint d = thread_position_in_grid.y;
++    const uint lane = thread_position_in_threadgroup.x;
++    float local_state[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++    for (int t = 0; t < length; ++t) {
++        const uint token_head = t * 64 + head;
++        const uint token_group = t * 8 + group;
++        const float x = X[token_head * 64 + d];
++        const float input_scale = x * dt[token_head];
++        const float dA = decay[token_head];
++        const auto B_ = B + token_group * 128;
++        const auto C_ = C + token_group * 128;
++        float acc = 0.0f;
++        for (uint i = 0; i < 4; ++i) {
++            const uint s = lane * 4 + i;
++            const float next = dA * local_state[i] + input_scale * B_[s];
++            local_state[i] = next;
++            acc += next * C_[s];
++        }
++        acc = simd_sum(acc);
++        if (thread_index_in_simdgroup == 0)
++            out[token_head * 64 + d] = acc + x * D[head];
++    }
++    for (uint i = 0; i < 4; ++i)
++        state_out[(head * 64 + d) * 128 + lane * 4 + i] = local_state[i];
++)";
++
++array time_slice(const array& x, int first, int last) {
++    auto start = ml::Shape(x.ndim(), 0);
++    auto stop = x.shape();
++    start[1] = first;
++    stop[1] = last;
++    return ml::slice(x, start, stop);
++}
++
++// Unmasked fixed batch of one. Preserve the pinned MLX primitive order and
++// transpose/reshape layout for all four batched products.
++std::pair<array, array> ssd_step(
++    const array& dtx, const array& dtA, array B, array C,
++    const array& state, bool emit
++) {
++    const int rows = dtx.shape(1);
++    B = ml::transpose(B, {0, 2, 3, 1});
++    auto expanded = ml::repeat(ml::expand_dims(ml::swapaxes(dtA, 1, 2), -1), rows, -1);
++    auto decay = ml::exp(ml::cumsum(ml::tril(expanded, -1), -2, false, true));
++    auto exp_dtA = ml::exp(ml::cumsum(dtA, -2, false, true));
++    auto final_decay = ml::slice(decay, {0, 0, rows - 1, 0}, {1, heads, rows, rows});
++    final_decay = ml::transpose(final_decay, {0, 3, 1, 2});
++    auto B_state = ml::swapaxes(ml::repeat(B, repeats, 1), 2, 3);
++    auto dtxdecay = ml::swapaxes(ml::swapaxes(dtx * final_decay, 1, 2), 2, 3);
++    auto last_exp = ml::reshape(time_slice(exp_dtA, rows - 1, rows), {1, heads, 1, 1});
++    auto next = ml::matmul(dtxdecay, B_state) + last_exp * state;
++    if (!emit) return {dtx, next};
++    auto CB = ml::repeat(ml::matmul(ml::swapaxes(C, 1, 2), B), repeats, 1);
++    auto surrogate = ml::tril(CB * decay, 0);
++    auto y = ml::swapaxes(ml::matmul(surrogate, ml::swapaxes(dtx, 1, 2)), 1, 2);
++    auto previous = ml::matmul(
++        ml::reshape(state, {1, 1, groups, repeats, hidden, state_dim}),
++        ml::reshape(C, {1, rows, groups, 1, state_dim, 1}));
++    auto y_prev = ml::flatten(ml::squeeze(previous, -1), 2, 3);
++    return {y + ml::expand_dims(exp_dtA, -1) * y_prev, next};
++}
++
++std::pair<array, array> scan(
++    int rows, const array& x, const array& B, const array& C, const array& A_log,
++    const array& D, const array& dt, const array& bias, const float* input_state, bool emit,
++    bool cpu
++) {
++    const ml::Shape state_shape{1, heads, hidden, state_dim};
++    if (input_state == nullptr && !cpu) {
++        static const auto kernel = ml::fast::metal_kernel("ssm_initial_kernel",
++            {"X", "decay", "B", "C", "D", "dt", "sequence_length"}, {"out", "state_out"},
++            initial_source);
++        const auto parameters = compute_initial_dt({dt, bias, A_log});
++        const auto values = kernel(
++            {x, parameters[1], B, C, D, parameters[0], array({static_cast<uint32_t>(rows)})},
++            {x.shape(), state_shape}, {ml::float32, ml::float32},
++            {32, hidden, heads}, {32, 8, 1}, {}, std::nullopt, false, {});
++        return {values[0], values[1]};
++    }
++    auto state = input_state == nullptr ? ml::zeros(state_shape, ml::float32) : array(input_state, state_shape);
++    const auto delta = compute_dt({dt, bias})[0];
++    if (rows == 1 && !cpu) {
++        static const auto kernel = ml::fast::metal_kernel("ssm_kernel",
++            {"X", "A_log", "B", "C", "D", "dt", "state_in"}, {"out", "state_out"}, single_source);
++        const auto values = kernel(
++            {x, A_log, B, C, D, delta, state},
++            {x.shape(), state_shape}, {ml::float32, ml::float32},
++            {32, hidden, heads}, {32, 8, 1}, {}, std::nullopt, false, {});
++        return {values[0], values[1]};
++    }
++    const auto A = -ml::astype(ml::exp(A_log), delta.dtype());
++    const auto dtA = delta * ml::reshape(A, {1, 1, heads});
++    const auto dtx = ml::reshape(delta, {1, rows, heads, 1}) * x;
++    std::vector<array> chunks;
++    for (int i = 0; i < rows; i += step_size) {
++        const int end = std::min(i + step_size, rows);
++        auto [y, next] = ssd_step(time_slice(dtx, i, end), time_slice(dtA, i, end),
++            time_slice(B, i, end), time_slice(C, i, end), state, emit);
++        if (emit) chunks.push_back(y);
++        state = next;
++    }
++    return {emit ? ml::concatenate(chunks, 1) + x * ml::reshape(D, {1, 1, heads, 1}) : x, state};
++}
++
++extern "C" int nemo_cached_ssd(
++    int rows, const uint16_t* projection, const uint16_t* convolution,
++    const uint16_t* a, const uint16_t* bias, const uint16_t* skip,
++    const float* initial, uint16_t* output, float* end, bool cpu
++) noexcept {
++    try {
++        ml::set_default_device(cpu ? ml::Device::cpu : ml::Device::gpu);
++        const auto conv = bf16(convolution, {1, rows, conv_width});
++        const auto x = conv_group(conv, rows, 0, heads * hidden, heads, hidden);
++        const auto B = conv_group(conv, rows, heads * hidden, groups * state_dim, groups, state_dim);
++        const auto C = conv_group(conv, rows, heads * hidden + groups * state_dim, groups * state_dim, groups, state_dim);
++        const auto dt = ml::slice(bf16(projection, {1, rows, proj_width}),
++            {0, 0, proj_width - heads}, {1, rows, proj_width});
++        const auto [y, state] = scan(rows, x, B, C, bf16(a, {heads}), bf16(skip, {heads}),
++            dt, bf16(bias, {heads}), initial, output != nullptr, cpu);
++        auto state_view = ml::contiguous(state);
++        if (output != nullptr) {
++            auto y_view = ml::contiguous(ml::astype(y, ml::bfloat16));
++            ml::eval(y_view, state_view);
++            std::memcpy(output, y_view.data<uint16_t>(), y_view.nbytes());
++        } else {
++            ml::eval(state_view);
++        }
++        std::memcpy(end, state_view.data<float>(), state_view.nbytes());
++        return 0;
++    } catch (const std::exception& error) {
++        std::fprintf(stderr, "[cached-ssd] %s\n", error.what());
++        return 1;
++    }
++}
+diff --git a/src/cached_ssd.rs b/src/cached_ssd.rs
+new file mode 100644
+--- /dev/null
++++ b/src/cached_ssd.rs
+@@ -0,0 +1,241 @@
++//! Pinned MLX 0.32.4 scan arithmetic for the experimental native cache.
++use crate::{Buffer, Mamba, Submission, Verifier, Window, size};
++use anyhow::{Result, bail, ensure};
++use objc2_metal::{MTLBuffer, MTLCommandBuffer};
++use std::ptr::null;
++
++const STATE_FLOATS: usize = 64 * 64 * 128;
++const CONV_ROW_BYTES: usize = 6144 * 2;
++
++unsafe extern "C" {
++    fn nemo_cached_ssd(
++        rows: i32,
++        projection: *const u16,
++        convolution: *const u16,
++        a: *const u16,
++        bias: *const u16,
++        skip: *const u16,
++        initial: *const f32,
++        output: *mut u16,
++        end: *mut f32,
++        cpu: bool,
++    ) -> i32;
++}
++
++pub(crate) enum Mode {
++    Off,
++    Repair,
++    All,
++}
++
++impl Mode {
++    pub(crate) fn from_env() -> Result<Self> {
++        match std::env::var("NEMO_RUST_VERIFIER_MLX_SSM").as_deref() {
++            Err(std::env::VarError::NotPresent) | Ok("0") => Ok(Self::Off),
++            Ok("repair") => Ok(Self::Repair),
++            Ok("1") => Ok(Self::All),
++            _ => bail!("NEMO_RUST_VERIFIER_MLX_SSM must be 0, repair, or 1"),
++        }
++    }
++
++    pub(crate) fn applies(&self, window: Window) -> bool {
++        matches!(self, Self::All) || matches!(self, Self::Repair) && window.prefix > 0
++    }
++}
++
++struct Scan<'a> {
++    a: &'a Buffer,
++    bias: &'a Buffer,
++    skip: &'a Buffer,
++}
++
++impl Scan<'_> {
++    fn run(
++        &self,
++        rows: usize,
++        projection: &Buffer,
++        conv: &Buffer,
++        initial: Option<&Buffer>,
++        output: Option<&Buffer>,
++        end: &Buffer,
++    ) -> Result<()> {
++        // The native producer commands have completed. The buffers are
++        // shared and MLX evaluates/copies all outputs before returning.
++        let status = unsafe {
++            nemo_cached_ssd(
++                rows as i32,
++                projection.contents().as_ptr().cast(),
++                conv.contents().as_ptr().cast(),
++                self.a.contents().as_ptr().cast(),
++                self.bias.contents().as_ptr().cast(),
++                self.skip.contents().as_ptr().cast(),
++                initial.map_or(null(), |b| b.contents().as_ptr().cast()),
++                output.map_or(std::ptr::null_mut(), |b| b.contents().as_ptr().cast()),
++                end.contents().as_ptr().cast(),
++                false,
++            )
++        };
++        ensure!(status == 0, "pinned MLX Mamba scan failed");
++        Ok(())
++    }
++}
++
++impl Verifier {
++    pub(crate) fn mamba_ssd(
++        &self,
++        hidden: &Buffer,
++        i: usize,
++        r: usize,
++        window: Window,
++        slot: &mut Option<Mamba>,
++    ) -> Result<(Buffer, Submission)> {
++        let w = |key: &str| &self.weights[&format!("{i}.{key}")];
++        let dummy = &self.weights["one"];
++        let state_bytes = STATE_FLOATS * size_of::<f32>();
++        let scan = Scan {
++            a: w("a"),
++            bias: w("dt"),
++            skip: w("skip"),
++        };
++        let prior = slot.as_ref();
++
++        let ((projection, conv, history), submitted) = self.submit(|e| {
++            let x = self.scratch(r * 2688 * 2)?;
++            self.run(
++                e,
++                "norm",
++                &[hidden, w("norm"), &x],
++                &[2688],
++                size(r * 672, 1, 1),
++                size(672, 1, 1),
++            );
++            let history = prior
++                .map(|prior| {
++                    let tail = self.scratch(3 * CONV_ROW_BYTES)?;
++                    self.run(
++                        e,
++                        "keep_history",
++                        &[&prior.history, &prior.projection, &tail],
++                        &[window.keep as u32],
++                        size(6144, 3, 1),
++                        size(64, 1, 1),
++                    );
++                    Ok::<_, anyhow::Error>(tail)
++                })
++                .transpose()?;
++            let projection = self.linear(e, &x, &format!("{i}.in"), r, 2688, 10304)?;
++            let conv = self.scratch(r * CONV_ROW_BYTES)?;
++            self.run(
++                e,
++                "convolution",
++                &[
++                    &projection,
++                    w("conv"),
++                    w("bias"),
++                    &conv,
++                    history.as_ref().unwrap_or(dummy),
++                ],
++                &[u32::from(history.is_some())],
++                size(6144, r, 1),
++                size(64, 1, 1),
++            );
++            Ok((projection, conv, history))
++        })?;
++        submitted.command.waitUntilCompleted();
++        submitted.check()?;
++        submitted.log("mamba_projection");
++
++        let initial = if let Some(prior) = prior {
++            if !window.rejected {
++                Some(prior.end.clone())
++            } else if window.keep == 0 {
++                prior.initial.clone()
++            } else {
++                let state = self.scratch(state_bytes)?;
++                scan.run(
++                    window.keep,
++                    &prior.projection,
++                    &prior.convolution,
++                    prior.initial.as_ref(),
++                    None,
++                    &state,
++                )?;
++                Some(state)
++            }
++        } else {
++            None
++        };
++        let out = self.scratch(r * 4096 * 2)?;
++        let end = self.scratch(state_bytes)?;
++        scan.run(r, &projection, &conv, initial.as_ref(), Some(&out), &end)?;
++        let history = history.map_or_else(|| self.buffer(&[0; 3 * CONV_ROW_BYTES]), Ok)?;
++        let (y, submitted) = self.submit(|e| {
++            let gate = self.scratch(r * 4096 * 2)?;
++            self.run(
++                e,
++                "gate_norm",
++                &[&out, &projection, w("gate_norm"), &gate],
++                &[],
++                size(8 * 128, r, 1),
++                size(128, 1, 1),
++            );
++            let y = self.linear(e, &gate, &format!("{i}.out"), r, 4096, 2688)?;
++            self.run(
++                e,
++                "residual",
++                &[&y, hidden],
++                &[],
++                size(r * 2688, 1, 1),
++                size(128, 1, 1),
++            );
++            Ok(y)
++        })?;
++        *slot = Some(Mamba {
++            projection,
++            convolution: conv,
++            scan_parameters: dummy.clone(),
++            history,
++            initial,
++            end,
++        });
++        Ok((y, submitted))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn nine_row_scan_preserves_skip_and_advances_state_on_cpu() {
++        let rows = 9;
++        let projection = vec![0u16; rows * 10304];
++        let mut conv = vec![0u16; rows * 6144];
++        for row in conv.chunks_exact_mut(6144) {
++            row[..4096].fill(0x3f80);
++        }
++        let a = [0u16; 64];
++        let bias = [0u16; 64];
++        let skip = [0x3f80u16; 64];
++        let prior = vec![1.0f32; STATE_FLOATS];
++        let mut y = vec![0u16; rows * 4096];
++        let mut next = vec![0.0f32; STATE_FLOATS];
++        let status = unsafe {
++            nemo_cached_ssd(
++                rows as i32,
++                projection.as_ptr(),
++                conv.as_ptr(),
++                a.as_ptr(),
++                bias.as_ptr(),
++                skip.as_ptr(),
++                prior.as_ptr(),
++                y.as_mut_ptr(),
++                next.as_mut_ptr(),
++                true,
++            )
++        };
++        assert_eq!(status, 0);
++        assert!(y.iter().all(|&x| x == 0x3f80));
++        assert!(next.iter().all(|&x| (x - 1.0 / 512.0).abs() < 1e-7));
++    }
++}
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -16,7 +16,9 @@
+ };
+ 
+ mod cache;
++mod cached_ssd;
+ mod mlx_dense;
++mod mlx_expert;
+ mod mlx_sdpa;
+ mod mlx_short_sdpa;
+ mod resident;
+@@ -79,6 +81,8 @@
+     profile: bool,
+     packed_projections: HashMap<String, [Buffer; 3]>,
+     mlx_dense: Option<mlx_dense::Dense>,
++    short_expert: Option<mlx_expert::GatherQmv>,
++    cached_ssd: cached_ssd::Mode,
+     sdpa_trace: Option<PathBuf>,
+     short_sdpa: Option<mlx_short_sdpa::ShortSdpa>,
+ }
+@@ -148,6 +152,20 @@
+         } else {
+             None
+         };
++        let pinned_short = std::env::var_os("NEMO_RUST_VERIFIER_PINNED_SHORT_EXPERTS")
++            .is_some_and(|flag| flag == "1");
++        let short_expert = pinned_short
++            .then(|| -> Result<_> {
++                let dense = mlx_dense
++                    .as_ref()
++                    .context("short experts require MLX metallib")?;
++                ensure!(
++                    packed.is_some(),
++                    "short experts require packed shared projections",
++                );
++                mlx_expert::GatherQmv::load(&device, &dense.library)
++            })
++            .transpose()?;
+         let mut this = Self {
+             device,
+             queue,
+@@ -155,6 +173,8 @@
+             weights: HashMap::new(),
+             blocks,
+             mlx_dense,
++            short_expert,
++            cached_ssd: cached_ssd::Mode::from_env()?,
+             sdpa_trace,
+             short_sdpa,
+             packed_projections: HashMap::new(),
+@@ -586,16 +606,18 @@
+                 self.attention_output(e, i, r, &att, sdpa_trace)?
+             }
+             b'E' => {
++                let short = self
++                    .short_expert
++                    .as_ref()
++                    .filter(|_| window.prefix > 0 && r > 1 && r <= mlx_expert::MAX_ROWS);
+                 let rows = r * 6;
+                 let ids = self.scratch(rows * 4)?;
+                 let scores = self.scratch(rows * 4)?;
+-                let offsets = self.scratch(512)?;
+-                let inverse = self.scratch(rows * 4)?;
+-                if i == 1
+-                    && r > 128
+-                    && std::env::var_os("NEMO_RUST_VERIFIER_PACKED_SHARED").is_some()
+-                    && let Some(mlx) = &self.mlx_dense
+-                {
++                let precise_router = self.mlx_dense.as_ref().filter(|_| {
++                    (r > 128 || short.is_some())
++                        && std::env::var_os("NEMO_RUST_VERIFIER_PACKED_SHARED").is_some()
++                });
++                if let Some(mlx) = precise_router {
+                     let input = self.scratch(r * 2688 * 4)?;
+                     let partial = self.scratch(r * 128 * 8)?;
+                     let logits = self.scratch(r * 128 * 4)?;
+@@ -626,52 +648,81 @@
+                         size(128, 1, 1),
+                     );
+                 }
+-                self.run(
+-                    e,
+-                    "bucket",
+-                    &[&ids, &offsets, &inverse],
+-                    &[rows as u32],
+-                    size(128, 1, 1),
+-                    size(32, 1, 1),
+-                );
+-                let packed = self.scratch(rows * 2688 * 2)?;
+-                self.run(
+-                    e,
+-                    "pack",
+-                    &[&x, &inverse, &packed],
+-                    &[],
+-                    size(2688, rows, 1),
+-                    size(64, 1, 1),
+-                );
+-                let project = |key: &str, inp: &Buffer, n: usize| -> Result<Buffer> {
+-                    let out = self.scratch(rows * n * 2)?;
++                let (inverse, down) = if let Some(short) = short {
++                    let up = self.scratch(rows * 1856 * 2)?;
++                    short.project(
++                        e,
++                        [w("fc1"), w("fc1.scales"), w("fc1.factor"), &x, &ids, &up],
++                        r,
++                        true,
++                    );
+                     self.run(
+                         e,
+-                        key,
+-                        &[
+-                            inp,
+-                            w(key),
+-                            w(&format!("{key}.scales")),
+-                            w(&format!("{key}.factor")),
+-                            &offsets,
+-                            &out,
+-                        ],
++                        "relu2",
++                        &[&up],
++                        &[],
++                        size(rows * 1856, 1, 1),
++                        size(128, 1, 1),
++                    );
++                    let down = self.scratch(rows * 2688 * 2)?;
++                    short.project(
++                        e,
++                        [w("fc2"), w("fc2.scales"), w("fc2.factor"), &up, &ids, &down],
++                        r,
++                        false,
++                    );
++                    (short.slots.clone(), down)
++                } else {
++                    let offsets = self.scratch(512)?;
++                    let inverse = self.scratch(rows * 4)?;
++                    self.run(
++                        e,
++                        "bucket",
++                        &[&ids, &offsets, &inverse],
+                         &[rows as u32],
+-                        size(n / 64 * 32, rows.min(rows.div_ceil(32) + 127) * 2, 2),
+-                        size(32, 2, 2),
++                        size(128, 1, 1),
++                        size(32, 1, 1),
+                     );
+-                    Ok(out)
++                    let packed = self.scratch(rows * 2688 * 2)?;
++                    self.run(
++                        e,
++                        "pack",
++                        &[&x, &inverse, &packed],
++                        &[],
++                        size(2688, rows, 1),
++                        size(64, 1, 1),
++                    );
++                    let project = |key: &str, inp: &Buffer, n: usize| -> Result<Buffer> {
++                        let out = self.scratch(rows * n * 2)?;
++                        self.run(
++                            e,
++                            key,
++                            &[
++                                inp,
++                                w(key),
++                                w(&format!("{key}.scales")),
++                                w(&format!("{key}.factor")),
++                                &offsets,
++                                &out,
++                            ],
++                            &[rows as u32],
++                            size(n / 64 * 32, rows.min(rows.div_ceil(32) + 127) * 2, 2),
++                            size(32, 2, 2),
++                        );
++                        Ok(out)
++                    };
++                    let up = project("fc1", &packed, 1856)?;
++                    self.run(
++                        e,
++                        "relu2",
++                        &[&up],
++                        &[],
++                        size(rows * 1856, 1, 1),
++                        size(128, 1, 1),
++                    );
++                    let down = project("fc2", &up, 2688)?;
++                    (inverse, down)
+                 };
+-                let up = project("fc1", &packed, 1856)?;
+-                self.run(
+-                    e,
+-                    "relu2",
+-                    &[&up],
+-                    &[],
+-                    size(rows * 1856, 1, 1),
+-                    size(128, 1, 1),
+-                );
+-                let down = project("fc2", &up, 2688)?;
+                 let shared = linear(&x, "up", 2688, 3712)?;
+                 self.run(
+                     e,
+@@ -685,7 +736,7 @@
+                 let out = self.scratch(r * 2688 * 2)?;
+                 self.run(
+                     e,
+-                    if i == 1 && r > 128 {
++                    if precise_router.is_some() {
+                         "combine_precise"
+                     } else {
+                         "combine"
+@@ -880,6 +931,8 @@
+             eprintln!("[nvr1] pass rows={r} heads={heads}");
+         }
+         let mut sdpa_trace = Vec::new();
++        let block_trace = std::env::var_os("NEMO_RUST_VERIFIER_TRACE_BLOCKS");
++        let mut block_outputs = Vec::new();
+         let mut hidden = self.buffer(bytes)?;
+         let mut submissions = Vec::with_capacity(self.blocks.len().div_ceil(BLOCKS_PER_COMMAND));
+         // Tracked buffers carry the dependency between commands on this queue.
+@@ -889,27 +942,37 @@
+                 .mlx_dense
+                 .as_ref()
+                 .is_some_and(|dense| dense.sdpa.is_some());
++        let pinned_ssd = cache.is_some() && self.cached_ssd.applies(window);
+         let mut start = 0;
+         while start < self.blocks.len() {
+             let mut end = (start + BLOCKS_PER_COMMAND).min(self.blocks.len());
+-            if pinned_short
+-                && let Some(offset) = self.blocks[start..end]
+-                    .iter()
+-                    .position(|kind| *kind == b'*')
++            if let Some(offset) = self.blocks[start..end]
++                .iter()
++                .position(|&kind| (pinned_ssd && kind == b'M') || (pinned_short && kind == b'*'))
+             {
+                 if offset == 0 {
+                     let layer = cache.as_deref_mut().map(|cache| &mut cache.layers[start]);
+-                    let (output, submission) = self.short_attention(
+-                        &hidden,
+-                        start,
+-                        r,
+-                        window,
+-                        BlockState {
+-                            layer,
+-                            sdpa_trace: &mut sdpa_trace,
+-                        },
+-                    )?;
++                    let (output, submission) = if self.blocks[start] == b'M' {
++                        let Some(Layer::Mamba(slot)) = layer else {
++                            anyhow::bail!("missing cached Mamba state");
++                        };
++                        self.mamba_ssd(&hidden, start, r, window, slot)?
++                    } else {
++                        self.short_attention(
++                            &hidden,
++                            start,
++                            r,
++                            window,
++                            BlockState {
++                                layer,
++                                sdpa_trace: &mut sdpa_trace,
++                            },
++                        )?
++                    };
+                     hidden = output;
++                    if block_trace.is_some() {
++                        block_outputs.push(hidden.clone());
++                    }
+                     submissions.push(submission);
+                     start += 1;
+                     continue;
+@@ -930,6 +993,9 @@
+                             sdpa_trace: &mut sdpa_trace,
+                         },
+                     )?;
++                    if block_trace.is_some() {
++                        block_outputs.push(hidden.clone());
++                    }
+                     if index == 5 && self.sdpa_trace.is_some() {
+                         sdpa_trace.push(("out", hidden.clone()));
+                     }
+@@ -995,6 +1061,18 @@
+                 };
+                 fs::write(dir.join(stage), bytes)?;
+             }
++        }
++        if let Some(dir) = &block_trace {
++            for (index, buffer) in block_outputs.iter().enumerate() {
++                let bytes = unsafe {
++                    std::slice::from_raw_parts(buffer.contents().as_ptr().cast(), buffer.length())
++                };
++                fs::write(Path::new(dir).join(format!("{index:02}.out")), bytes)?;
++            }
++            let bytes = unsafe {
++                std::slice::from_raw_parts(norm.contents().as_ptr().cast(), norm.length())
++            };
++            fs::write(Path::new(dir).join("normalized"), bytes)?;
+         }
+         Ok((ids, norm))
+     }
+diff --git a/src/mlx_dense.rs b/src/mlx_dense.rs
+--- a/src/mlx_dense.rs
++++ b/src/mlx_dense.rs
+@@ -44,7 +44,7 @@
+ }
+ 
+ pub(crate) struct Dense {
+-    library: Metal<dyn MTLLibrary>,
++    pub(crate) library: Metal<dyn MTLLibrary>,
+     pub(crate) sdpa: Option<crate::mlx_sdpa::Sdpa>,
+     router: Vec<Metal<dyn MTLComputePipelineState>>,
+     argmax: Metal<dyn MTLComputePipelineState>,
+diff --git a/src/mlx_expert.rs b/src/mlx_expert.rs
+new file mode 100644
+--- /dev/null
++++ b/src/mlx_expert.rs
+@@ -0,0 +1,112 @@
++// GatherQMM vector dispatch follows MLX 0.32.4 quantized.cpp and fp_quantized.h
++// (Copyright © Apple Inc., MIT). Both routed projection widths use the general
++// BF16 NVFP4 matvec kernel because their K dimensions are not aligned to 512.
++use crate::{Buffer, Encoder, Metal, size};
++use anyhow::{Context, Result};
++use objc2_foundation::NSString;
++use objc2_metal::*;
++use std::ptr::NonNull;
++
++pub(crate) const MAX_ROWS: usize = 85;
++const EXPERTS: i32 = 128;
++const ROUTES: usize = 6;
++
++pub(crate) struct GatherQmv {
++    pipeline: Metal<dyn MTLComputePipelineState>,
++    token_rows: Buffer,
++    pub(crate) slots: Buffer,
++}
++
++impl GatherQmv {
++    pub(crate) fn load(
++        device: &Metal<dyn MTLDevice>,
++        library: &Metal<dyn MTLLibrary>,
++    ) -> Result<Self> {
++        let name = "nvfp4_gather_qmv_bfloat16_t_gs_16_b_4_hgs";
++        let function = library
++            .newFunctionWithName(&NSString::from_str(name))
++            .with_context(|| format!("missing {name}"))?;
++        let pipeline = device
++            .newComputePipelineStateWithFunction_error(&function)
++            .map_err(|error| anyhow::anyhow!("{name}: {error}"))?;
++        fn indices(device: &Metal<dyn MTLDevice>, step: usize) -> Result<Buffer> {
++            let data: Vec<u32> = (0..MAX_ROWS * ROUTES)
++                .map(|slot| (slot / step) as u32)
++                .collect();
++            unsafe {
++                device.newBufferWithBytes_length_options(
++                    NonNull::new(data.as_ptr().cast_mut().cast()).unwrap(),
++                    data.len() * size_of::<u32>(),
++                    MTLResourceOptions::StorageModeShared,
++                )
++            }
++            .context("short expert indices")
++        }
++        Ok(Self {
++            pipeline,
++            token_rows: indices(device, ROUTES)?,
++            slots: indices(device, 1)?,
++        })
++    }
++
++    pub(crate) fn project(
++        &self,
++        encoder: &Encoder,
++        [weight, scales, factor, input, experts, output]: [&Buffer; 6],
++        rows: usize,
++        first: bool,
++    ) {
++        let routes = rows * ROUTES;
++        let (lhs, input_rows, k, n) = if first {
++            (&self.token_rows, rows, 2688_i32, 1856_i32)
++        } else {
++            (&self.slots, routes, 1856_i32, 2688_i32)
++        };
++        debug_assert!(rows <= MAX_ROWS);
++        let x_shape = [input_rows as i32, 1, k];
++        let x_strides = [i64::from(k), i64::from(k), 1];
++        let w_shape = [EXPERTS, n, k / 8];
++        let w_strides = [i64::from(n * k / 8), i64::from(k / 8), 1];
++        let scale_strides = [i64::from(n * k / 16), i64::from(k / 16), 1];
++        let gather_shape = [routes as i32];
++        let gather_stride = [1_i64];
++        let rank = 1_i32;
++        encoder.setComputePipelineState(&self.pipeline);
++        unsafe {
++            for (index, buffer) in [weight, scales, factor, input, lhs, experts, output]
++                .into_iter()
++                .enumerate()
++            {
++                encoder.setBuffer_offset_atIndex(Some(buffer), 0, index);
++            }
++
++            fn constant<T>(encoder: &Encoder, value: &T, index: usize) {
++                unsafe {
++                    encoder.setBytes_length_atIndex(
++                        NonNull::from(value).cast(),
++                        size_of::<T>(),
++                        index,
++                    );
++                }
++            }
++
++            constant(encoder, &k, 7);
++            constant(encoder, &n, 8);
++            constant(encoder, &rank, 9);
++            constant(encoder, &x_shape, 10);
++            constant(encoder, &x_strides, 11);
++            constant(encoder, &rank, 12);
++            constant(encoder, &w_shape, 13);
++            constant(encoder, &w_strides, 14);
++            constant(encoder, &scale_strides, 15);
++            constant(encoder, &rank, 16);
++            constant(encoder, &gather_shape, 17);
++            constant(encoder, &gather_stride, 18);
++            constant(encoder, &gather_stride, 19);
++        }
++        encoder.dispatchThreadgroups_threadsPerThreadgroup(
++            size(1, n as usize / 8, routes),
++            size(32, 2, 1),
++        );
++    }
++}
