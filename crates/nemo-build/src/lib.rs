@@ -44,6 +44,7 @@ const RUNTIME_FILES: &[&str] = &[
     "mlx-serve.py.lock",
     "mlx-runner.sh",
     "nemo_mtp.py",
+    "nemo_mlx_audio.py",
     "nemo_registers.py",
     "nemo_native_verifier.py",
     "nemo_verifier_capture.py",

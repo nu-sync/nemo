@@ -1,92 +1,114 @@
 ---
 name: drive-mlx-rust-port
-description: Run an agent-driven development and performance session for Nemo's Nemotron Rust/Metal port on M5 Max. Use when asked to advance the native verifier or recovery, close the gap with upstream MLX, or speed up the port's iteration loop.
+description: Profile and improve Nemo's opt-in Rust/Metal speech profile on Apple M5 Max. Use for field comparisons against MLX, GPU bottlenecks, exact inference changes, and rollout readiness.
 ---
 
-# Drive the Nemo MLX-to-Rust port
+# Drive Nemo's opt-in Rust/Metal profile
 
-Own the session from choosing the next change through measuring and integrating
-confirmed gains on the experimental branch. Run the tools yourself and report
-evidence and decisions. Start from the repository root.
+Aim for about 50 ms from Stop to paste dispatch at the median of 5–15 s
+dictations, or establish the device limit with measurements. Keep p95 and p99
+healthy and preserve exact output. Use NVIDIA Nemotron 3.5 Transcribe 30B-A4B
+NVFP4, the pinned tokenizer, and the locked MLX Audio stack with MLX 0.32.4 as
+the correctness oracle and product reference.
 
-## Match MLX before exploring new optimizations
+## Start with the qualified profile and field evidence
 
-While Rust is materially slower, treat the gap as a porting problem. Trace the
-pinned MLX-Audio model, Nemo's MLX helper, and the MLX/Metal operations they
-actually dispatch. Compare Rust and MLX on the same inputs and at the same
-boundary. Find where their behavior or amount of work first diverges. Check
-tensor shapes, dtypes and rounding, routes and reduction order, cache state and
-rollback, passes per request, kernel selection, command submission, copies,
-and allocations. Attribute each important difference to a source path and a
-replay or timing that can test it.
+- Open the [qualified profile guide](../../../docs/rust-metal-verifier.md#use-the-optional-rust-profile).
+  Use the sealed replay receipt and launcher to identify the newest qualified
+  Rust profile. On the installed app the launcher must be registered before
+  choosing **Rust/Metal (Experimental)** in **Dictation settings → Speech
+  engine**. The selection takes effect after restarting Nemo. For local
+  experiments use the isolated configuration and preserve the verified assets
+  at their recorded paths. MLX Audio remains the product default.
+- Read ordinary dictations with
+  `uv run --no-project scripts/telemetry-report.py --comparison --by profile`.
+  `speech_profile` records the configured Settings choice. The
+  `runtime_profile` on model load and transcription records the actual
+  runtime, including demotion. The Rust/Metal runtime can still use MLX
+  for individual stages. Check helper logs for acoustic admission, native
+  finals, MLX recovery or bypass, and requests without a draft. Match build,
+  recording duration, and cold or warm state before comparing results.
+  [Delivery events](../../../docs/delivery-latency.md#timing-events) ·
+  [Telemetry workflow](../read-nemo-telemetry/SKILL.md)
+- Keep timing boundaries explicit. An ordinary file transcription measures
+  its request path. Paced `--replay-recording` measures Stop to formatted
+  text on frozen audio. Live `stop_to_dispatch_ms` includes delivery through
+  paste dispatch when paste is enabled. Read ordinary user-initiated dictation
+  telemetry to check delivery on the maintainer's Mac. Use the
+  [installed verification skill](../verify-nemo/SKILL.md) for the applicable
+  authorized journeys.
 
-Port the largest measured upstream advantage into the Rust path using the
-same algorithm, precision, and state transitions where they matter. For
-example, match MLX's cached recovery before tuning the cost of full-prefix
-replays, and match its submission behavior before inventing a new scheduler.
-Use MLX's observable behavior as the contract and preserve exact token and
-transcript checks. Track fallback separately so MLX doing the recovery cannot
-stand in for native recovery parity.
+## Work on the largest measured cost
 
-Move to novel algorithms or kernels once matched, repeated Rust-versus-MLX
-runs show exact output and practical latency parity for the path being changed.
-For product-wide exploration, check the median and tail on paced controller
-replay. Judge closeness against measured run-to-run spread or a meaningful
-tolerance recorded before the comparison. Record any remaining gap with its
-cause and return to upstream matching if a material gap reappears.
+Start with the stages that set the field or paced median and tail. Account
+for audio finalization, waits, acoustics, decoding and delivery. Look for a
+whole pass to remove or exact work to move before Stop. Compare with
+pinned MLX on the same input and checkpoint when tracing a divergence
+or investigating a faster upstream path. Check relevant upstream source
+and device documentation when it changes the mechanism worth testing.
 
-## Run both feedback loops
+Expert blocks account for most decoder GPU command time in the measured
+Rust traces. Reprofile after a new qualification. Distinguish active packed
+weight bytes from physical DRAM traffic and count padded matrix work.
+Compare both with same-device bandwidth and BF16 TensorOps references.
+Treat any estimate of the device limit as conditional on observed activity,
+cache traffic, overlap and the other stages. Establish a limit from
+sustained throughput and concurrent end-to-end measurements.
+[Experiment archive](../../../docs/rust-metal-experiments.md) ·
+[Metal profiling and conditional roofline](references/metal-profiling.md#build-a-comparison-when-counters-are-missing)
 
-1. **Establish the controls.** Read the [port spec](../../../RUST-MLX-SPEC.mc)
-   and the [prototype guide](../../../docs/rust-metal-verifier.md). Check the
-   current branch and preserve in-progress work. Use a dedicated worktree for
-   the port once the prototype has a branch checkpoint. Identify the actual
-   native and MLX binaries, checkpoint, prepared bank, and previous evidence.
-   Save rebuilt binaries at distinct paths so the two benchmark arms cannot
-   accidentally launch the same file.
-2. **Pick the next divergence to close.** Follow the spec's outer loop. Start
-   from matched stage timings and the clip setting the relevant tail. Record one hypothesis
-   with predicted milliseconds, the workload, parity check, and the cheapest
-   probe. Inspect the pinned MLX implementation and prior Nemo experiments
-   when they can answer the mechanism. Treat capture/replay setup and
-   turnaround time as things to measure and improve in their own right.
-3. **Run the smallest meaningful inner loop.** Prefer a release worker replay
-   with real captured tensors, a terminal draft, and a rejection case. Compare
-   native to native for speed and use MLX as the correctness oracle. If the
-   needed capture driver or fixtures are absent, produce the minimum reusable
-   tooling or use a focused existing replay while building it. Escalate to
-   [fast-benchmark-nemo](../fast-benchmark-nemo/SKILL.md) for warm screens and
-   paired confirmation. Use paced replay immediately for changes that depend
-   on recording or GPU idle timing. Keep one timed GPU run active and use the
-   provisioned weights.
-4. **Decide and integrate.** Keep a confirmed gain at the scope measured,
-   with exact parity at the affected boundary. Run a combined check when
-   adopting it as the next native control. Use paced controller replay and
-   exact raw and formatted text for product conclusions. Account for native
-   completions, MLX recovery, and requests without a draft. Record drops,
-   counterexamples, and blocked ideas with their evidence. Attach qualifying
-   product experiments to `frontier.py` according to
-   [push-nemo-frontier](../push-nemo-frontier/SKILL.md).
-5. **Reprofile and repeat.** Use the updated control to choose the next idea
-   within the entrusted scope. Keep screen and confirmation times short enough
-   to iterate in the same session. Continue until the requested milestone or
-   budget is reached, or until remaining work depends on a concrete blocker
-   or decision. If the GPU is busy, continue with independent code or capture
-   review and retry when it is free.
+Screen credible ideas expected to save more than 0.50 ms at the affected
+full-request boundary. Record the shape, predicted milliseconds and
+percentage, and cheapest observation that would disprove the hypothesis.
+Parallelize independent source research and isolated prototypes where
+authorized. Keep timed GPU visits exclusive.
 
-## Integration and handback
+## Qualify one change at a time
 
-Use `cargo xtask check` for Rust changes and the relevant Python tests for
-helper or harness changes. Follow the current session's authority for commits,
-PRs, merges, installation, and live checks. Keep the port opt-in. Bring changes
-to transcript text, the installed default, or user-visible memory and power
-costs to the maintainer for a decision. Clean up only the test processes you
-started.
+1. Work in an isolated checkout or snapshot of current mainline and preserve
+   in-progress source. Use separate release binaries and build outputs.
+   Verify the worker, controller, model, prepared banks and environment
+   against the qualified receipt. Check which route actually ran.
+2. Use the [expert replay screen](references/metal-profiling.md#run-an-expert-projection-screen)
+   for an exact tensor and phase comparison. Compare affected BF16 bytes
+   in logical row order, including routed FC1 and FC2 where applicable.
+   Then run ordinary resident A/B in both orders with exact pinned greedy
+   IDs and acceptance on terminal and rejection captures. For recording,
+   idle or residency changes, use paced replay at the affected boundary.
+3. Use the [paced qualification checklist](references/metal-profiling.md#qualify-and-promote-a-control).
+   Compare uninstrumented requests in both visit orders and preserve the
+   8.95 s design-review and 10.87 s field-report guards. Require exact raw
+   and formatted text, expected route counts, a paired median saving
+   strictly above 0.50 ms in each order beyond repeat spread, and no p95 or
+   p99 regression. Read the saved summary for each order and pooled.
+4. Run `cargo xtask check` for Rust changes and relevant Python checks
+   through uv for helper or harness changes. Seal the qualified opt-in
+   control and retain evidence for drops. Report p50, p95 and p99, clip
+   and request counts, exact matches, route counts, and the clip setting
+   the tail at the measured boundary. [Experiment ledger and receipts](references/metal-profiling.md#keep-the-experiment-ledger)
 
-Report the latest native versus MLX gap, its largest explained cause, the exact
-measurement boundary, and whether the evidence supports exploring novel ideas.
-List what was integrated, dropped, or parked, with evidence links. Give paired
-p50, p95, and p99 with sample sizes when reporting typical replay, and state
-whether each result came from tensors, the warm helper, paced controller
-replay, or actual Stop-to-paste dispatch. Name any pending decisions and the
-next bottleneck supported by the measurements.
+## Establish field coverage before changing the default
+
+The qualified profile is hybrid. Rust owns recording, preview scheduling,
+formatting and delivery. Its acoustic bridge prepares final BF16 audio
+and prompt embeddings for admitted sample lengths. The Metal verifier
+handles eligible terminal drafts through all 52 decoder blocks and the
+vocabulary head. Python/MLX provides recording previews, ordinary
+generation, nonterminal recovery, draft embeddings and text rendering.
+Cached native recovery and Rust tokenization need their own qualification
+before enabling them in the profile. A broader native runtime is a
+longer-term path to test one stage at a time.
+[Port and rollout contract](../../../RUST-MLX-SPEC.mc) ·
+[Preserve exactness when moving a stage](references/metal-profiling.md#preserve-exactness-when-moving-a-stage)
+
+Before a default decision, establish matched improvement over product MLX
+in actual Stop-to-dispatch timings and in outcome rates. Include cold
+preparation, short recordings without drafts, arbitrary lengths outside the
+acoustic bank, and rejected or nonterminal drafts. Exercise native startup
+failure, stalls and malformed replies. Verify bounded same-request MLX
+recovery where the request remains live, cancellation without stale
+delivery, and idle unload of both runtimes. Measure startup, retained and
+peak memory, and power on supported hardware. Bring installed defaults,
+changed transcripts and user-visible memory or power costs to the
+maintainer. Follow the session's authorization for installing, switching
+the active profile, live checks, and shipping.

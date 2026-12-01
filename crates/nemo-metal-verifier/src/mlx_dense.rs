@@ -184,6 +184,7 @@ impl Dense {
             encoder.setBytes_length_atIndex(NonNull::from(&ndim).cast(), 8, 5);
             encoder.setBytes_length_atIndex(NonNull::from(&width).cast(), 8, 7);
         }
+        encoder.prepare(&[logits, ids], &[1]);
         encoder.dispatchThreads_threadsPerThreadgroup(size(group, rows, 1), size(group, 1, 1));
     }
 
@@ -211,6 +212,7 @@ impl Dense {
                 e.setBytes_length_atIndex(NonNull::from(&(value as i32)).cast(), 4, 4 + index);
             }
         }
+        e.prepare(&[x, w, scales, intermediate], &[3]);
         e.dispatchThreadgroups_threadsPerThreadgroup(
             size(columns.div_ceil(32), rows.div_ceil(32), partitions),
             size(32, 2, 2),
@@ -223,6 +225,7 @@ impl Dense {
                 e.setBytes_length_atIndex(NonNull::from(&(value as i32)).cast(), 4, 2 + index);
             }
         }
+        e.prepare(&[intermediate, output], &[1]);
         e.dispatchThreads_threadsPerThreadgroup(size(columns, rows, 1), size(32, 4, 1));
     }
 
@@ -268,6 +271,7 @@ impl Dense {
                 e.setBytes_length_atIndex(NonNull::from(value).cast(), 4, input_index + 2 + index);
             }
         }
+        e.prepare(&[x, w, scales, output], &[3]);
         e.dispatchThreadgroups_threadsPerThreadgroup(grid, group);
     }
 
@@ -327,6 +331,7 @@ impl Dense {
         } else {
             (size(tn * 4, tm.div_ceil(4), 1), size(32, 4, 2))
         };
+        encoder.prepare(&[x, weights, output], &[2]);
         encoder.dispatchThreadgroups_threadsPerThreadgroup(grid, group);
         Ok(())
     }

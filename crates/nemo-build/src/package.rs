@@ -393,6 +393,7 @@ mod tests {
             ("scripts/mlx-serve.py", b"print('helper')"),
             ("scripts/mlx-serve.py.lock", b"lock"),
             ("scripts/nemo_mtp.py", b"pass"),
+            ("scripts/nemo_mlx_audio.py", b"# Acoustic bindings"),
             ("scripts/nemo_registers.py", b"pass"),
             ("scripts/nemo_native_verifier.py", b"pass"),
             ("scripts/nemo_verifier_capture.py", b"pass"),
@@ -442,6 +443,15 @@ mod tests {
         assert_eq!(receipt["version"], "9.8.7");
         crate::install::verify(&output).unwrap();
         let runtime = output.join("Contents/Resources/runtime");
+        assert_eq!(
+            fs::read(runtime.join("nemo_mlx_audio.py")).unwrap(),
+            b"# Acoustic bindings".as_slice()
+        );
+        fs::write(root.path().join("scripts/nemo_mlx_audio.py"), b"# Changed").unwrap();
+        assert_ne!(
+            receipt["runtime_sha256"],
+            crate::runtime_sha256(root.path()).unwrap()
+        );
         for &name in crate::RUNTIME_FILES {
             assert!(runtime.join(name).is_file(), "missing bundled {name}");
         }

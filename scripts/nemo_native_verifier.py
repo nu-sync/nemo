@@ -10,10 +10,43 @@ import subprocess
 import sys
 
 
+class FixedPrefixAdmission:
+    ROWS = 56
+    WIDTH = 2688
+
+    def __init__(self, prefix, rows):
+        self.rows = frozenset(rows)
+        if len(prefix) != self.ROWS * self.WIDTH * 2 or not self.rows:
+            raise ValueError("invalid native fixed-prefix receipt")
+        self.prefix = prefix
+
+    @classmethod
+    def configured(cls):
+        return cls(
+            Path(os.environ["NEMO_RUST_VERIFIER_PREFIX_EMBEDDINGS"]).read_bytes(),
+            (int(row) for row in os.environ["NEMO_RUST_VERIFIER_PREFIX_ROWS"].split(",")),
+        )
+
+    def admits(self, embeddings, offer_length):
+        rows, width = embeddings.shape
+        # The bank also requires the first scored row (rows - 1) to lie
+        # strictly after the immutable prefix.
+        if rows <= self.ROWS or width != self.WIDTH or rows + offer_length not in self.rows:
+            return False
+        import mlx.core as mx
+        import numpy as np
+
+        return (embeddings.dtype == mx.bfloat16
+                and np.ascontiguousarray(embeddings[:self.ROWS].view(mx.uint16)).tobytes() == self.prefix)
+
+
 class NativeVerifier:
-    def __init__(self, executable, weights, native_recovery=False, *, cached=False):
+    def __init__(self, executable, weights, native_recovery=False, *, cached=False, admission=None,
+                 tokens=None):
         self.native_recovery = native_recovery
+        self.admission = admission
         self.cached = cached
+        self.tokens = tokens
         self.child = subprocess.Popen(
             [executable, weights, *(["--cached"] if cached else [])],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE
@@ -42,6 +75,17 @@ class NativeVerifier:
         import mlx.core as mx
         import numpy as np
 
+        if self.tokens is not None and hint:
+            rows, width = embeddings.shape
+            if width == 2688 and embeddings.dtype == mx.bfloat16 and rows + len(hint) <= 512:
+                if (draft_bytes := self.tokens.embed(hint)) is not None:
+                    base_bytes = np.ascontiguousarray(embeddings.view(mx.uint16)).data
+                    ids = self.score_request(rows + len(hint), len(hint) + 1, base_bytes,
+                                             draft_payload=draft_bytes)
+                    print(f"[rust-tokens] embedded ids={len(hint)}", flush=True)
+                    return ids
+            print("[rust-tokens] draft embedding fallback", flush=True)
+
         inputs = (
             embeddings
             if not hint
@@ -53,10 +97,12 @@ class NativeVerifier:
         heads = len(hint) + 1
         return self.score_request(rows, heads, np.ascontiguousarray(inputs.view(mx.uint16)).data)
 
-    def score_request(self, rows, heads, payload, *, prefix=0):
+    def score_request(self, rows, heads, payload, *, prefix=0, draft_payload=b""):
         self.child.stdin.write(struct.pack("<III", rows, heads, prefix) if self.cached
                                else struct.pack("<II", rows, heads))
         self.child.stdin.write(payload)
+        if draft_payload:
+            self.child.stdin.write(draft_payload)
         self.child.stdin.flush()
         data = self.child.stdout.read(heads * 4)
         if len(data) != heads * 4:
@@ -74,6 +120,10 @@ class NativeVerifier:
             if len(emitted) >= fit:
                 return None
             proposal = (emitted + offer)[: min(fit, limit - 1)]
+            if (self.admission is not None and not self.native_recovery
+                    and not self.admission.admits(embeddings, len(proposal))):
+                print("[rust-verifier] prefix bypass", file=sys.stderr, flush=True)
+                return None
             predictions = self.score(model.llm, embeddings, proposal)
             rounds += 1
             end = len(emitted)
@@ -96,7 +146,7 @@ class NativeVerifier:
         return emitted
 
 
-def configured(model_dir):
+def configured(model_dir, *, tokens=None):
     executable = os.environ.get("NEMO_RUST_VERIFIER")
     if not executable:
         return None
@@ -108,4 +158,8 @@ def configured(model_dir):
         or hashlib.sha256(index.read_bytes()).hexdigest() != provenance["index_sha256"]
     ):
         raise ValueError("Rust verifier weights must come from the active MLX model directory")
-    return NativeVerifier(executable, weights, os.environ.get("NEMO_RUST_VERIFIER_NATIVE_RECOVERY") == "1")
+    native_recovery = os.environ.get("NEMO_RUST_VERIFIER_NATIVE_RECOVERY") == "1"
+    admission = None
+    if not native_recovery and os.environ.get("NEMO_RUST_VERIFIER_REQUIRE_PREFIX") == "1":
+        admission = FixedPrefixAdmission.configured()
+    return NativeVerifier(executable, weights, native_recovery, admission=admission, tokens=tokens)

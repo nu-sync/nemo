@@ -50,6 +50,7 @@ COMPILE = os.environ.get("NEMO_MLX_COMPILE") == "1"
 # Profiling only: logs where each request spent its time. The app clears the helper's
 # environment, so only a profiling launcher can turn this on.
 STAGES = os.environ.get("NEMO_MLX_STAGES") == "1"
+PREVIEW_FFT = os.environ.get("NEMO_MLX_AUDIO_PREVIEW_FFT") == "1"
 
 
 def wired_bytes(requested, recommended):
@@ -268,13 +269,28 @@ def transcribe(path, max_tokens=2048, hint=(), alternates=(), scheduled=()):
 
 def transcribe_final(path, max_tokens, hint, alternates, scheduled):
     stages = stage_clock() if Handler.draft_head is not None else None
-    audio = resample_capture(path, Handler.model.sample_rate)
+    model = Handler.model
+    prepared = None
+    if Handler.rust_audio is not None:
+        from nemo_mlx_audio import PreparedModel
+
+        started = time.perf_counter()
+        prepared = Handler.rust_audio.prepare(path)
+        if prepared is not None:
+            elapsed = (time.perf_counter() - started) * 1000
+            print(f"[rust-audio] applied rows={len(prepared.embeddings)} boundary_ms={elapsed:.6f}", flush=True)
+            model = PreparedModel(model)
+        else:
+            print("[rust-audio] fallback input", flush=True)
+    audio = prepared if prepared is not None else resample_capture(path, model.sample_rate)
     if Handler.draft_head is not None:
         from nemo_mtp import transcribe as transcribe_with_shortlist
 
-        stages.mark("resample")
-        text = transcribe_with_shortlist(
-            Handler.model, audio, Handler.draft_head, Handler.draft, max_tokens, hint, stages, alternates, scheduled
+        stages.mark("audio_embed" if prepared is not None else "resample")
+        decode = (Handler.rust_tokens.transcribe if Handler.rust_tokens is not None
+                  else transcribe_with_shortlist)
+        text = decode(
+            model, audio, Handler.draft_head, Handler.draft, max_tokens, hint, stages, alternates, scheduled
         )
         log_stages("final", stages, audio)
         return text
@@ -302,6 +318,8 @@ class Handler(BaseHTTPRequestHandler):
     draft = MAX_DRAFT
     draft_head = None
     prefix_bank = None
+    rust_audio = None
+    rust_tokens = None
 
     def log_message(self, *a):
         pass
@@ -357,6 +375,9 @@ class Handler(BaseHTTPRequestHandler):
 
         print("[mlx-serve] preview started", flush=True)
         self.preview_checkpoint()
+        if PREVIEW_FFT and self.rust_audio is not None:
+            self.rust_audio.remember_preview(path)
+            self.preview_checkpoint()
         stages = stage_clock()
         audio = resample_capture(path, self.model.sample_rate)
         stages.mark("resample")
@@ -499,9 +520,15 @@ def main():
     # The runtime directory is part of a signed app bundle.
     sys.dont_write_bytecode = True
     args = parse(sys.argv[1:])
-    from mlx_audio.stt import load
-
     import mlx.core as mx
+
+    acoustic_bank = os.environ.get("NEMO_MLX_AUDIO_BANK")
+    acoustic_library = os.environ.get("NEMO_MLX_AUDIO_LIB")
+    if acoustic_bank and acoustic_library and args.mtp_draft and not COMPILE:
+        # The graph importer uses the first stream registered for the saved device.
+        # Register the main stream before routed-kernel preparation starts a thread.
+        mx.eval(mx.ones((1,)) + 1)
+    from mlx_audio.stt import load
     # One wired limit for the helper's lifetime. Raising and restoring it per request (as
     # mlx-audio's wired_limit does) resizes MLX's residency sets under the lock its refresh
     # thread holds, which slowed requests.
@@ -543,6 +570,24 @@ def main():
         Handler.draft_head = prepare_draft_head(Handler.model)
         if Handler.draft_head is not None:
             Handler.model.perception.encoder = SingleWindowEncoder(Handler.model.perception.encoder)
+    if acoustic_bank and acoustic_library and Handler.draft_head is not None and not COMPILE:
+        try:
+            from nemo_mlx_audio import AcousticBank
+
+            Handler.rust_audio = AcousticBank(
+                acoustic_bank, acoustic_library, path, preview_fft=PREVIEW_FFT
+            )
+            if os.environ.get("NEMO_MLX_AUDIO_WARMUP") == "1":
+                started = time.perf_counter()
+                samples = Handler.rust_audio.warm()
+                elapsed = (time.perf_counter() - started) * 1000
+                print(f"[rust-audio] warmed samples={samples} startup_ms={elapsed:.6f}", flush=True)
+            print("[rust-audio] enabled", flush=True)
+        except (AttributeError, ImportError, OSError, RuntimeError, TypeError, ValueError, KeyError) as error:
+            if Handler.rust_audio is not None:
+                Handler.rust_audio.close()
+                Handler.rust_audio = None
+            print(f"[rust-audio] unavailable: {error}", flush=True)
     if capture_dir := os.environ.get("NEMO_RUST_VERIFIER_CAPTURE_DIR"):
         if os.environ.get("NEMO_RUST_VERIFIER") or os.environ.get("NEMO_MLX_PREFIX_BANK_DIR"):
             raise ValueError("Verifier capture needs the uncached-prompt MLX reference")
@@ -552,7 +597,17 @@ def main():
     if os.environ.get("NEMO_RUST_VERIFIER"):
         import nemo_mtp
         from nemo_native_verifier import configured
-        nemo_mtp._native_verifier = configured(path)
+        if Handler.draft_head is not None and (token_library := os.environ.get("NEMO_MLX_TOKEN_LIB")):
+            try:
+                from nemo_mlx_audio import TokenRuntime
+
+                started = time.perf_counter()
+                Handler.rust_tokens = TokenRuntime(path, token_library)
+                elapsed = (time.perf_counter() - started) * 1000
+                print(f"[rust-tokens] enabled startup_ms={elapsed:.6f}", flush=True)
+            except (AttributeError, ImportError, OSError, RuntimeError, ValueError) as error:
+                print(f"[rust-tokens] unavailable: {error}", flush=True)
+        nemo_mtp._native_verifier = configured(path, tokens=Handler.rust_tokens)
     directory = os.environ.get("NEMO_MLX_PREFIX_BANK_DIR")
     if directory and not COMPILE and Handler.draft == 8 and Handler.draft_head is not None:
         try:

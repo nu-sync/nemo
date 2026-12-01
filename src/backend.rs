@@ -160,6 +160,7 @@ impl Process {
 /// differs: the assets it needs, how it is launched, and the record that identifies it.
 pub trait Engine: Send {
     fn kind(&self) -> config::Backend;
+    fn runtime_profile(&self) -> config::SpeechProfile;
 
     /// Fails before anything is spawned when the engine cannot possibly load.
     fn check_assets(&self) -> Result<()>;
@@ -200,6 +201,10 @@ struct NemoSpeech(Config);
 impl Engine for NemoSpeech {
     fn kind(&self) -> config::Backend {
         config::Backend::NemoSpeech
+    }
+
+    fn runtime_profile(&self) -> config::SpeechProfile {
+        self.0.speech_profile()
     }
 
     fn check_assets(&self) -> Result<()> {
@@ -250,6 +255,7 @@ impl Engine for NemoSpeech {
     fn identity(&self) -> serde_json::Value {
         serde_json::json!({
             "engine": self.kind().label(),
+            "runtime_profile": self.runtime_profile().label(),
             "runtime": self.0.runtime_path(),
             "model": self.0.model_path(),
             "mtp_draft_tokens": 0,
@@ -267,6 +273,10 @@ struct MlxAudio(Config);
 impl Engine for MlxAudio {
     fn kind(&self) -> config::Backend {
         config::Backend::MlxAudio
+    }
+
+    fn runtime_profile(&self) -> config::SpeechProfile {
+        self.0.speech_profile()
     }
 
     fn check_assets(&self) -> Result<()> {
@@ -287,6 +297,7 @@ impl Engine for MlxAudio {
     fn identity(&self) -> serde_json::Value {
         serde_json::json!({
             "engine": self.kind().label(),
+            "runtime_profile": self.runtime_profile().label(),
             "runtime": self.0.runtime_path(),
             "model": self.0.model_path(),
             "mtp_draft_tokens": self.0.mtp_draft(),
@@ -326,6 +337,10 @@ impl Backend {
     /// latency to a specific engine.
     pub fn backend(&self) -> crate::config::Backend {
         self.engine.kind()
+    }
+
+    pub fn runtime_profile(&self) -> config::SpeechProfile {
+        self.engine.runtime_profile()
     }
 
     pub fn unload(&mut self) -> bool {
@@ -418,6 +433,7 @@ impl Backend {
             &result,
             serde_json::json!({
                 "engine": self.backend().label(),
+                "runtime_profile": self.runtime_profile().label(),
                 "identity": self.engine.identity(),
                 "load_ms": started.elapsed().as_secs_f64() * 1000.0,
             }),
@@ -568,6 +584,7 @@ impl Backend {
             &result,
             serde_json::json!({
                 "engine": self.backend().label(),
+                "runtime_profile": self.runtime_profile().label(),
                 "audio_seconds": audio_seconds,
                 "model_load_ms": model_load_ms,
                 "request_ms": request_ms,

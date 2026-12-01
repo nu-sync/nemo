@@ -199,6 +199,11 @@ enum BackendCommand {
         /// Backend name as printed by `nemo backend list`.
         name: String,
     },
+    /// Make a prepared Rust/Metal launcher available in Settings.
+    RegisterRustMetal {
+        /// Absolute path to the prepared executable launcher.
+        launcher: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -484,6 +489,7 @@ fn execute() -> Result<()> {
         Some(command) => command,
     };
     let mut config = Config::load()?;
+    telemetry::set_speech_profile(config.speech_profile());
     // Dependency provisioning is an explicit CLI operation. The installed daemon
     // and its inference children remain offline.
     if let Command::Backend {
@@ -492,7 +498,7 @@ fn execute() -> Result<()> {
         && config::Backend::from_profile(name) == Some(config::Backend::MlxAudio)
     {
         let mut setup_config = config.clone();
-        setup_config.backend = config::Backend::MlxAudio;
+        setup_config.select_backend(config::Backend::MlxAudio);
         prerequisite::prepare_mlx(&setup_config)?;
     }
     let download_profile = match &command {
@@ -596,8 +602,8 @@ fn execute() -> Result<()> {
                                 total: 0,
                             });
                         let mut probe = config.clone();
-                        probe.backend = backend;
-                        let engine = probe.runtime_path().is_file();
+                        probe.select_backend(backend);
+                        let engine = probe.runtime_available();
                         let tools = match backend {
                             config::Backend::MlxAudio => {
                                 Some(crate::prerequisite::Observed::current().state())
@@ -639,6 +645,20 @@ fn execute() -> Result<()> {
                         Ok(())
                     })?;
                     println!("Selected backend: {}", backend.label());
+                    Ok(())
+                }
+                BackendCommand::RegisterRustMetal { launcher } => {
+                    Config::update(|saved| {
+                        saved.rust_metal_runtime = Some(launcher);
+                        anyhow::ensure!(
+                            saved.rust_metal_available(),
+                            "The Rust/Metal launcher must be an absolute path to an executable file"
+                        );
+                        Ok(())
+                    })?;
+                    println!(
+                        "Rust/Metal launcher registered. Choose Rust/Metal (Experimental) in Settings."
+                    );
                     Ok(())
                 }
                 BackendCommand::Setup { name } => {
@@ -1440,7 +1460,7 @@ fn run(mut config: Config) -> Result<()> {
     let mut input_readiness = readiness::Input::Checking;
     let mut assets = (
         config.check_model_assets().is_ok(),
-        config.runtime_path().is_file(),
+        config.runtime_available(),
     );
     let render_readiness = move |state: &State,
                                  permissions,
@@ -1570,7 +1590,7 @@ fn run(mut config: Config) -> Result<()> {
                     Err(error) => eprintln!("Shortcut unavailable: {error:#}"),
                 }
             }
-            assets = (config.check_model_assets().is_ok(), config.runtime_path().is_file());
+            assets = (config.check_model_assets().is_ok(), config.runtime_available());
             if let Ok(message) = fs::read_to_string(&update_error) {
                 set_status(&message);
                 update_message = message;
@@ -1584,7 +1604,7 @@ fn run(mut config: Config) -> Result<()> {
             && runtime_preparation == setup::RuntimePreparation::Unchecked && assets.1
         {
             runtime_preparation = setup::RuntimePreparation::Checking;
-            let runtime = config.runtime_path();
+            let runtime = config.standard_runtime_path();
             let proxy = recording_proxy.clone();
             thread::spawn(move || {
                 let result = prerequisite::prepare_mlx_offline(&runtime);
@@ -1750,13 +1770,10 @@ fn run(mut config: Config) -> Result<()> {
                 }
                 None
             }
-            TaoEvent::UserEvent(Event::SettingsChanged(settings::Change::SpeechEngine(backend))) => {
-                match Config::update(|saved| {
-                    saved.select_backend(backend);
-                    Ok(())
-                }) {
+            TaoEvent::UserEvent(Event::SettingsChanged(settings::Change::SpeechEngine(profile))) => {
+                match Config::update(|saved| saved.select_speech_profile(profile)) {
                     Ok(saved) => {
-                        settings.set_engine_choice(saved.backend, config.backend);
+                        settings.set_engine_choice(&saved, config.speech_profile());
                         settings.set_error("");
                     }
                     Err(error) => {
@@ -2109,7 +2126,12 @@ fn run(mut config: Config) -> Result<()> {
                     _ => preferences.selected(),
                 };
                 match pane {
-                    Pane::Settings => settings.prepare_to_show(),
+                    Pane::Settings => {
+                        settings.prepare_to_show();
+                        if let Ok(saved) = Config::load() {
+                            settings.set_engine_choice(&saved, config.speech_profile());
+                        }
+                    }
                     Pane::Setup => next_permissions_check = Instant::now(),
                 }
                 preferences.show(pane);

@@ -62,18 +62,58 @@ kernel void norm(device const bfloat *x, device const bfloat *w, device bfloat *
 
 kernel void convolution(device const bfloat *projected, device const bfloat *w,
                         device const bfloat *bias, device bfloat *y,
-                        device const bfloat *history, constant uint &has_history,
+                        device const bfloat *history, constant uint2 &p,
                         uint2 pos [[thread_position_in_grid]]) {
     uint c = pos.x, t = pos.y;
     float v = 0;
     for (uint j = 0; j < 4; j++) {
         if (t + j >= 3)
             v += float(projected[(t + j - 3) * 10304 + 4096 + c]) * float(w[c * 4 + j]);
-        else if (has_history)
+        else if (p.x)
             v += float(history[(t + j) * 6144 + c]) * float(w[c * 4 + j]);
     }
     float z = float(bfloat(float(bfloat(v)) + float(bias[c])));
-    y[t * 6144 + c] = bfloat(z / (1 + exp(-z)));
+    bfloat activated = bfloat(z / (1 + exp(-z)));
+    // Keep X, B and C in separate row-contiguous regions as in MLX.
+    if (c < 4096)
+        y[t * 4096 + c] = activated;
+    else if (c < 5120)
+        y[p.y * 4096 + t * 1024 + c - 4096] = activated;
+    else
+        y[p.y * 5120 + t * 1024 + c - 5120] = activated;
+}
+
+// Fill every raw BF16 pattern using the verifier's existing safe-math expression.
+kernel void build_silu_tables(device bfloat *conv, device float *gate,
+                              uint i [[thread_position_in_grid]]) {
+    float z = float(as_type<bfloat>(ushort(i)));
+    float result = z / (1 + exp(-z));
+    gate[i] = result;
+    conv[i] = bfloat(result);
+}
+
+kernel void convolution_silu_table(device const bfloat *projected, device const bfloat *w,
+                        device const bfloat *bias, device bfloat *y,
+                        device const bfloat *history, device const bfloat *table,
+                        constant uint2 &p,
+                        uint2 pos [[thread_position_in_grid]]) {
+    uint c = pos.x, t = pos.y;
+    float v = 0;
+    for (uint j = 0; j < 4; j++) {
+        if (t + j >= 3)
+            v += float(projected[(t + j - 3) * 10304 + 4096 + c]) * float(w[c * 4 + j]);
+        else if (p.x)
+            v += float(history[(t + j) * 6144 + c]) * float(w[c * 4 + j]);
+    }
+    bfloat z = bfloat(float(bfloat(v)) + float(bias[c]));
+    bfloat activated = table[as_type<ushort>(z)];
+    // Keep X, B and C in separate row-contiguous regions as in MLX.
+    if (c < 4096)
+        y[t * 4096 + c] = activated;
+    else if (c < 5120)
+        y[p.y * 4096 + t * 1024 + c - 4096] = activated;
+    else
+        y[p.y * 5120 + t * 1024 + c - 5120] = activated;
 }
 
 // MLX-Audio's compute_dt_decay prepares a single pair per row and head.
@@ -86,36 +126,78 @@ kernel void scan_parameters(device const bfloat *projected, device const bfloat 
     out[p.y * 64 + p.x] = float2(dt, decay);
 }
 
+struct ScanOptions {
+    uint rows;
+    uint has_initial;
+    uint write_output;
+    uint write_state;
+    uint convolution_rows;
+};
+
 kernel void scan(device const bfloat *conv, device const float2 *parameters,
                  device const bfloat *skip, device bfloat *y,
                  device const float *initial, device float *final_state,
-                 constant uint4 &p, uint3 pos [[thread_position_in_grid]]) {
+                 constant ScanOptions &p, uint3 pos [[thread_position_in_grid]]) {
     uint lane = pos.x, d = pos.y, h = pos.z;
     uint offset = (h * 64 + d) * 128 + lane * 4;
+    device const bfloat *b = conv + p.convolution_rows * 4096;
+    device const bfloat *c = conv + p.convolution_rows * 5120;
     float state[4] = {0, 0, 0, 0};
-    if (p.y)
+    if (p.has_initial)
         for (uint j = 0; j < 4; j++)
             state[j] = initial[offset + j];
-    for (uint t = 0; t < p.x; t++) {
+    for (uint t = 0; t < p.rows; t++) {
         float2 step = parameters[t * 64 + h];
         float dt = step.x, decay = step.y;
-        float x = float(conv[t * 6144 + h * 64 + d]);
+        float x = float(conv[t * 4096 + h * 64 + d]);
         float sum = 0;
         for (uint j = 0; j < 4; j++) {
             uint s = (h / 8) * 128 + lane * 4 + j;
-            state[j] = decay * state[j] + (x * dt) * float(conv[t * 6144 + 4096 + s]);
-            if (p.z)
-                sum += state[j] * float(conv[t * 6144 + 5120 + s]);
+            state[j] = decay * state[j] + (x * dt) * float(b[t * 1024 + s]);
+            if (p.write_output)
+                sum += state[j] * float(c[t * 1024 + s]);
         }
-        if (p.z) {
+        if (p.write_output) {
             sum = simd_sum(sum);
             if (lane == 0)
                 y[t * 4096 + h * 64 + d] = bfloat(sum + x * float(skip[h]));
         }
     }
-    if (p.w)
+    if (p.write_state)
         for (uint j = 0; j < 4; j++)
             final_state[offset + j] = state[j];
+}
+
+// NVR1 emits every requested row and retains no recurrent state. Preserve
+// each channel's recurrence and accumulation order while loading four BF16s.
+kernel void scan_terminal_vector(device const bfloat *conv, device const float2 *parameters,
+                                  device const bfloat *skip, device bfloat *y,
+                                  device const float *initial, device float *unused,
+                                  constant ScanOptions &p, uint3 pos [[thread_position_in_grid]]) {
+    uint lane = pos.x, d = pos.y, h = pos.z;
+    uint offset = (h * 64 + d) * 128 + lane * 4;
+    uint s = (h / 8) * 128 + lane * 4;
+    device const bfloat *b = conv + p.convolution_rows * 4096;
+    device const bfloat *c = conv + p.convolution_rows * 5120;
+    float state[4] = {0, 0, 0, 0};
+    if (p.has_initial)
+        for (uint j = 0; j < 4; j++)
+            state[j] = initial[offset + j];
+    for (uint t = 0; t < p.rows; t++) {
+        float2 step = parameters[t * 64 + h];
+        float x = float(conv[t * 4096 + h * 64 + d]);
+        float scale = x * step.x;
+        float4 b4 = float4(*(device const bfloat4 *)(b + t * 1024 + s));
+        float4 c4 = float4(*(device const bfloat4 *)(c + t * 1024 + s));
+        float sum = 0;
+        for (uint j = 0; j < 4; j++) {
+            state[j] = step.y * state[j] + scale * b4[j];
+            sum += state[j] * c4[j];
+        }
+        sum = simd_sum(sum);
+        if (lane == 0)
+            y[t * 4096 + h * 64 + d] = bfloat(sum + x * float(skip[h]));
+    }
 }
 
 kernel void keep_history(device const bfloat *history, device const bfloat *projected,
@@ -143,6 +225,26 @@ kernel void gate_norm(device const bfloat *scanout, device const bfloat *project
         uint c = base + 32 * j + lane;
         float g = projected[t * 10304 + c];
         val[j] = float(scanout[t * 4096 + c]) * (g / (1 + exp(-g)));
+        sum += val[j] * val[j];
+    }
+    float inv = rsqrt(simd_sum(sum) / 512.f + 1e-5f);
+    for (uint j = 0; j < 16; j++) {
+        uint c = base + 32 * j + lane;
+        out[t * 4096 + c] = bfloat(val[j] * inv * float(weight[c]));
+    }
+}
+
+kernel void gate_norm_silu_table(device const bfloat *scanout, device const bfloat *projected,
+                      device const bfloat *weight, device bfloat *out,
+                      device const float *table,
+                      uint2 group [[threadgroup_position_in_grid]],
+                      uint lane [[thread_index_in_simdgroup]]) {
+    uint base = group.x * 512, t = group.y;
+    float val[16], sum = 0;
+    for (uint j = 0; j < 16; j++) {
+        uint c = base + 32 * j + lane;
+        ushort g = as_type<ushort>(projected[t * 10304 + c]);
+        val[j] = float(scanout[t * 4096 + c]) * table[g];
         sum += val[j] * val[j];
     }
     float inv = rsqrt(simd_sum(sum) / 512.f + 1e-5f);
@@ -209,6 +311,11 @@ kernel void bucket(device const uint *ids, device int *offsets, device uint *inv
 kernel void pack(device const bfloat *x, device const uint *inverse, device bfloat *out,
                  uint2 p [[thread_position_in_grid]]) {
     out[inverse[p.y] * 2688 + p.x] = x[(p.y / 6) * 2688 + p.x];
+}
+kernel void packed_source_offsets(device const uint *inverse, device uint *out,
+                                  uint route [[thread_position_in_grid]]) {
+    // Offsets are in bfloat4 units to keep the FC1 address calculation small.
+    out[inverse[route]] = (route / 6) * (2688 / 4);
 }
 kernel void combine(device const bfloat *rows, device const uint *inverse, device const float *scores,
                     device const bfloat *shared, device const bfloat *hidden, device bfloat *out,

@@ -18,6 +18,7 @@ pub(crate) enum Layer {
 pub(crate) struct Mamba {
     pub projection: Buffer,
     pub convolution: Buffer,
+    pub convolution_rows: u32,
     pub scan_parameters: Buffer,
     pub history: Buffer,
     pub initial: Option<Buffer>,

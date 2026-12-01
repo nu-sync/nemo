@@ -1,5 +1,5 @@
 use crate::audio::{Inputs, Microphone};
-use crate::config::{Backend, Config};
+use crate::config::{Config, SpeechProfile};
 use crate::sounds::{Cue, SoundPack};
 use crate::window_style::{
     CONTENT, Font, GUTTER, PANEL_TEXT_X, ROW_TEXT_X, Topic, WIDTH, card, frame, label,
@@ -12,7 +12,7 @@ use std::cell::{Cell, RefCell};
 
 #[derive(Clone)]
 pub enum Change {
-    SpeechEngine(Backend),
+    SpeechEngine(SpeechProfile),
     Microphone(Option<Microphone>),
     RemoveTrailingPeriod(bool),
     LaunchOnStartup(bool),
@@ -74,8 +74,8 @@ define_class!(
     impl SettingsAction {
         #[unsafe(method(selectSpeechEngine:))]
         fn select_speech_engine(&self, sender: &NSPopUpButton) {
-            if let Some(engine) = Backend::all().nth(sender.indexOfSelectedItem() as usize) {
-                (self.ivars().on_change)(Change::SpeechEngine(engine));
+            if let Some(profile) = SpeechProfile::ALL.get(sender.indexOfSelectedItem() as usize) {
+                (self.ivars().on_change)(Change::SpeechEngine(*profile));
             }
         }
 
@@ -118,7 +118,7 @@ define_class!(
 pub struct Settings {
     engine: Retained<NSPopUpButton>,
     engine_status: Retained<NSTextField>,
-    saved_engine: Cell<Backend>,
+    saved_engine: Cell<SpeechProfile>,
     checkbox: Retained<NSButton>,
     startup: Retained<NSButton>,
     sound_pack: Retained<NSPopUpButton>,
@@ -132,6 +132,22 @@ pub(crate) const HEIGHT: f64 = 560.0;
 const PICKER_X: f64 = 222.0;
 const PICKER_WIDTH: f64 = WIDTH - GUTTER - PICKER_X;
 const PANEL_CONTROL_WIDTH: f64 = WIDTH - GUTTER - 18.0 - PANEL_TEXT_X;
+
+fn speech_engine_status(
+    selected: SpeechProfile,
+    running: SpeechProfile,
+    rust_metal_available: bool,
+) -> &'static str {
+    if selected == SpeechProfile::RustMetal && !rust_metal_available {
+        "The Rust/Metal launcher is missing. Prepare the profile again."
+    } else if selected != running {
+        "Quit and reopen Nemo to use this engine."
+    } else if !rust_metal_available {
+        "Prepare a Rust/Metal profile to enable it."
+    } else {
+        ""
+    }
+}
 
 impl Settings {
     pub fn new(view: &NSView, config: &Config, on_change: impl Fn(Change) + 'static) -> Self {
@@ -152,8 +168,9 @@ impl Settings {
         let engine = NSPopUpButton::new(mtm);
         engine.setFrame(frame(PICKER_X, 449.0, PICKER_WIDTH, 30.0));
         engine.setAccessibilityLabel(Some(&NSString::from_str("Speech engine")));
-        for backend in Backend::all() {
-            engine.addItemWithTitle(&NSString::from_str(backend.settings_title()));
+        engine.setAutoenablesItems(false);
+        for profile in SpeechProfile::ALL {
+            engine.addItemWithTitle(&NSString::from_str(profile.settings_title()));
         }
         unsafe {
             engine.setTarget(Some(&action));
@@ -258,7 +275,7 @@ impl Settings {
         let settings = Self {
             engine,
             engine_status,
-            saved_engine: Cell::new(config.backend),
+            saved_engine: Cell::new(config.speech_profile()),
             checkbox,
             startup,
             sound_pack,
@@ -268,7 +285,7 @@ impl Settings {
             action,
         };
         settings.set_sound_pack(config.sound_pack);
-        settings.set_engine_choice(config.backend, config.backend);
+        settings.set_engine_choice(config, config.speech_profile());
         settings.refresh_startup();
         settings
     }
@@ -325,21 +342,25 @@ impl Settings {
         self.refresh_startup();
     }
 
-    pub fn set_engine_choice(&self, selected: Backend, running: Backend) {
+    pub fn set_engine_choice(&self, saved: &Config, running: SpeechProfile) {
+        let selected = saved.speech_profile();
+        let rust_metal_available = saved.rust_metal_available();
+        if let Some(item) = self.engine.itemWithTitle(&NSString::from_str(
+            SpeechProfile::RustMetal.settings_title(),
+        )) {
+            item.setEnabled(rust_metal_available);
+        }
         self.saved_engine.set(selected);
         self.restore_engine_choice();
-        let message = if selected == running {
-            ""
-        } else {
-            "Quit and reopen Nemo to use this engine."
-        };
+        let message = speech_engine_status(selected, running, rust_metal_available);
         self.engine_status
             .setStringValue(&NSString::from_str(message));
     }
 
     pub fn restore_engine_choice(&self) {
-        let index = Backend::all()
-            .position(|engine| engine == self.saved_engine.get())
+        let index = SpeechProfile::ALL
+            .iter()
+            .position(|profile| *profile == self.saved_engine.get())
             .unwrap();
         self.engine.selectItemAtIndex(index as isize);
     }
@@ -382,6 +403,25 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_status_distinguishes_pending_selection_and_missing_rust_metal_assets() {
+        use SpeechProfile::{MlxAudio, RustMetal};
+
+        assert_eq!(
+            speech_engine_status(RustMetal, MlxAudio, true),
+            "Quit and reopen Nemo to use this engine."
+        );
+        assert_eq!(speech_engine_status(RustMetal, RustMetal, true), "");
+        assert_eq!(
+            speech_engine_status(MlxAudio, MlxAudio, false),
+            "Prepare a Rust/Metal profile to enable it."
+        );
+        assert_eq!(
+            speech_engine_status(RustMetal, RustMetal, false),
+            "The Rust/Metal launcher is missing. Prepare the profile again."
+        );
+    }
 
     #[test]
     fn preferred_microphone_label_refreshes_when_the_last_device_disconnects_and_returns() {

@@ -178,6 +178,27 @@ class MlxCaptureTests(unittest.TestCase):
                 handler.server = SimpleNamespace(partial_hint=("capture", preview, [], finished))
                 self.assertEqual(handler.hint_at_stop(old), expected)
 
+    def test_preview_fft_respects_cancellation_checkpoints(self):
+        from types import SimpleNamespace
+
+        for interrupt_after_memo in (False, True):
+            with self.subTest(interrupt_after_memo=interrupt_after_memo):
+                events = []
+
+                def checkpoint():
+                    events.append("checkpoint")
+                    if not interrupt_after_memo or "memo" in events:
+                        raise serve.PreviewInterrupted
+
+                rust = SimpleNamespace(remember_preview=lambda _: events.append("memo"))
+                handler = SimpleNamespace(preview_checkpoint=checkpoint, rust_audio=rust)
+                mtp = SimpleNamespace(PREVIEW_TOKENS=64, audio_tokens=lambda *a, **kw: self.fail("ran preview"))
+                with patch.object(serve, "PREVIEW_FFT", True), patch.dict(sys.modules, {"nemo_mtp": mtp}):
+                    with self.assertRaises(serve.PreviewInterrupted):
+                        serve.Handler.preview(handler, b"wav")
+                self.assertEqual(events, ["checkpoint", "memo", "checkpoint"]
+                                 if interrupt_after_memo else ["checkpoint"])
+
     def test_final_request_interrupts_an_active_preview(self):
         started = threading.Event()
 
@@ -248,6 +269,36 @@ class MlxCaptureTests(unittest.TestCase):
                                          ("final", 1.0, {"passes": 1}))
                         self.assertEqual(set(logged["ms"]), {"resample", "verify"})
                         self.assertAlmostEqual(logged["total_ms"], sum(logged["ms"].values()))
+
+    @unittest.skipUnless(importlib.util.find_spec("mlx_audio"), "requires the MLX helper environment")
+    def test_rust_audio_only_replaces_preparation_for_an_admitted_final(self):
+        from types import SimpleNamespace
+
+        model = SimpleNamespace(sample_rate=16000, llm=object())
+        original_audio = object()
+        prepared = SimpleNamespace(size=100000, embeddings=(object(),))
+        wav = b"wav"
+
+        with patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]), \
+             patch.object(serve.Handler, "model", model), patch.object(serve.Handler, "draft_head", True), \
+             patch.object(serve, "resample_capture", return_value=original_audio) as resample, \
+             patch("nemo_mtp.transcribe", return_value="text") as decode:
+            for admitted in (prepared, None):
+                bridge = SimpleNamespace(prepare=lambda _: admitted)
+                with self.subTest(admitted=bool(admitted)), patch.object(serve.Handler, "rust_audio", bridge):
+                    resample.reset_mock()
+                    self.assertEqual(serve.transcribe(wav), "text")
+                    decoder_model, audio, *_ = decode.call_args.args
+                    if admitted:
+                        resample.assert_not_called()
+                        self.assertIs(audio, prepared)
+                        self.assertIs(decoder_model.llm, model.llm)
+                        self.assertEqual(decoder_model._prepare_inputs(audio, "", None, False),
+                                         (None, prepared.embeddings))
+                    else:
+                        resample.assert_called_once_with(wav, model.sample_rate)
+                        self.assertIs(audio, original_audio)
+                        self.assertIs(decoder_model, model)
 
     @unittest.skipUnless(importlib.util.find_spec("mlx_audio"), "requires the MLX helper environment")
     def test_preview_logs_how_it_ended_only_when_profiling_is_enabled(self):

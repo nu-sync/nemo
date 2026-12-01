@@ -360,6 +360,34 @@ class TelemetryReportTests(unittest.TestCase):
             row = json.loads(dictation[-3])
             self.assertEqual(label(dictation), expected, (row["audio_seconds"], row.get("preview_tokens")))
 
+    def test_profile_groups_separate_preferences_and_keep_legacy_unknown(self):
+        rust = spoken(10_000, 8, 81, speech_profile="rust-metal", runtime_profile="mlx-audio")
+        log = [
+            *rust[:3],
+            event("backend_demoted", at(18_121), DAY + 10_000, speech_profile="rust-metal",
+                  failed_profile="rust-metal", fallback_profile="mlx-audio"),
+            load(18_121, 18_145, DAY + 10_000, speech_profile="rust-metal", runtime_profile="mlx-audio"),
+            *rust[3:],
+            *spoken(30_000, 8, 100, speech_profile="mlx-audio", runtime_profile="mlx-audio"),
+            *spoken(50_000, 8, 120),
+        ]
+        events, _ = telemetry.stamped_events(log)
+        rust_row, mlx_row, legacy_row = telemetry.dictation_rows(events)
+        self.assertEqual(rust_row["speech_profile"], "rust-metal")
+        self.assertEqual(rust_row["runtime_profile"], "mlx-audio")
+        self.assertEqual(rust_row["model_load_profile"], "mlx-audio")
+        self.assertEqual(rust_row["failed_profile"], "rust-metal")
+        self.assertEqual(rust_row["fallback_profile"], "mlx-audio")
+        self.assertEqual(mlx_row["speech_profile"], "mlx-audio")
+        self.assertNotIn("speech_profile", legacy_row)
+
+        groups = telemetry.report(log, by="profile", view=telemetry.comparison)["groups"]
+        self.assertEqual(set(groups), {"rust-metal", "mlx-audio", "unknown"})
+        self.assertEqual(groups["rust-metal"]["mlx-audio"]["all"]["timings"]["request_ms"]["p50"], 81)
+        self.assertEqual(groups["mlx-audio"]["mlx-audio"]["all"]["timings"]["request_ms"]["p50"], 100)
+        self.assertEqual(groups["unknown"]["mlx-audio"]["all"]["timings"]["request_ms"]["p50"], 120)
+        self.assertEqual(telemetry.comparison([rust_row, mlx_row, legacy_row], [])["mlx-audio"]["delivered"], 3)
+
     def test_comparison_keeps_aggregate_timings_for_delivered_typical_recordings(self):
         log = [
             *spoken(10_000, 4.99, 40),
@@ -398,6 +426,7 @@ class TelemetryReportTests(unittest.TestCase):
             self.assertIn("request_ms_by_length", json.loads(run("--previews", "--by", "build")[0])["groups"]["aaa"])
             self.assertIn("labels", json.loads(run("--tail")[0])["groups"]["all"])
             self.assertIn("mlx-audio", json.loads(run("--comparison", "--by", "build")[0])["groups"]["aaa"])
+            self.assertIn("mlx-audio", json.loads(run("--comparison", "--by", "profile")[0])["groups"]["unknown"])
             rows, note = run("--rows")
             self.assertEqual(json.loads(rows.splitlines()[1])["seconds_past_preview"], 0.5)
             self.assertRegex(note, "gap_source says where each row's value comes from.*derived, not logged")

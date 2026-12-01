@@ -29,7 +29,7 @@ from nemo_status import control
 from speech_corpus import DEFAULT_CORPUS, load_corpus, local_file
 
 ROOT = Path(__file__).resolve().parents[1]
-STAGES = ("resample", "encode", "verify_hint", "prefill", "draft", "verify", "repair", "emit")
+STAGES = ("resample", "encode", "audio_embed", "verify_hint", "prefill", "draft", "verify", "repair", "emit")
 COUNTS = ("prompt_positions", "hint_offered", "hint_accepted", "passes", "proposed", "accepted", "tokens")
 LOG_PREFIX = "[mlx-serve] stages "
 

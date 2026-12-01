@@ -5,6 +5,7 @@ Reads only stamped events (those with `ts`); older lines are counted and skipped
 Events carry no audio or transcript text, but `error` can name a microphone or a path.
 A dictation is cold when a model load belongs to it. `seconds_past_preview` is recorded on rows
 whose build logs `preview_seconds`, and derived from that build's preview schedule on older rows.
+Use --by profile to group by configured speech profile. Older events have an unknown profile.
 """
 
 import argparse
@@ -21,7 +22,8 @@ STEP_FIELDS = {
     "capture_start": ("microphone_start_ms",),
     "audio_finalized": ("finalization_ms", "trailing_quiet_ms"),
     "inference_started": ("stop_to_inference_ms",),
-    "transcription": ("audio_seconds", "request_ms", "reused_model", "engine", "preview_tokens"),
+    "transcription": ("audio_seconds", "request_ms", "reused_model", "engine", "preview_tokens", "runtime_profile"),
+    "backend_demoted": ("failed_profile", "fallback_profile"),
     "delivery": ("delivery_ms", "stop_to_dispatch_ms"),
 }
 TIMINGS = ("microphone_start_ms", "finalization_ms", "stop_to_inference_ms", "load_wait_ms", "request_ms",
@@ -139,12 +141,16 @@ def dictation_rows(events):
             "dictation": identifier, "ts": event["ts"], "build": event.get("build"),
             "version": event.get("version"), "outcome": None, "phase": None, "error": None,
             "failed_steps": [], "cold": False})
+        if profile := event.get("speech_profile"):
+            row.setdefault("speech_profile", profile)
         if kind == "dictation":
             row.update({key: event.get(key) for key in ("outcome", "phase", "error", "duration_ms")})
         elif kind == "model_load":
             # A load logged after the audio was final kept the dictation waiting after Stop.
             row.update(cold=True, load_ms=event.get("load_ms"), load_outcome=load_outcome(event),
                        waited_for_load="finalization_ms" in row)
+            if runtime_profile := event.get("runtime_profile"):
+                row["model_load_profile"] = runtime_profile
         elif kind in STEP_FIELDS:
             row.update({key: event[key] for key in STEP_FIELDS[kind] if event.get(key) is not None})
             if kind == "audio_finalized" and "preview_seconds" in event:
@@ -310,7 +316,8 @@ def comparison(rows, _events):
 
 def group_key(record, by):
     return {"all": "all", "build": record.get("build") or "no build",
-            "version": record.get("version") or "no version", "day": record["ts"][:10]}[by]
+            "version": record.get("version") or "no version", "day": record["ts"][:10],
+            "profile": record.get("speech_profile") or "unknown"}[by]
 
 
 def report(lines, by="all", since=None, until=None, view=summarize):
@@ -361,7 +368,7 @@ def trace(lines, which):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--log", type=Path, default=Path.home() / "Library/Application Support/Nemo/daemon.log")
-    parser.add_argument("--by", choices=("all", "build", "version", "day"), default="all")
+    parser.add_argument("--by", choices=("all", "build", "version", "day", "profile"), default="all")
     parser.add_argument("--since", help="keep events at or after this UTC timestamp prefix, e.g. 2026-11-22T01:24")
     parser.add_argument("--until", help="keep events before this UTC timestamp prefix")
     parser.add_argument("--dictation", help="print one dictation's events: an ID, 'last' or 'slowest'")

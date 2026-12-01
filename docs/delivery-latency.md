@@ -58,9 +58,18 @@ Each dictation ends with one `dictation` event:
 | `error` | The failure shown in the menu, when `outcome` is `failed` |
 
 The daemon writes one `daemon_started` event with the settings that shape timing.
-`scripts/telemetry-report.py` joins events by dictation and summarizes outcomes, failure
-reasons and timings; the [read-nemo-telemetry](../.agents/skills/read-nemo-telemetry/SKILL.md)
-skill explains how to read it.
+Once the process loads its configuration, each event carries `speech_profile`.
+It records the active Settings choice for the process, using `mlx-audio`,
+`rust-metal` or `nemo-speech`. Reopen Nemo to apply a saved profile change.
+`model_load` and `transcription` carry `runtime_profile` for the runtime that
+handled the step. A demotion event names the failed and fallback profiles.
+An experimental Rust/Metal runtime can still use MLX for part of a request.
+
+Use `uv run --no-project scripts/telemetry-report.py --comparison --by profile`
+to compare delivered dictations by configured profile. Records without a
+profile tag appear under `unknown`. The report joins events by dictation and
+summarizes outcomes, failure reasons and timings.
+[Telemetry guide](../.agents/skills/read-nemo-telemetry/SKILL.md)
 
 The `transcription` event also carries `preview_tokens`: the number of hint tokens the
 last finished recording preview offered with the final request, or 0 for no hint. It

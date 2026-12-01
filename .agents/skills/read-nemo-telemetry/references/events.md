@@ -10,6 +10,7 @@ One JSON object per line. Source: `src/telemetry.rs` and its call sites.
 | `ts` | When it was written, UTC, RFC 3339 with milliseconds |
 | `version` | Cargo version of the build |
 | `build` | First 12 characters of the daemon executable's SHA-256. Absent from CLI runs |
+| `speech_profile` | Active configured profile after configuration loads. One of `mlx-audio`, `rust-metal` or `nemo-speech` |
 | `dictation` | The dictation's start time in Unix milliseconds. Present while a dictation is under way; shared by all its events |
 | `success`, `error` | On steps that can fail. `error` is the text the menu shows |
 
@@ -18,15 +19,23 @@ One JSON object per line. Source: `src/telemetry.rs` and its call sites.
 | Event | Written when | Fields |
 | --- | --- | --- |
 | `daemon_started` | The app starts | `backend`, `idle_unload_seconds`, `stay_loaded_while_present`, `preload_model`, `paste`, `max_recording_seconds` |
-| `model_load` | An engine load finishes or fails | `engine`, `identity`, `load_ms` |
+| `model_load` | An engine load finishes or fails | `engine`, `runtime_profile`, `identity`, `load_ms` |
 | `model_unload` | The idle timer unloaded the engine | `reason` |
 | `capture_start` | The microphone opened or failed to | `microphone_start_ms`, `recording_started` |
 | `audio_finalized` | Stop built the WAV | `finalization_ms`, `preview_seconds`, `trailing_quiet_ms` |
 | `inference_started` | The worker took the transcription job | `stop_to_inference_ms` |
-| `transcription` | The engine answered or failed | `engine`, `audio_seconds`, `request_ms`, `model_load_ms`, `total_ms`, `reused_model`, `real_time_factor`, `preview_tokens` |
+| `transcription` | The engine answered or failed | `engine`, `runtime_profile`, `audio_seconds`, `request_ms`, `model_load_ms`, `total_ms`, `reused_model`, `real_time_factor`, `preview_tokens` |
 | `delivery` | The clipboard write and paste dispatch finished | `delivery_ms`, `stop_to_dispatch_ms` |
 | `dictation` | A dictation ended, once per dictation | `outcome`, `phase`, `duration_ms`, `error` |
-| `backend_demoted` | The selected engine failed and the included one took over | `engine`, `fallback`, `reason`, `log` |
+| `backend_demoted` | The selected runtime failed and a fallback took over | `engine`, `fallback`, `failed_profile`, `fallback_profile`, `reason`, `log` |
+
+`speech_profile` remains the configured choice throughout the process, including
+after a runtime demotion. `runtime_profile` identifies the runtime that handled
+a step. The Rust/Metal runtime can still use MLX for part of a request.
+`telemetry-report.py --by profile` groups by `speech_profile`; older events
+without the tag appear under `unknown`. The `--rows` view carries the
+transcription `runtime_profile` and, when present, `model_load_profile`,
+`failed_profile` and `fallback_profile`.
 
 `dictation.outcome` is `delivered`, `canceled` or `failed`. `dictation.phase` is how
 far it got: `microphone`, `recording`, `audio`, `transcription` or `delivery`.

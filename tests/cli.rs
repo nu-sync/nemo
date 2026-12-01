@@ -52,6 +52,97 @@ fn cli(root: &std::path::Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+fn register_rust_metal(root: &std::path::Path, launcher: &std::path::Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_nemo"))
+        .args(["backend", "register-rust-metal"])
+        .arg(launcher)
+        .env("NEMO_DATA_DIR", root.join("data"))
+        .env("NEMO_APP_PATH", root.join("Nemo.app"))
+        .env("HOME", root.join("home"))
+        .env_remove("NEMO_RUNTIME")
+        .current_dir(root)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn registering_a_rust_metal_launcher_preserves_the_selected_engine_and_preferences() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for selection in [
+        "backend = 'nemo-speech'\n",
+        "backend = 'mlx-audio'\nmtp_draft_tokens = 6\nrust_metal = true\nrust_metal_runtime = '/old/launcher.sh'\n",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        fs::create_dir(&data).unwrap();
+        let config_path = data.join("config.toml");
+        fs::write(
+            &config_path,
+            format!(
+                "{selection}hotkey = 'Control+Shift+Space'\nmodel = '/custom/model.gguf'\nruntime = '/custom/runtime'\npaste = false\nremove_trailing_period = true\n"
+            ),
+        )
+        .unwrap();
+        let before = cli(root.path(), &["config"]);
+        assert!(before.status.success());
+        let mut expected: toml::Value = toml::from_slice(&before.stdout).unwrap();
+        let launcher = root.path().join("qualified launcher.sh");
+        fs::write(&launcher, "#!/bin/sh\ntouch launcher-invoked\n").unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let output = register_rust_metal(root.path(), &launcher);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("Rust/Metal (Experimental)"));
+        let saved: toml::Value = toml::from_slice(&fs::read(config_path).unwrap()).unwrap();
+        expected.as_table_mut().unwrap().insert(
+            "rust_metal_runtime".into(),
+            launcher.to_str().unwrap().into(),
+        );
+        assert_eq!(saved, expected);
+        assert!(!root.path().join("launcher-invoked").exists());
+        assert!(!root.path().join("Nemo.app").exists());
+        assert!(!data.join("models").exists());
+        assert!(!data.join("inference.log").exists());
+    }
+}
+
+#[test]
+fn registering_an_invalid_rust_metal_launcher_leaves_configuration_untouched() {
+    use std::{os::unix::fs::PermissionsExt, path::Path};
+
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    fs::create_dir(&data).unwrap();
+    let config_path = data.join("config.toml");
+    let before = b"backend = 'mlx-audio'\nrust_metal_runtime = '/previous/launcher.sh'\n";
+    fs::write(&config_path, before).unwrap();
+    let executable = root.path().join("executable.sh");
+    let non_executable = root.path().join("non-executable.sh");
+    for (path, mode) in [(&executable, 0o700), (&non_executable, 0o600)] {
+        fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    for launcher in [
+        Path::new("executable.sh"),
+        root.path().join("missing.sh").as_path(),
+        root.path(),
+        &non_executable,
+    ] {
+        let output = register_rust_metal(root.path(), launcher);
+        assert!(!output.status.success(), "Accepted {}", launcher.display());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("absolute path to an executable file")
+        );
+        assert_eq!(fs::read(&config_path).unwrap(), before);
+    }
+}
+
 #[test]
 fn recording_replay_rejects_unsupported_pcm_before_loading_a_model() {
     let root = tempfile::tempdir().unwrap();

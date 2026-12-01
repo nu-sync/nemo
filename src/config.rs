@@ -2,6 +2,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 
@@ -53,6 +54,35 @@ impl Backend {
     }
 }
 
+/// The runtime profile selected in Dictation settings. Rust/Metal uses the MLX
+/// Audio backend and its checkpoint with an experimental helper launcher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpeechProfile {
+    MlxAudio,
+    RustMetal,
+    NemoSpeech,
+}
+
+impl SpeechProfile {
+    pub const ALL: [Self; 3] = [Self::MlxAudio, Self::RustMetal, Self::NemoSpeech];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RustMetal => "rust-metal",
+            Self::MlxAudio => Backend::MlxAudio.label(),
+            Self::NemoSpeech => Backend::NemoSpeech.label(),
+        }
+    }
+
+    pub fn settings_title(self) -> &'static str {
+        match self {
+            Self::RustMetal => "Rust/Metal (Experimental)",
+            Self::MlxAudio => Backend::MlxAudio.settings_title(),
+            Self::NemoSpeech => Backend::NemoSpeech.settings_title(),
+        }
+    }
+}
+
 fn legacy_backend() -> Backend {
     Backend::NemoSpeech
 }
@@ -70,6 +100,10 @@ pub struct Config {
     pub backend: Backend,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mlx_runtime: Option<PathBuf>,
+    #[serde(skip_serializing_if = "is_default")]
+    pub rust_metal: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rust_metal_runtime: Option<PathBuf>,
     /// Tokens the MLX engine drafts per verification step. 0 disables speculation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mtp_draft_tokens: Option<u8>,
@@ -117,6 +151,8 @@ impl Default for Config {
             runtime: default_runtime(),
             backend: Backend::default(),
             mlx_runtime: None,
+            rust_metal: false,
+            rust_metal_runtime: None,
             mtp_draft_tokens: None,
             idle_unload_seconds: None,
             stay_loaded_while_present: None,
@@ -233,6 +269,22 @@ impl Config {
         if let Some(path) = &self.mlx_runtime {
             ensure!(path.is_absolute(), "mlx_runtime must be an absolute path");
         }
+        if let Some(path) = &self.rust_metal_runtime {
+            ensure!(
+                path.is_absolute(),
+                "rust_metal_runtime must be an absolute path"
+            );
+        }
+        if self.rust_metal {
+            ensure!(
+                self.backend == Backend::MlxAudio,
+                "rust_metal requires the mlx-audio backend"
+            );
+            ensure!(
+                self.rust_metal_runtime.is_some(),
+                "rust_metal requires a rust_metal_runtime launcher path"
+            );
+        }
         if let Some(tokens) = self.mtp_draft_tokens {
             // An option the selected engine would ignore is an error, never a no-op: the
             // bundled runtime parses a draft length and then forces it to zero.
@@ -264,9 +316,43 @@ impl Config {
 
     pub fn select_backend(&mut self, backend: Backend) {
         self.backend = backend;
+        self.rust_metal = false;
         if backend == Backend::NemoSpeech {
             self.mtp_draft_tokens = None;
         }
+    }
+
+    pub fn speech_profile(&self) -> SpeechProfile {
+        match self.backend {
+            Backend::MlxAudio if self.rust_metal => SpeechProfile::RustMetal,
+            Backend::MlxAudio => SpeechProfile::MlxAudio,
+            Backend::NemoSpeech => SpeechProfile::NemoSpeech,
+        }
+    }
+
+    pub fn select_speech_profile(&mut self, profile: SpeechProfile) -> Result<()> {
+        match profile {
+            SpeechProfile::MlxAudio => self.select_backend(Backend::MlxAudio),
+            SpeechProfile::NemoSpeech => self.select_backend(Backend::NemoSpeech),
+            SpeechProfile::RustMetal => {
+                ensure!(
+                    self.rust_metal_available(),
+                    "The Rust/Metal launcher is missing or not executable"
+                );
+                self.select_backend(Backend::MlxAudio);
+                self.rust_metal = true;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn rust_metal_available(&self) -> bool {
+        self.rust_metal_runtime.as_deref().is_some_and(|path| {
+            path.is_absolute()
+                && fs::metadata(path).is_ok_and(|metadata| {
+                    metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+                })
+        })
     }
 
     fn write(&self) -> Result<()> {
@@ -274,10 +360,19 @@ impl Config {
         crate::storage::atomic_write(&path(), toml::to_string_pretty(self)?.as_bytes())
     }
 
-    /// The engine executable the configured backend runs. An alternative backend
-    /// defaults to a helper sitting beside the bundled runtime, so one install can
-    /// carry both without a second configuration key.
+    /// The executable selected for the primary runtime.
     pub fn runtime_path(&self) -> PathBuf {
+        if self.speech_profile() == SpeechProfile::RustMetal
+            && let Some(launcher) = &self.rust_metal_runtime
+        {
+            return launcher.clone();
+        }
+        self.standard_runtime_path()
+    }
+
+    /// The backend's standard executable. MLX Audio defaults to a helper
+    /// beside the bundled runtime.
+    pub fn standard_runtime_path(&self) -> PathBuf {
         match self.backend {
             Backend::NemoSpeech => self.runtime.clone(),
             Backend::MlxAudio => self.mlx_runtime.clone().unwrap_or_else(|| {
@@ -287,6 +382,15 @@ impl Config {
                     .unwrap_or_else(|| PathBuf::from("mlx-runner.sh"))
             }),
         }
+    }
+
+    /// Whether the selected runtime or its standard MLX fallback can be launched.
+    /// Backend startup checks the primary separately so failures can be attributed.
+    pub fn runtime_available(&self) -> bool {
+        if self.speech_profile() == SpeechProfile::RustMetal && self.rust_metal_available() {
+            return true;
+        }
+        self.standard_runtime_path().is_file()
     }
 
     /// Draft tokens per verification step for an engine that speculates.
@@ -319,6 +423,7 @@ impl Config {
         }
         Some(Self {
             backend: Backend::NemoSpeech,
+            rust_metal: false,
             mtp_draft_tokens: None,
             runtime: default_runtime(),
             model: crate::model::Store::managed().decoder(),
@@ -327,6 +432,12 @@ impl Config {
     }
 
     pub fn check_assets(&self) -> Result<()> {
+        if self.speech_profile() == SpeechProfile::RustMetal {
+            ensure!(
+                self.rust_metal_available(),
+                "The Rust/Metal launcher is missing or not executable"
+            );
+        }
         ensure!(
             self.runtime_path().is_file(),
             "Inference runtime missing for backend '{}'. Reinstall Nemo or set the runtime path in configuration",
@@ -583,10 +694,91 @@ mod tests {
     fn new_configs_prefer_mlx_and_legacy_configs_keep_the_bundled_runtime() {
         let config = Config::default();
         assert_eq!(config.backend, Backend::MlxAudio);
+        assert_eq!(config.speech_profile(), SpeechProfile::MlxAudio);
+        assert!(!toml::to_string(&config).unwrap().contains("rust_metal"));
         assert_eq!(Backend::all().next(), Some(Backend::MlxAudio));
         let legacy: Config = toml::from_str("").unwrap();
         assert_eq!(legacy.backend, Backend::NemoSpeech);
+        assert_eq!(legacy.speech_profile(), SpeechProfile::NemoSpeech);
         assert_eq!(legacy.runtime_path(), legacy.runtime);
+    }
+
+    #[test]
+    fn rust_metal_selection_uses_a_provisioned_launcher_and_keeps_mlx_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = dir.path().join("rust-metal.sh");
+        let stock = dir.path().join("mlx-runner.sh");
+        fs::write(&launcher, b"#!/bin/sh\n").unwrap();
+        fs::write(&stock, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut config = Config {
+            mlx_runtime: Some(stock.clone()),
+            rust_metal_runtime: Some(launcher.clone()),
+            mtp_draft_tokens: Some(4),
+            ..Config::default()
+        };
+        assert_eq!(config.runtime_path(), stock);
+        assert!(!config.rust_metal_available());
+        assert!(
+            config
+                .select_speech_profile(SpeechProfile::RustMetal)
+                .is_err()
+        );
+        assert_eq!(config.speech_profile(), SpeechProfile::MlxAudio);
+
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        let model = config.model_path();
+        config
+            .select_speech_profile(SpeechProfile::RustMetal)
+            .unwrap();
+        assert_eq!(config.backend, Backend::MlxAudio);
+        assert_eq!(config.runtime_path(), launcher);
+        assert_eq!(config.standard_runtime_path(), stock);
+        assert_eq!(config.model_path(), model);
+        assert_eq!(config.mtp_draft(), 4);
+        assert!(config.recording_previews());
+
+        let saved = toml::to_string(&config).unwrap();
+        fs::remove_file(&launcher).unwrap();
+        let mut config: Config = toml::from_str(&saved).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.speech_profile(), SpeechProfile::RustMetal);
+        assert!(!config.rust_metal_available());
+        assert!(config.runtime_available(), "standard MLX can take over");
+        assert!(
+            config
+                .check_assets()
+                .unwrap_err()
+                .to_string()
+                .contains("Rust/Metal")
+        );
+        config.select_backend(Backend::MlxAudio);
+        assert_eq!(config.speech_profile(), SpeechProfile::MlxAudio);
+        assert_eq!(config.rust_metal_runtime, Some(launcher));
+        assert_eq!(config.runtime_path(), stock);
+        assert_eq!(config.mtp_draft(), 4);
+    }
+
+    #[test]
+    fn rust_metal_configuration_requires_an_absolute_launcher_and_mlx_audio() {
+        for (toml, problem) in [
+            (
+                "backend = 'mlx-audio'\nrust_metal = true",
+                "requires a rust_metal_runtime",
+            ),
+            (
+                "rust_metal_runtime = 'wrapper.sh'",
+                "must be an absolute path",
+            ),
+            (
+                "rust_metal = true\nrust_metal_runtime = '/a/wrapper.sh'",
+                "requires the mlx-audio backend",
+            ),
+        ] {
+            let config: Config = toml::from_str(toml).unwrap();
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains(problem), "{error}");
+        }
     }
 
     #[test]

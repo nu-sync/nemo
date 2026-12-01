@@ -5,6 +5,11 @@ use objc2_metal::*;
 
 pub(crate) struct Weights(Vec<Metal<dyn MTLResidencySet>>);
 
+pub(crate) struct ScopedWeights<'queue> {
+    weights: Weights,
+    queue: &'queue Metal<dyn MTLCommandQueue>,
+}
+
 impl Weights {
     pub fn attach<'a>(
         device: &Metal<dyn MTLDevice>,
@@ -42,6 +47,17 @@ impl Weights {
         Ok(result)
     }
 
+    pub fn attach_scoped<'queue, 'buffer>(
+        device: &Metal<dyn MTLDevice>,
+        queue: &'queue Metal<dyn MTLCommandQueue>,
+        allocations: impl IntoIterator<Item = &'buffer Buffer>,
+    ) -> Result<ScopedWeights<'queue>> {
+        Ok(ScopedWeights {
+            weights: Self::attach(device, queue, allocations)?,
+            queue,
+        })
+    }
+
     pub fn wait_for_request(&self, fd: std::os::fd::RawFd) -> std::io::Result<()> {
         // The worker serves one request at a time over stdin. Refresh the
         // standing requests while the pipe is idle, as in pinned MLX.
@@ -65,6 +81,14 @@ impl Weights {
                     }
                 }
             }
+        }
+    }
+}
+
+impl Drop for ScopedWeights<'_> {
+    fn drop(&mut self) {
+        for set in &self.weights.0 {
+            self.queue.removeResidencySet(set);
         }
     }
 }

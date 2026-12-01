@@ -1,10 +1,8 @@
 //! Dictation survives a broken engine.
 //!
-//! A second backend is experimental: its own weights, its own toolchain, its own helper
-//! process. None of that may cost a user their dictation. So a failure that survives one
-//! fresh load demotes the selected engine for the rest of the session and the included
-//! engine takes over — the same engine that runs when nothing is configured. The reason
-//! is kept so status and telemetry can say why the selected engine is not the one running.
+//! A failure demotes the selected runtime for the rest of the session. Standard MLX
+//! Audio takes over for the Rust/Metal profile, and the included engine takes over for
+//! standard MLX Audio. Status and telemetry record the reason.
 //!
 //! Retrying is deliberately not free: a failed load costs seconds on the hot path of a
 //! dictation, so the demotion is sticky until the configuration changes or Nemo restarts.
@@ -12,7 +10,7 @@
 use crate::{
     audio::{RecordingPreview, RecordingWork},
     backend::{Backend, Process},
-    config::{Backend as Engine, Config},
+    config::{Backend as Engine, Config, SpeechProfile},
 };
 use anyhow::{Context, Result};
 use std::sync::{
@@ -24,7 +22,7 @@ use std::sync::{
 /// from the one the user selected.
 pub type Status = Arc<Mutex<Option<String>>>;
 
-/// The selected engine, and the included engine behind it.
+/// The selected runtime and its fallback, if configured.
 pub struct Engines {
     primary: Backend,
     fallback: Option<Backend>,
@@ -37,9 +35,15 @@ impl Engines {
     /// fallback shares the primary's process slot: only one engine runs at a time, so a
     /// demotion costs a load but never doubles resident memory.
     pub fn new(config: Config, process: Process, status: Status) -> Result<Self> {
-        let fallback = config
-            .included()
-            .map(|included| Backend::new(included, process.clone()))
+        let fallback_config = if config.speech_profile() == SpeechProfile::RustMetal {
+            let mut standard = config.clone();
+            standard.select_backend(Engine::MlxAudio);
+            Some(standard)
+        } else {
+            config.included()
+        };
+        let fallback = fallback_config
+            .map(|fallback| Backend::new(fallback, process.clone()))
             .transpose()?;
         Ok(Self {
             primary: Backend::new(config, process)?,
@@ -65,13 +69,22 @@ impl Engines {
     }
 
     pub fn recording_work(&self, recording: &Arc<RecordingPreview>, work: RecordingWork) {
-        if self.demoted.is_none() {
-            match work {
-                RecordingWork::Preview | RecordingWork::PausePreview { .. } => {
-                    self.primary.start_preview(recording, work);
-                }
-                RecordingWork::Started | RecordingWork::SpeechBoundary => self.primary.hold_gpu(),
+        let engine = if self.demoted.is_none() {
+            &self.primary
+        } else if let Some(mlx) = self
+            .fallback
+            .as_ref()
+            .filter(|fallback| fallback.backend() == Engine::MlxAudio)
+        {
+            mlx
+        } else {
+            return;
+        };
+        match work {
+            RecordingWork::Preview | RecordingWork::PausePreview { .. } => {
+                engine.start_preview(recording, work);
             }
+            RecordingWork::Started | RecordingWork::SpeechBoundary => engine.hold_gpu(),
         }
     }
 
@@ -92,14 +105,13 @@ impl Engines {
         }
         self.serve_fallback(|fallback| fallback.ready(canceled))
             .map(|reused| {
-                // The included engine was loaded from cold, so nothing was reused.
+                // The selected engine was replaced, so it did not get reused.
                 let _ = reused;
                 false
             })
     }
 
-    /// Transcribe with the selected engine, or with the included engine when the
-    /// selected one fails.
+    /// Transcribe with the selected engine or retry with its fallback on failure.
     pub fn transcribe(
         &mut self,
         audio: Vec<u8>,
@@ -107,9 +119,7 @@ impl Engines {
         hint: &crate::audio::RecordingHint,
     ) -> Result<String> {
         if self.demoted.is_some() {
-            return self.serve_fallback(|fallback| {
-                fallback.transcribe(audio, canceled, &Default::default())
-            });
+            return self.transcribe_fallback(audio, canceled, hint);
         }
         // Only copy the audio when a second engine exists to try it on.
         let retry = self.fallback.is_some().then(|| audio.clone());
@@ -118,17 +128,32 @@ impl Engines {
             Err(error) if retry.is_some() && self.can_fall_back(canceled, &error) => {
                 self.demote(&error);
                 let audio = retry.expect("checked above");
-                self.serve_fallback(|fallback| {
-                    fallback.transcribe(audio, canceled, &Default::default())
-                })
-                .with_context(|| {
-                    format!(
-                        "The selected engine failed ({error:#}) and the included engine failed too"
-                    )
-                })
+                self.transcribe_fallback(audio, canceled, hint)
+                    .with_context(|| {
+                        format!(
+                            "The selected engine failed ({error:#}) and the fallback engine failed too"
+                        )
+                    })
             }
             Err(error) => Err(error),
         }
+    }
+
+    fn transcribe_fallback(
+        &mut self,
+        audio: Vec<u8>,
+        canceled: &AtomicBool,
+        hint: &crate::audio::RecordingHint,
+    ) -> Result<String> {
+        self.serve_fallback(|fallback| {
+            let no_hint = crate::audio::RecordingHint::default();
+            let hint = if fallback.backend() == Engine::MlxAudio {
+                hint
+            } else {
+                &no_hint
+            };
+            fallback.transcribe(audio, canceled, hint)
+        })
     }
 
     fn serve_fallback<T>(&mut self, run: impl FnOnce(&mut Backend) -> Result<T>) -> Result<T> {
@@ -138,9 +163,7 @@ impl Engines {
         run(fallback)
     }
 
-    /// A canceled request is the user's decision, not an engine failure, and the included
-    /// engine would be asked to do work nobody wants. Audio with nothing to transcribe is
-    /// no failure either: the included engine would hear the same silence.
+    /// Cancellation and silence do not justify sending the recording to a second engine.
     fn can_fall_back(&self, canceled: &AtomicBool, error: &anyhow::Error) -> bool {
         should_fall_back(
             self.fallback.is_some(),
@@ -152,14 +175,12 @@ impl Engines {
     fn demote(&mut self, error: &anyhow::Error) {
         let reason = format!("{error:#}");
         let selected = self.primary.backend();
-        // The engine actually standing in, taken from the fallback rather than assumed.
-        let standing_in = self
-            .fallback
-            .as_ref()
-            .map(Backend::backend)
-            .unwrap_or(Engine::NemoSpeech);
+        let failed_profile = self.primary.runtime_profile();
+        let fallback = self.fallback.as_ref().expect("fallback checked");
+        let standing_in = fallback.backend();
+        let fallback_profile = fallback.runtime_profile();
         self.primary.unload();
-        // The included engine is about to truncate inference.log; keep the failed engine's
+        // The fallback engine is about to truncate inference.log, so keep the failed engine's
         // output, which is the only record of why it failed.
         let data = crate::config::data_dir();
         let kept = data.join("inference-failed.log");
@@ -171,14 +192,16 @@ impl Engines {
             serde_json::json!({
                 "engine": selected.label(),
                 "fallback": standing_in.label(),
+                "failed_profile": failed_profile.label(),
+                "fallback_profile": fallback_profile.label(),
                 "reason": reason,
                 "log": kept,
             }),
         );
         *self.status.lock().unwrap() = Some(format!(
             "{} failed; using {}",
-            selected.label(),
-            standing_in.label()
+            failed_profile.label(),
+            fallback_profile.label()
         ));
         self.demoted = Some(reason);
     }
@@ -259,5 +282,23 @@ mod tests {
         assert_eq!(included.backend, Engine::NemoSpeech);
         assert_eq!(included.runtime, Config::default().runtime);
         assert_eq!(included.model, crate::model::Store::managed().decoder());
+    }
+
+    #[test]
+    fn a_missing_rust_metal_launcher_can_fall_back_to_standard_mlx() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            rust_metal: true,
+            rust_metal_runtime: Some(dir.path().join("missing.sh")),
+            ..Config::default()
+        };
+        let error = config.check_assets().unwrap_err();
+        let engines = Engines::new(config, Process::default(), Status::default()).unwrap();
+        assert_eq!(engines.primary.backend(), Engine::MlxAudio);
+        assert_eq!(engines.primary.runtime_profile(), SpeechProfile::RustMetal);
+        let fallback = engines.fallback.as_ref().unwrap();
+        assert_eq!(fallback.backend(), Engine::MlxAudio);
+        assert_eq!(fallback.runtime_profile(), SpeechProfile::MlxAudio);
+        assert!(engines.can_fall_back(&AtomicBool::new(false), &error));
     }
 }

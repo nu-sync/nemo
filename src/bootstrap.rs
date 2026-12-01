@@ -40,6 +40,10 @@ const PAYLOAD: &[(&str, &[u8])] = &[
         include_bytes!("../scripts/nemo_mtp.py"),
     ),
     (
+        "scripts/nemo_mlx_audio.py",
+        include_bytes!("../scripts/nemo_mlx_audio.py"),
+    ),
+    (
         "scripts/nemo_native_verifier.py",
         include_bytes!("../scripts/nemo_native_verifier.py"),
     ),
@@ -515,6 +519,10 @@ mod tests {
         for (name, bytes) in PAYLOAD {
             assert_eq!(fs::read(root.path().join(name)).unwrap(), *bytes);
         }
+        assert_eq!(
+            fs::read(root.path().join("scripts/nemo_mlx_audio.py")).unwrap(),
+            include_bytes!("../scripts/nemo_mlx_audio.py").as_slice()
+        );
     }
 
     #[test]

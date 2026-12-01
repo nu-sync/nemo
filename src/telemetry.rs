@@ -1,10 +1,11 @@
 //! Structured events: one JSON object per line on stderr, which the daemon appends to
 //! `daemon.log`.
 //!
-//! Every event says when it happened, which build wrote it and which dictation it belongs
-//! to, so lines can be joined and compared across releases. Each dictation ends with one
-//! `dictation` event naming its outcome. Events never carry audio or transcript text.
+//! Events include their time, build, configured speech profile and dictation when
+//! available. Each dictation ends with one `dictation` event naming its outcome.
+//! Events never carry audio or transcript text.
 
+use crate::config::SpeechProfile;
 use serde_json::{Map, Value, json};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -21,6 +22,13 @@ static BUILD: OnceLock<String> = OnceLock::new();
 
 pub fn set_build(executable_sha256: &str) {
     let _ = BUILD.set(executable_sha256.chars().take(12).collect());
+}
+
+/// The configuration active for this process. Settings changes take effect on reopen.
+static SPEECH_PROFILE: OnceLock<&'static str> = OnceLock::new();
+
+pub fn set_speech_profile(profile: SpeechProfile) {
+    let _ = SPEECH_PROFILE.set(profile.label());
 }
 
 /// How far a dictation got. The event loop advances it alongside its own state.
@@ -141,7 +149,10 @@ pub fn emit(event: &str, fields: Value) {
 
 fn write(dictation: Option<u64>, event: &str, fields: Value) {
     let build = BUILD.get().map(String::as_str);
-    eprintln!("{}", envelope(unix_ms(), build, dictation, event, fields));
+    let speech_profile = SPEECH_PROFILE.get().copied();
+    let mut line = envelope(unix_ms(), build, speech_profile, dictation, event, fields).to_string();
+    line.push('\n');
+    eprint!("{line}");
 }
 
 /// Write one event for a step that can fail, with `success` and the failure's reason.
@@ -160,6 +171,7 @@ fn with_result<T>(result: &anyhow::Result<T>, mut fields: Value) -> Value {
 fn envelope(
     unix_ms: u64,
     build: Option<&str>,
+    speech_profile: Option<&str>,
     dictation: Option<u64>,
     event: &str,
     fields: Value,
@@ -173,6 +185,9 @@ fn envelope(
     line.insert("version".into(), env!("CARGO_PKG_VERSION").into());
     if let Some(build) = build {
         line.insert("build".into(), build.into());
+    }
+    if let Some(speech_profile) = speech_profile {
+        line.insert("speech_profile".into(), speech_profile.into());
     }
     if let Some(dictation) = dictation {
         line.insert("dictation".into(), dictation.into());
@@ -240,10 +255,11 @@ mod tests {
     }
 
     #[test]
-    fn every_event_says_when_which_build_and_which_dictation() {
+    fn every_event_carries_available_build_profile_and_dictation_metadata() {
         let line = envelope(
             1_795_374_603_123,
             Some("c6b7219a3184"),
+            Some(SpeechProfile::RustMetal.label()),
             Some(7),
             "delivery",
             json!({"delivery_ms": 4.5}),
@@ -255,13 +271,27 @@ mod tests {
                 "ts": "2026-11-22T19:10:03.123Z",
                 "version": env!("CARGO_PKG_VERSION"),
                 "build": "c6b7219a3184",
+                "speech_profile": "rust-metal",
                 "dictation": 7,
                 "delivery_ms": 4.5,
             })
         );
-        let outside = envelope(0, None, None, "model_load", json!({}));
+        let outside = envelope(
+            0,
+            None,
+            Some(SpeechProfile::RustMetal.label()),
+            None,
+            "model_load",
+            json!({"engine": "mlx-audio", "runtime_profile": "mlx-audio"}),
+        );
+        assert_eq!(outside["speech_profile"], "rust-metal");
+        assert_eq!(outside["engine"], "mlx-audio");
+        assert_eq!(outside["runtime_profile"], "mlx-audio");
         assert_eq!(outside.get("dictation"), None);
         assert_eq!(outside.get("build"), None);
+
+        let before_config = envelope(0, None, None, None, "startup", json!({}));
+        assert_eq!(before_config.get("speech_profile"), None);
     }
 
     #[test]
