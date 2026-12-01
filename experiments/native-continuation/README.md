@@ -90,6 +90,8 @@ Use `patches/short-sdpa-resident-event.patch` alone as the boundary patch on `ex
 
 The event patch remains a separate diagnostic. The six-row field repair and composition with asynchronous Mamba still need measurement. Its raw Metal shared event is outside the pinned MLX error handler. If a producer fails before signaling, the outer worker timeout can retire it. An internal signal escape needs a tracked completion signal or an injected-failure check.
 
+For the follow-up lifecycle experiment, apply `patches/short-sdpa-event-lifecycle.patch` after the resident-event patch and expect worker SHA-256 `285860a9e6f94499167ffcb09f73fbe86739344ea713560c41a5b4ba8d63bc46`. This version tracks MLX completion, checks failure at the end of the target pass, and watches Rust producer completion. The field and injected-failure checks for this revision remain separate from the earlier timing.
+
 The stager snapshots the helper scripts and model manifest in the candidate directory. Both launchers start with the account home and the controller's fixed executable search path, then apply the staged settings. Diagnostic tracing and pinned-draft mode require explicit staging options.
 
 The native worker and its dylibs remain at the absolute paths recorded in the receipt. The entry point reports a missing or unreadable required asset and exits before starting the helper. The receipt records byte digests for verification before replay.
