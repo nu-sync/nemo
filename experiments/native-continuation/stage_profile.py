@@ -1,0 +1,135 @@
+"""Create an isolated continuation launcher from a qualified NVR1 receipt."""
+
+import argparse
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import shlex
+
+
+HERE = Path(__file__).resolve().parent
+SCRIPTS = HERE.parents[1] / "scripts"
+ARCHIVED_SHA = "cc888d0f976b316b5ea8f0e57cadffa34e7e6bbac8a8dfa8fed675ca6ed7c3ca"
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def executable(path, body):
+    path.write_text(body)
+    path.chmod(0o700)
+
+
+def environment(line, value):
+    return line + shlex.quote(str(value))
+
+
+def bank_model_identity(original, scripts):
+    spec = importlib.util.spec_from_file_location(
+        "continuation_prompt_receipt", scripts / "nemo_prepare_prompt_banks.py")
+    receipts = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(receipts)
+    candidate = receipts._model_identity(original["model"], receipts._profile_files())
+    prior = original["numerical_sources"]
+    changed = {name for name, digest in candidate["numerical_sources"].items() if digest != prior[name]}
+    assert changed == {"nemo_mtp.py"} and dict(candidate, numerical_sources=prior) == original
+    return candidate
+
+
+def acoustic(original, path, scripts):
+    receipt = json.loads((original / "manifest.json").read_text())
+    receipt["model_identity"] = bank_model_identity(receipt["model_identity"], scripts)
+    path.mkdir()
+    for name, identity in receipt["files"].items():
+        source = original / name
+        assert source.stat().st_size == identity["bytes"] and digest(source) == identity["sha256"]
+        (path / name).symlink_to(source)
+    (path / "manifest.json").write_text(json.dumps(receipt, indent=2) + "\n")
+
+
+def prefix(original, path, scripts):
+    receipt = bank_model_identity(json.loads((original / "receipt.json").read_text()), scripts)
+    path.mkdir()
+    for source in original.iterdir():
+        if source.suffix == ".bin":
+            assert digest(source) == source.stem
+        elif source.name != "layout.json":
+            continue
+        (path / source.name).symlink_to(source)
+    (path / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+
+
+def stage(out, worker, expected, trace, profile, control, controller, pinned_draft):
+    seal = json.loads((profile / "identities.json").read_text())
+    launcher = profile / "runner.sh"
+    for path, value in ((launcher, seal["launcher_sha256"]),
+                        (Path(seal["runner"]), seal["runner_sha256"]),
+                        (Path(seal["native_worker"]), seal["native_worker_sha256"]),
+                        (worker, expected)):
+        assert digest(path) == value, f"identity mismatch: {path}"
+    assert worker.is_file() and worker.stat().st_mode & 0o111
+    out.mkdir()
+    script = launcher.read_text()
+    substitutions = (("NEMO_MLX_AUDIO_BANK", acoustic, "acoustic-bank"),
+                     ("NEMO_MLX_PREFIX_BANK_DIR", prefix, "prefix-bank"))
+    for var, bind, directory in substitutions:
+        key = f"  export {var}="
+        old = next(line for line in script.splitlines() if line.startswith(key))
+        src = Path(shlex.split(old.removeprefix(key))[0])
+        if var == "NEMO_MLX_AUDIO_BANK":
+            assert digest(src / "manifest.json") == seal["audio_bank_manifest_sha256"]
+        dst = out / directory
+        bind(src, dst, SCRIPTS)
+        script = script.replace(old, environment(key, dst))
+    marker = "  unset NEMO_MLX_SCRIPT\n"
+    assert script.count(marker) == 1
+    script = script.replace(marker, environment("  export NEMO_MLX_SCRIPT=", SCRIPTS / "mlx-serve.py") + "\n")
+    executable(out / "profile.sh", script)
+    outer = control.read_text()
+    original_worker = environment("export NEMO_RUST_VERIFIER=", seal["native_worker"])
+    assert outer.count(original_worker) == 1 and outer.count(str(launcher)) == 1
+    replacement = environment("export NEMO_RUST_VERIFIER=", worker)
+    replacement += "\nexport NEMO_RUST_VERIFIER_CACHED_RECOVERY=1"
+    if pinned_draft:
+        replacement += "\nexport NEMO_RUST_VERIFIER_PINNED_DRAFT=1"
+    if trace is not None:
+        replacement += "\n" + environment("export NEMO_NVR3_TRACE_DIR=", trace)
+    outer = outer.replace(original_worker, replacement).replace(str(launcher),
+                                                               shlex.quote(str(out / "profile.sh")))
+    executable(out / "run-helper.sh", outer)
+    executable(out / "terminal-control.sh", f'#!/bin/sh\nexec {shlex.quote(str(control))} "$@"\n')
+    files = (out / "run-helper.sh", out / "profile.sh", out / "terminal-control.sh",
+             worker, controller, SCRIPTS / "mlx-serve.py", SCRIPTS / "mlx-serve.py.lock",
+             SCRIPTS / "nemo_native_verifier.py", SCRIPTS / "nemo_cached_verifier.py",
+             SCRIPTS / "nemo_mtp.py", out / "acoustic-bank/manifest.json",
+             out / "prefix-bank/receipt.json")
+    receipt = {"qualified_profile_receipt": str(profile),
+               "protocol": "NVR2" if pinned_draft else "NVR3",
+               "target_hidden": "pinned_mlx" if pinned_draft else "rust",
+               "experimental_trace": str(trace) if trace else None,
+               "sha256": {str(path): digest(path) for path in files}}
+    (out / "identities.json").write_text(json.dumps(receipt, indent=2) + "\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--profile-receipt", type=Path, required=True)
+    parser.add_argument("--control-launcher", type=Path, required=True)
+    parser.add_argument("--controller", type=Path, required=True)
+    parser.add_argument("--worker", type=Path, required=True)
+    parser.add_argument("--worker-sha256", default=ARCHIVED_SHA)
+    parser.add_argument("--trace-dir", type=Path)
+    parser.add_argument("--pinned-draft", action="store_true")
+    args = parser.parse_args()
+    stage(args.output.absolute(), args.worker.resolve(strict=True), args.worker_sha256,
+          args.trace_dir.resolve(strict=True) if args.trace_dir else None,
+          args.profile_receipt.resolve(strict=True), args.control_launcher.resolve(strict=True),
+          args.controller.resolve(strict=True), args.pinned_draft)
+
+
+if __name__ == "__main__":
+    main()
