@@ -1,0 +1,217 @@
+"""Exercise the staged entry points without loading any real helper or model."""
+
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import stage_profile as profile
+
+
+class LauncherTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="native profile test ")
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.qualified = self.root / "qualified profile"
+        self.qualified.mkdir()
+        self.runtime_source = self.root / "helper source/scripts"
+        self.runtime_source.mkdir(parents=True)
+        for name in profile.HELPER_FILES:
+            (self.runtime_source / name).write_text(name)
+        model_metadata = self.runtime_source.parent / "models"
+        model_metadata.mkdir()
+        (model_metadata / "manifest.json").write_text("{}")
+        self.runner = self.executable(
+            "pinned runner",
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "for key in ('NEMO_NVR3_TRACE_DIR', 'NEMO_RUST_VERIFIER_CAPTURE_DIR',"
+            " 'NEMO_RUST_VERIFIER_TRACE_BLOCKS', 'NEMO_RUST_VERIFIER_TRACE_SDPA'):\n"
+            "    if path := os.getenv(key):\n"
+            "        (Path(path) / 'fake-capture').touch()\n"
+            "print(json.dumps({'runner': sys.argv[0], 'args': sys.argv[1:], 'env': dict(os.environ)}))\n",
+        )
+        self.worker = self.executable("exact worker", "#!/bin/sh\nexit 1\n")
+        self.terminal = self.executable("qualified worker", "#!/bin/sh\nexit 1\n")
+        acoustic = self.root / "original acoustic bank"
+        acoustic.mkdir()
+        manifest = acoustic / "manifest.json"
+        manifest.write_text(json.dumps({"model_identity": {}, "files": {}}))
+        prefix = self.root / "original prefix bank"
+        prefix.mkdir()
+        (prefix / "receipt.json").write_text("{}")
+        launcher = self.qualified / "runner.sh"
+        launcher.write_text(
+            "#!/bin/sh\nset -eu\nif [ -n \"${NEMO_RUST_VERIFIER:-}\" ]; then\n"
+            f"  export NEMO_MLX_AUDIO_BANK={shlex.quote(str(acoustic))}\n"
+            f"  export NEMO_MLX_PREFIX_BANK_DIR={shlex.quote(str(prefix))}\n"
+            "  unset NEMO_MLX_SCRIPT\n"
+            '  export NEMO_RUST_VERIFIER_REQUIRE_PREFIX=1\n'
+            "fi\n"
+            f'exec {shlex.quote(str(self.runner))} "$@"\n'
+        )
+        launcher.chmod(0o700)
+        self.control = self.executable(
+            "original control",
+            "#!/bin/sh\nset -eu\nunset NEMO_RUST_VERIFIER_CAPTURE_DIR\n"
+            "export NEMO_MLX_STAGES=1\n"
+            f"export NEMO_RUST_VERIFIER={shlex.quote(str(self.terminal))}\n"
+            f'exec {shlex.quote(str(launcher))} "$@"\n',
+        )
+        (self.qualified / "identities.json").write_text(json.dumps({
+            "launcher_sha256": profile.digest(launcher),
+            "runner": str(self.runner), "runner_sha256": profile.digest(self.runner),
+            "native_worker": str(self.terminal), "native_worker_sha256": profile.digest(self.terminal),
+            "audio_bank_manifest_sha256": profile.digest(manifest),
+        }))
+        self.private = self.root / "poisoned capture directory"
+        self.private.mkdir()
+        self.foreign = self.executable("unselected runner", "#!/bin/sh\nexit 91\n")
+        shell_startup = self.executable(
+            "unselected shell startup",
+            f"/usr/bin/touch {shlex.quote(str(self.private / 'shell-startup'))}\n",
+        )
+        self.poison = {
+            "NEMO_RUST_VERIFIER_PINNED_DRAFT": "1",
+            "NEMO_NVR3_TRACE_DIR": str(self.private),
+            "NEMO_RUST_VERIFIER_CAPTURE_DIR": str(self.private),
+            "NEMO_RUST_VERIFIER_TRACE_BLOCKS": str(self.private),
+            "NEMO_RUST_VERIFIER_TRACE_SDPA": str(self.private),
+            "NEMO_RUST_VERIFIER": str(self.foreign),
+            "NEMO_RUST_VERIFIER_MLX_C": str(self.foreign),
+            "NEMO_RUST_VERIFIER_MLX_METALLIB": str(self.foreign),
+            "NEMO_RUST_VERIFIER_CACHED_RECOVERY": "1",
+            "NEMO_RUST_VERIFIER_PINNED_SDPA": "1",
+            "NEMO_RUST_VERIFIER_MLX_SSM_DENSE": "1",
+            "NEMO_RUST_VERIFIER_REQUIRE_PREFIX": "0",
+            "NEMO_MLX_SCRIPT": str(self.foreign),
+            "NEMO_MLX_STAGES": "1",
+            "NEMO_MLX_WIRED": "1",
+            "NEMO_MLX_CACHE": "1",
+            "NEMO_ENGINE_CAP": "1",
+            "MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS": "1",
+            "MLX_METAL_FAST_SYNCH": "1",
+            "DYLD_LIBRARY_PATH": str(self.private),
+            "UV_CACHE_DIR": str(self.private),
+            "UV_PYTHON": str(self.foreign),
+            "PYTHONPATH": str(self.private),
+            "VIRTUAL_ENV": str(self.private),
+            "ENV": str(shell_startup),
+            "BASH_ENV": str(shell_startup),
+            "HOME": str(self.private),
+            "PATH": str(self.private),
+        }
+
+    def executable(self, name, text):
+        path = self.root / name
+        path.write_text(text)
+        path.chmod(0o700)
+        return path
+
+    def stage(self, name, *, pinned=False, trace=None, mlxc=None, mlx=None, dense=False,
+              no_stage_timing=True):
+        out = self.root / name
+        with (patch.object(profile, "bank_model_identity", return_value={}),
+              patch.object(profile, "SCRIPTS", self.runtime_source)):
+            profile.stage(out, self.worker, profile.digest(self.worker), trace,
+                          self.qualified, self.control, self.worker, pinned, mlxc, mlx, dense,
+                          no_stage_timing)
+        return out
+
+    def run_launcher(self, launcher, poisoned=False):
+        return subprocess.run(
+            [launcher, "--model", str(self.root / "input $model")],
+            env=self.poison if poisoned else {"HOME": str(Path.home()), "PATH": os.defpath},
+            capture_output=True, text=True, timeout=5,
+        )
+
+    def assert_same_environment(self, launcher):
+        neutral = self.run_launcher(launcher)
+        poisoned = self.run_launcher(launcher, poisoned=True)
+        self.assertEqual(neutral.returncode, 0, neutral.stderr)
+        self.assertEqual(poisoned.returncode, 0, poisoned.stderr)
+        expected = json.loads(neutral.stdout)
+        self.assertEqual(json.loads(poisoned.stdout), expected)
+        self.assertEqual(expected["runner"], str(self.runner))
+        self.assertEqual(expected["args"], ["--model", str(self.root / "input $model")])
+        self.assertFalse((self.private / "fake-capture").exists())
+        self.assertFalse((self.private / "shell-startup").exists())
+        return expected["env"]
+
+    def test_candidate_and_terminal_control_ignore_ambient_worker_and_capture_switches(self):
+        out = self.stage("standard")
+        candidate = self.assert_same_environment(out / "run-helper.sh")
+        terminal = self.assert_same_environment(out / "terminal-control.sh")
+        self.assertEqual(candidate["NEMO_RUST_VERIFIER"], str(self.worker))
+        self.assertEqual(candidate["NEMO_RUST_VERIFIER_CACHED_RECOVERY"], "1")
+        self.assertEqual(candidate["NEMO_RUST_VERIFIER_REQUIRE_PREFIX"], "1")
+        self.assertEqual(terminal["NEMO_RUST_VERIFIER"], str(self.terminal))
+        self.assertNotIn("NEMO_RUST_VERIFIER_CACHED_RECOVERY", terminal)
+        self.assertNotIn("NEMO_MLX_SCRIPT", terminal)
+        for environment in (candidate, terminal):
+            self.assertNotIn("NEMO_MLX_STAGES", environment)
+            self.assertNotIn("NEMO_NVR3_TRACE_DIR", environment)
+            self.assertNotIn("NEMO_RUST_VERIFIER_PINNED_DRAFT", environment)
+            self.assertNotIn("UV_PYTHON", environment)
+            self.assertNotIn("UV_CACHE_DIR", environment)
+
+    def test_explicit_pinned_and_trace_settings_remain_selected(self):
+        trace = self.root / "explicit trace"
+        trace.mkdir()
+        self.poison["NEMO_RUST_VERIFIER_PINNED_DRAFT"] = "0"
+        self.poison["NEMO_MLX_STAGES"] = "0"
+        out = self.stage("diagnostic", pinned=True, trace=trace, no_stage_timing=False)
+        candidate = self.assert_same_environment(out / "run-helper.sh")
+        terminal = self.assert_same_environment(out / "terminal-control.sh")
+        self.assertEqual(candidate["NEMO_RUST_VERIFIER_PINNED_DRAFT"], "1")
+        self.assertEqual(candidate["NEMO_NVR3_TRACE_DIR"], str(trace))
+        self.assertTrue((trace / "fake-capture").exists())
+        self.assertEqual(candidate["NEMO_MLX_STAGES"], "1")
+        self.assertEqual(terminal["NEMO_MLX_STAGES"], "1")
+        self.assertNotIn("NEMO_NVR3_TRACE_DIR", terminal)
+
+    def test_staged_helper_identity_survives_edits_at_staging_source(self):
+        out = self.stage("snapshot")
+        script = out / "helper/scripts/mlx-serve.py"
+        self.assertEqual(script.read_text(), "mlx-serve.py")
+        (self.runtime_source / "mlx-serve.py").write_text("different source")
+        self.assertEqual(script.read_text(), "mlx-serve.py")
+        run = self.assert_same_environment(out / "run-helper.sh")
+        self.assertEqual(run["NEMO_MLX_SCRIPT"], str(script))
+        receipts = json.loads((out / "identities.json").read_text())
+        self.assertEqual(receipts["sha256"][str(script)], profile.digest(script))
+        self.assertEqual(run["HOME"], receipts["launch_environment"]["HOME"])
+        self.assertEqual(run["PATH"], receipts["launch_environment"]["PATH"])
+
+    def test_moved_runtime_library_fails_before_launching_any_candidate(self):
+        mlxc = self.root / "libmlxc.dylib"
+        mlx = self.root / "libmlx.dylib"
+        jaccl = self.root / "libjaccl.dylib"
+        for library in (mlxc, mlx, jaccl):
+            library.write_text(library.name)
+        with patch.object(profile, "JACCL_SHA", profile.digest(jaccl)):
+            out = self.stage("dense", mlxc=(mlxc, profile.digest(mlxc)),
+                             mlx=(mlx, profile.digest(mlx)), dense=True)
+        for library in (mlxc, mlx, jaccl):
+            with self.subTest(library=library.name):
+                moved = library.with_suffix(".moved")
+                library.rename(moved)
+                try:
+                    failed = self.run_launcher(out / "run-helper.sh", poisoned=True)
+                    self.assertEqual(failed.returncode, 78, failed.stderr)
+                    self.assertEqual(failed.stdout, "")
+                    self.assertIn(str(library), failed.stderr)
+                    self.assert_same_environment(out / "terminal-control.sh")
+                finally:
+                    moved.rename(library)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -4,14 +4,23 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
+import pwd
 import shlex
+import shutil
 
 
 HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parents[1] / "scripts"
 ARCHIVED_SHA = "cc888d0f976b316b5ea8f0e57cadffa34e7e6bbac8a8dfa8fed675ca6ed7c3ca"
 JACCL_SHA = "7890e84a96e3121c8c1c2f351e41e46ba4d92e7b7bc6275fc2b38c2773891032"
+HELPER_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+HELPER_FILES = (
+    "mlx-serve.py", "mlx-serve.py.lock", "nemo_cached_verifier.py", "nemo_mlx_audio.py",
+    "nemo_mtp.py", "nemo_native_verifier.py", "nemo_prefix.py", "nemo_prefix_storage.py",
+    "nemo_prepare_prompt_banks.py", "nemo_registers.py", "nemo_verifier_capture.py",
+)
 
 
 def digest(path):
@@ -26,6 +35,31 @@ def executable(path, body):
 
 def environment(line, value):
     return line + shlex.quote(str(value))
+
+
+def sealed_entrypoint(body, home, checks):
+    preflight = []
+    for flag, path in checks:
+        message = shlex.quote(f"Pinned runtime asset is unavailable at {path}")
+        asset = shlex.quote(str(path))
+        preflight += [f"if [ ! -f {asset} ] || [ ! {flag} {asset} ]; then",
+                      f"  printf '%s\\n' {message} >&2", "  exit 78", "fi"]
+    script = "\n".join(["set -eu", *preflight, body])
+    # The exec chain keeps the PID the controller owns. The sealed profile
+    # supplies runtime options after this boundary, including explicit traces.
+    shell_env = shlex.join([f"HOME={home}", f"PATH={HELPER_PATH}"])
+    return f'#!/bin/sh\nexec /usr/bin/env -i {shell_env} /bin/sh -c {shlex.quote(script)} "$0" "$@"\n'
+
+
+def snapshot_helper(out):
+    scripts = out / "helper/scripts"
+    scripts.mkdir(parents=True)
+    files = [scripts / name for name in HELPER_FILES]
+    for path in files:
+        shutil.copyfile(SCRIPTS / path.name, path)
+    manifest = scripts.parent / "model-manifest.json"
+    shutil.copyfile(SCRIPTS.parent / "models/manifest.json", manifest)
+    return scripts, [*files, manifest]
 
 
 def bank_model_identity(original, scripts):
@@ -67,9 +101,11 @@ def stage(out, worker, expected, trace, profile, control, controller, pinned_dra
           combined_mlx, dense_ssm, no_stage_timing):
     seal = json.loads((profile / "identities.json").read_text())
     launcher = profile / "runner.sh"
+    runner = Path(seal["runner"])
+    terminal_worker = Path(seal["native_worker"])
     for path, value in ((launcher, seal["launcher_sha256"]),
-                        (Path(seal["runner"]), seal["runner_sha256"]),
-                        (Path(seal["native_worker"]), seal["native_worker_sha256"]),
+                        (runner, seal["runner_sha256"]),
+                        (terminal_worker, seal["native_worker_sha256"]),
                         (worker, expected)):
         assert digest(path) == value, f"identity mismatch: {path}"
     if mlxc is not None:
@@ -83,6 +119,7 @@ def stage(out, worker, expected, trace, profile, control, controller, pinned_dra
         assert digest(jaccl) == JACCL_SHA, f"identity mismatch: {jaccl}"
     assert worker.is_file() and worker.stat().st_mode & 0o111
     out.mkdir()
+    scripts, helper_files = snapshot_helper(out)
     script = launcher.read_text()
     substitutions = (("NEMO_MLX_AUDIO_BANK", acoustic, "acoustic-bank"),
                      ("NEMO_MLX_PREFIX_BANK_DIR", prefix, "prefix-bank"))
@@ -93,20 +130,21 @@ def stage(out, worker, expected, trace, profile, control, controller, pinned_dra
         if var == "NEMO_MLX_AUDIO_BANK":
             assert digest(src / "manifest.json") == seal["audio_bank_manifest_sha256"]
         dst = out / directory
-        bind(src, dst, SCRIPTS)
+        bind(src, dst, scripts)
         script = script.replace(old, environment(key, dst))
     marker = "  unset NEMO_MLX_SCRIPT\n"
     assert script.count(marker) == 1
-    script = script.replace(marker, environment("  export NEMO_MLX_SCRIPT=", SCRIPTS / "mlx-serve.py") + "\n")
+    script = script.replace(marker, environment("  export NEMO_MLX_SCRIPT=", scripts / "mlx-serve.py") + "\n")
     executable(out / "profile.sh", script)
     outer = control.read_text()
     if no_stage_timing:
         stages = "export NEMO_MLX_STAGES=1"
         assert outer.count(stages) == 1
         outer = outer.replace(stages, "unset NEMO_MLX_STAGES")
-    terminal = outer if no_stage_timing else f'#!/bin/sh\nexec {shlex.quote(str(control))} "$@"\n'
+    terminal = outer
     original_worker = environment("export NEMO_RUST_VERIFIER=", seal["native_worker"])
-    assert outer.count(original_worker) == 1 and outer.count(str(launcher)) == 1
+    original_exec = f'exec {shlex.quote(str(launcher))} "$@"'
+    assert outer.splitlines().count(original_worker) == outer.splitlines().count(original_exec) == 1
     replacement = environment("export NEMO_RUST_VERIFIER=", worker)
     replacement += "\nexport NEMO_RUST_VERIFIER_CACHED_RECOVERY=1"
     if pinned_draft:
@@ -121,15 +159,23 @@ def stage(out, worker, expected, trace, profile, control, controller, pinned_dra
         replacement += "\nexport NEMO_RUST_VERIFIER_MLX_SSM_DENSE=1"
     if trace is not None:
         replacement += "\n" + environment("export NEMO_NVR3_TRACE_DIR=", trace)
-    outer = outer.replace(original_worker, replacement).replace(str(launcher),
-                                                               shlex.quote(str(out / "profile.sh")))
-    executable(out / "run-helper.sh", outer)
-    executable(out / "terminal-control.sh", terminal)
+    candidate_exec = f'exec {shlex.quote(str(out / "profile.sh"))} "$@"'
+    outer = outer.replace(original_worker + "\n", replacement + "\n").replace(original_exec, candidate_exec)
+    common_checks = [("-x", runner)]
+    terminal_checks = [*common_checks, ("-x", terminal_worker), ("-x", launcher)]
+    candidate_checks = [*common_checks, ("-x", worker), ("-x", out / "profile.sh")]
+    if mlxc is not None:
+        candidate_checks.append(("-r", library))
+    if combined_mlx is not None:
+        candidate_checks.append(("-r", mlx_runtime))
+    if dense_ssm:
+        candidate_checks.append(("-r", jaccl))
+    home = pwd.getpwuid(os.getuid()).pw_dir
+    executable(out / "run-helper.sh", sealed_entrypoint(outer, home, candidate_checks))
+    executable(out / "terminal-control.sh", sealed_entrypoint(terminal, home, terminal_checks))
     files = (out / "run-helper.sh", out / "profile.sh", out / "terminal-control.sh",
-             worker, controller, SCRIPTS / "mlx-serve.py", SCRIPTS / "mlx-serve.py.lock",
-             SCRIPTS / "nemo_native_verifier.py", SCRIPTS / "nemo_cached_verifier.py",
-             SCRIPTS / "nemo_mtp.py", out / "acoustic-bank/manifest.json",
-             out / "prefix-bank/receipt.json")
+             worker, terminal_worker, runner, launcher, controller, *helper_files,
+             out / "acoustic-bank/manifest.json", out / "prefix-bank/receipt.json")
     if mlxc is not None:
         files += (library,)
     if combined_mlx is not None:
@@ -144,6 +190,7 @@ def stage(out, worker, expected, trace, profile, control, controller, pinned_dra
                "dense_ssm": dense_ssm,
                "stage_timing": not no_stage_timing,
                "experimental_trace": str(trace) if trace else None,
+               "launch_environment": {"HOME": home, "PATH": HELPER_PATH},
                "sha256": {str(path): digest(path) for path in files}}
     (out / "identities.json").write_text(json.dumps(receipt, indent=2) + "\n")
 
