@@ -67,3 +67,9 @@ uv run --no-project python experiments/native-continuation/stage_profile.py \
 ```
 
 The first command applies the two retained patches and records every compiled source fingerprint, the linked MLX library, and the rebuilt worker SHA in `worker.json`. The second consumes that receipt and stages the combined settings. To test a boundary fix against this same integration, pass `--boundary-patch` and that candidate's expected worker SHA to the build step. Point replay at the new staging directory's `run-helper.sh`.
+
+## Dense projection and exact cached recurrent state
+
+The `exact-dense` variant adds `patches/pinned-dense-ssm.patch` to the combined worker. It borrows the worker's existing Metal weight buffers for pinned MLX dense projection and convolution. This preserves the cached recurrent path's numerical results without copying another set of weights. Captured initial passes and the first two repairs of two field-shaped cases matched all 52 blocks and cached state. Later replay qualifies the candidate's controller behavior and performance.
+
+Use the combined commands with `--variant exact-dense` and expected worker SHA-256 `b6458fdccdfb9bfc7f115f27e3f88e65250fa9891d176424c213bfc0d2dcdc7a`. Its build receipt automatically selects dense SSM and checks the pinned MLX and Jaccl dylibs. Pass `--no-stage-timing` to stage both candidate and terminal control for paced measurement with stage timing disabled. The candidate still records the actual route, per-pass offer and acceptance counts, native EOS, and elapsed native scoring time.

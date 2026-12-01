@@ -15,6 +15,7 @@ PATCHES = {
     "archived": (),
     "pinned-sdpa": ("pinned-sdpa.patch",),
     "combined": ("pinned-sdpa.patch", "combined-experts-ssd.patch"),
+    "exact-dense": ("pinned-sdpa.patch", "combined-experts-ssd.patch", "pinned-dense-ssm.patch"),
 }
 MLX_SHA = "d8c9393d584e781393c3effccfccd8ba85ad0c70264edaf9f897dca9875375c6"
 
@@ -68,9 +69,10 @@ def main():
     parser.add_argument("--boundary-patch", type=Path)
     parser.add_argument("--expect-worker-sha256")
     args = parser.parse_args()
-    if (args.variant == "combined") != bool(args.mlx_root):
-        parser.error("only the combined worker needs --mlx-root")
-    if args.boundary_patch and args.variant != "combined":
+    uses_mlx = args.variant in ("combined", "exact-dense")
+    if uses_mlx != bool(args.mlx_root):
+        parser.error("--mlx-root is required for the combined and dense workers")
+    if args.boundary_patch and not uses_mlx:
         parser.error("the boundary fix applies to the combined source")
     build(args.output.absolute(), args.variant,
           args.mlx_root.resolve(strict=True) if args.mlx_root else None,

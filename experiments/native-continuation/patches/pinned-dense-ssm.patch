@@ -1,0 +1,307 @@
+diff --git a/src/cached_ssd.cc b/src/cached_ssd.cc
+--- a/src/cached_ssd.cc
++++ b/src/cached_ssd.cc
+@@ -194,3 +194,65 @@
+         return 1;
+     }
+ }
++
++// The worker retains these MTLBuffers through synchronous evaluation. The MLX
++// Metal backend borrows their original allocations. No weight arrays are copied.
++array borrow_bf16(void* buffer, ml::Shape shape) {
++    return array(ml::allocator::Data(ml::allocator::Buffer(buffer),
++        [](ml::allocator::Buffer) {}), std::move(shape), ml::bfloat16);
++}
++
++const auto silu = ml::compile([](const std::vector<array>& inputs) {
++    return std::vector<array>{inputs[0] * ml::sigmoid(inputs[0])};
++});
++
++extern "C" int nemo_mamba_project(
++    int rows, void* input, void* norm, void* weight, void* history,
++    void* conv_weight, void* conv_bias, uint16_t* projected, uint16_t* convolved
++) noexcept {
++    try {
++        ml::set_default_device(ml::Device::gpu);
++        auto x = ml::fast::rms_norm(borrow_bf16(input, {1, rows, 2688}),
++            borrow_bf16(norm, {2688}), 1.e-5f);
++        auto projection = ml::matmul(x, ml::transpose(borrow_bf16(weight, {proj_width, 2688})));
++        auto conv = ml::slice(projection, {0, 0, 4096}, {1, rows, 4096 + conv_width});
++        auto padding = history ? borrow_bf16(history, {1, 3, conv_width})
++                               : ml::zeros({1, 3, conv_width}, ml::bfloat16);
++        auto padded = ml::concatenate({padding, conv}, 1);
++        auto preactivation = ml::conv1d(padded,
++            borrow_bf16(conv_weight, {conv_width, 4, 1}), 1, 0, 1, conv_width);
++        auto convolution = silu({preactivation + borrow_bf16(conv_bias, {conv_width})})[0];
++        ml::eval(projection, convolution);
++        std::memcpy(projected, projection.data<uint16_t>(), projection.nbytes());
++        std::memcpy(convolved, convolution.data<uint16_t>(), convolution.nbytes());
++        return 0;
++    } catch (const std::exception& error) {
++        std::fprintf(stderr, "[mamba-project] %s\n", error.what());
++        return 1;
++    }
++}
++
++extern "C" int nemo_mamba_merge(
++    int rows, void* scan, void* projection, void* residual, void* norm,
++    void* weight, uint16_t* output
++) noexcept {
++    try {
++        constexpr int width = heads * hidden;
++        auto state = ml::astype(borrow_bf16(scan, {1, rows, width}), ml::float32);
++        auto gate = ml::slice(borrow_bf16(projection, {1, rows, proj_width}),
++            {0, 0, 0}, {1, rows, width});
++        auto activated = state * silu({ml::astype(gate, ml::float32)})[0];
++        auto normalized = ml::fast::rms_norm(ml::reshape(activated, {1, rows, 8, 512}),
++            std::nullopt, 1.e-5f);
++        auto scaled = ml::astype(ml::flatten(normalized, -2, -1) * borrow_bf16(norm, {width}),
++            ml::bfloat16);
++        auto y = ml::matmul(scaled, ml::transpose(borrow_bf16(weight, {2688, width})));
++        auto merged = ml::contiguous(y + borrow_bf16(residual, {1, rows, 2688}));
++        ml::eval(merged);
++        std::memcpy(output, merged.data<uint16_t>(), merged.nbytes());
++        return 0;
++    } catch (const std::exception& error) {
++        std::fprintf(stderr, "[mamba-merge] %s\n", error.what());
++        return 1;
++    }
++}
+diff --git a/src/cached_ssd.rs b/src/cached_ssd.rs
+--- a/src/cached_ssd.rs
++++ b/src/cached_ssd.rs
+@@ -2,7 +2,7 @@
+ use crate::{Buffer, Mamba, Submission, Verifier, Window, size};
+ use anyhow::{Result, bail, ensure};
+ use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+-use std::ptr::null;
++use std::{ffi::c_void, ptr::null};
+ 
+ const STATE_FLOATS: usize = 64 * 64 * 128;
+ const CONV_ROW_BYTES: usize = 6144 * 2;
+@@ -20,6 +20,30 @@
+         end: *mut f32,
+         cpu: bool,
+     ) -> i32;
++    fn nemo_mamba_project(
++        rows: i32,
++        input: *mut c_void,
++        norm: *mut c_void,
++        weight: *mut c_void,
++        history: *mut c_void,
++        conv_weight: *mut c_void,
++        conv_bias: *mut c_void,
++        projected: *mut u16,
++        convolved: *mut u16,
++    ) -> i32;
++    fn nemo_mamba_merge(
++        rows: i32,
++        scan: *mut c_void,
++        projection: *mut c_void,
++        residual: *mut c_void,
++        norm: *mut c_void,
++        weight: *mut c_void,
++        output: *mut u16,
++    ) -> i32;
++}
++
++fn metal_pointer(buffer: &Buffer) -> *mut c_void {
++    objc2::rc::Retained::as_ptr(buffer).cast_mut().cast()
+ }
+ 
+ pub(crate) enum Mode {
+@@ -98,17 +122,11 @@
+             skip: w("skip"),
+         };
+         let prior = slot.as_ref();
++        let exact = r <= 64
++            && std::env::var_os("NEMO_RUST_VERIFIER_MLX_SSM_DENSE")
++                .is_some_and(|value| value == "1");
+ 
+         let ((projection, conv, history), submitted) = self.submit(|e| {
+-            let x = self.scratch(r * 2688 * 2)?;
+-            self.run(
+-                e,
+-                "norm",
+-                &[hidden, w("norm"), &x],
+-                &[2688],
+-                size(r * 672, 1, 1),
+-                size(672, 1, 1),
+-            );
+             let history = prior
+                 .map(|prior| {
+                     let tail = self.scratch(3 * CONV_ROW_BYTES)?;
+@@ -123,27 +141,59 @@
+                     Ok::<_, anyhow::Error>(tail)
+                 })
+                 .transpose()?;
+-            let projection = self.linear(e, &x, &format!("{i}.in"), r, 2688, 10304)?;
+             let conv = self.scratch(r * CONV_ROW_BYTES)?;
+-            self.run(
+-                e,
+-                "convolution",
+-                &[
+-                    &projection,
+-                    w("conv"),
+-                    w("bias"),
+-                    &conv,
+-                    history.as_ref().unwrap_or(dummy),
+-                ],
+-                &[u32::from(history.is_some())],
+-                size(6144, r, 1),
+-                size(64, 1, 1),
+-            );
++            let projection = if exact {
++                self.scratch(r * 10304 * 2)?
++            } else {
++                let x = self.scratch(r * 2688 * 2)?;
++                self.run(
++                    e,
++                    "norm",
++                    &[hidden, w("norm"), &x],
++                    &[2688],
++                    size(r * 672, 1, 1),
++                    size(672, 1, 1),
++                );
++                let projection = self.linear(e, &x, &format!("{i}.in"), r, 2688, 10304)?;
++                self.run(
++                    e,
++                    "convolution",
++                    &[
++                        &projection,
++                        w("conv"),
++                        w("bias"),
++                        &conv,
++                        history.as_ref().unwrap_or(dummy),
++                    ],
++                    &[u32::from(history.is_some())],
++                    size(6144, r, 1),
++                    size(64, 1, 1),
++                );
++                projection
++            };
+             Ok((projection, conv, history))
+         })?;
+         submitted.command.waitUntilCompleted();
+         submitted.check()?;
+         submitted.log("mamba_projection");
++        if exact {
++            // The preceding native command and convolution history are complete.
++            // The library retains no buffer past the synchronous call.
++            let status = unsafe {
++                nemo_mamba_project(
++                    r as i32,
++                    metal_pointer(hidden),
++                    metal_pointer(w("norm")),
++                    metal_pointer(w("in")),
++                    history.as_ref().map_or(std::ptr::null_mut(), metal_pointer),
++                    metal_pointer(w("conv")),
++                    metal_pointer(w("bias")),
++                    projection.contents().as_ptr().cast(),
++                    conv.contents().as_ptr().cast(),
++                )
++            };
++            ensure!(status == 0, "pinned MLX Mamba input projection failed");
++        }
+ 
+         let initial = if let Some(prior) = prior {
+             if !window.rejected {
+@@ -169,27 +219,44 @@
+         let end = self.scratch(state_bytes)?;
+         scan.run(r, &projection, &conv, initial.as_ref(), Some(&out), &end)?;
+         let history = history.map_or_else(|| self.buffer(&[0; 3 * CONV_ROW_BYTES]), Ok)?;
+-        let (y, submitted) = self.submit(|e| {
+-            let gate = self.scratch(r * 4096 * 2)?;
+-            self.run(
+-                e,
+-                "gate_norm",
+-                &[&out, &projection, w("gate_norm"), &gate],
+-                &[],
+-                size(8 * 128, r, 1),
+-                size(128, 1, 1),
+-            );
+-            let y = self.linear(e, &gate, &format!("{i}.out"), r, 4096, 2688)?;
+-            self.run(
+-                e,
+-                "residual",
+-                &[&y, hidden],
+-                &[],
+-                size(r * 2688, 1, 1),
+-                size(128, 1, 1),
+-            );
+-            Ok(y)
+-        })?;
++        let (y, submitted) = if exact {
++            let y = self.scratch(r * 2688 * 2)?;
++            let status = unsafe {
++                nemo_mamba_merge(
++                    r as i32,
++                    metal_pointer(&out),
++                    metal_pointer(&projection),
++                    metal_pointer(hidden),
++                    metal_pointer(w("gate_norm")),
++                    metal_pointer(w("out")),
++                    y.contents().as_ptr().cast(),
++                )
++            };
++            ensure!(status == 0, "pinned MLX Mamba output projection failed");
++            (y, submitted)
++        } else {
++            self.submit(|e| {
++                let gate = self.scratch(r * 4096 * 2)?;
++                self.run(
++                    e,
++                    "gate_norm",
++                    &[&out, &projection, w("gate_norm"), &gate],
++                    &[],
++                    size(8 * 128, r, 1),
++                    size(128, 1, 1),
++                );
++                let y = self.linear(e, &gate, &format!("{i}.out"), r, 4096, 2688)?;
++                self.run(
++                    e,
++                    "residual",
++                    &[&y, hidden],
++                    &[],
++                    size(r * 2688, 1, 1),
++                    size(128, 1, 1),
++                );
++                Ok(y)
++            })?
++        };
+         *slot = Some(Mamba {
+             projection,
+             convolution: conv,
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -956,7 +956,28 @@
+                         let Some(Layer::Mamba(slot)) = layer else {
+                             anyhow::bail!("missing cached Mamba state");
+                         };
+-                        self.mamba_ssd(&hidden, start, r, window, slot)?
++                        let result = self.mamba_ssd(&hidden, start, r, window, slot)?;
++                        if let Some(dir) = block_trace.as_deref().filter(|_| start == 0) {
++                            let state = slot.as_ref().expect("Mamba updated");
++                            let stages = [
++                                ("mamba-initial.f32", state.initial.as_ref()),
++                                ("mamba-end.f32", Some(&state.end)),
++                                ("mamba-project.bf16", Some(&state.projection)),
++                                ("mamba-conv.bf16", Some(&state.convolution)),
++                            ];
++                            for (name, buffer) in stages {
++                                if let Some(buffer) = buffer {
++                                    let bytes = unsafe {
++                                        std::slice::from_raw_parts(
++                                            buffer.contents().as_ptr().cast(),
++                                            buffer.length(),
++                                        )
++                                    };
++                                    fs::write(Path::new(dir).join(name), bytes)?;
++                                }
++                            }
++                        }
++                        result
+                     } else {
+                         self.short_attention(
+                             &hidden,
