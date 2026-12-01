@@ -5,6 +5,7 @@ import os
 from select import select
 import struct
 import subprocess
+from threading import RLock, Thread
 import time
 
 
@@ -23,6 +24,7 @@ class CachedVerifier:
     def __init__(self, executable, weights, admission, *, pinned_draft=False):
         self.admission = admission
         self.pinned_draft = pinned_draft
+        self._wire = RLock()
         flag = "--cached" if pinned_draft else "--cached-hidden"
         greeting = b"NVR2" if pinned_draft else b"NVR3"
         self.child = subprocess.Popen(
@@ -39,19 +41,26 @@ class CachedVerifier:
         except BaseException:
             self.close()
             raise
-        atexit.register(self.close)
+        atexit.register(self.close, _at_exit=True)
 
-    def close(self):
-        if self.closed:
-            return
-        self.closed = True
-        self.child.stdin.close()
-        self.child.stdout.close()
-        try:
-            self.child.wait(timeout=.25)
-        except subprocess.TimeoutExpired:
-            self.child.kill()
-            self.child.wait()
+    def close(self, *, _at_exit=False):
+        with self._wire:
+            if self.closed:
+                return
+            self.closed = True
+            if not _at_exit:
+                atexit.unregister(self.close)
+            self.child.stdin.close()
+            self.child.stdout.close()
+            try:
+                self.child.wait(timeout=.25)
+            except subprocess.TimeoutExpired:
+                self.child.kill()
+                try:
+                    self.child.wait(timeout=.25)
+                except subprocess.TimeoutExpired:
+                    if not _at_exit:
+                        Thread(target=self.child.wait, daemon=True).start()
 
     def _remaining(self, deadline):
         remaining = deadline - time.monotonic()
@@ -74,7 +83,7 @@ class CachedVerifier:
         return result
 
     def _write(self, payload, deadline):
-        remaining = memoryview(payload).cast("B")
+        remaining = memoryview(payload)
         while remaining:
             if not select([], [self.writer], [], self._remaining(deadline))[1]:
                 raise TimeoutError("native continuation write deadline")
@@ -84,15 +93,32 @@ class CachedVerifier:
                 continue
 
     def request(self, deadline, rows, heads, prefix, payload, vocabulary):
+        payload = memoryview(payload)
         if (not 0 <= prefix < MAX_ROWS or not 1 <= heads <= rows
-                or prefix + rows > MAX_ROWS or memoryview(payload).nbytes != rows * WIDTH * 2):
+                or prefix + rows > MAX_ROWS or payload.nbytes != rows * WIDTH * 2):
             raise ContinuationDeclined("context_limit")
-        self._write(struct.pack("<III", rows, heads, prefix), deadline)
-        self._write(payload, deadline)
-        ids = struct.unpack(f"<{heads}I", self._read(heads * 4, deadline))
-        if any(token >= vocabulary for token in ids):
-            raise RuntimeError("invalid native continuation token")
-        return ids, None if self.pinned_draft else self._read(rows * WIDTH * 2, deadline)
+        if not payload.c_contiguous:
+            raise ContinuationDeclined("input_layout")
+        payload = payload.cast("B")
+        header = struct.pack("<III", rows, heads, prefix)
+        if not self._wire.acquire(blocking=False):
+            raise ContinuationDeclined("worker_busy")
+        try:
+            if self.closed:
+                raise RuntimeError("native continuation worker closed")
+            try:
+                self._write(header, deadline)
+                self._write(payload, deadline)
+                ids = struct.unpack(f"<{heads}I", self._read(heads * 4, deadline))
+                if any(token >= vocabulary for token in ids):
+                    raise RuntimeError("invalid native continuation token")
+                return ids, None if self.pinned_draft else self._read(rows * WIDTH * 2, deadline)
+            except BaseException:
+                # An interrupted frame can leave both the pipe and remote cache out of sync.
+                self.close()
+                raise
+        finally:
+            self._wire.release()
 
 
 class CachedRequest:
