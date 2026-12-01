@@ -38,6 +38,7 @@ def build(out, variant, mlx_root, boundary_patches, expected):
         subprocess.run(["git", "apply", str(patch)], cwd=source, check=True)
     target = out / "target"
     environment = dict(os.environ, CARGO_TARGET_DIR=str(target))
+    environment.pop("NEMO_MAMBA_FAULT_TEST_BUILD", None)
     if mlx_root:
         environment["NEMO_MLX_ROOT"] = str(mlx_root)
     with (out / "build.log").open("w") as log:

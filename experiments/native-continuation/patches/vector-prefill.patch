@@ -1,0 +1,116 @@
+diff --git a/src/main.rs b/src/main.rs
+index 0bc4e17..e6ecc0b 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -86,9 +86,18 @@ struct Verifier {
+     short_expert: Option<mlx_expert::GatherQmv>,
+     cached_ssd: cached_ssd::Mode,
+     async_ssd: bool,
++    vector_prefill_scan: bool,
+     sdpa_trace: Option<PathBuf>,
+     short_sdpa: Option<mlx_short_sdpa::ShortSdpa>,
+ }
++fn prefill_scan_pipeline(enabled: bool, prepared_hit: bool) -> &'static str {
++    if enabled && prepared_hit {
++        "scan_prefill_vector"
++    } else {
++        "scan"
++    }
++}
++
+ fn size(x: usize, y: usize, z: usize) -> MTLSize {
+     MTLSize {
+         width: x,
+@@ -185,6 +194,8 @@ impl Verifier {
+             short_expert,
+             cached_ssd: cached_ssd::Mode::from_env()?,
+             async_ssd,
++            vector_prefill_scan: std::env::var_os("NEMO_RUST_VERIFIER_VECTOR_PREFILL_SCAN")
++                .is_some_and(|value| value == "1"),
+             sdpa_trace,
+             short_sdpa,
+             packed_projections: HashMap::new(),
+@@ -214,7 +225,9 @@ impl Verifier {
+                 .device
+                 .newLibraryWithSource_options_error(&NSString::from_str(&source), Some(&options))
+                 .map_err(|e| anyhow::anyhow!("{e}"))?;
+-            for name in names.split_whitespace() {
++            let vector_scan =
++                (key.is_empty() && this.vector_prefill_scan).then_some("scan_prefill_vector");
++            for name in names.split_whitespace().chain(vector_scan) {
+                 let f = lib
+                     .newFunctionWithName(&NSString::from_str(name))
+                     .context("missing Metal function")?;
+@@ -562,7 +575,7 @@ impl Verifier {
+                     .transpose()?;
+                 self.run(
+                     e,
+-                    "scan",
++                    prefill_scan_pipeline(self.vector_prefill_scan, prepared.is_some()),
+                     &[
+                         &conv,
+                         &scan_parameters,
+@@ -1360,3 +1373,16 @@ fn main() -> Result<()> {
+         tx.flush()?;
+     }
+ }
++
++#[cfg(test)]
++mod vector_prefill_tests {
++    use super::prefill_scan_pipeline;
++
++    #[test]
++    fn vector_scan_requires_an_opted_in_prepared_hit() {
++        assert_eq!(prefill_scan_pipeline(true, true), "scan_prefill_vector");
++        assert_eq!(prefill_scan_pipeline(false, true), "scan");
++        assert_eq!(prefill_scan_pipeline(true, false), "scan");
++        assert_eq!(prefill_scan_pipeline(false, false), "scan");
++    }
++}
+diff --git a/src/verify.metal b/src/verify.metal
+index 15115fd..e04067c 100644
+--- a/src/verify.metal
++++ b/src/verify.metal
+@@ -126,6 +126,42 @@ kernel void scan(device const bfloat *conv, device const float2 *parameters,
+             final_state[offset + j] = state[j];
+ }
+ 
++// Each B/C group starts at a multiple of four BF16 values. Only the
++// input loads change from scan; keep the update, reduction and state stores.
++kernel void scan_prefill_vector(device const bfloat *conv, device const float2 *parameters,
++                 device const bfloat *skip, device bfloat *y,
++                 device const float *initial, device float *final_state,
++                 constant uint4 &p, uint3 pos [[thread_position_in_grid]]) {
++    uint lane = pos.x, d = pos.y, h = pos.z;
++    uint offset = (h * 64 + d) * 128 + lane * 4;
++    float state[4] = {0, 0, 0, 0};
++    if (p.y)
++        for (uint j = 0; j < 4; j++)
++            state[j] = initial[offset + j];
++    for (uint t = 0; t < p.x; t++) {
++        float2 step = parameters[t * 64 + h];
++        float dt = step.x, decay = step.y;
++        float x = float(conv[t * 6144 + h * 64 + d]);
++        uint s = (h / 8) * 128 + lane * 4;
++        bfloat4 b = *(device const bfloat4 *)(conv + t * 6144 + 4096 + s);
++        bfloat4 c = *(device const bfloat4 *)(conv + t * 6144 + 5120 + s);
++        float sum = 0;
++        for (uint j = 0; j < 4; j++) {
++            state[j] = decay * state[j] + (x * dt) * float(b[j]);
++            if (p.z)
++                sum += state[j] * float(c[j]);
++        }
++        if (p.z) {
++            sum = simd_sum(sum);
++            if (lane == 0)
++                y[t * 4096 + h * 64 + d] = bfloat(sum + x * float(skip[h]));
++        }
++    }
++    if (p.w)
++        for (uint j = 0; j < 4; j++)
++            final_state[offset + j] = state[j];
++}
++
+ kernel void keep_history(device const bfloat *history, device const bfloat *projected,
+                          device bfloat *output, constant uint &keep,
+                          uint2 p [[thread_position_in_grid]]) {

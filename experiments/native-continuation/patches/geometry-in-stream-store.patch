@@ -1,0 +1,296 @@
+diff --git a/build.rs b/build.rs
+--- a/build.rs
++++ b/build.rs
+@@ -6,16 +6,16 @@
+     );
+     let object = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR")).join("cached_ssd.o");
+     println!("cargo:rerun-if-env-changed=NEMO_MLX_ROOT");
++    println!("cargo:rerun-if-env-changed=NEMO_MAMBA_FAULT_TEST_BUILD");
+     println!("cargo:rerun-if-changed=src/cached_ssd.cc");
+-    let status = Command::new("xcrun")
+-        .args([
+-            "clang++",
+-            "-std=c++20",
+-            "-O2",
+-            "-c",
+-            "src/cached_ssd.cc",
+-            "-o",
+-        ])
++    let mut compiler = Command::new("xcrun");
++    if env::var("NEMO_MAMBA_FAULT_TEST_BUILD").as_deref() == Ok("1") {
++        compiler.arg("clang++").arg("-DNEMO_MAMBA_FAULT_INJECTION");
++    } else {
++        compiler.arg("clang++");
++    }
++    let status = compiler
++        .args(["-std=c++20", "-O2", "-c", "src/cached_ssd.cc", "-o"])
+         .arg(&object)
+         .arg("-I")
+         .arg(mlx.join("include"))
+diff --git a/src/cached_ssd.cc b/src/cached_ssd.cc
+--- a/src/cached_ssd.cc
++++ b/src/cached_ssd.cc
+@@ -5,9 +5,11 @@
+ #include "mlx/backend/metal/event.h"
+ #include "mlx/mlx.h"
+ #include "mlx/fast.h"
++#include "mlx/primitives.h"
+ #include <algorithm>
+ #include <cstdint>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ 
+ namespace ml = mlx::core;
+@@ -201,13 +203,13 @@
+ 
+ // The worker retains these MTLBuffers through synchronous evaluation. The MLX
+ // Metal backend borrows their original allocations. No weight arrays are copied.
++ml::allocator::Data retain_metal(MTL::Buffer* buffer) {
++    auto hold = NS::RetainPtr(buffer);
++    return ml::allocator::Data(ml::allocator::Buffer(buffer), [hold](ml::allocator::Buffer) {});
++}
++
+ array borrow_metal(void* buffer, ml::Shape shape, ml::Dtype dtype) {
+-    auto* metal_buffer = static_cast<MTL::Buffer*>(buffer);
+-    metal_buffer->retain();
+-    return array(ml::allocator::Data(ml::allocator::Buffer(buffer),
+-        [](ml::allocator::Buffer held) {
+-            static_cast<MTL::Buffer*>(held.ptr())->release();
+-        }), std::move(shape), dtype);
++    return array(retain_metal(static_cast<MTL::Buffer*>(buffer)), std::move(shape), dtype);
+ }
+ 
+ array borrow_bf16(void* buffer, ml::Shape shape) {
+@@ -322,6 +324,14 @@
+ 
+ thread_local bool graphs_pending = false;
+ 
++void check_test_fault() {
++#ifdef NEMO_MAMBA_FAULT_INJECTION
++    if (std::getenv("NEMO_MAMBA_TEST_AFTER_SUBMIT")) {
++        throw std::runtime_error("test fault after Mamba producer submission");
++    }
++#endif
++}
++
+ extern "C" int nemo_mamba_graph_barrier() noexcept {
+     try {
+         // Rust invokes this only after waiting for the downstream logits.
+@@ -335,15 +345,70 @@
+     }
+ }
+ 
+-extern "C" void* nemo_mamba_enqueue(const AsyncScan* context) noexcept {
++class StoreTrackedBuffer final : public ml::UnaryPrimitive {
++ public:
++    StoreTrackedBuffer(ml::Stream stream, MTL::Buffer* destination)
++        : ml::UnaryPrimitive(stream), destination_(NS::RetainPtr(destination)) {}
++
++    const char* name() const override { return "NemoMambaStoreTrackedBuffer"; }
++
++    void eval_cpu(const std::vector<array>&, array&) override {
++        throw std::runtime_error("Mamba store requires Metal");
++    }
++
++    void eval_gpu(const std::vector<array>& inputs, array& output) override {
++        const auto& source = inputs.at(0);
++        if (source.nbytes() % 4 != 0 || source.nbytes() != destination_->length()) {
++            throw std::runtime_error("Mamba store byte count differs from destination");
++        }
++        static const auto pipeline = make_pipeline(ml::metal::device(stream().device).mtl_device());
++        output.set_data(retain_metal(destination_.get()));
++        auto& encoder = ml::metal::get_command_encoder(stream());
++        encoder.set_compute_pipeline_state(pipeline.get());
++        encoder.set_input_array(source, 0);
++        encoder.set_output_array(output, 1);
++        encoder.dispatch_threads(MTL::Size(source.nbytes() / 4, 1, 1), MTL::Size(128, 1, 1));
++        encoder.add_temporary(output);
++    }
++
++ private:
++    static NS::SharedPtr<MTL::ComputePipelineState> make_pipeline(MTL::Device* device) {
++        const auto* code = R"(
++            #include <metal_stdlib>
++            kernel void nemo_mamba_store(device const uint* source [[buffer(0)]],
++                                         device uint* output [[buffer(1)]],
++                                         uint index [[thread_position_in_grid]]) {
++                output[index] = source[index];
++            }
++        )";
++        NS::Error* error = nullptr;
++        auto library = NS::TransferPtr(device->newLibrary(
++            NS::String::string(code, NS::UTF8StringEncoding), nullptr, &error));
++        if (!library) throw std::runtime_error("compile native Mamba store");
++        auto function = NS::TransferPtr(library->newFunction(
++            NS::String::string("nemo_mamba_store", NS::UTF8StringEncoding)));
++        auto pipeline = NS::TransferPtr(device->newComputePipelineState(function.get(), &error));
++        if (!pipeline) throw std::runtime_error("create native Mamba store pipeline");
++        return pipeline;
++    }
++
++    NS::SharedPtr<MTL::Buffer> destination_;
++};
++
++extern "C" int nemo_mamba_enqueue(const AsyncScan* context, void** blit_command) noexcept {
++    std::vector<array> sources;
++    std::vector<array> writes;
++    bool current_graph_pending = false;
++    *blit_command = nullptr;
+     try {
+         auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+         const auto& ctx = *context;
+         const ml::Shape state_shape{1, heads, hidden, state_dim};
+         std::optional<array> initial;
+         if (ctx.initial) initial = borrow_metal(ctx.initial, state_shape, ml::float32);
+-        std::vector<array> sources;
+         std::vector<MTL::Buffer*> destinations;
++        sources.reserve(3);
++        destinations.reserve(3);
+         auto write = [&](const array& value, void* destination) {
+             sources.push_back(ml::contiguous(value));
+             destinations.push_back(static_cast<MTL::Buffer*>(destination));
+@@ -357,12 +422,30 @@
+             ctx, initial, true);
+         write(ml::astype(y, ml::bfloat16), ctx.output);
+         write(next, ctx.end);
+-        ml::async_eval(sources);
+-        auto event = sources.back().event();
+-        if (!event.valid()) throw std::runtime_error("Mamba graph has no completion event");
++        if (const char* in_stream = std::getenv("NEMO_RUST_VERIFIER_MLX_SSM_INSTREAM");
++            in_stream && std::strcmp(in_stream, "1") == 0) {
++            const auto stream = ml::default_stream(ml::Device::gpu);
++            writes.reserve(sources.size());
++            for (size_t i = 0; i != sources.size(); ++i) {
++                writes.emplace_back(sources[i].shape(), sources[i].dtype(),
++                    std::make_shared<StoreTrackedBuffer>(stream, destinations[i]),
++                    std::vector<array>{sources[i]});
++            }
++            // The copies into tracked buffers are graph ops. MLX fences their
++            // untracked inputs and Rust consumes the results on the same queue.
++            current_graph_pending = graphs_pending = true;
++            ml::async_eval(writes);
++            check_test_fault();
++            return 0;
++        }
+         auto* queue = stream_encoder().get_command_buffer()->commandQueue();
+         auto* command = queue->commandBuffer();
+         if (!command) throw std::runtime_error("Mamba blit allocation failed");
++        current_graph_pending = graphs_pending = true;
++        ml::async_eval(sources);
++        check_test_fault();
++        auto event = sources.back().event();
++        if (!event.valid()) throw std::runtime_error("Mamba graph has no completion event");
+         // MLX owns untracked source allocations. Wait on the producer event
+         // and retain those arrays until the blits into tracked Rust buffers end.
+         command->encodeWait(event.cast<ml::metal::EventImpl>().mtl_event(), event.value());
+@@ -374,12 +457,15 @@
+                 source.offset(), destinations[n], 0, source.nbytes());
+         }
+         blit->endEncoding();
+-        command->addCompletedHandler([sources = std::move(sources), event](MTL::CommandBuffer*) {});
+-        graphs_pending = true;
++        command->addCompletedHandler([sources, event](MTL::CommandBuffer*) {});
+         command->commit();
+-        return command->retain();
++        *blit_command = command->retain();
++        return 0;
+     } catch (const std::exception& error) {
+         std::fprintf(stderr, "[mamba-async] %s\n", error.what());
+-        return nullptr;
+-    }
+-}
++        // Sources stay alive until the producer drains, even if submission
++        // succeeded and no blit or native consumer was ever scheduled.
++        if (current_graph_pending) nemo_mamba_graph_barrier();
++        return 1;
++    }
++}
+diff --git a/src/cached_ssd.rs b/src/cached_ssd.rs
+--- a/src/cached_ssd.rs
++++ b/src/cached_ssd.rs
+@@ -41,7 +41,7 @@
+         output: *mut u16,
+     ) -> i32;
+     fn nemo_mamba_queue() -> *mut c_void;
+-    fn nemo_mamba_enqueue(scan: &AsyncScan) -> *mut c_void;
++    fn nemo_mamba_enqueue(scan: &AsyncScan, blit_command: &mut *mut c_void) -> i32;
+     fn nemo_mamba_graph_barrier() -> i32;
+ }
+ 
+@@ -297,17 +297,19 @@
+             };
+             // The MLX graph and the blit are committed on the producer's Metal
+             // queue. The Rust buffers track GPU hazards across command buffers.
+-            let command =
+-                unsafe { objc2::rc::Retained::from_raw(nemo_mamba_enqueue(&invocation).cast()) }
+-                    .context("asynchronous Mamba command buffer")?;
++            let mut blit = std::ptr::null_mut();
++            let status = unsafe { nemo_mamba_enqueue(&invocation, &mut blit) };
++            ensure!(status == 0, "asynchronous Mamba graph submission failed");
+             gpu_submissions.push(Submission {
+                 command: submitted.command.clone(),
+                 profile: submitted.profile,
+             });
+-            gpu_submissions.push(Submission {
+-                command,
+-                profile: None,
+-            });
++            if let Some(command) = unsafe { objc2::rc::Retained::from_raw(blit.cast()) } {
++                gpu_submissions.push(Submission {
++                    command,
++                    profile: None,
++                });
++            }
+             rolled.or(initial)
+         } else {
+             if let Some((prior, state)) = replay.zip(rolled.as_ref()) {
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1019,6 +1019,24 @@
+         bytes: &[u8],
+         r: usize,
+         heads: usize,
++        cache: Option<&mut Cache>,
++        window: Window,
++        prepared: Option<&prepared_prefix::Plan>,
++    ) -> Result<(Buffer, Buffer)> {
++        let result = self.forward_score(bytes, r, heads, cache, window, prepared);
++        if self.async_ssd && result.is_err() {
++            // Earlier layers might already have committed GPU graph work.
++            // Keep the same queue alive until that work drains or fails.
++            let _ = cached_ssd::check_graphs();
++        }
++        result
++    }
++
++    fn forward_score(
++        &self,
++        bytes: &[u8],
++        r: usize,
++        heads: usize,
+         mut cache: Option<&mut Cache>,
+         window: Window,
+         prepared: Option<&prepared_prefix::Plan>,
+@@ -1205,8 +1223,7 @@
+             };
+             fs::write(Path::new(dir).join("normalized"), bytes)?;
+         }
+-        if (window.prefix == 0 || prepared.is_some())
+-            && let Some(cache) = cache
++        if let Some(cache) = cache
+             && let Some(trace) = std::env::var_os("NEMO_PREFILL_STATE_TRACE")
+         {
+             let dir = Path::new(&trace);
+@@ -1234,8 +1251,8 @@
+                         )?;
+                     }
+                     Layer::Attention(Some((keys, values))) => {
+-                        write("keys.bf16", keys, plan_rows * 256 * 2)?;
+-                        write("values.bf16", values, plan_rows * 256 * 2)?;
++                        write("keys.bf16", keys, (window.prefix + r) * 256 * 2)?;
++                        write("values.bf16", values, (window.prefix + r) * 256 * 2)?;
+                     }
+                     _ => (),
+                 }

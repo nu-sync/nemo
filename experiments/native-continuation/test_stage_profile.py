@@ -93,6 +93,9 @@ class LauncherTests(unittest.TestCase):
             "NEMO_RUST_VERIFIER_MLX_SSM": "1",
             "NEMO_RUST_VERIFIER_NATIVE_MAMBA_DENSE": "1",
             "NEMO_RUST_VERIFIER_MLX_SSM_ASYNC": "1",
+            "NEMO_RUST_VERIFIER_MLX_SSM_INSTREAM": "1",
+            "NEMO_RUST_VERIFIER_VECTOR_PREFILL_SCAN": "1",
+            "NEMO_MAMBA_FAULT_TEST_BUILD": "1",
             "NEMO_RUST_VERIFIER_PREPARED_PREFIX": str(self.foreign),
             "NEMO_RUST_VERIFIER_PREPARED_ROWS": "161",
             "NEMO_RUST_VERIFIER_PREPARED_GEOMETRY": "1",
@@ -126,13 +129,14 @@ class LauncherTests(unittest.TestCase):
 
     def stage(self, name, *, pinned=False, trace=None, mlxc=None, mlx=None, dense=False,
               no_stage_timing=True, repair_only=False, native_mamba=False, prepared=None,
-              async_ssm=False, prepared_geometry=False):
+              async_ssm=False, prepared_geometry=False, in_stream_store=False, vector_prefill_scan=False):
         out = self.root / name
         with (patch.object(profile, "bank_model_identity", return_value={}),
               patch.object(profile, "SCRIPTS", self.runtime_source)):
             profile.stage(out, self.worker, profile.digest(self.worker), trace,
                           self.qualified, self.control, self.worker, pinned, mlxc, mlx, dense,
-                          no_stage_timing, repair_only, native_mamba, prepared, async_ssm, prepared_geometry)
+                          no_stage_timing, repair_only, native_mamba, prepared, async_ssm,
+                          prepared_geometry, in_stream_store, vector_prefill_scan)
         return out
 
     def run_launcher(self, launcher, poisoned=False):
@@ -173,6 +177,8 @@ class LauncherTests(unittest.TestCase):
             self.assertNotIn("UV_CACHE_DIR", environment)
             self.assertNotIn("NEMO_RUST_VERIFIER_NATIVE_MAMBA_DENSE", environment)
             self.assertNotIn("NEMO_RUST_VERIFIER_MLX_SSM_ASYNC", environment)
+            self.assertNotIn("NEMO_RUST_VERIFIER_MLX_SSM_INSTREAM", environment)
+            self.assertNotIn("NEMO_RUST_VERIFIER_VECTOR_PREFILL_SCAN", environment)
             self.assertNotIn("NEMO_RUST_VERIFIER_PREPARED_PREFIX", environment)
             self.assertNotIn("NEMO_RUST_VERIFIER_PREPARED_ROWS", environment)
             self.assertNotIn("NEMO_RUST_VERIFIER_PREPARED_GEOMETRY", environment)
@@ -298,6 +304,35 @@ class LauncherTests(unittest.TestCase):
         receipt = json.loads((out / "identities.json").read_text())
         self.assertTrue(receipt["async_ssm"])
         self.assertIsNone(receipt["prepared_prefill_rows"])
+
+    def test_in_stream_store_and_vector_scan_can_be_sealed_independently(self):
+        mlx = self.root / "libmlx.dylib"
+        mlxc = self.root / "libmlxc.dylib"
+        jaccl = self.root / "libjaccl.dylib"
+        prefix = self.root / "fixed-prefix.bf16"
+        for asset in (mlx, mlxc, jaccl, prefix):
+            asset.write_text(asset.name)
+        options = dict(mlxc=(mlxc, profile.digest(mlxc)), mlx=(mlx, profile.digest(mlx)),
+                       dense=True, repair_only=True, native_mamba=True, async_ssm=True,
+                       prepared=(prefix, profile.digest(prefix)), prepared_geometry=True)
+        with patch.object(profile, "JACCL_SHA", profile.digest(jaccl)):
+            store = self.stage("in stream", in_stream_store=True, **options)
+            vector = self.stage("vector prefill", vector_prefill_scan=True, **options)
+            combined = self.stage("combined", in_stream_store=True, vector_prefill_scan=True, **options)
+        cases = ((store, True, False), (vector, False, True), (combined, True, True))
+        for out, store_enabled, vector_enabled in cases:
+            with self.subTest(profile=out.name):
+                candidate = self.assert_same_environment(out / "run-helper.sh")
+                self.assertEqual(candidate["NEMO_RUST_VERIFIER_MLX_SSM_ASYNC"], "1")
+                self.assertEqual(candidate["NEMO_RUST_VERIFIER_PREPARED_GEOMETRY"], "1")
+                self.assertEqual(candidate.get("NEMO_RUST_VERIFIER_MLX_SSM_INSTREAM"),
+                                 "1" if store_enabled else None)
+                self.assertEqual(candidate.get("NEMO_RUST_VERIFIER_VECTOR_PREFILL_SCAN"),
+                                 "1" if vector_enabled else None)
+                self.assertNotIn("NEMO_MAMBA_FAULT_TEST_BUILD", candidate)
+                receipt = json.loads((out / "identities.json").read_text())
+                self.assertEqual(receipt["in_stream_ssm_store"], store_enabled)
+                self.assertEqual(receipt["vector_prefill_scan"], vector_enabled)
 
     def test_moved_runtime_library_fails_before_launching_any_candidate(self):
         mlxc = self.root / "libmlxc.dylib"
