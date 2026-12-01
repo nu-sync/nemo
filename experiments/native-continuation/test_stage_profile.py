@@ -34,7 +34,7 @@ class LauncherTests(unittest.TestCase):
             "from pathlib import Path\n"
             "for key in ('NEMO_NVR3_TRACE_DIR', 'NEMO_RUST_VERIFIER_CAPTURE_DIR',"
             " 'NEMO_RUST_VERIFIER_TRACE_BLOCKS', 'NEMO_RUST_VERIFIER_TRACE_SDPA',"
-            " 'NEMO_PREFILL_STATE_TRACE'):\n"
+            " 'NEMO_PREFILL_STATE_TRACE', 'NEMO_RUST_VERIFIER_TRACE_EXPERT_WAVES'):\n"
             "    if path := os.getenv(key):\n"
             "        (Path(path) / 'fake-capture').touch()\n"
             "print(json.dumps({'runner': sys.argv[0], 'args': sys.argv[1:], 'env': dict(os.environ)}))\n",
@@ -95,6 +95,8 @@ class LauncherTests(unittest.TestCase):
             "NEMO_RUST_VERIFIER_MLX_SSM_ASYNC": "1",
             "NEMO_RUST_VERIFIER_MLX_SSM_INSTREAM": "1",
             "NEMO_RUST_VERIFIER_VECTOR_PREFILL_SCAN": "1",
+            "NEMO_RUST_VERIFIER_PREPARED_EXPERT_WAVES": "1",
+            "NEMO_RUST_VERIFIER_TRACE_EXPERT_WAVES": str(self.private),
             "NEMO_MAMBA_FAULT_TEST_BUILD": "1",
             "NEMO_RUST_VERIFIER_PREPARED_PREFIX": str(self.foreign),
             "NEMO_RUST_VERIFIER_PREPARED_ROWS": "161",
@@ -129,14 +131,15 @@ class LauncherTests(unittest.TestCase):
 
     def stage(self, name, *, pinned=False, trace=None, mlxc=None, mlx=None, dense=False,
               no_stage_timing=True, repair_only=False, native_mamba=False, prepared=None,
-              async_ssm=False, prepared_geometry=False, in_stream_store=False, vector_prefill_scan=False):
+              async_ssm=False, prepared_geometry=False, in_stream_store=False,
+              vector_prefill_scan=False, prepared_expert_waves=False):
         out = self.root / name
         with (patch.object(profile, "bank_model_identity", return_value={}),
               patch.object(profile, "SCRIPTS", self.runtime_source)):
             profile.stage(out, self.worker, profile.digest(self.worker), trace,
                           self.qualified, self.control, self.worker, pinned, mlxc, mlx, dense,
                           no_stage_timing, repair_only, native_mamba, prepared, async_ssm,
-                          prepared_geometry, in_stream_store, vector_prefill_scan)
+                          prepared_geometry, in_stream_store, vector_prefill_scan, prepared_expert_waves)
         return out
 
     def run_launcher(self, launcher, poisoned=False):
@@ -179,6 +182,8 @@ class LauncherTests(unittest.TestCase):
             self.assertNotIn("NEMO_RUST_VERIFIER_MLX_SSM_ASYNC", environment)
             self.assertNotIn("NEMO_RUST_VERIFIER_MLX_SSM_INSTREAM", environment)
             self.assertNotIn("NEMO_RUST_VERIFIER_VECTOR_PREFILL_SCAN", environment)
+            self.assertNotIn("NEMO_RUST_VERIFIER_PREPARED_EXPERT_WAVES", environment)
+            self.assertNotIn("NEMO_RUST_VERIFIER_TRACE_EXPERT_WAVES", environment)
             self.assertNotIn("NEMO_RUST_VERIFIER_PREPARED_PREFIX", environment)
             self.assertNotIn("NEMO_RUST_VERIFIER_PREPARED_ROWS", environment)
             self.assertNotIn("NEMO_RUST_VERIFIER_PREPARED_GEOMETRY", environment)
@@ -285,6 +290,23 @@ class LauncherTests(unittest.TestCase):
         receipt = json.loads((out / "identities.json").read_text())
         self.assertTrue(receipt["prepared_geometry"])
         self.assertIsNone(receipt["prepared_prefill_rows"])
+
+    def test_prepared_expert_waves_are_selected_only_by_the_seal(self):
+        mlx = self.root / "libmlx.dylib"
+        mlxc = self.root / "libmlxc.dylib"
+        prefix = self.root / "fixed-prefix.bf16"
+        for asset in (mlx, mlxc, prefix):
+            asset.write_text(asset.name)
+        self.poison["NEMO_RUST_VERIFIER_PREPARED_EXPERT_WAVES"] = "0"
+        out = self.stage("expert waves", mlxc=(mlxc, profile.digest(mlxc)), mlx=(mlx, profile.digest(mlx)),
+                         repair_only=True, prepared=(prefix, profile.digest(prefix)),
+                         prepared_geometry=True, prepared_expert_waves=True)
+        candidate = self.assert_same_environment(out / "run-helper.sh")
+        self.assertEqual(candidate["NEMO_RUST_VERIFIER_PREPARED_EXPERT_WAVES"], "1")
+        self.assertNotIn("NEMO_RUST_VERIFIER_TRACE_EXPERT_WAVES", candidate)
+        self.assertNotIn("NEMO_RUST_VERIFIER_PREPARED_EXPERT_WAVES",
+                         self.assert_same_environment(out / "terminal-control.sh"))
+        self.assertTrue(json.loads((out / "identities.json").read_text())["prepared_expert_waves"])
 
     def test_async_ssm_seal_leaves_prepared_prefill_an_independent_choice(self):
         mlx = self.root / "libmlx.dylib"

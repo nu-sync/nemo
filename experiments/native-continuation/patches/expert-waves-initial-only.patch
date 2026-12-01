@@ -1,0 +1,519 @@
+diff --git a/src/expert_waves.rs b/src/expert_waves.rs
+new file mode 100644
+index 0000000..bd6fd10
+--- /dev/null
++++ b/src/expert_waves.rs
+@@ -0,0 +1,259 @@
++// Keep the pinned continuation kernels and use concurrent expert epochs only.
++use anyhow::Result;
++use objc2_metal::{MTLBarrierScope, MTLBuffer, MTLComputeCommandEncoder};
++
++use crate::{Buffer, Encoder, Verifier, mlx_dense, size};
++
++pub(crate) type Trace = Vec<(&'static str, Buffer)>;
++
++pub(crate) fn packed_wave_shape(plan_rows: usize, prepared: bool) -> bool {
++    prepared
++        && plan_rows > 128
++        && mlx_dense::quantized_split_k(plan_rows, 2688, 3712) == 1
++        && mlx_dense::quantized_split_k(plan_rows, 3712, 2688) == 1
++}
++
++fn barrier(e: &Encoder) {
++    e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
++}
++
++impl Verifier {
++    pub(crate) fn expert_wave_applies(
++        &self,
++        index: usize,
++        plan_rows: usize,
++        prepared: bool,
++    ) -> bool {
++        self.expert_waves
++            && self.blocks[index] == b'E'
++            && self.mlx_dense.is_some()
++            && packed_wave_shape(plan_rows, prepared)
++            && self.packed_projections.contains_key(&format!("{index}.up"))
++            && self
++                .packed_projections
++                .contains_key(&format!("{index}.down"))
++    }
++
++    pub(crate) fn trace_expert_fc1(
++        &self,
++        e: &Encoder,
++        output: &Buffer,
++        trace: &mut Option<&mut Trace>,
++    ) -> Result<()> {
++        if let Some(trace) = trace {
++            let snapshot = self.scratch(output.length())?;
++            self.run(
++                e,
++                "copy_tail",
++                &[output, &snapshot],
++                &[],
++                size(output.length() / 2, 1, 1),
++                size(64, 1, 1),
++            );
++            trace.push(("fc1.bf16", snapshot));
++        }
++        Ok(())
++    }
++
++    pub(crate) fn expert_wave(
++        &self,
++        e: &Encoder,
++        hidden: &Buffer,
++        index: usize,
++        rows: usize,
++        mut trace: Option<&mut Trace>,
++    ) -> Result<Buffer> {
++        let weights = |key: &str| &self.weights[&format!("{index}.{key}")];
++        let mlx = self.mlx_dense.as_ref().expect("expert wave MLX loaded");
++        let [shared_up, shared_up_scales, shared_up_factor] =
++            &self.packed_projections[&format!("{index}.up")];
++        let [shared_down, shared_down_scales, shared_down_factor] =
++            &self.packed_projections[&format!("{index}.down")];
++        let x = self.block_norm(e, hidden, index, rows)?;
++        let cast = |input: &Buffer, elements| -> Result<Buffer> {
++            let f32_input = self.scratch(elements * 4)?;
++            self.run(
++                e,
++                "cast_f32",
++                &[input, &f32_input],
++                &[],
++                size(elements, 1, 1),
++                size(128, 1, 1),
++            );
++            Ok(f32_input)
++        };
++        let scale = |input: &Buffer, factor: &Buffer, elements| -> Result<Buffer> {
++            let output = self.scratch(elements * 2)?;
++            self.run(
++                e,
++                "scale_bf16",
++                &[input, factor, &output],
++                &[],
++                size(elements, 1, 1),
++                size(128, 1, 1),
++            );
++            Ok(output)
++        };
++        let activate = |buffer: &Buffer, elements| {
++            self.run(
++                e,
++                "relu2",
++                &[buffer],
++                &[],
++                size(elements, 1, 1),
++                size(128, 1, 1),
++            );
++        };
++        let routed_rows = rows * 6;
++        let ids = self.scratch(routed_rows * 4)?;
++        let scores = self.scratch(routed_rows * 4)?;
++        let partial = self.scratch(rows * 128 * 8)?;
++        let logits = self.scratch(rows * 128 * 4)?;
++        let up_raw = self.scratch(rows * 3712 * 4)?;
++
++        barrier(e); // Normalization -> both precision casts.
++        let router_input = cast(&x, rows * 2688)?;
++        let shared_input = cast(&x, rows * 2688)?;
++        barrier(e); // Casts -> the independent GEMMs.
++        mlx.shared_projection(
++            e,
++            [&shared_input, shared_up, shared_up_scales, &up_raw],
++            [rows, 2688, 3712],
++        );
++        // Its internal barrier orders the router partial and the shared up projection.
++        mlx.router_projection(
++            e,
++            [&router_input, weights("router"), &partial, &logits],
++            rows,
++            true,
++        );
++        let up_shared = scale(&up_raw, shared_up_factor, rows * 3712)?;
++        barrier(e); // Router reduction and BF16 scale -> route choice and ReLU².
++        self.run(
++            e,
++            "route_logits",
++            &[&logits, weights("correction"), &ids, &scores],
++            &[],
++            size(rows * 128, 1, 1),
++            size(128, 1, 1),
++        );
++        activate(&up_shared, rows * 3712);
++        barrier(e); // Route IDs and activated shared-up are ready.
++        let shared_down_input = cast(&up_shared, rows * 3712)?;
++
++        let up = self.scratch(routed_rows * 1856 * 2)?;
++        let down = self.scratch(routed_rows * 2688 * 2)?;
++        let schedule = self.scratch(512)?;
++        let inverse = self.scratch(routed_rows * 4)?;
++        self.run(
++            e,
++            "bucket",
++            &[&ids, &schedule, &inverse],
++            &[routed_rows as u32],
++            size(128, 1, 1),
++            size(32, 1, 1),
++        );
++        barrier(e); // Inverse -> pack.
++        let packed = self.scratch(routed_rows * 2688 * 2)?;
++        self.run(
++            e,
++            "pack",
++            &[&x, &inverse, &packed],
++            &[],
++            size(2688, routed_rows, 1),
++            size(64, 1, 1),
++        );
++        barrier(e); // Packed BF16 and bucket offsets -> routed FC1.
++        self.wave_large_projection(
++            e,
++            index,
++            "fc1",
++            [&packed, &schedule, &up],
++            [routed_rows, 1856],
++        );
++        barrier(e); // FC1 -> activation, plus shared-down cast publication.
++        if trace.is_some() {
++            self.trace_expert_fc1(e, &up, &mut trace)?;
++            barrier(e); // Diagnostic snapshot -> activation can now overwrite FC1.
++        }
++        activate(&up, routed_rows * 1856);
++        barrier(e); // Activated routed FC1 -> routed FC2.
++
++        let shared_down_raw = self.scratch(rows * 2688 * 4)?;
++        mlx.shared_projection(
++            e,
++            [
++                &shared_down_input,
++                shared_down,
++                shared_down_scales,
++                &shared_down_raw,
++            ],
++            [rows, 3712, 2688],
++        );
++        self.wave_large_projection(
++            e,
++            index,
++            "fc2",
++            [&up, &schedule, &down],
++            [routed_rows, 2688],
++        );
++        barrier(e); // Shared/routed down projections -> shared BF16 scale.
++        let shared = scale(&shared_down_raw, shared_down_factor, rows * 2688)?;
++        if let Some(trace) = trace {
++            trace.push(("fc2.bf16", down.clone()));
++        }
++        barrier(e); // Both branches -> original precise combination.
++        let out = self.scratch(rows * 2688 * 2)?;
++        self.run(
++            e,
++            "combine_precise",
++            &[&down, &inverse, &scores, &shared, hidden, &out],
++            &[],
++            size(2688, rows, 1),
++            size(64, 1, 1),
++        );
++        Ok(out)
++    }
++
++    pub(crate) fn wave_large_projection(
++        &self,
++        e: &Encoder,
++        index: usize,
++        key: &str,
++        [input, offsets, output]: [&Buffer; 3],
++        [rows, columns]: [usize; 2],
++    ) {
++        let weight = |suffix| &self.weights[&format!("{index}.{key}{suffix}")];
++        self.run(
++            e,
++            key,
++            &[
++                input,
++                weight(""),
++                weight(".scales"),
++                weight(".factor"),
++                offsets,
++                output,
++            ],
++            &[rows as u32],
++            size(columns / 64 * 32, rows.min(rows.div_ceil(32) + 127) * 2, 2),
++            size(32, 2, 2),
++        );
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::packed_wave_shape;
++
++    #[test]
++    fn waves_require_large_prepared_single_partition_shapes() {
++        for rows in [153, 158, 160, 161, 289] {
++            assert!(packed_wave_shape(rows, true));
++            assert!(!packed_wave_shape(rows, false));
++        }
++        for rows in [1, 3, 6, 9, 11, 25, 128] {
++            assert!(!packed_wave_shape(rows, true));
++        }
++    }
++}
+diff --git a/src/main.rs b/src/main.rs
+index 5068091..b06f0c6 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -17,6 +17,7 @@ use std::{
+
+ mod cache;
+ mod cached_ssd;
++mod expert_waves;
+ mod mlx_dense;
+ mod mlx_expert;
+ mod mlx_sdpa;
+@@ -49,6 +50,7 @@ struct BlockState<'a> {
+     layer: Option<&'a mut Layer>,
+     prepared: Option<&'a prepared_prefix::Boundary>,
+     sdpa_trace: &'a mut Vec<(&'static str, Buffer)>,
++    expert_trace: Option<&'a mut expert_waves::Trace>,
+ }
+
+ struct Submission {
+@@ -87,6 +89,8 @@ struct Verifier {
+     cached_ssd: cached_ssd::Mode,
+     async_ssd: bool,
+     vector_prefill_scan: bool,
++    expert_waves: bool,
++    expert_wave_trace: Option<PathBuf>,
+     sdpa_trace: Option<PathBuf>,
+     short_sdpa: Option<mlx_short_sdpa::ShortSdpa>,
+ }
+@@ -194,6 +198,10 @@ impl Verifier {
+             short_expert,
+             cached_ssd: cached_ssd::Mode::from_env()?,
+             async_ssd,
++            expert_waves: std::env::var_os("NEMO_RUST_VERIFIER_PREPARED_EXPERT_WAVES")
++                .is_some_and(|value| value == "1"),
++            expert_wave_trace: std::env::var_os("NEMO_RUST_VERIFIER_TRACE_EXPERT_WAVES")
++                .map(PathBuf::from),
+             vector_prefill_scan: std::env::var_os("NEMO_RUST_VERIFIER_VECTOR_PREFILL_SCAN")
+                 .is_some_and(|value| value == "1"),
+             sdpa_trace,
+@@ -457,12 +465,22 @@ impl Verifier {
+         Ok(out)
+     }
+     fn submit<T>(&self, work: impl FnOnce(&Encoder) -> Result<T>) -> Result<(T, Submission)> {
++        self.submit_command(|command| {
++            let encoder = command.computeCommandEncoder().context("encoder")?;
++            let value = work(&encoder);
++            encoder.endEncoding();
++            value
++        })
++    }
++
++    fn submit_command<T>(
++        &self,
++        work: impl FnOnce(&Metal<dyn MTLCommandBuffer>) -> Result<T>,
++    ) -> Result<(T, Submission)> {
+         autoreleasepool(|_| {
+             let started = self.profile.then(Instant::now);
+             let command = self.queue.commandBuffer().context("command buffer")?;
+-            let encoder = command.computeCommandEncoder().context("encoder")?;
+-            let value = work(&encoder)?;
+-            encoder.endEncoding();
++            let value = work(&command)?;
+             command.commit();
+             let profile = started.map(|started| {
+                 (
+@@ -484,6 +502,7 @@ impl Verifier {
+             layer,
+             prepared,
+             sdpa_trace,
++            mut expert_trace,
+         }: BlockState<'_>,
+     ) -> Result<Buffer> {
+         let w = |key: &str| &self.weights[&format!("{i}.{key}")];
+@@ -681,7 +700,7 @@ impl Verifier {
+                         size(r * 2688, 1, 1),
+                         size(128, 1, 1),
+                     );
+-                    mlx.router_projection(e, [&input, w("router"), &partial, &logits], r);
++                    mlx.router_projection(e, [&input, w("router"), &partial, &logits], r, false);
+                     self.run(
+                         e,
+                         "route_logits",
+@@ -708,6 +727,7 @@ impl Verifier {
+                         r,
+                         true,
+                     );
++                    self.trace_expert_fc1(e, &up, &mut expert_trace)?;
+                     self.run(
+                         e,
+                         "relu2",
+@@ -746,24 +766,11 @@ impl Verifier {
+                     );
+                     let project = |key: &str, inp: &Buffer, n: usize| -> Result<Buffer> {
+                         let out = self.scratch(rows * n * 2)?;
+-                        self.run(
+-                            e,
+-                            key,
+-                            &[
+-                                inp,
+-                                w(key),
+-                                w(&format!("{key}.scales")),
+-                                w(&format!("{key}.factor")),
+-                                &offsets,
+-                                &out,
+-                            ],
+-                            &[rows as u32],
+-                            size(n / 64 * 32, rows.min(rows.div_ceil(32) + 127) * 2, 2),
+-                            size(32, 2, 2),
+-                        );
++                        self.wave_large_projection(e, i, key, [inp, &offsets, &out], [rows, n]);
+                         Ok(out)
+                     };
+                     let up = project("fc1", &packed, 1856)?;
++                    self.trace_expert_fc1(e, &up, &mut expert_trace)?;
+                     self.run(
+                         e,
+                         "relu2",
+@@ -775,6 +782,9 @@ impl Verifier {
+                     let down = project("fc2", &up, 2688)?;
+                     (inverse, down)
+                 };
++                if let Some(trace) = expert_trace {
++                    trace.push(("fc2.bf16", down.clone()));
++                }
+                 let shared = linear(&x, "up", 2688, 3712)?;
+                 self.run(
+                     e,
+@@ -963,6 +973,7 @@ impl Verifier {
+             layer,
+             prepared: _,
+             sdpa_trace,
++            expert_trace: _,
+         }: BlockState<'_>,
+     ) -> Result<(Buffer, Submission)> {
+         let mlx = self
+@@ -1068,6 +1079,7 @@ impl Verifier {
+         let block_trace = std::env::var_os("NEMO_RUST_VERIFIER_TRACE_BLOCKS");
+         let mut block_outputs = Vec::new();
+         let mut mamba_outputs = Vec::new();
++        let mut expert_outputs = Vec::new();
+         let mut hidden = self.buffer(bytes)?;
+         let mut submissions = Vec::with_capacity(self.blocks.len().div_ceil(BLOCKS_PER_COMMAND));
+         // Tracked buffers carry the dependency between commands on this queue.
+@@ -1118,6 +1130,7 @@ impl Verifier {
+                                 layer,
+                                 prepared: None,
+                                 sdpa_trace: &mut sdpa_trace,
++                                expert_trace: None,
+                             },
+                         )?
+                     };
+@@ -1131,21 +1144,40 @@ impl Verifier {
+                 }
+                 end = start + offset;
+             }
+-            let (output, submission) = self.submit(|encoder| {
++            let (output, submission) = self.submit_command(|command| {
++                let mut serial: Option<Encoder> = None;
+                 for index in start..end {
+-                    let layer = cache.as_deref_mut().map(|cache| &mut cache.layers[index]);
+-                    hidden = self.block(
+-                        encoder,
+-                        &hidden,
+-                        index,
+-                        [r, plan_rows],
+-                        window,
+-                        BlockState {
+-                            layer,
+-                            prepared: prepared.map(|plan| &plan.layers[index]),
+-                            sdpa_trace: &mut sdpa_trace,
+-                        },
+-                    )?;
++                    let expert_trace = (index == 3 && self.expert_wave_trace.is_some())
++                        .then_some(&mut expert_outputs);
++                    if self.expert_wave_applies(index, plan_rows, prepared.is_some()) {
++                        if let Some(encoder) = serial.take() {
++                            encoder.endEncoding();
++                        }
++                        let encoder = command
++                            .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
++                            .context("concurrent expert encoder")?;
++                        let result = self.expert_wave(&encoder, &hidden, index, r, expert_trace);
++                        encoder.endEncoding();
++                        hidden = result?;
++                    } else {
++                        if serial.is_none() {
++                            serial = Some(command.computeCommandEncoder().context("encoder")?);
++                        }
++                        let layer = cache.as_deref_mut().map(|cache| &mut cache.layers[index]);
++                        hidden = self.block(
++                            serial.as_ref().expect("serial encoder"),
++                            &hidden,
++                            index,
++                            [r, plan_rows],
++                            window,
++                            BlockState {
++                                layer,
++                                prepared: prepared.map(|plan| &plan.layers[index]),
++                                sdpa_trace: &mut sdpa_trace,
++                                expert_trace,
++                            },
++                        )?;
++                    }
+                     if block_trace.is_some() {
+                         block_outputs.push(hidden.clone());
+                     }
+@@ -1153,6 +1185,9 @@ impl Verifier {
+                         sdpa_trace.push(("out", hidden.clone()));
+                     }
+                 }
++                if let Some(encoder) = serial {
++                    encoder.endEncoding();
++                }
+                 Ok(hidden)
+             })?;
+             hidden = output;
+@@ -1210,6 +1245,14 @@ impl Verifier {
+         }
+         head.check()?;
+         head.log("head");
++        if let Some(dir) = &self.expert_wave_trace {
++            for (stage, buffer) in expert_outputs {
++                let bytes = unsafe {
++                    std::slice::from_raw_parts(buffer.contents().as_ptr().cast(), buffer.length())
++                };
++                fs::write(dir.join(stage), bytes)?;
++            }
++        }
+         if let Some(dir) = &self.sdpa_trace {
+             for (stage, buffer) in sdpa_trace {
+                 let bytes = unsafe {
+diff --git a/src/mlx_dense.rs b/src/mlx_dense.rs
+index bf4576d..506241e 100644
+--- a/src/mlx_dense.rs
++++ b/src/mlx_dense.rs
+@@ -176,6 +176,7 @@ impl Dense {
+         e: &Encoder,
+         [x, weights, intermediate, output]: [&Buffer; 4],
+         rows: usize,
++        concurrent: bool,
+     ) {
+         let tiles_m = rows.div_ceil(64);
+         let swizzle = usize::from(tiles_m > 3);
+@@ -206,6 +207,9 @@ impl Dense {
+         }
+         let grid = 2 * swizzle_rows * tiles_m.div_ceil(swizzle_rows) * 2;
+         e.dispatchThreadgroups_threadsPerThreadgroup(size(grid, 1, 1), size(32, 2, 2));
++        if concurrent {
++            e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
++        }
+         let [_split, reduce] = self.shared.as_ref().unwrap().split.as_ref().unwrap();
+         e.setComputePipelineState(reduce);
+         unsafe {
