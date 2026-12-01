@@ -92,6 +92,7 @@ class LauncherTests(unittest.TestCase):
             "NEMO_RUST_VERIFIER_PINNED_SDPA": "1",
             "NEMO_RUST_VERIFIER_MLX_SSM": "1",
             "NEMO_RUST_VERIFIER_NATIVE_MAMBA_DENSE": "1",
+            "NEMO_RUST_VERIFIER_MLX_SSM_ASYNC": "1",
             "NEMO_RUST_VERIFIER_PREPARED_PREFIX": str(self.foreign),
             "NEMO_RUST_VERIFIER_PREPARED_ROWS": "161",
             "NEMO_PREFILL_STATE_TRACE": str(self.private),
@@ -122,13 +123,14 @@ class LauncherTests(unittest.TestCase):
         return path
 
     def stage(self, name, *, pinned=False, trace=None, mlxc=None, mlx=None, dense=False,
-              no_stage_timing=True, repair_only=False, native_mamba=False, prepared=None):
+              no_stage_timing=True, repair_only=False, native_mamba=False, prepared=None,
+              async_ssm=False):
         out = self.root / name
         with (patch.object(profile, "bank_model_identity", return_value={}),
               patch.object(profile, "SCRIPTS", self.runtime_source)):
             profile.stage(out, self.worker, profile.digest(self.worker), trace,
                           self.qualified, self.control, self.worker, pinned, mlxc, mlx, dense,
-                          no_stage_timing, repair_only, native_mamba, prepared)
+                          no_stage_timing, repair_only, native_mamba, prepared, async_ssm)
         return out
 
     def run_launcher(self, launcher, poisoned=False):
@@ -168,6 +170,7 @@ class LauncherTests(unittest.TestCase):
             self.assertNotIn("UV_PYTHON", environment)
             self.assertNotIn("UV_CACHE_DIR", environment)
             self.assertNotIn("NEMO_RUST_VERIFIER_NATIVE_MAMBA_DENSE", environment)
+            self.assertNotIn("NEMO_RUST_VERIFIER_MLX_SSM_ASYNC", environment)
             self.assertNotIn("NEMO_RUST_VERIFIER_PREPARED_PREFIX", environment)
             self.assertNotIn("NEMO_RUST_VERIFIER_PREPARED_ROWS", environment)
 
@@ -253,6 +256,25 @@ class LauncherTests(unittest.TestCase):
         missing = self.run_launcher(out / "run-helper.sh")
         self.assertEqual(missing.returncode, 78)
         self.assertIn(str(prefix), missing.stderr)
+
+    def test_async_ssm_seal_leaves_prepared_prefill_an_independent_choice(self):
+        mlx = self.root / "libmlx.dylib"
+        mlxc = self.root / "libmlxc.dylib"
+        jaccl = self.root / "libjaccl.dylib"
+        for asset in (mlx, mlxc, jaccl):
+            asset.write_text(asset.name)
+        self.poison["NEMO_RUST_VERIFIER_MLX_SSM_ASYNC"] = "0"
+        with patch.object(profile, "JACCL_SHA", profile.digest(jaccl)):
+            out = self.stage("async", mlxc=(mlxc, profile.digest(mlxc)), mlx=(mlx, profile.digest(mlx)),
+                             dense=True, repair_only=True, native_mamba=True, async_ssm=True)
+        candidate = self.assert_same_environment(out / "run-helper.sh")
+        self.assertEqual(candidate["NEMO_RUST_VERIFIER_MLX_SSM_ASYNC"], "1")
+        self.assertNotIn("NEMO_RUST_VERIFIER_PREPARED_ROWS", candidate)
+        stock = self.assert_same_environment(out / "terminal-control.sh")
+        self.assertNotIn("NEMO_RUST_VERIFIER_MLX_SSM_ASYNC", stock)
+        receipt = json.loads((out / "identities.json").read_text())
+        self.assertTrue(receipt["async_ssm"])
+        self.assertIsNone(receipt["prepared_prefill_rows"])
 
     def test_moved_runtime_library_fails_before_launching_any_candidate(self):
         mlxc = self.root / "libmlxc.dylib"

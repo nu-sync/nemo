@@ -100,7 +100,7 @@ def prefix(original, path, scripts):
 
 def stage(out, worker, expected, trace, profile, control, controller, pinned_draft, mlxc,
           combined_mlx, dense_ssm, no_stage_timing, repair_only_ssm=False, native_mamba_dense=False,
-          prepared_prefill=None):
+          prepared_prefill=None, async_ssm=False):
     seal = json.loads((profile / "identities.json").read_text())
     launcher = profile / "runner.sh"
     runner = Path(seal["runner"])
@@ -165,6 +165,8 @@ def stage(out, worker, expected, trace, profile, control, controller, pinned_dra
         replacement += "\nexport NEMO_RUST_VERIFIER_MLX_SSM_DENSE=1"
     if native_mamba_dense:
         replacement += "\nexport NEMO_RUST_VERIFIER_NATIVE_MAMBA_DENSE=1"
+    if async_ssm:
+        replacement += "\nexport NEMO_RUST_VERIFIER_MLX_SSM_ASYNC=1"
     if prepared_prefill is not None:
         replacement += environment("\nexport NEMO_RUST_VERIFIER_PREPARED_PREFIX=", prepared_prefix)
         replacement += environment("\nexport NEMO_RUST_VERIFIER_PREPARED_ROWS=", ",".join(map(str, PREPARED_ROWS)))
@@ -205,6 +207,7 @@ def stage(out, worker, expected, trace, profile, control, controller, pinned_dra
                "mlx_ssm_mode": ssm_mode if combined_mlx is not None else None,
                "dense_ssm": dense_ssm,
                "native_mamba_dense": native_mamba_dense,
+               "async_ssm": async_ssm,
                "prepared_prefill_rows": PREPARED_ROWS if prepared_prefill is not None else None,
                "stage_timing": not no_stage_timing,
                "experimental_trace": str(trace) if trace else None,
@@ -231,6 +234,7 @@ def main():
     parser.add_argument("--combined-mlx-dylib-sha256")
     parser.add_argument("--dense-ssm", action="store_true")
     parser.add_argument("--native-mamba-dense", action="store_true")
+    parser.add_argument("--async-ssm", action="store_true")
     parser.add_argument("--prepared-prefill-prefix", type=Path)
     parser.add_argument("--prepared-prefill-prefix-sha256")
     parser.add_argument("--repair-only-ssm", action="store_true")
@@ -260,6 +264,8 @@ def main():
         parser.error("the dense SSM projection needs the combined MLX runtime")
     if args.native_mamba_dense and not args.dense_ssm:
         parser.error("the native Mamba projection needs dense SSM")
+    if args.async_ssm and not args.native_mamba_dense:
+        parser.error("asynchronous SSM needs native Mamba projections")
     if bool(args.prepared_prefill_prefix) != bool(args.prepared_prefill_prefix_sha256):
         parser.error("prepared prefill needs the prefix file and its SHA-256")
     if args.prepared_prefill_prefix and not args.repair_only_ssm:
@@ -276,7 +282,8 @@ def main():
           args.trace_dir.resolve(strict=True) if args.trace_dir else None,
           args.profile_receipt.resolve(strict=True), args.control_launcher.resolve(strict=True),
           args.controller.resolve(strict=True), args.pinned_draft, mlxc, combined_mlx,
-          args.dense_ssm, args.no_stage_timing, args.repair_only_ssm, args.native_mamba_dense, prepared_prefill)
+          args.dense_ssm, args.no_stage_timing, args.repair_only_ssm, args.native_mamba_dense,
+          prepared_prefill, args.async_ssm)
 
 
 if __name__ == "__main__":
