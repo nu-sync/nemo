@@ -102,3 +102,20 @@ additional fresh-cache MLX pass on each identical tensor, with or without the
 native workers. Compare its IDs with the captured cached oracle separately
 on corrected inputs. The native trace can log per-command timing to stderr
 with `NEMO_RUST_VERIFIER_PROFILE=1`.
+
+## Select the pinned BF16 Metal pipelines
+
+An experimental launcher can pass `NEMO_RUST_VERIFIER_MLX_METALLIB` to the
+worker in addition to its existing executable and weight-bank settings. Point
+it at `mlx/lib/mlx.metallib` in the locked helper environment. The worker
+uses those MLX 0.32.4 pipelines for multi-row BF16 Mamba projections and
+the vocabulary head. The prepared bank and NVR1 protocol are the same.
+Use distinct worker paths and record the library digest alongside captures
+when comparing builds.
+
+The worker encodes groups of four decoder blocks, commits each group to
+the same Metal queue, and waits for the head's command buffer before
+reading greedy IDs. Groups keep their buffer dependencies through Metal's
+tracked resources. The optional stderr profile reports submission time,
+GPU command time, Metal allocations sampled at submission, and the final
+host wait.
