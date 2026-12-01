@@ -65,7 +65,7 @@ class DraftCache:
 @unittest.skipUnless(importlib.util.find_spec("mlx_audio"), "requires the MLX helper environment")
 class ContinuationCommitTests(unittest.TestCase):
     def decode(self, hint, *, worker=None, ordinary=(), proposals=(), rows=128, depth=2, limit=16,
-               pending=None):
+               pending=None, native_hint=()):
         import mlx.core as mx
         import nemo_mtp
 
@@ -114,7 +114,7 @@ class ContinuationCommitTests(unittest.TestCase):
                              propose=propose, draft_tail=tail, KVCache=DraftCache)):
             tokens = list(nemo_mtp.verified_tokens(
                 model, mx.zeros((rows, WIDTH), mx.bfloat16), None, depth, limit, hint,
-                stages=stages, pending=pending,
+                stages=stages, pending=pending, native_hint=native_hint,
             ))
         return tokens, stages.counts, log.getvalue(), scored_on_mlx, repaired
 
@@ -211,6 +211,26 @@ class ContinuationCommitTests(unittest.TestCase):
         self.assertEqual(tokens, [EOS])
         self.assertEqual(pending, [])
         self.assertEqual(counts["hint_accepted"], 0)
+        self.assertNotIn("rust_target_passes", counts)
+        self.assertIn("continuation fallback reason=timeout", log)
+        self.assertTrue(worker.closed)
+
+    def test_worker_fault_retries_the_published_hint_after_a_scheduled_partial_offer(self):
+        hint = list(range(10, 22))
+        extended = [*hint, 23]
+        worker = Worker([[*extended, 24], [30, 40, 50], TimeoutError("second repair stopped")])
+        worker.rows = {153, 154}
+        with patch.dict("os.environ", NEMO_RUST_SCHEDULED_PARTIAL="1"):
+            tokens, counts, log, mlx_batches, _ = self.decode(
+                hint, worker=worker, ordinary=[[EOS, *([88] * len(hint))]],
+                proposals=[30, 40, 60, 70], rows=141, limit=32, native_hint=extended,
+            )
+        self.assertEqual(worker.frames[0], (0, 154, 14))
+        self.assertEqual(len(worker.frames), 3)
+        self.assertEqual(worker.inputs[0], extended)
+        self.assertEqual(mlx_batches[0][-len(hint):], hint)
+        self.assertEqual(tokens, [EOS])
+        self.assertEqual(counts["hint_offered"], len(hint))
         self.assertNotIn("rust_target_passes", counts)
         self.assertIn("continuation fallback reason=timeout", log)
         self.assertTrue(worker.closed)
