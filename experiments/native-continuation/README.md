@@ -74,6 +74,8 @@ The `exact-dense` variant adds `patches/pinned-dense-ssm.patch` to the combined 
 
 Use the combined commands with `--variant exact-dense` and expected worker SHA-256 `b6458fdccdfb9bfc7f115f27e3f88e65250fa9891d176424c213bfc0d2dcdc7a`. Its build receipt automatically selects dense SSM and checks the pinned MLX and Jaccl dylibs. Pass `--no-stage-timing` to stage both candidate and terminal control for paced measurement with stage timing disabled. The candidate still records the actual route, per-pass offer and acceptance counts, native EOS, and elapsed native scoring time.
 
+Add `--repair-only-ssm` when staging a separate repair-only arm. It uses the same exact-dense worker with `NEMO_RUST_VERIFIER_MLX_SSM=repair`. The initial target pass uses the native recurrent path and subsequent cached passes use the pinned SSD bridge. Compare it with an all-pass bridge launcher staged from the same build receipt. The launcher receipt records which mode ran.
+
 The stager snapshots the helper scripts and model manifest in the candidate directory. Both launchers start with the account home and the controller's fixed executable search path, then apply the staged settings. Diagnostic tracing and pinned-draft mode require explicit staging options.
 
 The native worker and its dylibs remain at the absolute paths recorded in the receipt. The entry point reports a missing or unreadable required asset and exits before starting the helper. The receipt records byte digests for verification before replay.

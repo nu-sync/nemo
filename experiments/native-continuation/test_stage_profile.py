@@ -89,6 +89,7 @@ class LauncherTests(unittest.TestCase):
             "NEMO_RUST_VERIFIER_MLX_METALLIB": str(self.foreign),
             "NEMO_RUST_VERIFIER_CACHED_RECOVERY": "1",
             "NEMO_RUST_VERIFIER_PINNED_SDPA": "1",
+            "NEMO_RUST_VERIFIER_MLX_SSM": "1",
             "NEMO_RUST_VERIFIER_MLX_SSM_DENSE": "1",
             "NEMO_RUST_VERIFIER_REQUIRE_PREFIX": "0",
             "NEMO_MLX_SCRIPT": str(self.foreign),
@@ -116,13 +117,13 @@ class LauncherTests(unittest.TestCase):
         return path
 
     def stage(self, name, *, pinned=False, trace=None, mlxc=None, mlx=None, dense=False,
-              no_stage_timing=True):
+              no_stage_timing=True, repair_only=False):
         out = self.root / name
         with (patch.object(profile, "bank_model_identity", return_value={}),
               patch.object(profile, "SCRIPTS", self.runtime_source)):
             profile.stage(out, self.worker, profile.digest(self.worker), trace,
                           self.qualified, self.control, self.worker, pinned, mlxc, mlx, dense,
-                          no_stage_timing)
+                          no_stage_timing, repair_only)
         return out
 
     def run_launcher(self, launcher, poisoned=False):
@@ -189,6 +190,22 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(receipts["sha256"][str(script)], profile.digest(script))
         self.assertEqual(run["HOME"], receipts["launch_environment"]["HOME"])
         self.assertEqual(run["PATH"], receipts["launch_environment"]["PATH"])
+
+    def test_repair_only_ssm_is_explicit_and_pinned_across_shell_environments(self):
+        mlx = self.root / "libmlx.dylib"
+        mlxc = self.root / "libmlxc.dylib"
+        mlx.write_bytes(b"mock MLX library")
+        mlxc.write_bytes(b"mock MLX C library")
+        options = dict(mlx=(mlx, profile.digest(mlx)), mlxc=(mlxc, profile.digest(mlxc)))
+        for repair_only, name, expected in ((True, "repair", "repair"), (False, "all", "1")):
+            with self.subTest(name=name):
+                out = self.stage(name, repair_only=repair_only, **options)
+                candidate = self.assert_same_environment(out / "run-helper.sh")
+                self.assertEqual(candidate["NEMO_RUST_VERIFIER_MLX_SSM"], expected)
+                receipt = json.loads((out / "identities.json").read_text())
+                self.assertEqual(receipt["mlx_ssm_mode"], expected)
+                terminal = self.assert_same_environment(out / "terminal-control.sh")
+                self.assertNotIn("NEMO_RUST_VERIFIER_MLX_SSM", terminal)
 
     def test_moved_runtime_library_fails_before_launching_any_candidate(self):
         mlxc = self.root / "libmlxc.dylib"
