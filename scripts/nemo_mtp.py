@@ -631,6 +631,9 @@ def verified_tokens(model, embeddings, draft, depth, max_tokens, hint=(), checkp
 
 def _verified_tokens(model, embeddings, draft, depth, max_tokens, hint, checkpoint,
                      stages, audio_seconds, pending, alternates, scheduled, *, native=None):
+    if native is not None:
+        # Final native attempts publish only after a complete result, unlike previews.
+        pending = None
     lm = model.llm
     eos = model.config.eos_token_id
     fit = PREFILL_CHUNK - len(embeddings)
