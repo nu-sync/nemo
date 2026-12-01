@@ -15,6 +15,7 @@ HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parents[1] / "scripts"
 ARCHIVED_SHA = "cc888d0f976b316b5ea8f0e57cadffa34e7e6bbac8a8dfa8fed675ca6ed7c3ca"
 JACCL_SHA = "7890e84a96e3121c8c1c2f351e41e46ba4d92e7b7bc6275fc2b38c2773891032"
+PREPARED_ROWS = (160, 197, 199, 229, 231, 289)
 HELPER_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 HELPER_FILES = (
     "mlx-serve.py", "mlx-serve.py.lock", "nemo_cached_verifier.py", "nemo_mlx_audio.py",
@@ -98,7 +99,8 @@ def prefix(original, path, scripts):
 
 
 def stage(out, worker, expected, trace, profile, control, controller, pinned_draft, mlxc,
-          combined_mlx, dense_ssm, no_stage_timing, repair_only_ssm=False, native_mamba_dense=False):
+          combined_mlx, dense_ssm, no_stage_timing, repair_only_ssm=False, native_mamba_dense=False,
+          prepared_prefill=None):
     seal = json.loads((profile / "identities.json").read_text())
     launcher = profile / "runner.sh"
     runner = Path(seal["runner"])
@@ -117,6 +119,9 @@ def stage(out, worker, expected, trace, profile, control, controller, pinned_dra
     if dense_ssm:
         jaccl = mlx_runtime.parent / "libjaccl.dylib"
         assert digest(jaccl) == JACCL_SHA, f"identity mismatch: {jaccl}"
+    if prepared_prefill is not None:
+        prepared_prefix, expected_prefix = prepared_prefill
+        assert digest(prepared_prefix) == expected_prefix, f"identity mismatch: {prepared_prefix}"
     assert worker.is_file() and worker.stat().st_mode & 0o111
     out.mkdir()
     scripts, helper_files = snapshot_helper(out)
@@ -160,6 +165,9 @@ def stage(out, worker, expected, trace, profile, control, controller, pinned_dra
         replacement += "\nexport NEMO_RUST_VERIFIER_MLX_SSM_DENSE=1"
     if native_mamba_dense:
         replacement += "\nexport NEMO_RUST_VERIFIER_NATIVE_MAMBA_DENSE=1"
+    if prepared_prefill is not None:
+        replacement += environment("\nexport NEMO_RUST_VERIFIER_PREPARED_PREFIX=", prepared_prefix)
+        replacement += environment("\nexport NEMO_RUST_VERIFIER_PREPARED_ROWS=", ",".join(map(str, PREPARED_ROWS)))
     if trace is not None:
         replacement += "\n" + environment("export NEMO_NVR3_TRACE_DIR=", trace)
     candidate_exec = f'exec {shlex.quote(str(out / "profile.sh"))} "$@"'
@@ -173,6 +181,8 @@ def stage(out, worker, expected, trace, profile, control, controller, pinned_dra
         candidate_checks.append(("-r", mlx_runtime))
     if dense_ssm:
         candidate_checks.append(("-r", jaccl))
+    if prepared_prefill is not None:
+        candidate_checks.append(("-r", prepared_prefix))
     home = pwd.getpwuid(os.getuid()).pw_dir
     executable(out / "run-helper.sh", sealed_entrypoint(outer, home, candidate_checks))
     executable(out / "terminal-control.sh", sealed_entrypoint(terminal, home, terminal_checks))
@@ -185,6 +195,8 @@ def stage(out, worker, expected, trace, profile, control, controller, pinned_dra
         files += (mlx_runtime,)
     if dense_ssm:
         files += (jaccl,)
+    if prepared_prefill is not None:
+        files += (prepared_prefix,)
     receipt = {"qualified_profile_receipt": str(profile),
                "protocol": "NVR2" if pinned_draft else "NVR3",
                "target_hidden": "pinned_mlx" if pinned_draft else "rust",
@@ -193,6 +205,7 @@ def stage(out, worker, expected, trace, profile, control, controller, pinned_dra
                "mlx_ssm_mode": ssm_mode if combined_mlx is not None else None,
                "dense_ssm": dense_ssm,
                "native_mamba_dense": native_mamba_dense,
+               "prepared_prefill_rows": PREPARED_ROWS if prepared_prefill is not None else None,
                "stage_timing": not no_stage_timing,
                "experimental_trace": str(trace) if trace else None,
                "launch_environment": {"HOME": home, "PATH": HELPER_PATH},
@@ -218,6 +231,8 @@ def main():
     parser.add_argument("--combined-mlx-dylib-sha256")
     parser.add_argument("--dense-ssm", action="store_true")
     parser.add_argument("--native-mamba-dense", action="store_true")
+    parser.add_argument("--prepared-prefill-prefix", type=Path)
+    parser.add_argument("--prepared-prefill-prefix-sha256")
     parser.add_argument("--repair-only-ssm", action="store_true")
     parser.add_argument("--no-stage-timing", action="store_true")
     args = parser.parse_args()
@@ -245,17 +260,23 @@ def main():
         parser.error("the dense SSM projection needs the combined MLX runtime")
     if args.native_mamba_dense and not args.dense_ssm:
         parser.error("the native Mamba projection needs dense SSM")
+    if bool(args.prepared_prefill_prefix) != bool(args.prepared_prefill_prefix_sha256):
+        parser.error("prepared prefill needs the prefix file and its SHA-256")
+    if args.prepared_prefill_prefix and not args.repair_only_ssm:
+        parser.error("prepared prefill needs repair-only SSM")
     if args.repair_only_ssm and not args.combined_mlx_dylib:
         parser.error("repair-only SSM needs the combined MLX runtime")
     mlxc = ((args.pinned_sdpa_mlxc.resolve(strict=True), args.pinned_sdpa_mlxc_sha256)
             if args.pinned_sdpa_mlxc else None)
     combined_mlx = ((args.combined_mlx_dylib.resolve(strict=True), args.combined_mlx_dylib_sha256)
                     if args.combined_mlx_dylib else None)
+    prepared_prefill = ((args.prepared_prefill_prefix.resolve(strict=True), args.prepared_prefill_prefix_sha256)
+                        if args.prepared_prefill_prefix else None)
     stage(args.output.resolve(), args.worker.resolve(strict=True), args.worker_sha256 or ARCHIVED_SHA,
           args.trace_dir.resolve(strict=True) if args.trace_dir else None,
           args.profile_receipt.resolve(strict=True), args.control_launcher.resolve(strict=True),
           args.controller.resolve(strict=True), args.pinned_draft, mlxc, combined_mlx,
-          args.dense_ssm, args.no_stage_timing, args.repair_only_ssm, args.native_mamba_dense)
+          args.dense_ssm, args.no_stage_timing, args.repair_only_ssm, args.native_mamba_dense, prepared_prefill)
 
 
 if __name__ == "__main__":

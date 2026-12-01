@@ -20,10 +20,9 @@ PATCHES = {
 MLX_SHA = "d8c9393d584e781393c3effccfccd8ba85ad0c70264edaf9f897dca9875375c6"
 
 
-def build(out, variant, mlx_root, boundary, expected):
+def build(out, variant, mlx_root, boundary_patches, expected):
     patches = [HERE / "patches" / name for name in PATCHES[variant]]
-    if boundary:
-        patches.append(boundary)
+    patches.extend(boundary_patches)
     if mlx_root:
         runtime = mlx_root / "lib/libmlx.dylib"
         if digest(runtime) != MLX_SHA:
@@ -66,7 +65,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--variant", choices=PATCHES, required=True)
     parser.add_argument("--mlx-root", type=Path)
-    parser.add_argument("--boundary-patch", type=Path)
+    parser.add_argument("--boundary-patch", type=Path, action="append", default=[])
     parser.add_argument("--expect-worker-sha256")
     args = parser.parse_args()
     uses_mlx = args.variant in ("combined", "exact-dense")
@@ -76,7 +75,7 @@ def main():
         parser.error("the boundary fix applies to the combined source")
     build(args.output.resolve(), args.variant,
           args.mlx_root.resolve(strict=True) if args.mlx_root else None,
-          args.boundary_patch.resolve(strict=True) if args.boundary_patch else None,
+          [patch.resolve(strict=True) for patch in args.boundary_patch],
           args.expect_worker_sha256)
 
 

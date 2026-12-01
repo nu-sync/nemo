@@ -33,7 +33,8 @@ class LauncherTests(unittest.TestCase):
             "import json, os, sys\n"
             "from pathlib import Path\n"
             "for key in ('NEMO_NVR3_TRACE_DIR', 'NEMO_RUST_VERIFIER_CAPTURE_DIR',"
-            " 'NEMO_RUST_VERIFIER_TRACE_BLOCKS', 'NEMO_RUST_VERIFIER_TRACE_SDPA'):\n"
+            " 'NEMO_RUST_VERIFIER_TRACE_BLOCKS', 'NEMO_RUST_VERIFIER_TRACE_SDPA',"
+            " 'NEMO_PREFILL_STATE_TRACE'):\n"
             "    if path := os.getenv(key):\n"
             "        (Path(path) / 'fake-capture').touch()\n"
             "print(json.dumps({'runner': sys.argv[0], 'args': sys.argv[1:], 'env': dict(os.environ)}))\n",
@@ -91,6 +92,9 @@ class LauncherTests(unittest.TestCase):
             "NEMO_RUST_VERIFIER_PINNED_SDPA": "1",
             "NEMO_RUST_VERIFIER_MLX_SSM": "1",
             "NEMO_RUST_VERIFIER_NATIVE_MAMBA_DENSE": "1",
+            "NEMO_RUST_VERIFIER_PREPARED_PREFIX": str(self.foreign),
+            "NEMO_RUST_VERIFIER_PREPARED_ROWS": "161",
+            "NEMO_PREFILL_STATE_TRACE": str(self.private),
             "NEMO_RUST_VERIFIER_MLX_SSM_DENSE": "1",
             "NEMO_RUST_VERIFIER_REQUIRE_PREFIX": "0",
             "NEMO_MLX_SCRIPT": str(self.foreign),
@@ -118,13 +122,13 @@ class LauncherTests(unittest.TestCase):
         return path
 
     def stage(self, name, *, pinned=False, trace=None, mlxc=None, mlx=None, dense=False,
-              no_stage_timing=True, repair_only=False, native_mamba=False):
+              no_stage_timing=True, repair_only=False, native_mamba=False, prepared=None):
         out = self.root / name
         with (patch.object(profile, "bank_model_identity", return_value={}),
               patch.object(profile, "SCRIPTS", self.runtime_source)):
             profile.stage(out, self.worker, profile.digest(self.worker), trace,
                           self.qualified, self.control, self.worker, pinned, mlxc, mlx, dense,
-                          no_stage_timing, repair_only, native_mamba)
+                          no_stage_timing, repair_only, native_mamba, prepared)
         return out
 
     def run_launcher(self, launcher, poisoned=False):
@@ -164,6 +168,8 @@ class LauncherTests(unittest.TestCase):
             self.assertNotIn("UV_PYTHON", environment)
             self.assertNotIn("UV_CACHE_DIR", environment)
             self.assertNotIn("NEMO_RUST_VERIFIER_NATIVE_MAMBA_DENSE", environment)
+            self.assertNotIn("NEMO_RUST_VERIFIER_PREPARED_PREFIX", environment)
+            self.assertNotIn("NEMO_RUST_VERIFIER_PREPARED_ROWS", environment)
 
     def test_explicit_pinned_and_trace_settings_remain_selected(self):
         trace = self.root / "explicit trace"
@@ -225,6 +231,28 @@ class LauncherTests(unittest.TestCase):
         self.assertNotIn("NEMO_RUST_VERIFIER_NATIVE_MAMBA_DENSE",
                          self.assert_same_environment(out / "terminal-control.sh"))
         self.assertTrue(json.loads((out / "identities.json").read_text())["native_mamba_dense"])
+
+    def test_prepared_prefill_uses_only_the_sealed_shapes_and_prefix(self):
+        mlx = self.root / "libmlx.dylib"
+        mlxc = self.root / "libmlxc.dylib"
+        prefix = self.root / "fixed-prefix.bf16"
+        for asset in (mlx, mlxc, prefix):
+            asset.write_text(asset.name)
+        out = self.stage("prepared", mlxc=(mlxc, profile.digest(mlxc)), mlx=(mlx, profile.digest(mlx)),
+                         repair_only=True, prepared=(prefix, profile.digest(prefix)))
+        selected = self.assert_same_environment(out / "run-helper.sh")
+        self.assertEqual(selected["NEMO_RUST_VERIFIER_PREPARED_PREFIX"], str(prefix))
+        self.assertEqual(selected["NEMO_RUST_VERIFIER_PREPARED_ROWS"], "160,197,199,229,231,289")
+        self.assertNotIn("NEMO_PREFILL_STATE_TRACE", selected)
+        stock = self.assert_same_environment(out / "terminal-control.sh")
+        self.assertNotIn("NEMO_RUST_VERIFIER_PREPARED_PREFIX", stock)
+        receipt = json.loads((out / "identities.json").read_text())
+        self.assertEqual(receipt["prepared_prefill_rows"], [160, 197, 199, 229, 231, 289])
+        self.assertEqual(receipt["sha256"][str(prefix)], profile.digest(prefix))
+        prefix.unlink()
+        missing = self.run_launcher(out / "run-helper.sh")
+        self.assertEqual(missing.returncode, 78)
+        self.assertIn(str(prefix), missing.stderr)
 
     def test_moved_runtime_library_fails_before_launching_any_candidate(self):
         mlxc = self.root / "libmlxc.dylib"
