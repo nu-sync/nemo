@@ -36,7 +36,15 @@ fn update_checkout(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn upgrade_lock(path: &Path) -> Result<File> {
+struct UpgradeLock(File);
+
+impl Drop for UpgradeLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn upgrade_lock(path: &Path) -> Result<UpgradeLock> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -46,7 +54,7 @@ fn upgrade_lock(path: &Path) -> Result<File> {
     file.try_lock().context(
         "Another upgrade is using this checkout or app. Wait for it to finish and retry.",
     )?;
-    Ok(file)
+    Ok(UpgradeLock(file))
 }
 
 pub(super) fn run_upgrade(root: &Path, allow_permission_reset: bool) -> Result<()> {
@@ -90,6 +98,18 @@ mod tests {
         assert!(upgrade_lock(&path).is_err());
         drop(owner);
         assert!(upgrade_lock(&path).is_ok());
+    }
+
+    #[test]
+    fn upgrade_lock_releases_while_inherited_descriptor_stays_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("upgrade.lock");
+        let owner = upgrade_lock(&path).unwrap();
+        // A fork can hold a duplicate of this description until exec, even with CLOEXEC.
+        let inherited = owner.0.try_clone().unwrap();
+        drop(owner);
+        assert!(upgrade_lock(&path).is_ok());
+        drop(inherited);
     }
 
     #[test]
