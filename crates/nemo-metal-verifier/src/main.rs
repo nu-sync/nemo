@@ -55,6 +55,7 @@ struct Verifier {
     weights: HashMap<String, Buffer>,
     blocks: Vec<u8>,
     profile: bool,
+    packed_shared: HashMap<String, [Buffer; 3]>,
     mlx_dense: Option<mlx_dense::Dense>,
 }
 fn size(x: usize, y: usize, z: usize) -> MTLSize {
@@ -94,8 +95,9 @@ impl Verifier {
             blocks == b"MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME",
             "unsupported block layout"
         );
+        let packed = std::env::var_os("NEMO_RUST_VERIFIER_PACKED_SHARED");
         let mlx_dense = std::env::var_os("NEMO_RUST_VERIFIER_MLX_METALLIB")
-            .map(|path| mlx_dense::Dense::load(&device, Path::new(&path)))
+            .map(|path| mlx_dense::Dense::load(&device, Path::new(&path), packed.is_some()))
             .transpose()?;
         let mut this = Self {
             device,
@@ -104,6 +106,7 @@ impl Verifier {
             weights: HashMap::new(),
             blocks,
             mlx_dense,
+            packed_shared: HashMap::new(),
             profile: std::env::var_os("NEMO_RUST_VERIFIER_PROFILE").is_some(),
         };
         let options = MTLCompileOptions::new();
@@ -112,7 +115,7 @@ impl Verifier {
         for (source, names, key) in [
             (
                 include_str!("verify.metal").to_owned(),
-                "linear norm convolution scan keep_history append_kv gate_norm attention route bucket pack combine relu2 residual greedy copy_tail",
+                "linear norm convolution scan keep_history append_kv gate_norm attention route bucket pack combine relu2 residual greedy copy_tail cast_f32 scale_bf16",
                 "",
             ),
             (
@@ -192,6 +195,43 @@ impl Verifier {
                 _ => unreachable!(),
             }
         }
+        if let Some(packed) = packed {
+            ensure!(
+                this.mlx_dense.is_some(),
+                "packed NVFP4 requires the MLX metallib"
+            );
+            let packed = Path::new(&packed);
+            ensure!(
+                fs::read(packed.join("source.json"))? == fs::read(dir.join("source.json"))?,
+                "packed shared projections and base bank must come from the same checkpoint"
+            );
+            for (i, kind) in this.blocks.iter().enumerate() {
+                if *kind == b'E' {
+                    for key in ["up", "down"] {
+                        let key = format!("{i}.{key}");
+                        let load = |extension, bytes| {
+                            let file = packed.join(format!("{key}.{extension}"));
+                            let data =
+                                fs::read(&file).with_context(|| file.display().to_string())?;
+                            ensure!(
+                                data.len() == bytes,
+                                "invalid packed weight {}",
+                                file.display()
+                            );
+                            this.buffer(&data)
+                        };
+                        this.packed_shared.insert(
+                            key.clone(),
+                            [
+                                load("w", 3712 * 2688 / 2)?,
+                                load("scales", 3712 * 2688 / 16)?,
+                                load("global", 4)?,
+                            ],
+                        );
+                    }
+                }
+            }
+        }
         for (key, len) in entries {
             let path = dir.join(&key);
             ensure!(
@@ -238,6 +278,35 @@ impl Verifier {
         n: usize,
     ) -> Result<Buffer> {
         let out = self.scratch(r * n * 2)?;
+        // Match MLX's wide-vector path and the row range in which both
+        // shared matrices use one NAX K partition.
+        if (r > 128 || (2..25).contains(&r))
+            && let Some([weight, scales, factor]) = self.packed_shared.get(key)
+        {
+            let input = self.scratch(r * k * 4)?;
+            let projected = self.scratch(r * n * 4)?;
+            self.run(
+                e,
+                "cast_f32",
+                &[x, &input],
+                &[],
+                size(r * k, 1, 1),
+                size(128, 1, 1),
+            );
+            self.mlx_dense
+                .as_ref()
+                .expect("packed NVFP4 requires MLX")
+                .shared_projection(e, [&input, weight, scales, &projected], [r, k, n]);
+            self.run(
+                e,
+                "scale_bf16",
+                &[&projected, factor, &out],
+                &[],
+                size(r * n, 1, 1),
+                size(128, 1, 1),
+            );
+            return Ok(out);
+        }
         let scale = self.weights.get(&format!("{key}.scale"));
         if r > 1
             && scale.is_none()

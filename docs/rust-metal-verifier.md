@@ -158,3 +158,17 @@ next request includes this rollback work.
 Cached replay currently exercises the native recurrent formulation on short
 batches. Upstream MLX chooses its SSD formulation for a multi-row cached
 batch. The regular helper continues to use NVR1 and MLX recovery.
+
+## Opt into packed shared-expert projections
+
+Use the same locked helper Python environment and model profile used to
+prepare the original bank. Run `scripts/prepare-rust-verifier.py --shared-projections-only PATH`
+to export a packed sidecar without rebuilding the expanded bank. Set
+`NEMO_RUST_VERIFIER_PACKED_SHARED=PATH` in the experimental launcher alongside
+the base bank and pinned MLX metallib. The worker checks that the sidecar and
+base bank identify the same checkpoint.
+
+The sidecar adds about 246 MiB of resident weights while the worker retains
+the expanded weights for shapes outside these packed dispatches. Inputs of
+2–24 rows use the pinned wide-vector kernel and inputs above 128 rows use the
+pinned NAX matrix kernel. Other sizes still use the existing projection.

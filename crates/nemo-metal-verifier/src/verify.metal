@@ -229,3 +229,13 @@ kernel void greedy(device const bfloat *logits, device uint *ids, uint row [[thr
 kernel void copy_tail(device const bfloat *x, device bfloat *out, uint i [[thread_position_in_grid]]) {
     out[i] = x[i];
 }
+
+kernel void cast_f32(device const bfloat *input, device float *out,
+                      uint index [[thread_position_in_grid]]) {
+    out[index] = float(input[index]);
+}
+
+kernel void scale_bf16(device const float *input, device const float *scale,
+                       device bfloat *out, uint index [[thread_position_in_grid]]) {
+    out[index] = bfloat(input[index] * scale[0]);
+}

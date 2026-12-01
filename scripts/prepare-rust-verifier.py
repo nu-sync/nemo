@@ -30,6 +30,8 @@ def write_launcher(directory, weights):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--shared-projections-only", action="store_true",
+                        help="export only the packed shared-expert sidecar")
     args = parser.parse_args()
     if args.output.exists():
         raise SystemExit("Choose a new output directory")
@@ -44,6 +46,31 @@ def main():
             if value.dtype == mx.bfloat16:
                 value = value.view(mx.uint16)
             np.asarray(value).tofile(root / name)
+
+        identity = {
+            "model": str(source.resolve()),
+            "index_sha256": hashlib.sha256(
+                (source / "model.safetensors.index.json").read_bytes()
+            ).hexdigest(),
+        }
+        (root / "source.json").write_text(json.dumps(identity))
+        if args.shared_projections_only:
+            for index, layer in enumerate(model.backbone.layers):
+                if layer.block_type != "E":
+                    continue
+                shared = layer.mixer.shared_experts
+                for name, projection in (("up", shared.up_proj), ("down", shared.down_proj)):
+                    if (projection.mode != "nvfp4" or projection._quantize_activations
+                            or projection.group_size != 16 or projection.bits != 4
+                            or projection._scale_name != "weight_scale_2"
+                            or "pre_quant_scale" in projection or "bias" in projection):
+                        raise ValueError(f"Unsupported packed shared projection {index}.{name}")
+                    key = f"{index}.{name}"
+                    write(key + ".w", projection.weight)
+                    write(key + ".scales", projection.scales)
+                    write(key + ".global", projection.global_scale.astype(mx.float32))
+            root.rename(args.output)
+            return
 
         def linear(name, module):
             w = module.weight
@@ -102,16 +129,6 @@ def main():
         for k, n in ((2688, 1856), (1856, 2688)):
             (root / f"{n}.metal").write_text(nemo_registers.standalone_source(k, n))
         (root / "blocks").write_text("".join(blocks))
-        (root / "source.json").write_text(
-            json.dumps(
-                {
-                    "model": str(source.resolve()),
-                    "index_sha256": hashlib.sha256(
-                        (source / "model.safetensors.index.json").read_bytes()
-                    ).hexdigest(),
-                }
-            )
-        )
         # The standalone projection shaders incorporate the pinned MLX Metal headers.
         (root / "MLX-LICENSE").write_text(distribution("mlx").read_text("licenses/LICENSE"))
         write_launcher(root, args.output)

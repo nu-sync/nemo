@@ -37,14 +37,20 @@ struct GemmParams {
     padding: i32,
 }
 
+struct Shared {
+    matrix: Metal<dyn MTLComputePipelineState>,
+    vectors: Vec<Metal<dyn MTLComputePipelineState>>,
+}
+
 pub(crate) struct Dense {
     library: Metal<dyn MTLLibrary>,
     argmax: Metal<dyn MTLComputePipelineState>,
+    shared: Option<Shared>,
     pipelines: RefCell<HashMap<Kernel, Metal<dyn MTLComputePipelineState>>>,
 }
 
 impl Dense {
-    pub(crate) fn load(device: &Metal<dyn MTLDevice>, path: &Path) -> Result<Self> {
+    pub(crate) fn load(device: &Metal<dyn MTLDevice>, path: &Path, packed: bool) -> Result<Self> {
         let path = NSString::from_str(path.to_str().context("invalid MLX metallib path")?);
         let url = NSURL::fileURLWithPath(&path);
         let library = device
@@ -56,9 +62,33 @@ impl Dense {
         let argmax = device
             .newComputePipelineStateWithFunction_error(&argmax)
             .map_err(|error| anyhow::anyhow!("MLX BF16 argmax: {error}"))?;
+        let shared = packed
+            .then(|| {
+                let load = |name: &str| {
+                    let function = library
+                        .newFunctionWithName(&NSString::from_str(name))
+                        .with_context(|| format!("missing {name}"))?;
+                    device
+                        .newComputePipelineStateWithFunction_error(&function)
+                        .map_err(|error| anyhow::anyhow!("{name}: {error}"))
+                };
+                let matrix = load(
+                    "nvfp4_qmm_t_nax_float_gs_16_b_4_bm64_bn64_bk64_wm2_wn2_alN_true_batch_0",
+                )?;
+                let vectors = (2..=5)
+                    .map(|tile| {
+                        load(&format!(
+                            "nvfp4_qmv_wide_float_gs_16_b_4_nv_{tile}_kl_16_batch_0"
+                        ))
+                    })
+                    .collect::<Result<_>>()?;
+                Ok::<_, anyhow::Error>(Shared { matrix, vectors })
+            })
+            .transpose()?;
         Ok(Self {
             library,
             argmax,
+            shared,
             pipelines: RefCell::new(HashMap::new()),
         })
     }
@@ -135,6 +165,51 @@ impl Dense {
             encoder.setBytes_length_atIndex(NonNull::from(&width).cast(), 8, 7);
         }
         encoder.dispatchThreads_threadsPerThreadgroup(size(group, rows, 1), size(group, 1, 1));
+    }
+
+    pub(crate) fn shared_projection(
+        &self,
+        e: &Encoder,
+        [x, w, scales, output]: [&Buffer; 4],
+        [rows, inputs, columns]: [usize; 3],
+    ) {
+        let shared = self.shared.as_ref().expect("packed NVFP4 pipelines loaded");
+        let (pipeline, input_index, grid, group) = if rows < 25 {
+            // The pinned G17 shared-matrix limit is 25 vectors. Below it,
+            // quantized.cpp streams up to five inputs through a weight tile.
+            let vectors = rows.div_ceil(rows.div_ceil(5));
+            (
+                &shared.vectors[vectors - 2],
+                2,
+                size(rows.div_ceil(vectors), columns.div_ceil(4), 1),
+                size(32, 2, 1),
+            )
+        } else {
+            (
+                &shared.matrix,
+                3,
+                size(columns.div_ceil(64), rows.div_ceil(64), 1),
+                size(32, 2, 2),
+            )
+        };
+        e.setComputePipelineState(pipeline);
+        unsafe {
+            for (index, buffer) in [
+                (0, w),
+                (1, scales),
+                (input_index, x),
+                (input_index + 1, output),
+            ] {
+                e.setBuffer_offset_atIndex(Some(buffer), 0, index);
+            }
+            for (index, value) in [inputs as i32, columns as i32, rows as i32]
+                .iter()
+                .enumerate()
+            {
+                e.setBytes_length_atIndex(NonNull::from(value).cast(), 4, input_index + 2 + index);
+            }
+        }
+        e.dispatchThreadgroups_threadsPerThreadgroup(grid, group);
     }
 
     pub(crate) fn dispatch(
