@@ -4,8 +4,9 @@ use reqwest::blocking::{Client, multipart};
 use serde::Deserialize;
 use std::{
     fs::{self, File},
-    io::Read,
+    io::{self, Read},
     net::TcpListener,
+    os::unix::process::CommandExt,
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
@@ -69,10 +70,10 @@ impl ProcessState {
             Self::Starting(child) | Self::Ready { child, .. } => child,
             Self::Unloaded | Self::Shutdown => return Ok(false),
         };
-        if child.try_wait()?.is_none() {
+        if !helper_exited(child)? {
             return Ok(true);
         }
-        *self = Self::Unloaded;
+        self.retire(false);
         Ok(false)
     }
 
@@ -85,10 +86,36 @@ impl ProcessState {
         let previous = std::mem::replace(self, next);
         let loaded = matches!(previous, Self::Ready { .. });
         if let Self::Starting(mut child) | Self::Ready { mut child, .. } = previous {
+            // The unreaped leader reserves the group ID until wait. The helper
+            // and its cached scorer both belong to this private group.
+            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
             let _ = child.kill();
             let _ = child.wait();
         }
         loaded
+    }
+}
+
+// Observe exit without consuming the leader's identity before group retirement.
+fn helper_exited(child: &Child) -> io::Result<bool> {
+    loop {
+        // The no-status result may leave the structure untouched on Unix.
+        let mut status: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id(),
+                &mut status,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            return Ok(unsafe { status.si_pid() } != 0);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     }
 }
 
@@ -110,7 +137,10 @@ impl Process {
             matches!(*state, ProcessState::Unloaded) && !canceled.load(Ordering::Acquire),
             "Canceled"
         );
-        let child = command.spawn().context("Cannot start inference runtime")?;
+        let child = command
+            .process_group(0)
+            .spawn()
+            .context("Cannot start inference runtime")?;
         *state = ProcessState::Starting(child);
         Ok(())
     }
@@ -744,9 +774,12 @@ mod tests {
                 unreachable!()
             };
             child.kill().unwrap();
-            child.wait().unwrap();
         }
-        assert!(process.endpoint().unwrap().is_none());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while process.endpoint().unwrap().is_some() {
+            assert!(Instant::now() < deadline, "the exited runtime stayed ready");
+            thread::sleep(Duration::from_millis(5));
+        }
         process
             .start(Command::new("/bin/sleep").arg("60"), &canceled)
             .unwrap();
@@ -910,3 +943,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod continuation_cancel_tests;
