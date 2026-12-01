@@ -14,7 +14,10 @@ use std::{
     time::Instant,
 };
 
+mod cache;
 mod mlx_dense;
+
+use cache::{Cache, Layer, Mamba, Window};
 
 type Metal<T> = Retained<ProtocolObject<T>>;
 type Buffer = Metal<dyn MTLBuffer>;
@@ -109,7 +112,7 @@ impl Verifier {
         for (source, names, key) in [
             (
                 include_str!("verify.metal").to_owned(),
-                "linear norm convolution scan gate_norm attention route bucket pack combine relu2 residual greedy copy_tail",
+                "linear norm convolution scan keep_history append_kv gate_norm attention route bucket pack combine relu2 residual greedy copy_tail",
                 "",
             ),
             (
@@ -276,7 +279,15 @@ impl Verifier {
             Ok((value, Submission { command, profile }))
         })
     }
-    fn block(&self, e: &Encoder, hidden: &Buffer, i: usize, kind: u8, r: usize) -> Result<Buffer> {
+    fn block(
+        &self,
+        e: &Encoder,
+        hidden: &Buffer,
+        i: usize,
+        r: usize,
+        window: Window,
+        layer: Option<&mut Layer>,
+    ) -> Result<Buffer> {
         let w = |key: &str| &self.weights[&format!("{i}.{key}")];
         let linear =
             |x: &Buffer, key: &str, k, n| self.linear(e, x, &format!("{i}.{key}"), r, k, n);
@@ -289,24 +300,93 @@ impl Verifier {
             size(r * 672, 1, 1),
             size(672, 1, 1),
         );
-        let y = match kind {
+        let y = match self.blocks[i] {
             b'M' => {
+                let hold = match layer {
+                    Some(Layer::Mamba(slot)) => Some(slot),
+                    _ => None,
+                };
+                let mut initial = None;
+                let mut history = None;
+                let dummy = &self.weights["one"];
+                let state_bytes = 64 * 64 * 128 * 4;
+                if let Some(prior) = hold.as_deref().and_then(Option::as_ref) {
+                    initial = if !window.rejected {
+                        Some(prior.end.clone())
+                    } else if window.keep == 0 {
+                        prior.initial.clone()
+                    } else {
+                        let state = self.scratch(state_bytes)?;
+                        self.run(
+                            e,
+                            "scan",
+                            &[
+                                &prior.convolution,
+                                &prior.projection,
+                                w("a"),
+                                w("dt"),
+                                w("skip"),
+                                dummy,
+                                prior.initial.as_ref().unwrap_or(dummy),
+                                &state,
+                            ],
+                            &[window.keep as u32, u32::from(prior.initial.is_some()), 0, 1],
+                            size(32, 64, 64),
+                            size(32, 8, 1),
+                        );
+                        Some(state)
+                    };
+                    let tail = self.scratch(3 * 6144 * 2)?;
+                    self.run(
+                        e,
+                        "keep_history",
+                        &[&prior.history, &prior.projection, &tail],
+                        &[window.keep as u32],
+                        size(6144, 3, 1),
+                        size(64, 1, 1),
+                    );
+                    history = Some(tail);
+                }
                 let projected = linear(&x, "in", 2688, 10304)?;
                 let conv = self.scratch(r * 6144 * 2)?;
                 self.run(
                     e,
                     "convolution",
-                    &[&projected, w("conv"), w("bias"), &conv],
-                    &[],
+                    &[
+                        &projected,
+                        w("conv"),
+                        w("bias"),
+                        &conv,
+                        history.as_ref().unwrap_or(dummy),
+                    ],
+                    &[u32::from(history.is_some())],
                     size(6144, r, 1),
                     size(64, 1, 1),
                 );
                 let scan = self.scratch(r * 4096 * 2)?;
+                let end = hold
+                    .is_some()
+                    .then(|| self.scratch(state_bytes))
+                    .transpose()?;
                 self.run(
                     e,
                     "scan",
-                    &[&conv, &projected, w("a"), w("dt"), w("skip"), &scan],
-                    &[r as u32],
+                    &[
+                        &conv,
+                        &projected,
+                        w("a"),
+                        w("dt"),
+                        w("skip"),
+                        &scan,
+                        initial.as_ref().unwrap_or(dummy),
+                        end.as_ref().unwrap_or(dummy),
+                    ],
+                    &[
+                        r as u32,
+                        u32::from(initial.is_some()),
+                        1,
+                        u32::from(end.is_some()),
+                    ],
                     size(32, 64, 64),
                     size(32, 8, 1),
                 );
@@ -319,18 +399,45 @@ impl Verifier {
                     size(8 * 32, r, 1),
                     size(32, 1, 1),
                 );
-                linear(&gate, "out", 4096, 2688)?
+                let output = linear(&gate, "out", 4096, 2688)?;
+                if let Some(slot) = hold {
+                    *slot = Some(Mamba {
+                        projection: projected,
+                        convolution: conv,
+                        history: history.map_or_else(|| self.buffer(&[0; 3 * 6144 * 2]), Ok)?,
+                        initial,
+                        end: end.expect("state allocated for cached pass"),
+                    });
+                }
+                output
             }
             b'*' => {
                 let q = linear(&x, "q", 2688, 4096)?;
                 let k = linear(&x, "k", 2688, 256)?;
                 let v = linear(&x, "v", 2688, 256)?;
+                let (keys, values) = if let Some(Layer::Attention(slot)) = layer {
+                    if slot.is_none() {
+                        *slot = Some((self.scratch(512 * 256 * 2)?, self.scratch(512 * 256 * 2)?));
+                    }
+                    let (keys, values) = slot.as_ref().expect("attention cache allocated");
+                    self.run(
+                        e,
+                        "append_kv",
+                        &[&k, &v, keys, values],
+                        &[window.prefix as u32],
+                        size(r * 256, 1, 1),
+                        size(64, 1, 1),
+                    );
+                    (keys.clone(), values.clone())
+                } else {
+                    (k, v)
+                };
                 let att = self.scratch(r * 4096 * 2)?;
                 self.run(
                     e,
                     "attention",
-                    &[&q, &k, &v, &att],
-                    &[],
+                    &[&q, &keys, &values, &att],
+                    &[window.prefix as u32],
                     size(32 * 32, r, 1),
                     size(32, 1, 1),
                 );
@@ -429,7 +536,14 @@ impl Verifier {
         );
         Ok(y)
     }
-    fn forward(&self, bytes: &[u8], r: usize, heads: usize) -> Result<Vec<u8>> {
+    fn forward(
+        &self,
+        bytes: &[u8],
+        r: usize,
+        heads: usize,
+        mut cache: Option<&mut Cache>,
+        window: Window,
+    ) -> Result<Vec<u8>> {
         if self.profile {
             eprintln!("[nvr1] pass rows={r} heads={heads}");
         }
@@ -439,9 +553,10 @@ impl Verifier {
         // Leave the GPU running while the host encodes the next group.
         for (group, kinds) in self.blocks.chunks(BLOCKS_PER_COMMAND).enumerate() {
             let (output, submission) = self.submit(|encoder| {
-                for (offset, &kind) in kinds.iter().enumerate() {
+                for offset in 0..kinds.len() {
                     let index = group * BLOCKS_PER_COMMAND + offset;
-                    hidden = self.block(encoder, &hidden, index, kind, r)?;
+                    let layer = cache.as_deref_mut().map(|cache| &mut cache.layers[index]);
+                    hidden = self.block(encoder, &hidden, index, r, window, layer)?;
                 }
                 Ok(hidden)
             })?;
@@ -505,8 +620,12 @@ fn main() -> Result<()> {
         .context("expected prepared target weights")?;
     let engine = Verifier::new(Path::new(&path))?;
     let (mut rx, mut tx) = (io::stdin().lock(), io::stdout().lock());
-    tx.write_all(b"NVR1")?;
+    let cached = std::env::args_os()
+        .nth(2)
+        .is_some_and(|arg| arg == "--cached");
+    tx.write_all(if cached { b"NVR2" } else { b"NVR1" })?;
     tx.flush()?;
+    let mut cache = Cache::new(&engine.blocks);
     loop {
         let mut header = [0u8; 8];
         if rx.read(&mut header[..1])? == 0 {
@@ -519,9 +638,20 @@ fn main() -> Result<()> {
             (1..=512).contains(&rows) && (1..=rows).contains(&heads),
             "invalid verifier request"
         );
+        let window = if cached {
+            let mut prefix = [0u8; 4];
+            rx.read_exact(&mut prefix)?;
+            let prefix = u32::from_le_bytes(prefix) as usize;
+            if prefix == 0 {
+                cache = Cache::new(&engine.blocks);
+            }
+            cache.advance(prefix, rows)?
+        } else {
+            Window::default()
+        };
         let mut x = vec![0; rows * 2688 * 2];
         rx.read_exact(&mut x)?;
-        let ids = engine.forward(&x, rows, heads)?;
+        let ids = engine.forward(&x, rows, heads, cached.then_some(&mut cache), window)?;
         tx.write_all(&ids)?;
         tx.flush()?;
     }

@@ -62,22 +62,31 @@ kernel void norm(device const bfloat *x, device const bfloat *w, device bfloat *
 
 kernel void convolution(device const bfloat *projected, device const bfloat *w,
                         device const bfloat *bias, device bfloat *y,
+                        device const bfloat *history, constant uint &has_history,
                         uint2 pos [[thread_position_in_grid]]) {
     uint c = pos.x, t = pos.y;
     float v = 0;
-    for (uint j = 0; j < 4; j++)
+    for (uint j = 0; j < 4; j++) {
         if (t + j >= 3)
             v += float(projected[(t + j - 3) * 10304 + 4096 + c]) * float(w[c * 4 + j]);
+        else if (has_history)
+            v += float(history[(t + j) * 6144 + c]) * float(w[c * 4 + j]);
+    }
     float z = float(bfloat(float(bfloat(v)) + float(bias[c])));
     y[t * 6144 + c] = bfloat(z / (1 + exp(-z)));
 }
 
 kernel void scan(device const bfloat *conv, device const bfloat *projected, device const bfloat *a,
                  device const bfloat *bias, device const bfloat *skip, device bfloat *y,
-                 constant uint &rows, uint3 pos [[thread_position_in_grid]]) {
+                 device const float *initial, device float *final_state,
+                 constant uint4 &p, uint3 pos [[thread_position_in_grid]]) {
     uint lane = pos.x, d = pos.y, h = pos.z;
+    uint offset = (h * 64 + d) * 128 + lane * 4;
     float state[4] = {0, 0, 0, 0};
-    for (uint t = 0; t < rows; t++) {
+    if (p.y)
+        for (uint j = 0; j < 4; j++)
+            state[j] = initial[offset + j];
+    for (uint t = 0; t < p.x; t++) {
         float z = float(projected[t * 10304 + 10240 + h]) + float(bias[h]);
         float dt = max(z, 0.f) + log(1.f + exp(-abs(z)));
         float decay = exp(-float(bfloat(exp(float(a[h])))) * dt);
@@ -86,12 +95,33 @@ kernel void scan(device const bfloat *conv, device const bfloat *projected, devi
         for (uint j = 0; j < 4; j++) {
             uint s = (h / 8) * 128 + lane * 4 + j;
             state[j] = decay * state[j] + (x * dt) * float(conv[t * 6144 + 4096 + s]);
-            sum += state[j] * float(conv[t * 6144 + 5120 + s]);
+            if (p.z)
+                sum += state[j] * float(conv[t * 6144 + 5120 + s]);
         }
-        sum = simd_sum(sum);
-        if (lane == 0)
-            y[t * 4096 + h * 64 + d] = bfloat(sum + x * float(skip[h]));
+        if (p.z) {
+            sum = simd_sum(sum);
+            if (lane == 0)
+                y[t * 4096 + h * 64 + d] = bfloat(sum + x * float(skip[h]));
+        }
     }
+    if (p.w)
+        for (uint j = 0; j < 4; j++)
+            final_state[offset + j] = state[j];
+}
+
+kernel void keep_history(device const bfloat *history, device const bfloat *projected,
+                         device bfloat *output, constant uint &keep,
+                         uint2 p [[thread_position_in_grid]]) {
+    uint row = keep + p.y;
+    output[p.y * 6144 + p.x] = row < 3 ? history[row * 6144 + p.x]
+        : projected[(row - 3) * 10304 + 4096 + p.x];
+}
+
+kernel void append_kv(device const bfloat *key, device const bfloat *value,
+                      device bfloat *keys, device bfloat *values,
+                      constant uint &prefix, uint i [[thread_position_in_grid]]) {
+    keys[prefix * 256 + i] = key[i];
+    values[prefix * 256 + i] = value[i];
 }
 
 kernel void gate_norm(device const bfloat *scanout, device const bfloat *projected,
@@ -114,12 +144,12 @@ kernel void gate_norm(device const bfloat *scanout, device const bfloat *project
 }
 
 kernel void attention(device const bfloat *q, device const bfloat *k, device const bfloat *v,
-                      device bfloat *y, uint2 group [[threadgroup_position_in_grid]],
+                      device bfloat *y, constant uint &prefix, uint2 group [[threadgroup_position_in_grid]],
                       uint lane [[thread_index_in_simdgroup]]) {
     uint h = group.x, t = group.y;
     float best = -INFINITY, denom = 0;
     float4 acc = 0;
-    for (uint s = 0; s <= t; s++) {
+    for (uint s = 0; s <= prefix + t; s++) {
         uint ki = s * 256 + (h / 16) * 128 + lane * 4, qi = t * 4096 + h * 128 + lane * 4;
         float4 Q = float4(*(device const bfloat4 *)(q + qi)),
                K = float4(*(device const bfloat4 *)(k + ki));

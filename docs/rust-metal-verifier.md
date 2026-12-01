@@ -138,3 +138,23 @@ design-review regression still differs at draft position 10 in native
 scoring. MLX recovery preserves exact text in the hybrid path. Corrected
 history fixtures exercise the scored IDs, while native cache rollback remains
 open. These measurements end before delivery.
+
+
+## Replay cached target state
+
+Pass `--chain` and `--cached-worker PATH` to replay complete capture
+directories. Pair that worker with `--worker PATH` for a resident full-history
+control or `--mlx "$model"` for pinned MLX rollback and scoring. The replay
+checks that the committed BF16 prefix agrees across consecutive captures.
+
+The replay-only NVR2 worker takes three little-endian unsigned integers per
+request: new rows, scored rows and committed prefix rows. A zero prefix starts
+a new request. Later calls commit an initial segment of the preceding batch,
+discard its rejected suffix and score only the new embeddings. Attention
+overwrites discarded K/V positions. Mamba retains the convolution history and
+replays its recurrent scan only to the selected commit boundary. Timing the
+next request includes this rollback work.
+
+Cached replay currently exercises the native recurrent formulation on short
+batches. Upstream MLX chooses its SSD formulation for a multi-row cached
+batch. The regular helper continues to use NVR1 and MLX recovery.

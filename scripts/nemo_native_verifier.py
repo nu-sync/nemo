@@ -11,13 +11,15 @@ import sys
 
 
 class NativeVerifier:
-    def __init__(self, executable, weights, native_recovery=False):
+    def __init__(self, executable, weights, native_recovery=False, *, cached=False):
         self.native_recovery = native_recovery
+        self.cached = cached
         self.child = subprocess.Popen(
-            [executable, weights], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+            [executable, weights, *(["--cached"] if cached else [])],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE
         )
         try:
-            if self.child.stdout.read(4) != b"NVR1":
+            if self.child.stdout.read(4) != (b"NVR2" if cached else b"NVR1"):
                 raise RuntimeError("Rust verifier startup failed")
         except BaseException:
             self.close()
@@ -51,8 +53,9 @@ class NativeVerifier:
         heads = len(hint) + 1
         return self.score_request(rows, heads, np.ascontiguousarray(inputs.view(mx.uint16)).data)
 
-    def score_request(self, rows, heads, payload):
-        self.child.stdin.write(struct.pack("<II", rows, heads))
+    def score_request(self, rows, heads, payload, *, prefix=0):
+        self.child.stdin.write(struct.pack("<III", rows, heads, prefix) if self.cached
+                               else struct.pack("<II", rows, heads))
         self.child.stdin.write(payload)
         self.child.stdin.flush()
         data = self.child.stdout.read(heads * 4)
