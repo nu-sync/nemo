@@ -14,8 +14,9 @@ The native worker source here is the archived first-expert-precise revision. Its
 ## Build and stage a replay
 
 ```sh
-cargo build --release --locked --manifest-path experiments/native-continuation/Cargo.toml
-shasum -a 256 experiments/native-continuation/target/release/nemo-metal-verifier
+CARGO_TARGET_DIR="$PWD/target/cached-continuation" \
+  cargo build --release --locked --manifest-path experiments/native-continuation/Cargo.toml
+shasum -a 256 target/cached-continuation/release/nemo-metal-verifier
 ```
 
 The locked standalone worker rebuilt as SHA-256 `cc888d0f976b316b5ea8f0e57cadffa34e7e6bbac8a8dfa8fed675ca6ed7c3ca` on the reference Mac. The retained archival source can be compared directly to the prior experiment.
@@ -26,7 +27,7 @@ uv run --no-project python experiments/native-continuation/stage_profile.py \
   --profile-receipt "$qualified_receipt_directory" \
   --control-launcher "$qualified_outer_launcher" \
   --controller "$nemo_release_binary" \
-  --worker "$PWD/experiments/native-continuation/target/release/nemo-metal-verifier" \
+  --worker "$PWD/target/cached-continuation/release/nemo-metal-verifier" \
   --pinned-draft
 ```
 
