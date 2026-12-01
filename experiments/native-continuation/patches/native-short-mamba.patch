@@ -1,0 +1,296 @@
+diff --git a/src/cached_ssd.rs b/src/cached_ssd.rs
+index 83a7628..9f6a2de 100644
+--- a/src/cached_ssd.rs
++++ b/src/cached_ssd.rs
+@@ -1,6 +1,6 @@
+ //! Pinned MLX 0.32.4 scan arithmetic for the experimental native cache.
+-use crate::{Buffer, Mamba, Submission, Verifier, Window, size};
+-use anyhow::{Result, bail, ensure};
++use crate::{Buffer, Encoder, Mamba, Submission, Verifier, Window, size};
++use anyhow::{Context, Result, bail, ensure};
+ use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+ use std::{ffi::c_void, ptr::null};
+ 
+@@ -105,6 +105,22 @@ impl Scan<'_> {
+ }
+ 
+ impl Verifier {
++    fn short_mamba_projection(
++        &self,
++        encoder: &Encoder,
++        input: &Buffer,
++        weights: &Buffer,
++        dims: [usize; 3],
++    ) -> Result<Buffer> {
++        let output = self.scratch(dims[0] * dims[2] * 2)?;
++        let dense = self
++            .mlx_dense
++            .as_ref()
++            .context("native short Mamba requires MLX metallib")?;
++        dense.dispatch_mamba(&self.device, encoder, [input, weights, &output], dims)?;
++        Ok(output)
++    }
++
+     pub(crate) fn mamba_ssd(
+         &self,
+         hidden: &Buffer,
+@@ -125,6 +141,11 @@ impl Verifier {
+         let exact = r <= 64
+             && std::env::var_os("NEMO_RUST_VERIFIER_MLX_SSM_DENSE")
+                 .is_some_and(|value| value == "1");
++        let native = std::env::var("NEMO_RUST_VERIFIER_NATIVE_MAMBA_DENSE");
++        let native_pre = exact && matches!(native.as_deref(), Ok("1" | "pre"));
++        let native_post = exact && matches!(native.as_deref(), Ok("1" | "post"));
++        let ffi_pre = exact && !native_pre;
++        let ffi_post = exact && !native_post;
+ 
+         let ((projection, conv, history), submitted) = self.submit(|e| {
+             let history = prior
+@@ -142,7 +163,7 @@ impl Verifier {
+                 })
+                 .transpose()?;
+             let conv = self.scratch(r * CONV_ROW_BYTES)?;
+-            let projection = if exact {
++            let projection = if ffi_pre {
+                 self.scratch(r * 10304 * 2)?
+             } else {
+                 let x = self.scratch(r * 2688 * 2)?;
+@@ -154,7 +175,11 @@ impl Verifier {
+                     size(r * 672, 1, 1),
+                     size(672, 1, 1),
+                 );
+-                let projection = self.linear(e, &x, &format!("{i}.in"), r, 2688, 10304)?;
++                let projection = if native_pre {
++                    self.short_mamba_projection(e, &x, w("in"), [r, 2688, 10304])?
++                } else {
++                    self.linear(e, &x, &format!("{i}.in"), r, 2688, 10304)?
++                };
+                 self.run(
+                     e,
+                     "convolution",
+@@ -176,7 +201,7 @@ impl Verifier {
+         submitted.command.waitUntilCompleted();
+         submitted.check()?;
+         submitted.log("mamba_projection");
+-        if exact {
++        if ffi_pre {
+             // The preceding native command and convolution history are complete.
+             // The library retains no buffer past the synchronous call.
+             let status = unsafe {
+@@ -219,7 +244,7 @@ impl Verifier {
+         let end = self.scratch(state_bytes)?;
+         scan.run(r, &projection, &conv, initial.as_ref(), Some(&out), &end)?;
+         let history = history.map_or_else(|| self.buffer(&[0; 3 * CONV_ROW_BYTES]), Ok)?;
+-        let (y, submitted) = if exact {
++        let (y, submitted) = if ffi_post {
+             let y = self.scratch(r * 2688 * 2)?;
+             let status = unsafe {
+                 nemo_mamba_merge(
+@@ -245,7 +270,11 @@ impl Verifier {
+                     size(8 * 128, r, 1),
+                     size(128, 1, 1),
+                 );
+-                let y = self.linear(e, &gate, &format!("{i}.out"), r, 4096, 2688)?;
++                let y = if native_post {
++                    self.short_mamba_projection(e, &gate, w("out"), [r, 4096, 2688])?
++                } else {
++                    self.linear(e, &gate, &format!("{i}.out"), r, 4096, 2688)?
++                };
+                 self.run(
+                     e,
+                     "residual",
+diff --git a/src/mlx_dense.rs b/src/mlx_dense.rs
+index d495892..bf4576d 100644
+--- a/src/mlx_dense.rs
++++ b/src/mlx_dense.rs
+@@ -37,6 +37,28 @@ struct GemmParams {
+     padding: i32,
+ }
+ 
++#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
++enum Gemv {
++    One { blocks: usize },
++    Wide { vectors: usize, lanes: usize },
++}
++
++fn mamba_gemv(rows: usize, columns: usize) -> Option<Gemv> {
++    match rows {
++        1 => Some(Gemv::One {
++            blocks: if columns >= 4096 { 8 } else { 4 },
++        }),
++        2..=15 => {
++            let passes = rows.div_ceil(5);
++            Some(Gemv::Wide {
++                vectors: rows.div_ceil(passes),
++                lanes: if passes == 1 { 32 } else { 16 },
++            })
++        }
++        _ => None,
++    }
++}
++
+ struct Shared {
+     matrix: Metal<dyn MTLComputePipelineState>,
+     vectors: Vec<Metal<dyn MTLComputePipelineState>>,
+@@ -50,6 +72,7 @@ pub(crate) struct Dense {
+     argmax: Metal<dyn MTLComputePipelineState>,
+     shared: Option<Shared>,
+     pipelines: RefCell<HashMap<Kernel, Metal<dyn MTLComputePipelineState>>>,
++    gemv: RefCell<HashMap<Gemv, Metal<dyn MTLComputePipelineState>>>,
+ }
+ 
+ impl Dense {
+@@ -115,6 +138,7 @@ impl Dense {
+             argmax,
+             shared,
+             pipelines: RefCell::new(HashMap::new()),
++            gemv: RefCell::new(HashMap::new()),
+         })
+     }
+ 
+@@ -352,6 +376,113 @@ impl Dense {
+         e.dispatchThreadgroups_threadsPerThreadgroup(grid, group);
+     }
+ 
++    fn mamba_gemv_pipeline(
++        &self,
++        device: &Metal<dyn MTLDevice>,
++        key: Gemv,
++    ) -> Result<Metal<dyn MTLComputePipelineState>> {
++        use std::collections::hash_map::Entry;
++        Ok(match self.gemv.borrow_mut().entry(key) {
++            Entry::Occupied(entry) => entry.get().clone(),
++            Entry::Vacant(entry) => {
++                let function = match key {
++                    Gemv::One { blocks } => {
++                        let name =
++                            format!("gemv_bfloat16_bm{blocks}_bn1_sm1_sn32_tm4_tn4_nc0_axpby0");
++                        self.library
++                            .newFunctionWithName(&NSString::from_str(&name))
++                            .with_context(|| format!("missing {name}"))?
++                    }
++                    Gemv::Wide { vectors, lanes } => {
++                        let name = format!("gemv_wide_bfloat16_nv{vectors}_kl{lanes}");
++                        let constants = MTLFunctionConstantValues::new();
++                        for index in [0, 1] {
++                            unsafe {
++                                constants.setConstantValue_type_atIndex(
++                                    NonNull::from(&false).cast(),
++                                    MTLDataType::Bool,
++                                    index,
++                                );
++                            }
++                        }
++                        self.library
++                            .newFunctionWithName_constantValues_error(
++                                &NSString::from_str(&name),
++                                &constants,
++                            )
++                            .map_err(|error| anyhow::anyhow!("{name}: {error}"))?
++                    }
++                };
++                let pipeline = device
++                    .newComputePipelineStateWithFunction_error(&function)
++                    .map_err(|error| anyhow::anyhow!("MLX dense GEMV pipeline: {error}"))?;
++                entry.insert(pipeline).clone()
++            }
++        })
++    }
++
++    pub(crate) fn dispatch_mamba(
++        &self,
++        device: &Metal<dyn MTLDevice>,
++        encoder: &Encoder,
++        [x, weights, output]: [&Buffer; 3],
++        [rows, inputs, columns]: [usize; 3],
++    ) -> Result<()> {
++        anyhow::ensure!(
++            (1..=64).contains(&rows) && matches!((inputs, columns), (2688, 10304) | (4096, 2688)),
++            "unsupported short BF16 Mamba projection shape",
++        );
++        let Some(plan) = mamba_gemv(rows, columns) else {
++            return self.dispatch(
++                device,
++                encoder,
++                [x, weights, output],
++                [rows, inputs, columns],
++            );
++        };
++        // The pinned contiguous transposed-weight Matmul evaluates dense wide
++        // GEMV before thin NAX. Small-row accumulation order is observable in BF16.
++        let pipeline = self.mamba_gemv_pipeline(device, plan)?;
++        encoder.setComputePipelineState(&pipeline);
++        let dim = |index, value: usize| set_bytes(encoder, index, &(value as i32));
++        let stride = |index| set_bytes(encoder, index, &0i64);
++        unsafe {
++            for (index, buffer) in [(0, weights), (1, x), (3, output)] {
++                encoder.setBuffer_offset_atIndex(Some(buffer), 0, index);
++            }
++        }
++        dim(4, inputs);
++        dim(5, columns);
++        let (grid, group) = match plan {
++            Gemv::One { blocks } => {
++                dim(6, inputs);
++                dim(9, 1);
++                dim(10, 1);
++                stride(11);
++                stride(12);
++                (
++                    size(columns.div_ceil(blocks * 4), 1, 1),
++                    size(32, 1, blocks),
++                )
++            }
++            Gemv::Wide { lanes, .. } => {
++                dim(6, rows);
++                dim(7, inputs);
++                dim(8, inputs);
++                dim(11, 1);
++                dim(12, 1);
++                stride(13);
++                stride(14);
++                (
++                    size(rows.div_ceil(5), columns.div_ceil(4), 1),
++                    size(32, lanes / 8, 1),
++                )
++            }
++        };
++        encoder.dispatchThreadgroups_threadsPerThreadgroup(grid, group);
++        Ok(())
++    }
++
+     pub(crate) fn dispatch(
+         &self,
+         device: &Metal<dyn MTLDevice>,
+@@ -413,6 +544,12 @@ impl Dense {
+     }
+ }
+ 
++fn set_bytes<T>(encoder: &Encoder, index: usize, value: &T) {
++    unsafe {
++        encoder.setBytes_length_atIndex(NonNull::from(value).cast(), size_of::<T>(), index);
++    }
++}
++
+ // Follow MLX quantized.cpp qmm_splitk for group-16 transposed weights.
+ pub(crate) fn quantized_split_k(rows: usize, inputs: usize, columns: usize) -> usize {
+     let tiles = rows.div_ceil(32) * columns.div_ceil(32);
+@@ -425,6 +562,18 @@ pub(crate) fn quantized_split_k(rows: usize, inputs: usize, columns: usize) -> u
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn short_mamba_projection_uses_pinned_dense_dispatch() {
++        use super::{Gemv, mamba_gemv};
++        assert_eq!(mamba_gemv(1, 10304), Some(Gemv::One { blocks: 8 }));
++        assert_eq!(mamba_gemv(1, 2688), Some(Gemv::One { blocks: 4 }));
++        for (rows, vectors, lanes) in [(2, 2, 32), (3, 3, 32), (9, 5, 16), (11, 4, 16), (15, 5, 16)]
++        {
++            assert_eq!(mamba_gemv(rows, 10304), Some(Gemv::Wide { vectors, lanes }));
++        }
++        assert_eq!(mamba_gemv(16, 10304), None);
++    }
++
+     use super::quantized_split_k;
+ 
+     #[test]

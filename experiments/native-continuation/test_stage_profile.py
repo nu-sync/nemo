@@ -90,6 +90,7 @@ class LauncherTests(unittest.TestCase):
             "NEMO_RUST_VERIFIER_CACHED_RECOVERY": "1",
             "NEMO_RUST_VERIFIER_PINNED_SDPA": "1",
             "NEMO_RUST_VERIFIER_MLX_SSM": "1",
+            "NEMO_RUST_VERIFIER_NATIVE_MAMBA_DENSE": "1",
             "NEMO_RUST_VERIFIER_MLX_SSM_DENSE": "1",
             "NEMO_RUST_VERIFIER_REQUIRE_PREFIX": "0",
             "NEMO_MLX_SCRIPT": str(self.foreign),
@@ -117,13 +118,13 @@ class LauncherTests(unittest.TestCase):
         return path
 
     def stage(self, name, *, pinned=False, trace=None, mlxc=None, mlx=None, dense=False,
-              no_stage_timing=True, repair_only=False):
+              no_stage_timing=True, repair_only=False, native_mamba=False):
         out = self.root / name
         with (patch.object(profile, "bank_model_identity", return_value={}),
               patch.object(profile, "SCRIPTS", self.runtime_source)):
             profile.stage(out, self.worker, profile.digest(self.worker), trace,
                           self.qualified, self.control, self.worker, pinned, mlxc, mlx, dense,
-                          no_stage_timing, repair_only)
+                          no_stage_timing, repair_only, native_mamba)
         return out
 
     def run_launcher(self, launcher, poisoned=False):
@@ -162,6 +163,7 @@ class LauncherTests(unittest.TestCase):
             self.assertNotIn("NEMO_RUST_VERIFIER_PINNED_DRAFT", environment)
             self.assertNotIn("UV_PYTHON", environment)
             self.assertNotIn("UV_CACHE_DIR", environment)
+            self.assertNotIn("NEMO_RUST_VERIFIER_NATIVE_MAMBA_DENSE", environment)
 
     def test_explicit_pinned_and_trace_settings_remain_selected(self):
         trace = self.root / "explicit trace"
@@ -206,6 +208,23 @@ class LauncherTests(unittest.TestCase):
                 self.assertEqual(receipt["mlx_ssm_mode"], expected)
                 terminal = self.assert_same_environment(out / "terminal-control.sh")
                 self.assertNotIn("NEMO_RUST_VERIFIER_MLX_SSM", terminal)
+
+    def test_native_mamba_flag_only_selects_the_candidate_projection(self):
+        mlx = self.root / "libmlx.dylib"
+        mlxc = self.root / "libmlxc.dylib"
+        jaccl = self.root / "libjaccl.dylib"
+        for library in (mlx, mlxc, jaccl):
+            library.write_text(library.name)
+        self.poison["NEMO_RUST_VERIFIER_NATIVE_MAMBA_DENSE"] = "0"
+        with patch.object(profile, "JACCL_SHA", profile.digest(jaccl)):
+            out = self.stage("native", mlxc=(mlxc, profile.digest(mlxc)), mlx=(mlx, profile.digest(mlx)),
+                             dense=True, repair_only=True, native_mamba=True)
+        candidate = self.assert_same_environment(out / "run-helper.sh")
+        self.assertEqual(candidate["NEMO_RUST_VERIFIER_NATIVE_MAMBA_DENSE"], "1")
+        self.assertEqual(candidate["NEMO_RUST_VERIFIER_MLX_SSM"], "repair")
+        self.assertNotIn("NEMO_RUST_VERIFIER_NATIVE_MAMBA_DENSE",
+                         self.assert_same_environment(out / "terminal-control.sh"))
+        self.assertTrue(json.loads((out / "identities.json").read_text())["native_mamba_dense"])
 
     def test_moved_runtime_library_fails_before_launching_any_candidate(self):
         mlxc = self.root / "libmlxc.dylib"

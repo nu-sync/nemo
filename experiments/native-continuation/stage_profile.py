@@ -98,7 +98,7 @@ def prefix(original, path, scripts):
 
 
 def stage(out, worker, expected, trace, profile, control, controller, pinned_draft, mlxc,
-          combined_mlx, dense_ssm, no_stage_timing, repair_only_ssm=False):
+          combined_mlx, dense_ssm, no_stage_timing, repair_only_ssm=False, native_mamba_dense=False):
     seal = json.loads((profile / "identities.json").read_text())
     launcher = profile / "runner.sh"
     runner = Path(seal["runner"])
@@ -158,6 +158,8 @@ def stage(out, worker, expected, trace, profile, control, controller, pinned_dra
         replacement += environment("\nexport NEMO_RUST_VERIFIER_MLX_SSM=", ssm_mode)
     if dense_ssm:
         replacement += "\nexport NEMO_RUST_VERIFIER_MLX_SSM_DENSE=1"
+    if native_mamba_dense:
+        replacement += "\nexport NEMO_RUST_VERIFIER_NATIVE_MAMBA_DENSE=1"
     if trace is not None:
         replacement += "\n" + environment("export NEMO_NVR3_TRACE_DIR=", trace)
     candidate_exec = f'exec {shlex.quote(str(out / "profile.sh"))} "$@"'
@@ -190,6 +192,7 @@ def stage(out, worker, expected, trace, profile, control, controller, pinned_dra
                "pinned_short_experts_and_ssd": combined_mlx is not None,
                "mlx_ssm_mode": ssm_mode if combined_mlx is not None else None,
                "dense_ssm": dense_ssm,
+               "native_mamba_dense": native_mamba_dense,
                "stage_timing": not no_stage_timing,
                "experimental_trace": str(trace) if trace else None,
                "launch_environment": {"HOME": home, "PATH": HELPER_PATH},
@@ -214,6 +217,7 @@ def main():
     parser.add_argument("--combined-mlx-dylib", type=Path)
     parser.add_argument("--combined-mlx-dylib-sha256")
     parser.add_argument("--dense-ssm", action="store_true")
+    parser.add_argument("--native-mamba-dense", action="store_true")
     parser.add_argument("--repair-only-ssm", action="store_true")
     parser.add_argument("--no-stage-timing", action="store_true")
     args = parser.parse_args()
@@ -239,6 +243,8 @@ def main():
         parser.error("the combined worker also needs the pinned MLX C library")
     if args.dense_ssm and not args.combined_mlx_dylib:
         parser.error("the dense SSM projection needs the combined MLX runtime")
+    if args.native_mamba_dense and not args.dense_ssm:
+        parser.error("the native Mamba projection needs dense SSM")
     if args.repair_only_ssm and not args.combined_mlx_dylib:
         parser.error("repair-only SSM needs the combined MLX runtime")
     mlxc = ((args.pinned_sdpa_mlxc.resolve(strict=True), args.pinned_sdpa_mlxc_sha256)
@@ -249,7 +255,7 @@ def main():
           args.trace_dir.resolve(strict=True) if args.trace_dir else None,
           args.profile_receipt.resolve(strict=True), args.control_launcher.resolve(strict=True),
           args.controller.resolve(strict=True), args.pinned_draft, mlxc, combined_mlx,
-          args.dense_ssm, args.no_stage_timing, args.repair_only_ssm)
+          args.dense_ssm, args.no_stage_timing, args.repair_only_ssm, args.native_mamba_dense)
 
 
 if __name__ == "__main__":

@@ -76,6 +76,8 @@ Use the combined commands with `--variant exact-dense` and expected worker SHA-2
 
 Add `--repair-only-ssm` when staging a separate repair-only arm. It uses the same exact-dense worker with `NEMO_RUST_VERIFIER_MLX_SSM=repair`. The initial target pass uses the native recurrent path and subsequent cached passes use the pinned SSD bridge. Compare it with an all-pass bridge launcher staged from the same build receipt. The launcher receipt records which mode ran.
 
+For the short-repair native Mamba experiment, build `exact-dense` with `--boundary-patch experiments/native-continuation/patches/native-short-mamba.patch` and expected worker SHA-256 `953f75fb64f809b1be6868463c24b0ced8f5f2aa6c204623c937dbe32ac06a8f`. Stage that receipt with both `--repair-only-ssm` and `--native-mamba-dense`. This selects the direct Metal dense projections for short cached Mamba passes while keeping the pinned SSD state update. The FFI repair-only comparator uses the unpatched exact-dense worker and `--repair-only-ssm` alone.
+
 The stager snapshots the helper scripts and model manifest in the candidate directory. Both launchers start with the account home and the controller's fixed executable search path, then apply the staged settings. Diagnostic tracing and pinned-draft mode require explicit staging options.
 
 The native worker and its dylibs remain at the absolute paths recorded in the receipt. The entry point reports a missing or unreadable required asset and exits before starting the helper. The receipt records byte digests for verification before replay.
