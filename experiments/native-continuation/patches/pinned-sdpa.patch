@@ -1,0 +1,991 @@
+diff --git a/src/main.rs b/src/main.rs
+index 5781cfb..0253839 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -10,13 +10,15 @@ use std::{
+     fs,
+     io::{self, BufReader, Read, Write},
+     os::fd::{AsFd, AsRawFd},
+-    path::Path,
++    path::{Path, PathBuf},
+     ptr::NonNull,
+     time::Instant,
+ };
+ 
+ mod cache;
+ mod mlx_dense;
++mod mlx_sdpa;
++mod mlx_short_sdpa;
+ mod resident;
+ 
+ use cache::{Cache, Layer, Mamba, Window};
+@@ -27,6 +29,24 @@ type Encoder = Metal<dyn MTLComputeCommandEncoder>;
+ 
+ const BLOCKS_PER_COMMAND: usize = 4;
+ 
++struct AttentionInputs {
++    norm: Buffer,
++    q: Buffer,
++    keys: Buffer,
++    values: Buffer,
++}
++
++impl AttentionInputs {
++    fn with_output<'a>(&'a self, output: &'a Buffer) -> [&'a Buffer; 4] {
++        [&self.q, &self.keys, &self.values, output]
++    }
++}
++
++struct BlockState<'a> {
++    layer: Option<&'a mut Layer>,
++    sdpa_trace: &'a mut Vec<(&'static str, Buffer)>,
++}
++
+ struct Submission {
+     command: Metal<dyn MTLCommandBuffer>,
+     profile: Option<(f64, usize)>,
+@@ -59,6 +79,8 @@ struct Verifier {
+     profile: bool,
+     packed_projections: HashMap<String, [Buffer; 3]>,
+     mlx_dense: Option<mlx_dense::Dense>,
++    sdpa_trace: Option<PathBuf>,
++    short_sdpa: Option<mlx_short_sdpa::ShortSdpa>,
+ }
+ fn size(x: usize, y: usize, z: usize) -> MTLSize {
+     MTLSize {
+@@ -101,6 +123,9 @@ impl Verifier {
+         let packed_attention = packed
+             .as_ref()
+             .is_some_and(|dir| Path::new(dir).join("attention").is_file());
++        let sdpa_trace = std::env::var_os("NEMO_RUST_VERIFIER_TRACE_SDPA").map(PathBuf::from);
++        let pinned_sdpa = sdpa_trace.is_some()
++            || std::env::var_os("NEMO_RUST_VERIFIER_PINNED_SDPA").is_some_and(|value| value == "1");
+         let mlx_dense = std::env::var_os("NEMO_RUST_VERIFIER_MLX_METALLIB")
+             .map(|path| {
+                 mlx_dense::Dense::load(
+@@ -108,9 +133,21 @@ impl Verifier {
+                     Path::new(&path),
+                     packed.is_some(),
+                     packed_attention,
++                    pinned_sdpa,
+                 )
+             })
+             .transpose()?;
++        ensure!(
++            !pinned_sdpa || mlx_dense.is_some(),
++            "pinned SDPA requires MLX metallib"
++        );
++        let short_sdpa = if pinned_sdpa {
++            std::env::var_os("NEMO_RUST_VERIFIER_MLX_C")
++                .map(|path| mlx_short_sdpa::ShortSdpa::load(Path::new(&path)))
++                .transpose()?
++        } else {
++            None
++        };
+         let mut this = Self {
+             device,
+             queue,
+@@ -118,6 +155,8 @@ impl Verifier {
+             weights: HashMap::new(),
+             blocks,
+             mlx_dense,
++            sdpa_trace,
++            short_sdpa,
+             packed_projections: HashMap::new(),
+             profile: std::env::var_os("NEMO_RUST_VERIFIER_PROFILE").is_some(),
+         };
+@@ -127,7 +166,7 @@ impl Verifier {
+         for (source, names, key) in [
+             (
+                 include_str!("verify.metal").to_owned(),
+-                "linear norm convolution scan_parameters scan keep_history append_kv gate_norm attention route route_logits bucket pack combine combine_precise relu2 residual greedy copy_tail cast_f32 scale_bf16",
++                "linear norm convolution scan_parameters scan keep_history append_kv gate_norm attention sdpa_vector_rows route route_logits bucket pack combine combine_precise relu2 residual greedy copy_tail cast_f32 scale_bf16",
+                 "",
+             ),
+             (
+@@ -386,20 +425,12 @@ impl Verifier {
+         i: usize,
+         r: usize,
+         window: Window,
+-        layer: Option<&mut Layer>,
++        BlockState { layer, sdpa_trace }: BlockState<'_>,
+     ) -> Result<Buffer> {
+         let w = |key: &str| &self.weights[&format!("{i}.{key}")];
+         let linear =
+             |x: &Buffer, key: &str, k, n| self.linear(e, x, &format!("{i}.{key}"), r, k, n);
+-        let x = self.scratch(r * 2688 * 2)?;
+-        self.run(
+-            e,
+-            "norm",
+-            &[hidden, w("norm"), &x],
+-            &[2688],
+-            size(r * 672, 1, 1),
+-            size(672, 1, 1),
+-        );
++        let x = self.block_norm(e, hidden, i, r)?;
+         let y = match self.blocks[i] {
+             b'M' => {
+                 let hold = match layer {
+@@ -518,36 +549,41 @@ impl Verifier {
+                 output
+             }
+             b'*' => {
+-                let q = linear(&x, "q", 2688, 4096)?;
+-                let k = linear(&x, "k", 2688, 256)?;
+-                let v = linear(&x, "v", 2688, 256)?;
+-                let (keys, values) = if let Some(Layer::Attention(slot)) = layer {
+-                    if slot.is_none() {
+-                        *slot = Some((self.scratch(512 * 256 * 2)?, self.scratch(512 * 256 * 2)?));
++                let inputs = self.attention_inputs(e, x, i, r, window.prefix, layer)?;
++                let att = self.scratch(r * 4096 * 2)?;
++                let sdpa = self
++                    .mlx_dense
++                    .as_ref()
++                    .and_then(|dense| dense.sdpa.as_ref());
++                if let Some(sdpa) = sdpa {
++                    if r == 2 {
++                        let heads_first = self.scratch(r * 4096 * 2)?;
++                        sdpa.dispatch(e, inputs.with_output(&heads_first), r, window.prefix);
++                        self.run(
++                            e,
++                            "sdpa_vector_rows",
++                            &[&heads_first, &att],
++                            &[r as u32],
++                            size(r * 4096, 1, 1),
++                            size(128, 1, 1),
++                        );
++                    } else {
++                        sdpa.dispatch(e, inputs.with_output(&att), r, window.prefix);
+                     }
+-                    let (keys, values) = slot.as_ref().expect("attention cache allocated");
+-                    self.run(
+-                        e,
+-                        "append_kv",
+-                        &[&k, &v, keys, values],
+-                        &[window.prefix as u32],
+-                        size(r * 256, 1, 1),
+-                        size(64, 1, 1),
+-                    );
+-                    (keys.clone(), values.clone())
+                 } else {
+-                    (k, v)
+-                };
+-                let att = self.scratch(r * 4096 * 2)?;
+-                self.run(
+-                    e,
+-                    "attention",
+-                    &[&q, &keys, &values, &att],
+-                    &[window.prefix as u32],
+-                    size(32 * 32, r, 1),
+-                    size(32, 1, 1),
+-                );
+-                linear(&att, "o", 4096, 2688)?
++                    self.serial_attention(e, &inputs, &att, r, window.prefix);
++                }
++                if i == 5 && self.sdpa_trace.is_some() {
++                    self.capture_attention(
++                        e,
++                        hidden,
++                        &inputs,
++                        &att,
++                        (r, window.prefix),
++                        sdpa_trace,
++                    )?;
++                }
++                self.attention_output(e, i, r, &att, sdpa_trace)?
+             }
+             b'E' => {
+                 let rows = r * 6;
+@@ -555,7 +591,9 @@ impl Verifier {
+                 let scores = self.scratch(rows * 4)?;
+                 let offsets = self.scratch(512)?;
+                 let inverse = self.scratch(rows * 4)?;
+-                if i == 1 && r > 128 && std::env::var_os("NEMO_RUST_VERIFIER_PACKED_SHARED").is_some()
++                if i == 1
++                    && r > 128
++                    && std::env::var_os("NEMO_RUST_VERIFIER_PACKED_SHARED").is_some()
+                     && let Some(mlx) = &self.mlx_dense
+                 {
+                     let input = self.scratch(r * 2688 * 4)?;
+@@ -647,7 +685,11 @@ impl Verifier {
+                 let out = self.scratch(r * 2688 * 2)?;
+                 self.run(
+                     e,
+-                    if i == 1 && r > 128 { "combine_precise" } else { "combine" },
++                    if i == 1 && r > 128 {
++                        "combine_precise"
++                    } else {
++                        "combine"
++                    },
+                     &[&down, &inverse, &scores, &shared, hidden, &out],
+                     &[],
+                     size(2688, r, 1),
+@@ -657,16 +699,175 @@ impl Verifier {
+             }
+             _ => unreachable!(),
+         };
++        self.add_residual(e, &y, hidden, r);
++        Ok(y)
++    }
++
++    fn block_norm(&self, e: &Encoder, hidden: &Buffer, i: usize, r: usize) -> Result<Buffer> {
++        let x = self.scratch(r * 2688 * 2)?;
++        self.run(
++            e,
++            "norm",
++            &[hidden, &self.weights[&format!("{i}.norm")], &x],
++            &[2688],
++            size(r * 672, 1, 1),
++            size(672, 1, 1),
++        );
++        Ok(x)
++    }
++
++    fn attention_inputs(
++        &self,
++        e: &Encoder,
++        norm: Buffer,
++        i: usize,
++        r: usize,
++        prefix: usize,
++        layer: Option<&mut Layer>,
++    ) -> Result<AttentionInputs> {
++        let q = self.linear(e, &norm, &format!("{i}.q"), r, 2688, 4096)?;
++        let k = self.linear(e, &norm, &format!("{i}.k"), r, 2688, 256)?;
++        let v = self.linear(e, &norm, &format!("{i}.v"), r, 2688, 256)?;
++        let (keys, values) = if let Some(Layer::Attention(slot)) = layer {
++            if slot.is_none() {
++                *slot = Some((self.scratch(512 * 256 * 2)?, self.scratch(512 * 256 * 2)?));
++            }
++            let (keys, values) = slot.as_ref().expect("attention cache allocated");
++            self.run(
++                e,
++                "append_kv",
++                &[&k, &v, keys, values],
++                &[prefix as u32],
++                size(r * 256, 1, 1),
++                size(64, 1, 1),
++            );
++            (keys.clone(), values.clone())
++        } else {
++            (k, v)
++        };
++        Ok(AttentionInputs {
++            norm,
++            q,
++            keys,
++            values,
++        })
++    }
++
++    fn serial_attention(
++        &self,
++        e: &Encoder,
++        inputs: &AttentionInputs,
++        output: &Buffer,
++        r: usize,
++        prefix: usize,
++    ) {
++        self.run(
++            e,
++            "attention",
++            &inputs.with_output(output),
++            &[prefix as u32],
++            size(32 * 32, r, 1),
++            size(32, 1, 1),
++        );
++    }
++
++    fn capture_attention(
++        &self,
++        e: &Encoder,
++        hidden: &Buffer,
++        inputs: &AttentionInputs,
++        att: &Buffer,
++        (r, prefix): (usize, usize),
++        trace: &mut Vec<(&'static str, Buffer)>,
++    ) -> Result<()> {
++        let serial = self.scratch(r * 4096 * 2)?;
++        self.serial_attention(e, inputs, &serial, r, prefix);
++        trace.extend(
++            [
++                ("in", hidden),
++                ("norm", &inputs.norm),
++                ("q", &inputs.q),
++                ("keys", &inputs.keys),
++                ("values", &inputs.values),
++                ("att", att),
++                ("serial", &serial),
++            ]
++            .into_iter()
++            .map(|(stage, buffer)| (stage, buffer.clone())),
++        );
++        Ok(())
++    }
++
++    fn attention_output(
++        &self,
++        e: &Encoder,
++        i: usize,
++        r: usize,
++        att: &Buffer,
++        trace: &mut Vec<(&'static str, Buffer)>,
++    ) -> Result<Buffer> {
++        let output = self.linear(e, att, &format!("{i}.o"), r, 4096, 2688)?;
++        if i == 5 && self.sdpa_trace.is_some() {
++            // Residual addition modifies output in place, so retain the pre-residual values.
++            let projected = self.scratch(r * 2688 * 2)?;
++            self.run(
++                e,
++                "copy_tail",
++                &[&output, &projected],
++                &[],
++                size(r * 2688, 1, 1),
++                size(64, 1, 1),
++            );
++            trace.push(("projected", projected));
++        }
++        Ok(output)
++    }
++
++    fn add_residual(&self, e: &Encoder, y: &Buffer, hidden: &Buffer, r: usize) {
+         self.run(
+             e,
+             "residual",
+-            &[&y, hidden],
++            &[y, hidden],
+             &[],
+             size(r * 2688, 1, 1),
+             size(128, 1, 1),
+         );
+-        Ok(y)
+     }
++
++    fn short_attention(
++        &self,
++        hidden: &Buffer,
++        i: usize,
++        r: usize,
++        window: Window,
++        BlockState { layer, sdpa_trace }: BlockState<'_>,
++    ) -> Result<(Buffer, Submission)> {
++        let mlx = self
++            .short_sdpa
++            .as_ref()
++            .context("pinned SDPA for 3..=8 rows requires NEMO_RUST_VERIFIER_MLX_C")?;
++        let (inputs, before) = self.submit(|e| {
++            let norm = self.block_norm(e, hidden, i, r)?;
++            self.attention_inputs(e, norm, i, r, window.prefix, layer)
++        })?;
++        before.command.waitUntilCompleted();
++        before.check()?;
++        before.log("short attention projections");
++        let att = self.scratch(r * 4096 * 2)?;
++        mlx.dispatch(inputs.with_output(&att), r, window.prefix)?;
++        self.submit(|e| {
++            if i == 5 && self.sdpa_trace.is_some() {
++                self.capture_attention(e, hidden, &inputs, &att, (r, window.prefix), sdpa_trace)?;
++            }
++            let output = self.attention_output(e, i, r, &att, sdpa_trace)?;
++            self.add_residual(e, &output, hidden, r);
++            if i == 5 && self.sdpa_trace.is_some() {
++                sdpa_trace.push(("out", output.clone()));
++            }
++            Ok(output)
++        })
++    }
++
+     fn forward(
+         &self,
+         bytes: &[u8],
+@@ -678,21 +879,66 @@ impl Verifier {
+         if self.profile {
+             eprintln!("[nvr1] pass rows={r} heads={heads}");
+         }
++        let mut sdpa_trace = Vec::new();
+         let mut hidden = self.buffer(bytes)?;
+         let mut submissions = Vec::with_capacity(self.blocks.len().div_ceil(BLOCKS_PER_COMMAND));
+         // Tracked buffers carry the dependency between commands on this queue.
+         // Leave the GPU running while the host encodes the next group.
+-        for (group, kinds) in self.blocks.chunks(BLOCKS_PER_COMMAND).enumerate() {
++        let pinned_short = (3..=8).contains(&r)
++            && self
++                .mlx_dense
++                .as_ref()
++                .is_some_and(|dense| dense.sdpa.is_some());
++        let mut start = 0;
++        while start < self.blocks.len() {
++            let mut end = (start + BLOCKS_PER_COMMAND).min(self.blocks.len());
++            if pinned_short
++                && let Some(offset) = self.blocks[start..end]
++                    .iter()
++                    .position(|kind| *kind == b'*')
++            {
++                if offset == 0 {
++                    let layer = cache.as_deref_mut().map(|cache| &mut cache.layers[start]);
++                    let (output, submission) = self.short_attention(
++                        &hidden,
++                        start,
++                        r,
++                        window,
++                        BlockState {
++                            layer,
++                            sdpa_trace: &mut sdpa_trace,
++                        },
++                    )?;
++                    hidden = output;
++                    submissions.push(submission);
++                    start += 1;
++                    continue;
++                }
++                end = start + offset;
++            }
+             let (output, submission) = self.submit(|encoder| {
+-                for offset in 0..kinds.len() {
+-                    let index = group * BLOCKS_PER_COMMAND + offset;
++                for index in start..end {
+                     let layer = cache.as_deref_mut().map(|cache| &mut cache.layers[index]);
+-                    hidden = self.block(encoder, &hidden, index, r, window, layer)?;
++                    hidden = self.block(
++                        encoder,
++                        &hidden,
++                        index,
++                        r,
++                        window,
++                        BlockState {
++                            layer,
++                            sdpa_trace: &mut sdpa_trace,
++                        },
++                    )?;
++                    if index == 5 && self.sdpa_trace.is_some() {
++                        sdpa_trace.push(("out", hidden.clone()));
++                    }
+                 }
+                 Ok(hidden)
+             })?;
+             hidden = output;
+             submissions.push(submission);
++            start = end;
+         }
+         let ((ids, norm), head) = self.submit(|e| {
+             let norm = self.scratch(r * 2688 * 2)?;
+@@ -742,6 +988,14 @@ impl Verifier {
+         }
+         head.check()?;
+         head.log("head");
++        if let Some(dir) = &self.sdpa_trace {
++            for (stage, buffer) in sdpa_trace {
++                let bytes = unsafe {
++                    std::slice::from_raw_parts(buffer.contents().as_ptr().cast(), buffer.length())
++                };
++                fs::write(dir.join(stage), bytes)?;
++            }
++        }
+         Ok((ids, norm))
+     }
+ }
+diff --git a/src/mlx_dense.rs b/src/mlx_dense.rs
+index 074543b..f7044f2 100644
+--- a/src/mlx_dense.rs
++++ b/src/mlx_dense.rs
+@@ -45,6 +45,7 @@ struct Shared {
+ 
+ pub(crate) struct Dense {
+     library: Metal<dyn MTLLibrary>,
++    pub(crate) sdpa: Option<crate::mlx_sdpa::Sdpa>,
+     router: Vec<Metal<dyn MTLComputePipelineState>>,
+     argmax: Metal<dyn MTLComputePipelineState>,
+     shared: Option<Shared>,
+@@ -57,6 +58,7 @@ impl Dense {
+         path: &Path,
+         packed: bool,
+         packed_attention: bool,
++        pinned_sdpa: bool,
+     ) -> Result<Self> {
+         let path = NSString::from_str(path.to_str().context("invalid MLX metallib path")?);
+         let url = NSURL::fileURLWithPath(&path);
+@@ -106,6 +108,9 @@ impl Dense {
+             .transpose()?;
+         Ok(Self {
+             router: Self::load_router(device, &library)?,
++            sdpa: pinned_sdpa
++                .then(|| crate::mlx_sdpa::Sdpa::load(device, &library))
++                .transpose()?,
+             library,
+             argmax,
+             shared,
+diff --git a/src/mlx_sdpa.rs b/src/mlx_sdpa.rs
+new file mode 100644
+index 0000000..341ea94
+--- /dev/null
++++ b/src/mlx_sdpa.rs
+@@ -0,0 +1,210 @@
++// Dispatch contracts from MLX v0.32.4, mlx/backend/metal/scaled_dot_product_attention.cpp
++// and mlx/backend/metal/kernels/steel/attn/params.h (Apple Inc., MIT).
++use crate::{Buffer, Encoder, Metal, size};
++use anyhow::Result;
++use objc2_foundation::NSString;
++use objc2_metal::*;
++use std::{mem::size_of, ptr::NonNull};
++
++const QUERY_HEADS: usize = 32;
++const HEAD_DIM: usize = 128;
++const KV_HEADS: usize = 2;
++const QUERY_TILE: usize = 64;
++const KEY_TILE: usize = 32;
++pub(crate) const SCALE: f32 = 0.088_388_347_648_318_45_f64 as f32;
++
++// Metal's AttnParams uses 64-bit strides measured in elements.
++#[repr(C)]
++struct NaxParams {
++    batch: i32,
++    heads: i32,
++    dimension: i32,
++    queries: i32,
++    keys: i32,
++    grouped_head_ratio: i32,
++    scale: f32,
++    query_tiles: i32,
++    key_tiles: i32,
++    full_query_tiles: i32,
++    full_key_tiles: i32,
++    partial_queries: i32,
++    partial_keys: i32,
++    query_offset: i32,
++    query_strides: [i64; 3],
++    key_strides: [i64; 3],
++    value_strides: [i64; 3],
++    output_strides: [i64; 3],
++}
++
++impl NaxParams {
++    fn new(rows: usize, prefix: usize) -> Self {
++        let keys = prefix + rows;
++        let query_stride = (QUERY_HEADS * HEAD_DIM) as i64;
++        let kv_stride = (KV_HEADS * HEAD_DIM) as i64;
++        let query_strides = [rows as i64 * query_stride, HEAD_DIM as i64, query_stride];
++        let kv_strides = [keys as i64 * kv_stride, HEAD_DIM as i64, kv_stride];
++        Self {
++            batch: 1,
++            heads: QUERY_HEADS as i32,
++            dimension: HEAD_DIM as i32,
++            queries: rows as i32,
++            keys: keys as i32,
++            grouped_head_ratio: (QUERY_HEADS / KV_HEADS) as i32,
++            scale: SCALE,
++            query_tiles: rows.div_ceil(QUERY_TILE) as i32,
++            key_tiles: keys.div_ceil(KEY_TILE) as i32,
++            full_query_tiles: (rows / QUERY_TILE) as i32,
++            full_key_tiles: (keys / KEY_TILE) as i32,
++            partial_queries: (rows % QUERY_TILE) as i32,
++            partial_keys: (keys % KEY_TILE) as i32,
++            query_offset: prefix as i32,
++            query_strides,
++            key_strides: kv_strides,
++            value_strides: kv_strides,
++            output_strides: query_strides,
++        }
++    }
++}
++
++pub(crate) struct Sdpa {
++    nax: Vec<Metal<dyn MTLComputePipelineState>>,
++    vector: [Metal<dyn MTLComputePipelineState>; 2],
++}
++
++impl Sdpa {
++    pub(crate) fn load(
++        device: &Metal<dyn MTLDevice>,
++        library: &Metal<dyn MTLLibrary>,
++    ) -> Result<Self> {
++        let pipeline = |name: &str, constants: &[(usize, bool)]| {
++            let values = MTLFunctionConstantValues::new();
++            for (index, value) in constants {
++                unsafe {
++                    values.setConstantValue_type_atIndex(
++                        NonNull::from(value).cast(),
++                        MTLDataType::Bool,
++                        *index,
++                    );
++                }
++            }
++            let function = library
++                .newFunctionWithName_constantValues_error(&NSString::from_str(name), &values)
++                .map_err(|error| anyhow::anyhow!("{name} function: {error}"))?;
++            device
++                .newComputePipelineStateWithFunction_error(&function)
++                .map_err(|error| anyhow::anyhow!("{name} pipeline: {error}"))
++        };
++        let mut nax = Vec::with_capacity(4);
++        for align_q in [false, true] {
++            for align_k in [false, true] {
++                nax.push(pipeline(
++                    "steel_attention_bfloat16_bq64_bk32_bd128_bv128_wm4_wn1_maskbfloat16",
++                    &[
++                        (200, align_q),
++                        (201, align_k),
++                        (300, false),
++                        (301, true),
++                        (302, false),
++                        (303, false),
++                    ],
++                )?);
++            }
++        }
++        let vector = |causal| {
++            pipeline(
++                "sdpa_vector_bfloat16_t_128_128",
++                &[
++                    (20, false),
++                    (21, causal),
++                    (22, causal),
++                    (23, false),
++                    (24, false),
++                    (25, false),
++                ],
++            )
++        };
++        Ok(Self {
++            nax,
++            vector: [vector(false)?, vector(true)?],
++        })
++    }
++
++    // Scratch layout follows incoming projections: [row, head, dim].
++    pub(crate) fn dispatch(
++        &self,
++        encoder: &Encoder,
++        buffers: [&Buffer; 4],
++        rows: usize,
++        prefix: usize,
++    ) {
++        let keys = prefix + rows;
++        assert!((1..=2).contains(&rows) || rows > 8);
++        if rows <= 2 {
++            // MLX uses the single-pass vector kernel for our cache capacity. Its output
++            // is head-major for more than one row and the caller restores row-major.
++            encoder.setComputePipelineState(&self.vector[usize::from(rows > 1)]);
++            bind(encoder, buffers);
++            let grouped_head_ratio = (QUERY_HEADS / KV_HEADS) as i32;
++            let keys = keys as i32;
++            let kv_head_stride = HEAD_DIM;
++            let kv_seq_stride = KV_HEADS * HEAD_DIM;
++            set(encoder, 4, &grouped_head_ratio);
++            set(encoder, 5, &keys);
++            set(encoder, 6, &kv_head_stride);
++            set(encoder, 7, &kv_seq_stride);
++            set(encoder, 8, &kv_head_stride);
++            set(encoder, 9, &kv_seq_stride);
++            set(encoder, 10, &SCALE);
++            encoder.dispatchThreadgroups_threadsPerThreadgroup(
++                size(QUERY_HEADS, rows, 1),
++                size(1024, 1, 1),
++            );
++        } else {
++            let index = usize::from(rows.is_multiple_of(QUERY_TILE)) * 2
++                + usize::from(keys.is_multiple_of(KEY_TILE));
++            encoder.setComputePipelineState(&self.nax[index]);
++            bind(encoder, buffers);
++            let params = NaxParams::new(rows, prefix);
++            set(encoder, 4, &params);
++            encoder.dispatchThreadgroups_threadsPerThreadgroup(
++                size(params.query_tiles as usize, QUERY_HEADS, 1),
++                size(32, 4, 1),
++            );
++        }
++    }
++}
++
++fn bind(encoder: &Encoder, buffers: [&Buffer; 4]) {
++    for (index, buffer) in buffers.into_iter().enumerate() {
++        unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), 0, index) };
++    }
++}
++
++fn set<T>(encoder: &Encoder, index: usize, value: &T) {
++    unsafe { encoder.setBytes_length_atIndex(NonNull::from(value).cast(), size_of::<T>(), index) };
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn prefill_and_repair_match_pinned_abi() {
++        assert_eq!(size_of::<NaxParams>(), 152);
++        assert_eq!(std::mem::offset_of!(NaxParams, query_strides), 56);
++        assert_eq!(SCALE.to_bits(), 0x3db5_04f3);
++        let prefill = NaxParams::new(231, 0);
++        assert_eq!((prefill.query_tiles, prefill.key_tiles), (4, 8));
++        assert_eq!((prefill.partial_queries, prefill.partial_keys), (39, 7));
++        assert_eq!(prefill.query_offset, 0);
++        let repair = NaxParams::new(9, 200);
++        assert_eq!(
++            (repair.queries, repair.keys, repair.query_offset),
++            (9, 209, 200)
++        );
++        assert_eq!((repair.query_tiles, repair.key_tiles), (1, 7));
++        assert_eq!((repair.partial_queries, repair.partial_keys), (9, 17));
++        assert_eq!(repair.key_strides, [209 * 256, 128, 256]);
++        assert_eq!(repair.query_strides, [9 * 4096, 128, 4096]);
++    }
++}
+diff --git a/src/mlx_short_sdpa.rs b/src/mlx_short_sdpa.rs
+new file mode 100644
+index 0000000..6c33e20
+--- /dev/null
++++ b/src/mlx_short_sdpa.rs
+@@ -0,0 +1,234 @@
++// mlx-c 0.8.0 function signatures. The dynamic library is optional unless the
++// model requests the 3–8 row fallback that cannot use MLX's fused GQA kernels.
++use std::{
++    ffi::{CStr, CString, c_char, c_void},
++    path::Path,
++    ptr::{self, NonNull},
++};
++
++use anyhow::{Context, Result, ensure};
++use objc2_metal::MTLBuffer;
++
++use crate::{Buffer, mlx_sdpa::SCALE};
++
++#[repr(C)]
++#[derive(Clone, Copy)]
++struct Handle(*mut c_void);
++
++impl Handle {
++    const EMPTY: Self = Self(ptr::null_mut());
++}
++
++macro_rules! mlx_api {
++    ($($symbol:ident $args:tt -> $return:ty),+ $(,)?) => {
++        struct Api {
++            $($symbol: unsafe extern "C" fn $args -> $return,)+
++        }
++        impl Api {
++            fn load(library: &Library) -> Result<Self> {
++                Ok(Self {
++                    $($symbol: {
++                        let name = c_name(concat!(stringify!($symbol), "\0"));
++                        let raw = library.symbol(name)?;
++                        // mlx-c functions have the published handle and argument ABI.
++                        unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn $args -> $return>(raw.as_ptr()) }
++                    },)+
++                })
++            }
++        }
++    };
++}
++
++const fn c_name(value: &'static str) -> &'static CStr {
++    match CStr::from_bytes_with_nul(value.as_bytes()) {
++        Ok(c) => c,
++        Err(_) => panic!("invalid symbol"),
++    }
++}
++
++mlx_api! {
++    mlx_version(*mut Handle) -> i32,
++    mlx_string_data(Handle) -> *const c_char,
++    mlx_string_free(Handle) -> i32,
++    mlx_default_gpu_stream_new() -> Handle,
++    mlx_stream_free(Handle) -> i32,
++    mlx_array_new_data(*const c_void, *const i32, i32, i32) -> Handle,
++    mlx_array_free(Handle) -> i32,
++    mlx_array_eval(Handle) -> i32,
++    mlx_array_data_bfloat16(Handle) -> *const u16,
++    mlx_transpose_axes(*mut Handle, Handle, *const i32, usize, Handle) -> i32,
++    mlx_contiguous(*mut Handle, Handle, bool, Handle) -> i32,
++    mlx_fast_scaled_dot_product_attention(
++        *mut Handle, Handle, Handle, Handle, f32, *const c_char, Handle, Handle, bool, Handle
++    ) -> i32,
++}
++
++struct Library(NonNull<c_void>);
++
++impl Library {
++    fn open(path: &Path) -> Result<Self> {
++        ensure!(path.is_absolute(), "mlx-c path must be absolute");
++        let path = CString::new(path.as_os_str().as_encoded_bytes())?;
++        let library = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
++        NonNull::new(library)
++            .map(Self)
++            .with_context(|| format!("load pinned mlx-c: {}", dl_error()))
++    }
++
++    fn symbol(&self, name: &CStr) -> Result<NonNull<c_void>> {
++        NonNull::new(unsafe { libc::dlsym(self.0.as_ptr(), name.as_ptr()) })
++            .with_context(|| format!("load {}: {}", name.to_string_lossy(), dl_error()))
++    }
++}
++
++impl Drop for Library {
++    fn drop(&mut self) {
++        unsafe { libc::dlclose(self.0.as_ptr()) };
++    }
++}
++
++fn dl_error() -> String {
++    let error = unsafe { libc::dlerror() };
++    if error.is_null() {
++        return String::new();
++    }
++    unsafe { CStr::from_ptr(error) }
++        .to_string_lossy()
++        .into_owned()
++}
++
++struct Owned(Handle, unsafe extern "C" fn(Handle) -> i32);
++
++impl Drop for Owned {
++    fn drop(&mut self) {
++        if !self.0.0.is_null() {
++            unsafe { (self.1)(self.0) };
++        }
++    }
++}
++
++pub(crate) struct ShortSdpa {
++    api: Api,
++    stream: Owned,
++    _library: Library,
++}
++
++impl ShortSdpa {
++    pub(crate) fn load(path: &Path) -> Result<Self> {
++        let library = Library::open(path)?;
++        let api = Api::load(&library)?;
++        {
++            let mut version = Owned(Handle::EMPTY, api.mlx_string_free);
++            ensure!(
++                unsafe { (api.mlx_version)(&mut version.0) } == 0,
++                "read mlx-c version"
++            );
++            let raw = unsafe { (api.mlx_string_data)(version.0) };
++            let pinned = !raw.is_null() && unsafe { CStr::from_ptr(raw) } == c"0.32.4";
++            ensure!(pinned, "short SDPA requires MLX 0.32.4");
++        }
++        let stream = Owned(
++            unsafe { (api.mlx_default_gpu_stream_new)() },
++            api.mlx_stream_free,
++        );
++        ensure!(!stream.0.0.is_null(), "open MLX GPU stream");
++        Ok(Self {
++            api,
++            stream,
++            _library: library,
++        })
++    }
++
++    // The native command producing the shared buffers has already completed.
++    pub(crate) fn dispatch(
++        &self,
++        [q, k, v, output]: [&Buffer; 4],
++        rows: usize,
++        prefix: usize,
++    ) -> Result<()> {
++        ensure!(
++            (3..=8).contains(&rows) && rows + prefix <= 512,
++            "unsupported short SDPA shape"
++        );
++        let q = self.input(q, [1, rows as i32, 32, 128])?;
++        let k = self.input(k, [1, (rows + prefix) as i32, 2, 128])?;
++        let v = self.input(v, [1, (rows + prefix) as i32, 2, 128])?;
++        let api = &self.api;
++        let mut attended = Owned(Handle::EMPTY, api.mlx_array_free);
++        ensure!(
++            unsafe {
++                (api.mlx_fast_scaled_dot_product_attention)(
++                    &mut attended.0,
++                    q.0,
++                    k.0,
++                    v.0,
++                    SCALE,
++                    c"causal".as_ptr(),
++                    Handle::EMPTY,
++                    Handle::EMPTY,
++                    false,
++                    self.stream.0,
++                )
++            } == 0,
++            "MLX short GQA SDPA"
++        );
++        let transposed = self.transpose(attended.0)?;
++        let mut compact = Owned(Handle::EMPTY, api.mlx_array_free);
++        ensure!(
++            unsafe { (api.mlx_contiguous)(&mut compact.0, transposed.0, false, self.stream.0) }
++                == 0,
++            "compact MLX attention output"
++        );
++        ensure!(
++            unsafe { (api.mlx_array_eval)(compact.0) } == 0,
++            "evaluate MLX attention output"
++        );
++        let data = NonNull::new(unsafe { (api.mlx_array_data_bfloat16)(compact.0) }.cast_mut())
++            .context("MLX attention BF16 readback")?;
++        ensure!(
++            output.length() == rows * 4096 * 2,
++            "wrong short SDPA output buffer size"
++        );
++        unsafe {
++            ptr::copy_nonoverlapping(
++                data.as_ptr(),
++                output.contents().as_ptr().cast(),
++                rows * 4096,
++            );
++        }
++        Ok(())
++    }
++
++    fn input(&self, buffer: &Buffer, shape: [i32; 4]) -> Result<Owned> {
++        let scalars = shape.into_iter().product::<i32>() as usize;
++        ensure!(
++            buffer.length() >= scalars * 2,
++            "incomplete short SDPA input"
++        );
++        const BFLOAT16: i32 = 12;
++        let raw = unsafe {
++            (self.api.mlx_array_new_data)(buffer.contents().as_ptr(), shape.as_ptr(), 4, BFLOAT16)
++        };
++        let input = Owned(raw, self.api.mlx_array_free);
++        ensure!(!input.0.0.is_null(), "create MLX attention input");
++        self.transpose(input.0)
++    }
++
++    fn transpose(&self, handle: Handle) -> Result<Owned> {
++        let mut transposed = Owned(Handle::EMPTY, self.api.mlx_array_free);
++        let axes = [0, 2, 1, 3];
++        ensure!(
++            unsafe {
++                (self.api.mlx_transpose_axes)(
++                    &mut transposed.0,
++                    handle,
++                    axes.as_ptr(),
++                    axes.len(),
++                    self.stream.0,
++                )
++            } == 0,
++            "transpose MLX attention rows and heads"
++        );
++        Ok(transposed)
++    }
++}
+diff --git a/src/verify.metal b/src/verify.metal
+index 102fd89..15115fd 100644
+--- a/src/verify.metal
++++ b/src/verify.metal
+@@ -200,6 +200,14 @@ kernel void attention(device const bfloat *q, device const bfloat *k, device con
+     *(device bfloat4 *)(y + t * 4096 + h * 128 + lane * 4) = bfloat4(acc / denom);
+ }
+ 
++// The pinned vector SDPA writes [head, row, dim]; the dense output reads [row, head, dim].
++kernel void sdpa_vector_rows(device const bfloat *src, device bfloat *dest,
++                             constant uint &rows, uint i [[thread_position_in_grid]]) {
++    if (i >= rows * 4096) return;
++    uint row = i / 4096, head = i / 128 % 32, lane = i % 128;
++    dest[i] = src[(head * rows + row) * 128 + lane];
++}
++
+ kernel void route(device const bfloat *x, device const float *w, device const float *bias,
+                   device uint *ids, device float *scores, uint t [[threadgroup_position_in_grid]],
+                   uint lane [[thread_index_in_threadgroup]]) {

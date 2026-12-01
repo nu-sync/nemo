@@ -62,7 +62,7 @@ def prefix(original, path, scripts):
     (path / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
 
 
-def stage(out, worker, expected, trace, profile, control, controller, pinned_draft):
+def stage(out, worker, expected, trace, profile, control, controller, pinned_draft, mlxc):
     seal = json.loads((profile / "identities.json").read_text())
     launcher = profile / "runner.sh"
     for path, value in ((launcher, seal["launcher_sha256"]),
@@ -70,6 +70,9 @@ def stage(out, worker, expected, trace, profile, control, controller, pinned_dra
                         (Path(seal["native_worker"]), seal["native_worker_sha256"]),
                         (worker, expected)):
         assert digest(path) == value, f"identity mismatch: {path}"
+    if mlxc is not None:
+        library, expected_library = mlxc
+        assert digest(library) == expected_library, f"identity mismatch: {library}"
     assert worker.is_file() and worker.stat().st_mode & 0o111
     out.mkdir()
     script = launcher.read_text()
@@ -95,6 +98,9 @@ def stage(out, worker, expected, trace, profile, control, controller, pinned_dra
     replacement += "\nexport NEMO_RUST_VERIFIER_CACHED_RECOVERY=1"
     if pinned_draft:
         replacement += "\nexport NEMO_RUST_VERIFIER_PINNED_DRAFT=1"
+    if mlxc is not None:
+        replacement += "\nexport NEMO_RUST_VERIFIER_PINNED_SDPA=1"
+        replacement += "\n" + environment("export NEMO_RUST_VERIFIER_MLX_C=", library)
     if trace is not None:
         replacement += "\n" + environment("export NEMO_NVR3_TRACE_DIR=", trace)
     outer = outer.replace(original_worker, replacement).replace(str(launcher),
@@ -106,9 +112,12 @@ def stage(out, worker, expected, trace, profile, control, controller, pinned_dra
              SCRIPTS / "nemo_native_verifier.py", SCRIPTS / "nemo_cached_verifier.py",
              SCRIPTS / "nemo_mtp.py", out / "acoustic-bank/manifest.json",
              out / "prefix-bank/receipt.json")
+    if mlxc is not None:
+        files += (library,)
     receipt = {"qualified_profile_receipt": str(profile),
                "protocol": "NVR2" if pinned_draft else "NVR3",
                "target_hidden": "pinned_mlx" if pinned_draft else "rust",
+               "pinned_sdpa": mlxc is not None,
                "experimental_trace": str(trace) if trace else None,
                "sha256": {str(path): digest(path) for path in files}}
     (out / "identities.json").write_text(json.dumps(receipt, indent=2) + "\n")
@@ -124,11 +133,17 @@ def main():
     parser.add_argument("--worker-sha256", default=ARCHIVED_SHA)
     parser.add_argument("--trace-dir", type=Path)
     parser.add_argument("--pinned-draft", action="store_true")
+    parser.add_argument("--pinned-sdpa-mlxc", type=Path)
+    parser.add_argument("--pinned-sdpa-mlxc-sha256")
     args = parser.parse_args()
+    if bool(args.pinned_sdpa_mlxc) != bool(args.pinned_sdpa_mlxc_sha256):
+        parser.error("pinned SDPA needs both the MLX C library and its SHA-256")
+    mlxc = ((args.pinned_sdpa_mlxc.resolve(strict=True), args.pinned_sdpa_mlxc_sha256)
+            if args.pinned_sdpa_mlxc else None)
     stage(args.output.absolute(), args.worker.resolve(strict=True), args.worker_sha256,
           args.trace_dir.resolve(strict=True) if args.trace_dir else None,
           args.profile_receipt.resolve(strict=True), args.control_launcher.resolve(strict=True),
-          args.controller.resolve(strict=True), args.pinned_draft)
+          args.controller.resolve(strict=True), args.pinned_draft, mlxc)
 
 
 if __name__ == "__main__":
