@@ -74,7 +74,7 @@ def main():
         parser.error("--mlx-root is required for the combined and dense workers")
     if args.boundary_patch and not uses_mlx:
         parser.error("the boundary fix applies to the combined source")
-    build(args.output.absolute(), args.variant,
+    build(args.output.resolve(), args.variant,
           args.mlx_root.resolve(strict=True) if args.mlx_root else None,
           args.boundary_patch.resolve(strict=True) if args.boundary_patch else None,
           args.expect_worker_sha256)

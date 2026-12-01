@@ -240,7 +240,7 @@ def main():
             if args.pinned_sdpa_mlxc else None)
     combined_mlx = ((args.combined_mlx_dylib.resolve(strict=True), args.combined_mlx_dylib_sha256)
                     if args.combined_mlx_dylib else None)
-    stage(args.output.absolute(), args.worker.resolve(strict=True), args.worker_sha256 or ARCHIVED_SHA,
+    stage(args.output.resolve(), args.worker.resolve(strict=True), args.worker_sha256 or ARCHIVED_SHA,
           args.trace_dir.resolve(strict=True) if args.trace_dir else None,
           args.profile_receipt.resolve(strict=True), args.control_launcher.resolve(strict=True),
           args.controller.resolve(strict=True), args.pinned_draft, mlxc, combined_mlx,
