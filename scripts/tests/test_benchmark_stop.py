@@ -156,6 +156,12 @@ class MachineGuardTests(unittest.TestCase):
              patch.object(bench.time, "sleep"):
             return bench.calm(Path("/live"), limits(), wait=wait)
 
+    def test_gpu_traffic_from_the_helper_and_its_native_worker_is_owned(self):
+        after = {"rust[44]": 47_000_000, "helper[43]": 19_000_000,
+                 "unrelated[12]": 75_000_000, "window[4]": 2_000_000}
+        self.assertEqual(bench.gpu_state.others({}, after, {43, 44}),
+                         [("unrelated[12]", 75.0), ("window[4]", 2.0)])
+
     def test_a_warm_pass_is_ruled_out_by_a_capped_gpu_or_by_other_gpu_work(self):
         self.assertIsNone(bench.gpu_trouble(.98, [("WindowServer[418]", 19.0), ("Claude Helper[7]", 18.0)], 3.1, .03))
         self.assertIsNone(bench.gpu_trouble(None, [], 3.1, .03), "no reading rules nothing out")
@@ -381,6 +387,9 @@ class VisitTests(unittest.TestCase):
         def __exit__(self, *_):
             return False
 
+        def gpu_processes(self):
+            return {43, 44}
+
         def health(self):
             return {"memory": {"active": 1}}
 
@@ -401,7 +410,7 @@ class VisitTests(unittest.TestCase):
                 self.reads = getattr(self, "reads", 0) + 1
                 return {"top_share": .4 if self.reads // 2 in capped and self.reads % 2 == 0 else .98}
 
-        def others(_before, _after):
+        def others(_before, _after, _owned):
             return [("Chrome[9]", 400.0)] if next(position) in shared else []
 
         def instant(helper, clip, *_):

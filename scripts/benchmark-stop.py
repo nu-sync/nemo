@@ -346,6 +346,13 @@ class Helper:
                 self.process.kill()
                 self.process.wait()
 
+    def gpu_processes(self):
+        # The experimental native verifier is a direct child of the exec'd helper.
+        pid = self.process.pid
+        children = subprocess.run(["/usr/bin/pgrep", "-P", str(pid)],
+                                  capture_output=True, text=True, check=False).stdout
+        return {pid, *(int(value) for value in children.split())}
+
     def health(self):
         try:
             connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=.5)
@@ -559,6 +566,7 @@ def visit(args, side, round_index, clips, live, report, save):
         if not args.real_time:
             for clip in order[:args.warm_up]:  # unrecorded: the first requests after a load run slow
                 warm_request(helper, clip, hints[clip["id"]])
+            owned_gpu = helper.gpu_processes()
             passes, took = [], 0.0
             meter = gpu_state.meter()
             record.update(capped_passes=0, shared_passes=0, pass_seconds=0.0)
@@ -590,7 +598,7 @@ def visit(args, side, round_index, clips, live, report, save):
                     record["pass_seconds"] += seconds
                     top_share = meter.read()["top_share"] if meter else None
                     busy = processor_busy(ticks, processor_ticks())
-                    neighbours = gpu_state.others(used, gpu_state.clients())
+                    neighbours = gpu_state.others(used, gpu_state.clients(), owned_gpu)
                     rows = [{**row, "processor_busy": busy, "gpu_top_share": top_share,
                              "other_gpu_ms": sum(ms for _name, ms in neighbours)} for row in rows]
                     if (watch.seen or busy > args.max_processor_busy

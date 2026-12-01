@@ -166,15 +166,20 @@ def clients():
     return parse_clients(listing)
 
 
-def others(before, after):
-    """Milliseconds of GPU time each process but the busiest took between two `clients()` readings.
+def others(before, after, owned_pids=()):
+    """Milliseconds of GPU time used by processes outside the measured helper.
 
-    The busiest is the helper under test. Only processes that took a millisecond or more
-    are listed, largest first.
+    When the caller lacks process identities, assume the busiest process is the helper.
+    Only processes that took a millisecond or more are listed, largest first.
     """
     used = {name: (time - before.get(name, 0)) / 1e6 for name, time in after.items()}
     ranked = sorted(used.items(), key=lambda item: -item[1])
-    return [(name, round(ms, 1)) for name, ms in ranked[1:] if ms >= 1]
+    if owned_pids:
+        owned_suffixes = tuple(f"[{pid}]" for pid in owned_pids)
+        ranked = [(name, ms) for name, ms in ranked if not name.endswith(owned_suffixes)]
+    else:
+        ranked = ranked[1:]
+    return [(name, round(ms, 1)) for name, ms in ranked if ms >= 1]
 
 
 def thermal_level():
