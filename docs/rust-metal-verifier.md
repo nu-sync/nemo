@@ -172,3 +172,18 @@ The sidecar adds about 246 MiB of resident weights while the worker retains
 the expanded weights for shapes outside these packed dispatches. Inputs of
 2–24 rows use the pinned wide-vector kernel and inputs above 128 rows use the
 pinned NAX matrix kernel. Other sizes still use the existing projection.
+
+## Opt into Metal weight residency
+
+Set `NEMO_RUST_VERIFIER_RESIDENCY=1` alongside the native verifier in a
+temporary profile. The worker requests residency for its weights and refreshes
+the request once per second while idle, as pinned MLX does. With the packed
+sidecar it requests residency for about 18.5 GiB in four sets. That figure
+describes existing weight allocations covered by the request. The driver can
+keep those allocations GPU-resident while the worker waits for input.
+
+In two paced visits over three recordings, this brought Stop-to-formatted-text
+p50/p95/p99 from 297/1,020/1,020 ms to 117/131/131 ms. All six raw and formatted
+outputs matched between native arms. The first unpinned final spent about
+1,000 ms in Metal command wait with 177 ms summed command GPU time. The
+setting is disabled by default.
