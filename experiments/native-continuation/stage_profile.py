@@ -15,6 +15,7 @@ HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parents[1] / "scripts"
 ARCHIVED_SHA = "cc888d0f976b316b5ea8f0e57cadffa34e7e6bbac8a8dfa8fed675ca6ed7c3ca"
 JACCL_SHA = "7890e84a96e3121c8c1c2f351e41e46ba4d92e7b7bc6275fc2b38c2773891032"
+MAMBA_DT_SOURCE_SHA = "fd53ebccfa44061a153166731bc02394c48c428dca89b6735ed75515204a4837"
 PREPARED_ROWS = (160, 197, 199, 229, 231, 289)
 HELPER_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 HELPER_FILES = (
@@ -101,7 +102,8 @@ def prefix(original, path, scripts):
 def stage(out, worker, expected, trace, profile, control, controller, pinned_draft, mlxc,
           combined_mlx, dense_ssm, no_stage_timing, repair_only_ssm=False, native_mamba_dense=False,
           prepared_prefill=None, async_ssm=False, prepared_geometry=False, in_stream_store=False,
-          vector_prefill_scan=False, prepared_expert_waves=False, scheduled_partial=False):
+          vector_prefill_scan=False, prepared_expert_waves=False, scheduled_partial=False,
+          mamba_dt_source=None):
     seal = json.loads((profile / "identities.json").read_text())
     launcher = profile / "runner.sh"
     runner = Path(seal["runner"])
@@ -123,6 +125,9 @@ def stage(out, worker, expected, trace, profile, control, controller, pinned_dra
     if prepared_prefill is not None:
         prepared_prefix, expected_prefix = prepared_prefill
         assert digest(prepared_prefix) == expected_prefix, f"identity mismatch: {prepared_prefix}"
+    if mamba_dt_source is not None:
+        assert mamba_dt_source.suffix == ".metal", "Mamba dt registration needs Metal source"
+        assert digest(mamba_dt_source) == MAMBA_DT_SOURCE_SHA, f"identity mismatch: {mamba_dt_source}"
     assert worker.is_file() and worker.stat().st_mode & 0o111
     out.mkdir()
     scripts, helper_files = snapshot_helper(out)
@@ -182,6 +187,8 @@ def stage(out, worker, expected, trace, profile, control, controller, pinned_dra
         replacement += "\nexport NEMO_RUST_VERIFIER_PREPARED_EXPERT_WAVES=1"
     if scheduled_partial:
         replacement += "\nexport NEMO_RUST_SCHEDULED_PARTIAL=1"
+    if mamba_dt_source is not None:
+        replacement += environment("\nexport NEMO_RUST_VERIFIER_MAMBA_DT_LIBRARY=", mamba_dt_source)
     if trace is not None:
         replacement += "\n" + environment("export NEMO_NVR3_TRACE_DIR=", trace)
     candidate_exec = f'exec {shlex.quote(str(out / "profile.sh"))} "$@"'
@@ -197,6 +204,8 @@ def stage(out, worker, expected, trace, profile, control, controller, pinned_dra
         candidate_checks.append(("-r", jaccl))
     if prepared_prefill is not None:
         candidate_checks.append(("-r", prepared_prefix))
+    if mamba_dt_source is not None:
+        candidate_checks.append(("-r", mamba_dt_source))
     home = pwd.getpwuid(os.getuid()).pw_dir
     executable(out / "run-helper.sh", sealed_entrypoint(outer, home, candidate_checks))
     executable(out / "terminal-control.sh", sealed_entrypoint(terminal, home, terminal_checks))
@@ -211,6 +220,8 @@ def stage(out, worker, expected, trace, profile, control, controller, pinned_dra
         files += (jaccl,)
     if prepared_prefill is not None:
         files += (prepared_prefix,)
+    if mamba_dt_source is not None:
+        files += (mamba_dt_source,)
     receipt = {"qualified_profile_receipt": str(profile),
                "protocol": "NVR2" if pinned_draft else "NVR3",
                "target_hidden": "pinned_mlx" if pinned_draft else "rust",
@@ -225,6 +236,7 @@ def stage(out, worker, expected, trace, profile, control, controller, pinned_dra
                "vector_prefill_scan": vector_prefill_scan,
                "prepared_expert_waves": prepared_expert_waves,
                "scheduled_partial": scheduled_partial,
+               "mamba_dt_source": str(mamba_dt_source) if mamba_dt_source else None,
                "prepared_prefill_rows": (PREPARED_ROWS
                                          if prepared_prefill is not None and not prepared_geometry else None),
                "stage_timing": not no_stage_timing,
@@ -260,6 +272,7 @@ def main():
     parser.add_argument("--vector-prefill-scan", action="store_true")
     parser.add_argument("--prepared-expert-waves", action="store_true")
     parser.add_argument("--scheduled-partial", action="store_true")
+    parser.add_argument("--mamba-dt-source", type=Path)
     parser.add_argument("--repair-only-ssm", action="store_true")
     parser.add_argument("--no-stage-timing", action="store_true")
     args = parser.parse_args()
@@ -291,6 +304,8 @@ def main():
         parser.error("asynchronous SSM needs native Mamba projections")
     if args.in_stream_ssm_store and not args.async_ssm:
         parser.error("in-stream SSM stores need asynchronous SSM")
+    if args.mamba_dt_source and not args.in_stream_ssm_store:
+        parser.error("Mamba dt source registration needs in-stream SSM")
     if bool(args.prepared_prefill_prefix) != bool(args.prepared_prefill_prefix_sha256):
         parser.error("prepared prefill needs the prefix file and its SHA-256")
     if args.prepared_prefill_prefix and not args.repair_only_ssm:
@@ -315,7 +330,8 @@ def main():
           args.controller.resolve(strict=True), args.pinned_draft, mlxc, combined_mlx,
           args.dense_ssm, args.no_stage_timing, args.repair_only_ssm, args.native_mamba_dense,
           prepared_prefill, args.async_ssm, args.prepared_geometry, args.in_stream_ssm_store,
-          args.vector_prefill_scan, args.prepared_expert_waves, args.scheduled_partial)
+          args.vector_prefill_scan, args.prepared_expert_waves, args.scheduled_partial,
+          args.mamba_dt_source.resolve(strict=True) if args.mamba_dt_source else None)
 
 
 if __name__ == "__main__":

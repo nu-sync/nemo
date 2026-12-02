@@ -109,6 +109,16 @@ The release rebuild matched all 17 Mach-O sections of the controller used in the
 
 Omit `--scheduled-partial` to isolate the handoff while retaining the same controller, helper and native worker. To compare with ordinary MLX, configure `rust_metal = false` and use the pinned stock runtime on that same controller. Keep stage timing disabled for both paced measurements. The helper's `scheduled partial` marker reports an aligned snapshot. Use the actual native offer, target scores and EOS to determine whether it was used.
 
+## Register the Mamba time-step library at startup
+
+Append `patches/mamba-dt-registration.patch` to the full expert-wave worker build and expect worker SHA-256 `faf0ae6c533d6484759b44a49ff1ebf8a99bfb7f938c6f66f854c5507a688bc9`. Stage the existing in-stream configuration with `--mamba-dt-source "$pinned_mamba_dt_source"`. Staging and the worker both validate the exact source digest `fd53ebccfa44061a153166731bc02394c48c428dca89b6735ed75515204a4837`.
+
+This option prepares the named library with the pinned MLX compilation settings while the native worker starts. The usual first repair uses that library. The worker performs the inference graph on demand. Its `[mamba-dt-library] mode=source ready_ms=...` marker measures registration separately from Stop latency.
+
+The pinned source and its original MLX license are in [assets/mamba-dt](assets/mamba-dt). The local asset is research-only and remains outside the packaged app.
+
+The paced comparison matched transcripts in both orders. The disjoint holdout missed the forward performance gate, with pooled 5–15 s request medians of 102.31 ms on stock MLX and 106.84 ms on the registered profile across 16 requests per arm. This profile remains a separately selectable research arm.
+
 ## Resident short-attention diagnostic
 
 Use `patches/short-sdpa-resident-event.patch` alone as the boundary patch on `exact-dense`. The recorded worker SHA-256 is `fec427e891a4777015eeeb48c3ed74774b9e6fbe7702a72f2a86d232e29ebf17`. The held-input diagnostic selects `NEMO_RUST_VERIFIER_MLX_SSM=repair` and `NEMO_RUST_VERIFIER_SDPA_RESIDENT=event`. On the two frozen three-row repair inputs, score and hidden bytes matched and the paired median savings were 0.750 and 1.962 ms across the two visit orders.

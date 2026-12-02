@@ -98,6 +98,8 @@ class LauncherTests(unittest.TestCase):
             "NEMO_RUST_VERIFIER_PREPARED_EXPERT_WAVES": "1",
             "NEMO_RUST_VERIFIER_TRACE_EXPERT_WAVES": str(self.private),
             "NEMO_RUST_SCHEDULED_PARTIAL": "1",
+            "NEMO_RUST_VERIFIER_MAMBA_DT_LIBRARY": str(self.foreign),
+            "NEMO_RUST_VERIFIER_MAMBA_DT_SHA256": "ambient",
             "NEMO_MAMBA_FAULT_TEST_BUILD": "1",
             "NEMO_RUST_VERIFIER_PREPARED_PREFIX": str(self.foreign),
             "NEMO_RUST_VERIFIER_PREPARED_ROWS": "161",
@@ -133,7 +135,8 @@ class LauncherTests(unittest.TestCase):
     def stage(self, name, *, pinned=False, trace=None, mlxc=None, mlx=None, dense=False,
               no_stage_timing=True, repair_only=False, native_mamba=False, prepared=None,
               async_ssm=False, prepared_geometry=False, in_stream_store=False,
-              vector_prefill_scan=False, prepared_expert_waves=False, scheduled_partial=False):
+              vector_prefill_scan=False, prepared_expert_waves=False, scheduled_partial=False,
+              mamba_dt_source=None):
         out = self.root / name
         with (patch.object(profile, "bank_model_identity", return_value={}),
               patch.object(profile, "SCRIPTS", self.runtime_source)):
@@ -141,7 +144,7 @@ class LauncherTests(unittest.TestCase):
                           self.qualified, self.control, self.worker, pinned, mlxc, mlx, dense,
                           no_stage_timing, repair_only, native_mamba, prepared, async_ssm,
                           prepared_geometry, in_stream_store, vector_prefill_scan,
-                          prepared_expert_waves, scheduled_partial)
+                          prepared_expert_waves, scheduled_partial, mamba_dt_source)
         return out
 
     def run_launcher(self, launcher, poisoned=False):
@@ -187,6 +190,8 @@ class LauncherTests(unittest.TestCase):
             self.assertNotIn("NEMO_RUST_VERIFIER_PREPARED_EXPERT_WAVES", environment)
             self.assertNotIn("NEMO_RUST_VERIFIER_TRACE_EXPERT_WAVES", environment)
             self.assertNotIn("NEMO_RUST_SCHEDULED_PARTIAL", environment)
+            self.assertNotIn("NEMO_RUST_VERIFIER_MAMBA_DT_LIBRARY", environment)
+            self.assertNotIn("NEMO_RUST_VERIFIER_MAMBA_DT_SHA256", environment)
             self.assertNotIn("NEMO_RUST_VERIFIER_PREPARED_PREFIX", environment)
             self.assertNotIn("NEMO_RUST_VERIFIER_PREPARED_ROWS", environment)
             self.assertNotIn("NEMO_RUST_VERIFIER_PREPARED_GEOMETRY", environment)
@@ -320,6 +325,31 @@ class LauncherTests(unittest.TestCase):
         self.assertNotIn("NEMO_RUST_SCHEDULED_PARTIAL",
                          self.assert_same_environment(out / "terminal-control.sh"))
         self.assertTrue(json.loads((out / "identities.json").read_text())["scheduled_partial"])
+
+    def test_registered_metal_source_is_pinned_and_never_selected_by_the_control(self):
+        source = self.root / "pinned dt source.metal"
+        source.write_text("pinned fixture")
+        expected = profile.digest(source)
+        with patch.object(profile, "MAMBA_DT_SOURCE_SHA", expected):
+            out = self.stage("source registration", mamba_dt_source=source)
+            source.write_text("unattested fixture")
+            with self.assertRaisesRegex(AssertionError, "identity mismatch"):
+                self.stage("unattested source", mamba_dt_source=source)
+            source.write_text("pinned fixture")
+        candidate = self.assert_same_environment(out / "run-helper.sh")
+        self.assertEqual(candidate["NEMO_RUST_VERIFIER_MAMBA_DT_LIBRARY"], str(source))
+        self.assertNotIn("NEMO_RUST_VERIFIER_MAMBA_DT_SHA256", candidate)
+        control = self.assert_same_environment(out / "terminal-control.sh")
+        self.assertNotIn("NEMO_RUST_VERIFIER_MAMBA_DT_LIBRARY", control)
+        receipt = json.loads((out / "identities.json").read_text())
+        self.assertEqual(receipt["mamba_dt_source"], str(source))
+        self.assertEqual(receipt["sha256"][str(source)], expected)
+        source.unlink()
+        missing = self.run_launcher(out / "run-helper.sh", poisoned=True)
+        self.assertEqual(missing.returncode, 78)
+        self.assertIn(str(source), missing.stderr)
+        self.assertEqual(missing.stdout, "")
+        self.assert_same_environment(out / "terminal-control.sh")
 
     def test_async_ssm_seal_leaves_prepared_prefill_an_independent_choice(self):
         mlx = self.root / "libmlx.dylib"
