@@ -161,3 +161,43 @@ For the follow-up lifecycle experiment, apply `patches/short-sdpa-event-lifecycl
 The stager snapshots the helper scripts and model manifest in the candidate directory. Both launchers start with the account home and the controller's fixed executable search path, then apply the staged settings. Diagnostic tracing and pinned-draft mode require explicit staging options.
 
 The native worker and its dylibs remain at the absolute paths recorded in the receipt. The entry point reports a missing or unreadable required asset and exits before starting the helper. The receipt records byte digests for verification before replay.
+
+## Bisect the resident full-decode screen
+
+Each revision adds one optional patch to the last worker that advanced.
+The screen compared complete resident decodes through EOS on an 11.390 s
+speech-ending recording and a 9.310 s guard. An advance is provisional
+until paced replay on independent recordings confirms it.
+
+| Candidate | Change | Worker SHA-256 |
+| ---: | --- | --- |
+| 0 | Registered native control | `faf0ae6c533d6484759b44a49ff1ebf8a99bfb7f938c6f66f854c5507a688bc9` |
+| 1 | [Mapped input to routed FC1](patches/prepared-mapped-fc1.patch) | `daf558c025132085514dd02a1cc36b52b98fdb325927c73dd2ab2e4ea2d4f7df` |
+| 2 | [Stable SIMD expert bucket](patches/screen-02-stable-simd-expert-bucket.patch) | `6aa945fb22958cff416f0a24c76d1db87f1f5caa6334e4eefd879eb80ce537f3` |
+
+From the repository root, set `native_build_dir` to a new output path and
+`pinned_mlx_package` to the MLX package containing the reference
+`lib/libmlx.dylib`. This builds the last worker in the table and checks
+its complete binary digest. To reproduce an earlier worker, check out
+its research commit first.
+
+```sh
+p=experiments/native-continuation/patches
+set -- --variant exact-dense --mlx-root "$pinned_mlx_package"
+set -- "$@" --boundary-patch "$p/native-short-mamba.patch"
+set -- "$@" --boundary-patch "$p/async-core.patch"
+set -- "$@" --boundary-patch "$p/prepared-geometry.patch"
+set -- "$@" --boundary-patch "$p/geometry-in-stream-store.patch"
+set -- "$@" --boundary-patch "$p/vector-prefill.patch"
+set -- "$@" --boundary-patch "$p/expert-waves-initial-only.patch"
+set -- "$@" --boundary-patch "$p/mamba-dt-registration.patch"
+set -- "$@" --boundary-patch "$p/prepared-mapped-fc1.patch"
+set -- "$@" --boundary-patch "$p/screen-02-stable-simd-expert-bucket.patch"
+uv run --no-project python experiments/native-continuation/build_worker.py \
+  "$native_build_dir" "$@" \
+  --expect-worker-sha256 6aa945fb22958cff416f0a24c76d1db87f1f5caa6334e4eefd879eb80ce537f3
+```
+
+Use the registered profile and its pinned Mamba source with
+`stage_profile.py`, substituting the generated `worker.json` and
+retaining `--prepared-expert-waves` and `--mamba-dt-source`.
