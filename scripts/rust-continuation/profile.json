@@ -1,0 +1,72 @@
+{
+  "acoustic_bank": {
+    "count": 5,
+    "sha256": "a1bfa66bae63587e65bb57231b0679ba65d1ca34be4483854de2eb3b734e1092"
+  },
+  "acoustic_metadata": {
+    "files": {
+      "asr.mlxfn": {
+        "bytes": 1270626716,
+        "sha256": "7f2a9a73aa6ffd5819a15558aff388c473b30c6e1b52d3144b9ea6c644d96ed2"
+      },
+      "filter.f64": {
+        "bytes": 3080,
+        "sha256": "6586ea9618c3dfde3086388f7f0a04f640cbcfa3726954052ec7010112f8a25a"
+      },
+      "finish.mlxfn": {
+        "bytes": 211686648,
+        "sha256": "24298a7ad886f943365e6ee5e7c4a4b42e57633915a53275b0e63d5e87391970"
+      },
+      "logmel.mlxfn": {
+        "bytes": 309820,
+        "sha256": "243b6b6bfc9f42cf3e39cd4e6dc090bf5402e06c9cac26b290ed0816490511ab"
+      },
+      "shapes.tsv": {
+        "bytes": 568,
+        "sha256": "3a5133e9d2ba6e3a3a888aad242d37cb25d9b4df72e015a556618386e72b97e9"
+      }
+    },
+    "format_version": 1,
+    "mlx": "0.32.4",
+    "mlx_audio_revision": "93cfb9ff82c10e610ce65570b1c2efc1f0f9411d",
+    "model_index_sha256": "841f8f120aca973398891436b32e5de7444ce784a61217ccbf46e26738a7bd92",
+    "width": 2688
+  },
+  "audio_lib": "eadc05869ce943401f731e6e25e98d3a26b6a7682483c12abb553dca7c81483e",
+  "fixed_prefix": "fb9e0e82ae23057e20f9510fbf632fae66b9abf0d541491b3f7f0d26bcbd397b",
+  "helpers": {
+    "mlx-serve.py": "e494dede30ed79934bcd07ec8d7b95e1600fdc7480f5ef63bee9122eb58f0f64",
+    "mlx-serve.py.lock": "4595ed71f4c452b6bec8664bcf45aa9c7356ad34099171fd76044ab40088645f",
+    "nemo_cached_verifier.py": "81043f009dd19bf21d90c59f0241fab676ce8ae65c8e5542c18d0c11f02220bd",
+    "nemo_dual_verifier.py": "46a8a37bad71e83a863f2df2d2da3a14efb4ba55ee75e6a9bbe8f96f36fe8417",
+    "nemo_mlx_audio.py": "f7557fa51ede4f04c0ddf7d8b2b3b2d223f2cf02bae3ac58a3ebd7ec86bc8817",
+    "nemo_mtp.py": "f999d7cc108f5330b375608b6e497b3cce32d830b1ca3d6b66a1c46711c39f3b",
+    "nemo_native_verifier.py": "8dc48e54d84d4d6f292391a275b542712ca2308bf4e76c39d82f86da2c0c4d3f",
+    "nemo_prefix.py": "9496a008be30fabe26a471363dbc11dd5369a5bf8e6d300d5aeec740ab476794",
+    "nemo_prefix_storage.py": "a9cee2b5657e399872c0b3c31d355aabd47ed57d2b7e9f6e98f18e5e3f0175a6",
+    "nemo_prepare_prompt_banks.py": "ea8be4ef575fc2e3c39e454aa70ce7cef58667376c75618756a6b648fa2f6f63",
+    "nemo_registers.py": "bc41cb1650ef0d9489f0951e2869a5cdec35a4fdc568e7b3959924b91df07f82",
+    "nemo_verifier_capture.py": "b25ac5fa9d8a823d7c0d788c238d588a2bd3187a3c2cee4e022c2ac686b7ed55"
+  },
+  "mlx": {
+    "libjaccl.dylib": "7890e84a96e3121c8c1c2f351e41e46ba4d92e7b7bc6275fc2b38c2773891032",
+    "libmlx.dylib": "d8c9393d584e781393c3effccfccd8ba85ad0c70264edaf9f897dca9875375c6",
+    "mlx.metallib": "c6d7a3facb83568f6e4cb2cf4a8c736ee29302571a48343cb9a3a4d1cd3e3893"
+  },
+  "mlx_c": "972d6885834590bd941a19d81d84c626ef8fd16d8da8dc8b00d62ebd5958dad6",
+  "model_index": "841f8f120aca973398891436b32e5de7444ce784a61217ccbf46e26738a7bd92",
+  "packed": {
+    "count": 211,
+    "sha256": "dac5d65a2829ac97ffd8d94dc5aa638b7a757d2692f8b9410ca458ea444af857"
+  },
+  "prefix_bank": {
+    "count": 4,
+    "sha256": "686e567062ec7e3c835fea25735f16938eb298946192d91769e153a05e57689f"
+  },
+  "shader": "fd53ebccfa44061a153166731bc02394c48c428dca89b6735ed75515204a4837",
+  "weights": {
+    "count": 566,
+    "sha256": "013f7cd577a6ab34e3721bb1d59434bd13998d1ba389fc64a8d19b5723fac10b"
+  },
+  "worker": "6eb017707130c4088d24a8e6c3713f2c7f988709a5be7a82daa13685b6627ab3"
+}
