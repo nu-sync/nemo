@@ -119,6 +119,37 @@ The pinned source and its original MLX license are in [assets/mamba-dt](assets/m
 
 The paced comparison matched transcripts in both orders. The disjoint holdout missed the forward performance gate, with pooled 5–15 s request medians of 102.31 ms on stock MLX and 106.84 ms on the registered profile across 16 requests per arm. This profile remains a separately selectable research arm.
 
+## Mapped FC1 input on prepared expert passes
+
+This experiment starts from the registered worker above. On a prepared
+initial score, the expert kernel reads each BF16 row directly using a map
+of source offsets. It keeps the stable routing order and avoids packing a
+copy of each 2,688-value row for every expert that received it. The map
+uses one 32-bit offset per routed row. Cached repairs and initial scores
+outside the prepared expert-wave path use the control's dispatch.
+
+Build the registered worker in a new directory with one additional
+`--boundary-patch experiments/native-continuation/patches/prepared-mapped-fc1.patch`
+after `mamba-dt-registration.patch`. Set `--expect-worker-sha256` to
+`daf558c025132085514dd02a1cc36b52b98fdb325927c73dd2ab2e4ea2d4f7df`.
+Pass the generated `worker.json` to the stager with the registered
+profile's settings, including `--prepared-expert-waves` and
+`--mamba-dt-source`. The candidate retains the control's original
+expert bucket kernel.
+
+On seven held initial-score captures repeated 14 times per order, the
+candidate saved a paired median of 1.640 ms with the control first and
+2.732 ms with the candidate first. It won 96 of 98 pairs in each
+order and improved p95 and p99 in both. Target IDs and final hidden
+bytes matched the registered worker on every capture.
+
+Against stock MLX on paced replay, the seven speech-ending clips saved
+a paired median of 4.890 and 4.783 ms in the two visit orders. In the
+first order the slowest request rose from 136.03 to 172.55 ms, which
+also raised p95 and p99 at this sample size. The disjoint eight-clip
+holdout passed both orders with paired savings of 6.412 and 2.531 ms.
+The primary tail regression leaves this worker a research candidate.
+
 ## Resident short-attention diagnostic
 
 Use `patches/short-sdpa-resident-event.patch` alone as the boundary patch on `exact-dense`. The recorded worker SHA-256 is `fec427e891a4777015eeeb48c3ed74774b9e6fbe7702a72f2a86d232e29ebf17`. The held-input diagnostic selects `NEMO_RUST_VERIFIER_MLX_SSM=repair` and `NEMO_RUST_VERIFIER_SDPA_RESIDENT=event`. On the two frozen three-row repair inputs, score and hidden bytes matched and the paired median savings were 0.750 and 1.962 ms across the two visit orders.
