@@ -1,0 +1,36 @@
+---
+name: measure-experiment-cycle
+description: Measure Nemo hill-climbing experiment cycle time from selection to evidence-backed decision, profile development phases, and compare campaign throughput and qualification yield.
+---
+
+# Measure experiment cycle time
+
+Use one local SQLite file per campaign on a single Mac. Start timing prospectively at selection, even if the control, recording or prediction still needs investigation. Use the same ID for retries. Give a materially different hypothesis a new ID and identify its predecessor in the hypothesis. Keep the campaign together across builds, worker handoffs and idle periods.
+
+Run from the checkout. The relative path below is an example; share the absolute database path when workers use different worktrees.
+
+```sh
+mkdir -p artifacts/performance/my-campaign
+db="$PWD/artifacts/performance/my-campaign/cycles.sqlite"
+clock() { uv run --no-project scripts/experiment_clock.py --db "$db" "$@"; }
+clock start fc1 'Direct input reads should reduce expert projection time.'
+clock phase fc1 implement
+clock run fc1 build -- cargo build --release --locked
+clock phase fc1 queue
+clock run fc1 screen -- uv run --no-project scripts/frontier_budget.py screen -- "$custom_screen"
+clock stop fc1 advance "$decision_receipt"
+clock report
+```
+
+The coordinator owns selection and the verdict. Whoever owns the activity holding up this candidate marks its phase. Use `run` to timestamp a foreground command and return its status. It records review on exit unless ownership already moved. For a benchmark CLI that supervises itself, invoke it directly inside `clock run`. For a custom sequence use one outer frontier budget as shown. The experiment clock spans the whole hypothesis, including preparation before the bounded screen.
+
+The reviewer records the control and candidate revisions, affected recording, guard, timing boundary, decision rule, observed results and disposition in the evidence file. After cleanup, close as **advance**, **drop** or **inconclusive**. Use inconclusive for timeouts or unusable evidence. The clock pins the file digest; review establishes its contents. After an interruption, inspect `clock history ID` and reconcile any outstanding process before closing. To revisit a closed hypothesis, use `clock reopen ID 'reason'`, run the new screen, and close again. Full-cycle latency includes the gap before reopening. Previous receipts remain in history.
+
+Record combined qualification as a separate linked experiment with `clock start stack 'Qualify the combined revision' --qualifies ID1 ID2`. Mark its paced comparison as a screen under the existing checkpoint budget. Record advance only when the promotion criteria pass. [Rust/Metal qualification](../drive-mlx-rust-port/SKILL.md)
+
+## Read the v1 report
+
+- **Experiment Cycle Time (ECT)** is elapsed wall time from first selection to latest reviewed disposition. Report p50 (median), p95 (nearest rank), and n for all closed hypotheses and for decisive outcomes. Report open ages, oldest open age, and inconclusive fraction alongside them.
+- **Decisive experiments per campaign hour** divides unique hypotheses currently closed as advance or drop by elapsed hours from first selection through the latest close, or now while work is open. Count a reopened hypothesis once after its latest close. Show stack qualification outcomes separately.
+- **Phase totals** are candidate-seconds. They include parallel work on different candidates and therefore may exceed campaign wall time. The gap between a close and a reopen has its own bucket. Screen time includes command startup and cleanup. Qualification yield divides passing stacks by closed stacks, including inconclusives; publish the counts.
+- Baseline the first 20 prospectively timed hypotheses. Compare like campaigns using consistent selection, evidence, and qualification criteria. Preserve the separate screen deadline. Old runs with missing start timestamps can establish screen duration only.

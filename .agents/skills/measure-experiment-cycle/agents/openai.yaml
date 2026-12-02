@@ -1,0 +1,4 @@
+interface:
+  display_name: "Measure experiment cycle time"
+  short_description: "Time hill-climbing decisions and profile campaign throughput"
+  default_prompt: "Use $measure-experiment-cycle to time this Nemo performance campaign and report decision throughput, phase costs, and qualification yield."

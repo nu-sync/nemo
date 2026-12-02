@@ -12,7 +12,9 @@ import signal
 import statistics
 import subprocess
 import tempfile
+import time
 
+from frontier_budget import BUDGET_ENV, supervise_script
 from speech_corpus import DEFAULT_CORPUS, distribution, load_corpus, sha256
 from stop_workload import CAPTURE_RATE, capture_recordings, captured, wav_bytes
 
@@ -121,7 +123,8 @@ def run_visit(dest, arm, controller, model, launcher, paths):
                 # The controller's SIGINT handler shuts down its helper and native worker.
                 try:
                     process.send_signal(signal.SIGINT)
-                    process.wait(timeout=10)
+                    remaining = float(os.environ.get(BUDGET_ENV, "inf")) - time.monotonic()
+                    process.wait(timeout=max(0, min(0.5, remaining / 3)))
                 except subprocess.TimeoutExpired:
                     pass
                 finally:
@@ -298,4 +301,5 @@ def main():
 
 
 if __name__ == "__main__":
+    supervise_script()
     main()
