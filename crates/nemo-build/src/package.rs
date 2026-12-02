@@ -8,6 +8,17 @@ use std::{
     process::Command,
 };
 
+const MLX_SHADER_ASSETS: &str = "scripts/rust-continuation/mamba-dt";
+const MLX_SHADER_NOTICES: &[&str] = &[
+    "README.md",
+    "LICENSE",
+    "LICENSE-APACHE",
+    "LICENSE-EXPM1F",
+    "LICENSE-PYTORCH-METAL",
+    "LICENSE-PYTORCH-FLOAT8",
+    "LICENSE-FUNCTIONAL-ALGORITHMS",
+];
+
 pub struct Options {
     pub root: PathBuf,
     pub binary: PathBuf,
@@ -122,6 +133,10 @@ pub fn bundle_inputs(root: &Path, native: &Path) -> Result<String> {
         "vendor/NeMo-Speech.cpp/THIRD_PARTY_NOTICES.md",
     ] {
         files.insert(name.to_owned(), root.join(name));
+    }
+    for name in MLX_SHADER_NOTICES {
+        let path = format!("{MLX_SHADER_ASSETS}/{name}");
+        files.insert(path.clone(), root.join(path));
     }
     if root.join("models/LICENSE").is_file() {
         files.insert("models/LICENSE".into(), root.join("models/LICENSE"));
@@ -335,6 +350,14 @@ pub fn build(options: &Options) -> Result<PathBuf> {
             licenses.join(format!("NeMo-Speech-{name}")),
         )?;
     }
+    let mlx_notices = licenses.join("MLX-shaders");
+    fs::create_dir(&mlx_notices)?;
+    for name in MLX_SHADER_NOTICES {
+        fs::copy(
+            options.root.join(MLX_SHADER_ASSETS).join(name),
+            mlx_notices.join(name),
+        )?;
+    }
     fs::copy(
         options.root.join("models/manifest.json"),
         contents.join("Resources/model-manifest.json"),
@@ -406,6 +429,16 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, bytes).unwrap();
         }
+        let shader_notices = root.path().join(MLX_SHADER_ASSETS);
+        fs::create_dir_all(&shader_notices).unwrap();
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for name in MLX_SHADER_NOTICES {
+            fs::copy(
+                repo.join(MLX_SHADER_ASSETS).join(name),
+                shader_notices.join(name),
+            )
+            .unwrap();
+        }
         let binary = root.path().join("binary");
         let native = root.path().join("native");
         fs::create_dir(&native).unwrap();
@@ -434,6 +467,25 @@ mod tests {
             receipt["bundle_inputs"],
             bundle_inputs(root.path(), &native).unwrap()
         );
+        for name in MLX_SHADER_NOTICES {
+            assert_eq!(
+                fs::read(
+                    output
+                        .join("Contents/Resources/licenses/MLX-shaders")
+                        .join(name)
+                )
+                .unwrap(),
+                fs::read(shader_notices.join(name)).unwrap()
+            );
+        }
+        let notice = shader_notices.join("LICENSE-PYTORCH-METAL");
+        let original_notice = fs::read(&notice).unwrap();
+        fs::write(&notice, b"changed notice").unwrap();
+        assert_ne!(
+            receipt["bundle_inputs"],
+            bundle_inputs(root.path(), &native).unwrap()
+        );
+        fs::write(notice, original_notice).unwrap();
         fs::write(root.path().join("models/manifest.json"), b"changed").unwrap();
         assert_ne!(
             receipt["bundle_inputs"],

@@ -34,6 +34,11 @@ class ContinuationProfileTests(unittest.TestCase):
             self.assertEqual(len(seal["helpers"]), 12)
             self.assertEqual(profile.digest(root / "scripts/nemo_mtp.py"), seal["helpers"]["nemo_mtp.py"])
             self.assertTrue((root / "mamba-dt/LICENSE-APACHE").is_file())
+            for name in ("LICENSE", "LICENSE-PYTORCH-METAL", "LICENSE-PYTORCH-FLOAT8",
+                         "LICENSE-FUNCTIONAL-ALGORITHMS", "README.md"):
+                with self.subTest(notice=name):
+                    asset = Path("mamba-dt") / name
+                    self.assertEqual((root / asset).read_bytes(), (profile.PROFILE / asset).read_bytes())
 
     def test_imported_bank_survives_removal_of_its_input(self):
         data = b"verified bank"
