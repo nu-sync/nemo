@@ -36,6 +36,23 @@ natively and matched stock raw and formatted text. Stock averaged
 At this sample size both tail percentiles select the maximum.
 Helper startup and paste dispatch are outside every interval in the table.
 
+A subsequent comparison used the signed production controller and the
+installed continuation runtime on the retained 11.029 s recording. From
+paced Stop to formatted text, continuation took **138.92 and 142.04 ms**
+and stock took **144.89 and 145.29 ms**, in stock-first and Rust-first
+orders respectively. All four outputs matched. Rust accepted 32 of 33
+draft tokens, then 8 of 8 on the repair, and completed natively both
+times. The first Rust score alone took 70.4 ms in both orders. The repair
+score took 33.5 and 36.0 ms. These two observations describe one waveform.
+
+Checking for EOS after four proposals instead of eight saved time on two
+public early endings. Across those two recordings and the 11.029 s
+microphone recording (two visits each), the candidate moved paced
+Stop-to-formatted p50 from 117.21 to 113.24 ms and p95/p99 from
+142.04 to 145.83 ms. The microphone recording needed all eight proposals
+in both visits. All 12 Rust outputs matched stock, with zero decoder
+fallbacks. The tail regression kept this candidate out of the baseline.
+
 ### December 1 research workers
 
 | December 1, 2026, paced Stop to formatted text | Rust worker | Requests per engine | Stock MLX p50 / p95 / p99 | Rust p50 / p95 / p99 | Paired median saved by Rust, forward / reverse |
