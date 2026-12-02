@@ -19,6 +19,23 @@ replays, and the [current frontier and qualification criteria](performance.md#ru
 The [Stop benchmark](#hill-climb-the-request-after-stop) screens changes
 to the MLX helper.
 
+## Experiment cycle time for Rust/Metal
+
+Use active experiment cycle time (ECT) to measure the development loop. Start at hypothesis selection, before design or implementation. Stop after cleanup and review of the recorded verdict. Active ECT excludes recorded GPU queue time and closed intervals before a hypothesis reopens. Elapsed ECT includes both. Keep the same ID across retries. Start the 60-second screen supervisor after GPU admission. [Clock and reporting procedure](../.agents/skills/measure-experiment-cycle/SKILL.md) · [One-pass and two-pass replay](../.agents/skills/measure-experiment-cycle/references/native-replay.md)
+
+**December 1, 2026 reference cohort.** Five consecutive hypotheses on one M5 Max used the reusable resident replay. Four used the 11.390 s one-pass affected recording and one used the 6.115 s two-pass recording. All used the 9.310 s guard and both visit orders.
+
+| Cohort | n | Active ECT p50 | Active ECT p95 | Elapsed ECT p50 | Elapsed ECT p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| All closed hypotheses | 5 | 76.80 s | 175.33 s | 76.80 s | 175.33 s |
+| Decisive outcomes | 2 | 123.87 s | 175.33 s | 123.87 s | 175.33 s |
+
+The cohort met the **under-90 s median active ECT target**. Three outcomes were inconclusive and two were drops. Neither engine changed the stock raw or formatted text on any of the 156 visits per arm, including warmup. GPU wait was 0.64 ms at p50 and 0.95 ms at p95. With five hypotheses, nearest-rank p95 is the slowest observation.
+
+Two decisive outcomes in 744.67 s gave **9.67 decisive experiments per campaign hour**. Implementation took 242.48 candidate-seconds. A further 267.66 s elapsed between a reviewed verdict and the next selection; those gaps count toward throughput and fall outside individual ECTs. The five screens took 69.14 s in total. The machine-local audit and per-candidate receipts are under `artifacts/performance/rust-metal-frontier.8lcCnA/replay-five/audit/`.
+
+For the next comparable cohort, retain consecutive drops, advances and inconclusives. Report active and elapsed p50/p95 with n, decisive outcomes per elapsed campaign hour, GPU wait and time between selections. Use 90 s as a working median target for candidates that fit these replay modes. Accumulate 20 prospectively timed hypotheses for the broader baseline. Evaluate engine speedups separately through the [paced qualification gates](performance.md#rustmetal-performance-frontier).
+
 ## Compare two Macs
 
 Run the benchmark from the latest public `main` and compare it with the
