@@ -35,7 +35,7 @@ model load to readiness took 10.0–11.8 s for that worker and 2.9 s for stock. 
 added 126–137 MiB of warm physical memory. The registered worker remains
 the research baseline.
 
-### Next experiment and promotion criteria
+### First-score experiments and promotion criteria
 
 The 9.31 s and 11.39 s holdouts both finished in one target pass. In the
 paced run, Rust scoring and IPC took 73.2 and 77.3 ms. A warm replay of
@@ -105,7 +105,48 @@ recording and record when each preview was ready. A decoder checkpoint
 beyond row 56 needs identical input rows through the split and identical
 retained state. [Recording-preview reuse evidence](#what-can-be-reused-from-a-recording-preview)
 
+### 20-candidate screen calibration
+
+**Use 15 seconds as the evidence cutoff for comparable warm, two-clip
+first-score screens.** Keep the 60-second supervisor. A 15-second hard
+limit starts terminating work at 13 seconds to allow for shutdown.
+On the 11.390 s recording and 9.310 s guard, the first 15 seconds of
+evidence reproduced all 20 decisions. Two candidates advanced, eight
+dropped and ten were inconclusive. All screens finished within 20 seconds
+and took 273.32 seconds total, including worker setup and teardown.
+With no automatic reruns, 15 seconds would have saved 0.93 seconds in
+total. The 20- and 30-second cutoffs saved zero. Rerunning the three
+truncated, inconclusive screens at their measured full cost would have
+added a net 45.00 seconds. [All 20 candidates and cutoff decisions](https://github.com/nu-sync/nemo/blob/0ec0f4cf49ad5b888e54100f1e00771df4728813/experiments/native-continuation/screen-trial-20.md)
+
+The combined research worker uses mapped FC1 inputs and stable SIMD
+grouping. Four paced visits took 9 min 52 s. The worker matched stock
+on all 36 raw and formatted transcripts. Rust reached EOS on all 30
+eligible requests, including 16 that required continuation. Six short
+requests used MLX. [Build the combined worker](https://github.com/nu-sync/nemo/blob/7f59fd9d1482b7fcf425809b330e1970423682e1/experiments/native-continuation/README.md#bisect-the-resident-full-decode-screen)
+
+| 5–15 s paced Stop to formatted text | Requests per engine | Stock MLX p50 / p95 / p99 | Combined Rust p50 / p95 / p99 | Paired median saved, forward / reverse |
+| --- | ---: | ---: | ---: | ---: |
+| Seven speech endings | 14 | 106.3 / 143.8 / 143.8 ms | 102.2 / 156.6 / 156.6 ms | +5.08 / +3.57 ms |
+| Eight disjoint holdouts | 16 | 111.7 / 157.7 / 157.7 ms | 100.2 / 153.1 / 153.1 ms | +1.68 / +1.27 ms |
+
+Both holdout orders and the reverse speech-ending order passed. The
+forward speech-ending tail rose from 136.4 to 156.6 ms on the 6.115 s
+clip, ending qualification before the 24-clip and guard comparison. In
+both orders, Rust accepted all 13 proposed tokens on the first score
+and all four on the second to reach EOS. First score including IPC
+took 60.2 and 60.3 ms forward and reverse. The continuation score took
+64.6 and 22.3 ms. Four isolated repeats across two fresh helpers all
+returned the exact text. The two repeats with that same token schedule
+took 26.5 ms on a fresh helper and 22.6 ms on a warm one for the
+continuation. Next, replay the recordings that preceded the slow visit
+in their original order. Time host input preparation, IPC submission
+and GPU execution separately on the second score, and check any compile
+events against the measured wait.
+
 ### Reproduce the paced comparison
+
+Direct invocations have a 60-second deadline. For a shorter test, wrap the command with `uv run --no-project scripts/frontier_budget.py screen --seconds 2.5 -- COMMAND [ARGS...]`. The four-visit replay below uses an explicit qualification budget.
 
 From a fresh checkout on macOS, generate all 18 WAVs with the system
 `afconvert` utility and the [public workload](../benchmarks/speech/rust-frontier-workload.json).
@@ -127,7 +168,8 @@ receipt. Supply the profile and controller paths below. Use a fresh output
 directory and read `summary.json` for results by cohort and visit order.
 
 ```sh
-uv run --no-project scripts/rust_frontier_workload.py \
+uv run --no-project scripts/frontier_budget.py checkpoint --reason qualification --seconds 900 -- \
+  uv run --no-project scripts/rust_frontier_workload.py \
   --profile "$research_profile_dir" --controller "$nemo_release_binary" \
   --output artifacts/performance/rust-frontier-comparison
 ```
