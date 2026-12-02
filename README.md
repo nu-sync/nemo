@@ -121,6 +121,7 @@ Choose **Settings…** from Nemo’s menu and select **Settings**, or run `nemo 
 | Setting | What it does |
 | --- | --- |
 | Remove trailing period | Removes the final `.` from each transcript. Off by default. |
+| Keep recent recordings | Saves the ten most recent successfully delivered dictations as WAV files in a private temporary folder. Choose **Show in Finder** to open it. Off by default. |
 | Launch on startup | Opens Nemo when you log in. macOS may ask you to approve the login item. |
 | Sound pack | Choose Handy Marimba or macOS Recording. Preview the start and stop sounds. |
 

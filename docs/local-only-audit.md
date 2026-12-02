@@ -68,8 +68,12 @@ Normal recording and WAV encoding use memory, and native transcription handles
 uploaded bytes in memory. The MLX-Audio helper is the exception: it writes each
 request's WAV to a mode-0600 temporary file, because its decoder takes a path, and
 unlinks it when the request ends. A helper killed mid-request leaves that file in the
-user's temporary directory. There is no controller recording or transcript-history
-file. CLI transcription deliberately prints its output. The system clipboard
+user's temporary directory. The controller discards audio by default. Turning on
+**Keep recent recordings** in Settings or selecting a dictation with
+`nemo save-next-recording` saves delivered audio in the user's private temporary
+replay folder. That folder holds the ten newest selected WAVs. The controller
+keeps only the most recent transcript in memory. CLI transcription deliberately
+prints its output. The system clipboard
 retains the last delivered transcript; clipboard synchronization, clipboard
 managers and the application receiving pasted text have their own behavior.
 

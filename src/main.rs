@@ -17,6 +17,7 @@ mod prerequisite;
 mod presence;
 mod readiness;
 mod replay;
+mod replay_capture;
 mod settings;
 mod setup;
 mod shortcut;
@@ -121,6 +122,8 @@ enum Command {
     Toggle,
     /// Copy the latest remembered dictation to the clipboard.
     CopyLast,
+    /// Keep a private temporary WAV if the next microphone recording is delivered.
+    SaveNextRecording,
     /// Discard the current recording or transcription.
     Cancel,
     /// Open the running daemon's settings.
@@ -153,6 +156,9 @@ enum Command {
         /// Time recording previews and Stop on a saved 48 kHz mono PCM16 WAV, at recording speed.
         #[arg(long, conflicts_with_all = ["copy", "paste"])]
         replay_recording: bool,
+        /// Replay a finalized Nemo WAV at its original sample rate, preserving the final engine input.
+        #[arg(long, conflicts_with_all = ["replay_recording", "copy", "paste"])]
+        replay_captured_wav: bool,
         #[arg(long)]
         copy: bool,
         #[arg(long)]
@@ -222,6 +228,7 @@ enum Event {
     IndicatorAction(indicator::Action),
     Action(String),
     Control(String, mpsc::Sender<String>),
+    SaveNextRecording(std::os::unix::net::UnixStream, Instant),
     SettingsChanged(settings::Change),
     SetupAction(setup::Action),
     UpdateFinished(Result<Option<PathBuf>>),
@@ -537,6 +544,15 @@ fn execute() -> Result<()> {
         }
         Command::Run => run(config),
         Command::CopyLast => checked_control("copy-last", &["copied"]),
+        Command::SaveNextRecording => {
+            let response = control::send("save-next-recording")?;
+            anyhow::ensure!(
+                std::path::Path::new(&response).is_absolute(),
+                "save-next-recording: {response}"
+            );
+            println!("{response}");
+            Ok(())
+        }
         Command::Start => checked_control("start", &["starting", "recording"]),
         Command::Stop => checked_control("stop", &["stopping", "already-stopped"]),
         Command::Toggle => remote("toggle"),
@@ -735,6 +751,7 @@ fn execute() -> Result<()> {
         Command::Transcribe {
             files,
             replay_recording,
+            replay_captured_wav,
             copy,
             paste,
             json,
@@ -754,13 +771,21 @@ fn execute() -> Result<()> {
             let remove_trailing_period = config.remove_trailing_period;
             let mut engines =
                 engines::Engines::new(config.clone(), process, engines::Status::default())?;
+            let replay_input = if replay_captured_wav {
+                Some(replay::Input::CapturedWav)
+            } else if replay_recording {
+                Some(replay::Input::Recording)
+            } else {
+                None
+            };
             for file in files {
                 anyhow::ensure!(
                     fs::metadata(&file)?.len() <= 64 * 1024 * 1024,
                     "WAV input exceeds 64 MiB"
                 );
-                if replay_recording {
-                    let replay = replay::transcribe(&file, &mut engines, &config, &canceled)?;
+                if let Some(input) = replay_input {
+                    let replay =
+                        replay::transcribe(&file, input, &mut engines, &config, &canceled)?;
                     if json {
                         let mut row = serde_json::to_value(&replay)?;
                         row["file"] = serde_json::json!(file);
@@ -1262,6 +1287,12 @@ fn run(mut config: Config) -> Result<()> {
                     "sha256": executable_sha256,
                 })
                 .to_string()
+            } else if command == "save-next-recording" {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                if stream.set_nonblocking(true).is_ok() {
+                    let _ = proxy.send_event(Event::SaveNextRecording(stream, deadline));
+                }
+                continue;
             } else if matches!(command, "copy-last" | "status-json" | "start" | "stop") {
                 let (reply, receiver) = mpsc::channel();
                 if proxy
@@ -1375,6 +1406,8 @@ fn run(mut config: Config) -> Result<()> {
         let _ = indicator_proxy.send_event(Event::IndicatorAction(action));
     });
     let mut state = State::Idle;
+    let mut replay_capture = replay_capture::Capture::default();
+    replay_capture.set_automatic(config.keep_recent_recordings);
     let mut last_dictation = None;
     let mut copy_after_delivery = false;
     let remember = move |last: &mut Option<String>, text: String| {
@@ -1833,6 +1866,46 @@ fn run(mut config: Config) -> Result<()> {
                 }
                 None
             }
+            TaoEvent::UserEvent(Event::SettingsChanged(settings::Change::KeepRecentRecordings(enabled))) => {
+                if enabled
+                    && let Err(error) = replay_capture::directory()
+                        .and_then(|path| Ok(tempfile::tempfile_in(path)?))
+                {
+                    settings.set_keep_recent_recordings(config.keep_recent_recordings);
+                    settings.set_error("Could not write to the private recordings folder.");
+                    eprintln!("Cannot enable recent recordings: {error:#}");
+                    return;
+                }
+                match Config::update(|saved| {
+                    saved.keep_recent_recordings = enabled;
+                    Ok(())
+                }) {
+                    Ok(_) => {
+                        config.keep_recent_recordings = enabled;
+                        replay_capture.set_automatic(enabled);
+                        settings.set_keep_recent_recordings(enabled);
+                        settings.set_error("");
+                    }
+                    Err(error) => {
+                        settings.set_keep_recent_recordings(config.keep_recent_recordings);
+                        settings.set_error("Could not save recording preferences.");
+                        eprintln!("Cannot save recording preferences: {error:#}");
+                    }
+                }
+                None
+            }
+            TaoEvent::UserEvent(Event::SettingsChanged(settings::Change::ShowRecentRecordings)) => {
+                if config.keep_recent_recordings {
+                    match settings.open_recordings_folder() {
+                        Ok(()) => settings.set_error(""),
+                        Err(error) => {
+                            settings.set_error("Could not open the recordings folder.");
+                            eprintln!("Cannot open the recordings folder: {error:#}");
+                        }
+                    }
+                }
+                None
+            }
             TaoEvent::UserEvent(Event::SettingsChanged(settings::Change::LaunchOnStartup(
                 enabled,
             ))) => {
@@ -1866,6 +1939,14 @@ fn run(mut config: Config) -> Result<()> {
             TaoEvent::UserEvent(Event::SettingsChanged(settings::Change::PreviewSound(cue))) => {
                 sounds.play(config.sound_pack, cue);
                 None
+            }
+            TaoEvent::UserEvent(Event::SaveNextRecording(mut reply, deadline)) => {
+                if matches!(state, State::Idle) {
+                    let _ = replay_capture.arm(&mut reply, deadline);
+                } else {
+                    let _ = writeln!(reply, "busy");
+                }
+                return;
             }
             TaoEvent::UserEvent(Event::Control(command, reply)) => {
                 if command == "status-json" {
@@ -1955,6 +2036,7 @@ fn run(mut config: Config) -> Result<()> {
                     match result {
                             Ok((wav, hint)) => {
                                 let canceled = state.audio_finalized(id).unwrap();
+                                replay_capture.finalized(&wav);
                                 let _ = jobs.send(Job::Transcribe(id, wav, canceled, stopped, hint));
                                 telemetry::advance_dictation(telemetry::Phase::Transcription);
                                 sounds.play(config.sound_pack, sounds::Cue::Stop);
@@ -2024,6 +2106,8 @@ fn run(mut config: Config) -> Result<()> {
                             }
                             other => {
                                 state = State::Idle;
+                                let delivered = matches!(&other, Ok(Outcome::DeliveryFinished(_, Ok(()))));
+                                replay_capture.complete(delivered);
                                 match other {
                                     Ok(Outcome::DeliveryFinished(text, result)) => {
                                         remember(&mut last_dictation, text);
@@ -2162,20 +2246,23 @@ fn run(mut config: Config) -> Result<()> {
                     copy_dictation(&last_dictation);
                 }
             }
-            "cancel" => match state.request_cancel() {
-                CancelAction::StopWorker => {
-                    stop_worker(&process, &preload_canceled);
-                    set_status("Canceling");
+            "cancel" => {
+                replay_capture.cancel();
+                match state.request_cancel() {
+                    CancelAction::StopWorker => {
+                        stop_worker(&process, &preload_canceled);
+                        set_status("Canceling");
+                    }
+                    CancelAction::WaitThread => set_status("Canceling"),
+                    CancelAction::DiscardRecording => {
+                        output::sound("Pop");
+                        set_status("Canceled");
+                        telemetry::finish_dictation(telemetry::Ending::Canceled);
+                    }
+                    CancelAction::WaitMicrophone => set_status("Canceling microphone request"),
+                    CancelAction::None => {}
                 }
-                CancelAction::WaitThread => set_status("Canceling"),
-                CancelAction::DiscardRecording => {
-                    output::sound("Pop");
-                    set_status("Canceled");
-                    telemetry::finish_dictation(telemetry::Ending::Canceled);
-                }
-                CancelAction::WaitMicrophone => set_status("Canceling microphone request"),
-                CancelAction::None => {}
-            },
+            }
             "warm" if matches!(state, State::Idle) => {
                 next_id += 1;
                 let canceled = Arc::new(AtomicBool::new(false));
@@ -2224,7 +2311,7 @@ fn run(mut config: Config) -> Result<()> {
                     State::Idle => {
                         testing_dictation = action == "setup-start" || setup.expects_paste();
                         setup.clear_test();
-                        telemetry::begin_dictation();
+                        replay_capture.begin(telemetry::begin_dictation());
                         let permissions = permissions::Snapshot::current();
                         if !permissions.recording_allowed() {
                             if let Some(reply) = start_reply {

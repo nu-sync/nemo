@@ -166,6 +166,41 @@ fn recording_replay_rejects_unsupported_pcm_before_loading_a_model() {
 }
 
 #[test]
+fn captured_replay_rejects_impossible_samples_and_conflicting_options() {
+    let root = tempfile::tempdir().unwrap();
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 44_100,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut wav = hound::WavWriter::create(root.path().join("captured.wav"), spec).unwrap();
+    wav.write_sample(i16::MIN).unwrap();
+    wav.finalize().unwrap();
+    let output = cli(
+        root.path(),
+        &["transcribe", "--replay-captured-wav", "captured.wav"],
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot emit"));
+    assert!(!root.path().join("data/inference.log").exists());
+
+    for option in ["--replay-recording", "--copy", "--paste"] {
+        let output = cli(
+            root.path(),
+            &[
+                "transcribe",
+                "--replay-captured-wav",
+                option,
+                "captured.wav",
+            ],
+        );
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be used with"));
+    }
+}
+
+#[test]
 fn fresh_configuration_works_outside_the_checkout() {
     let root = tempfile::tempdir().unwrap();
     let output = cli(root.path(), &["config"]);
@@ -685,6 +720,21 @@ fn microphone_preference_survives_process_restarts_and_other_setting_updates() {
     let output = cli(root.path(), &["config"]);
     let config: toml::Value = toml::from_str(&String::from_utf8(output.stdout).unwrap()).unwrap();
     assert!(config.get("microphone").is_none());
+}
+
+#[test]
+fn save_next_recording_reports_the_running_daemons_private_directory() {
+    let path = "/private/var/folders/example/T/nemo-replay-501";
+    for response in [path, "busy", "unknown command"] {
+        let output =
+            with_control_reply("save-next-recording\n", response, &["save-next-recording"]);
+        assert_eq!(output.status.success(), response == path);
+        if output.status.success() {
+            assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), path);
+        } else {
+            assert!(String::from_utf8_lossy(&output.stderr).contains(response));
+        }
+    }
 }
 
 #[test]

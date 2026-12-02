@@ -612,7 +612,7 @@ pub(crate) mod fake {
 
     pub const NO_SPEECH: &str = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\nconnection: close\r\n\r\n{\"text\":\"\"}";
 
-    pub fn engine(response: &'static str) -> (Backend, thread::JoinHandle<()>) {
+    pub fn engine(response: &'static str) -> (Backend, thread::JoinHandle<Vec<u8>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = thread::spawn(move || {
@@ -625,6 +625,7 @@ pub(crate) mod fake {
                 request.extend_from_slice(&chunk[..read]);
             }
             stream.write_all(response.as_bytes()).unwrap();
+            request
         });
         let canceled = AtomicBool::new(false);
         let backend = Backend::new(Config::default(), Process::default()).unwrap();

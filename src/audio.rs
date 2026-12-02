@@ -520,7 +520,7 @@ impl Recording {
                 bail!("Microphone failed: {error}");
             }
             let samples = self.samples.lock().unwrap();
-            let wav = finish_samples(&samples, self.sample_rate)?;
+            let wav = finish_samples(&samples, self.sample_rate, SILENCE_FLOOR)?;
             let (preview_seconds, hint) = preview.for_frames_with_seconds(samples.len());
             Ok(FinishedRecording {
                 wav,
@@ -533,13 +533,15 @@ impl Recording {
     }
 }
 
-pub fn finish_samples(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>> {
+pub const SILENCE_FLOOR: f32 = 0.001;
+
+pub fn finish_samples(samples: &[f32], sample_rate: u32, silence_floor: f32) -> Result<Vec<u8>> {
     ensure!(
         samples.len() >= sample_rate as usize / 4,
         "Recording was shorter than 250 ms"
     );
     ensure!(
-        samples.iter().any(|s| s.abs() > 0.001),
+        samples.iter().any(|s| s.abs() > silence_floor),
         "No audio detected. Check the microphone and its permission"
     );
     wav(samples, sample_rate)

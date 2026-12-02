@@ -74,13 +74,14 @@ struct Tracker {
 impl Tracker {
     /// The ID is the start time in Unix milliseconds, so it stays unique across daemon
     /// restarts that append to the same log.
-    fn begin(&mut self, unix_ms: u64) {
+    fn begin(&mut self, unix_ms: u64) -> u64 {
         self.last_id = unix_ms.max(self.last_id + 1);
         self.current = Some(Dictation {
             id: self.last_id,
             started: Instant::now(),
             phase: Phase::Microphone,
         });
+        self.last_id
     }
 
     fn advance(&mut self, phase: Phase) {
@@ -121,8 +122,8 @@ pub fn operation_status(activity: crate::readiness::Activity, can_copy_last: boo
     })
 }
 
-pub fn begin_dictation() {
-    TRACKER.lock().unwrap().begin(unix_ms());
+pub fn begin_dictation() -> u64 {
+    TRACKER.lock().unwrap().begin(unix_ms())
 }
 
 pub fn advance_dictation(phase: Phase) {

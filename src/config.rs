@@ -125,6 +125,8 @@ pub struct Config {
     pub max_recording_seconds: u64,
     pub paste: bool,
     #[serde(skip_serializing_if = "is_default")]
+    pub keep_recent_recordings: bool,
+    #[serde(skip_serializing_if = "is_default")]
     pub remove_trailing_period: bool,
     #[serde(skip_serializing_if = "is_default")]
     pub sound_pack: crate::sounds::SoundPack,
@@ -162,6 +164,7 @@ impl Default for Config {
             encoder_batch_size: 1,
             max_recording_seconds: 120,
             paste: true,
+            keep_recent_recordings: false,
             remove_trailing_period: false,
             sound_pack: crate::sounds::SoundPack::default(),
         }
@@ -613,6 +616,25 @@ mod tests {
         let on: Config = toml::from_str("stay_loaded_while_present = true").unwrap();
         assert!(on.stays_loaded_while_present());
         assert!(!toml::to_string(&mlx).unwrap().contains("stay_loaded"));
+    }
+
+    #[test]
+    fn keeping_recent_recordings_is_opt_in_and_survives_other_settings_changes() {
+        assert!(!Config::default().keep_recent_recordings);
+        let mut config: Config = toml::from_str("backend = 'mlx-audio'\npaste = false").unwrap();
+        assert!(!config.keep_recent_recordings);
+        assert!(
+            !toml::to_string(&config)
+                .unwrap()
+                .contains("keep_recent_recordings")
+        );
+
+        config.keep_recent_recordings = true;
+        config.select_backend(Backend::NemoSpeech);
+        let restored: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert!(restored.keep_recent_recordings);
+        assert!(!restored.paste);
+        assert_eq!(restored.backend, Backend::NemoSpeech);
     }
 
     #[test]

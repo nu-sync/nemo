@@ -6,8 +6,10 @@ use crate::window_style::{
     page_heading, panel_heading, row_detail, row_heading,
 };
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, rc::Retained, sel};
-use objc2_app_kit::{NSAccessibility, NSButton, NSColor, NSPopUpButton, NSTextField, NSView};
-use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
+use objc2_app_kit::{
+    NSAccessibility, NSButton, NSColor, NSPopUpButton, NSTextField, NSView, NSWorkspace,
+};
+use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSURL};
 use std::cell::{Cell, RefCell};
 
 #[derive(Clone)]
@@ -16,6 +18,8 @@ pub enum Change {
     Microphone(Option<Microphone>),
     RemoveTrailingPeriod(bool),
     LaunchOnStartup(bool),
+    KeepRecentRecordings(bool),
+    ShowRecentRecordings,
     SoundPack(SoundPack),
     PreviewSound(Cue),
 }
@@ -112,6 +116,14 @@ define_class!(
         fn toggle_startup(&self, sender: &NSButton) {
             (self.ivars().on_change)(Change::LaunchOnStartup(sender.state() == 1));
         }
+        #[unsafe(method(toggleRecentRecordings:))]
+        fn toggle_recent_recordings(&self, sender: &NSButton) {
+            (self.ivars().on_change)(Change::KeepRecentRecordings(sender.state() == 1));
+        }
+        #[unsafe(method(showRecentRecordings:))]
+        fn show_recent_recordings(&self, _sender: &NSButton) {
+            (self.ivars().on_change)(Change::ShowRecentRecordings);
+        }
     }
 );
 
@@ -121,6 +133,8 @@ pub struct Settings {
     saved_engine: Cell<SpeechProfile>,
     checkbox: Retained<NSButton>,
     startup: Retained<NSButton>,
+    keep_recordings: Retained<NSButton>,
+    show_recordings: Retained<NSButton>,
     sound_pack: Retained<NSPopUpButton>,
     microphone: Retained<NSPopUpButton>,
     input_status: Retained<NSTextField>,
@@ -234,7 +248,7 @@ impl Settings {
             view.addSubview(&preview);
         }
 
-        row_heading(view, 127.0, "General", Topic::General, CONTENT - 46.0);
+        row_heading(view, 141.0, "General", Topic::General, CONTENT - 46.0);
         // The target is retained for the window's lifetime and implements this selector.
         let checkbox = unsafe {
             NSButton::checkboxWithTitle_target_action(
@@ -245,7 +259,7 @@ impl Settings {
             )
         };
         checkbox.setState(isize::from(config.remove_trailing_period));
-        checkbox.setFrame(frame(ROW_TEXT_X, 103.0, CONTENT - 46.0, 28.0));
+        checkbox.setFrame(frame(ROW_TEXT_X, 122.0, CONTENT - 46.0, 28.0));
         view.addSubview(&checkbox);
         let startup = unsafe {
             NSButton::checkboxWithTitle_target_action(
@@ -255,7 +269,7 @@ impl Settings {
                 mtm,
             )
         };
-        startup.setFrame(frame(ROW_TEXT_X, 72.0, CONTENT - 46.0, 28.0));
+        startup.setFrame(frame(ROW_TEXT_X, 93.0, CONTENT - 46.0, 28.0));
         startup.setEnabled(crate::startup::available());
         if !crate::startup::available() {
             startup.setToolTip(Some(&NSString::from_str(
@@ -263,11 +277,36 @@ impl Settings {
             )));
         }
         view.addSubview(&startup);
+        let keep_recordings = unsafe {
+            NSButton::checkboxWithTitle_target_action(
+                &NSString::from_str("Keep recent recordings"),
+                Some(&action),
+                Some(sel!(toggleRecentRecordings:)),
+                mtm,
+            )
+        };
+        keep_recordings.setFrame(frame(ROW_TEXT_X, 64.0, 264.0, 28.0));
+        view.addSubview(&keep_recordings);
+        let show_recordings = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("Show in Finder"),
+                Some(&action),
+                Some(sel!(showRecentRecordings:)),
+                mtm,
+            )
+        };
+        show_recordings.setFrame(frame(WIDTH - GUTTER - 128.0, 63.0, 128.0, 30.0));
+        view.addSubview(&show_recordings);
+        row_detail(
+            view,
+            frame(ROW_TEXT_X + 20.0, 43.0, CONTENT - 66.0, 18.0),
+            "Save the last 10 delivered recordings in a temporary folder.",
+        );
         let error = label(
             view,
             mtm,
             "",
-            frame(GUTTER + 18.0, 9.0, CONTENT - 36.0, 34.0),
+            frame(GUTTER + 18.0, 6.0, CONTENT - 36.0, 32.0),
             12.0,
             Font::Body,
         );
@@ -278,6 +317,8 @@ impl Settings {
             saved_engine: Cell::new(config.speech_profile()),
             checkbox,
             startup,
+            keep_recordings,
+            show_recordings,
             sound_pack,
             microphone,
             input_status,
@@ -285,6 +326,7 @@ impl Settings {
             action,
         };
         settings.set_sound_pack(config.sound_pack);
+        settings.set_keep_recent_recordings(config.keep_recent_recordings);
         settings.set_engine_choice(config, config.speech_profile());
         settings.refresh_startup();
         settings
@@ -367,6 +409,22 @@ impl Settings {
 
     pub fn set_remove_trailing_period(&self, enabled: bool) {
         self.checkbox.setState(isize::from(enabled));
+    }
+
+    pub fn set_keep_recent_recordings(&self, enabled: bool) {
+        self.keep_recordings.setState(isize::from(enabled));
+        self.show_recordings.setHidden(!enabled);
+    }
+
+    pub fn open_recordings_folder(&self) -> anyhow::Result<()> {
+        let directory = crate::replay_capture::directory()?;
+        let url = NSURL::from_directory_path(directory)
+            .ok_or_else(|| anyhow::anyhow!("Could not locate the recordings folder"))?;
+        anyhow::ensure!(
+            NSWorkspace::sharedWorkspace().openURL(&url),
+            "Finder could not open the recordings folder"
+        );
+        Ok(())
     }
 
     pub fn set_sound_pack(&self, pack: SoundPack) {
