@@ -60,6 +60,8 @@ Use `cargo fmt` and keep `cargo clippy --workspace --all-targets --locked -- -D 
 
 To read the dictation log for failures, slow steps and regressions, use [read-nemo-telemetry](.agents/skills/read-nemo-telemetry/SKILL.md).
 
+For a continuous or overnight Rust/Metal campaign, use [continuous-hill-climbing](.agents/skills/continuous-hill-climbing/SKILL.md). The launching chat coordinates parallel researchers and executors, records every experiment, and lands qualified wins on main.
+
 To run a performance session end to end without the maintainer operating anything, use [drive-nemo-frontier](.agents/skills/drive-nemo-frontier/SKILL.md).
 
 For Rust/Metal worker and controller verification, use [drive-mlx-rust-port](.agents/skills/drive-mlx-rust-port/SKILL.md) and the [port specification](RUST-MLX-SPEC.mc).

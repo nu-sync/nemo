@@ -1,0 +1,4 @@
+interface:
+  display_name: "Continuous hill climbing"
+  short_description: "Run parallel research and verified Rust/Metal experiments"
+  default_prompt: "Use $continuous-hill-climbing to lead a continuous Nemo performance campaign. Run research and execution in parallel, record every result, and land qualified wins on main."
