@@ -9,9 +9,9 @@ for latency, greedy tokens and exact text. The opt-in Rust profile on main
 verifies eligible terminal drafts and hands other requests to MLX. The
 research worker can continue scoring after correcting a token. The research
 baseline (`d6fb5ea`) registers the fused Mamba time-step library at startup.
-Both it and an experimental SIMD grouping variant (`4b17ebd`) were compared
-with fresh stock visits on a 128 GB M5 Max using the pinned Nemotron 3.5
-Transcribe 30B-A4B checkpoint. [Qualified Rust profile](rust-metal-verifier.md#use-the-optional-rust-profile)
+The registered worker and two variants, stable SIMD grouping and mapped FC1
+input, each ran against fresh stock visits on a 128 GB M5 Max using the
+pinned Nemotron 3.5 Transcribe 30B-A4B checkpoint. [Qualified Rust profile](rust-metal-verifier.md#use-the-optional-rust-profile)
 
 | December 1, 2026, paced Stop to formatted text | Rust worker | Requests per engine | Stock MLX p50 / p95 / p99 | Rust p50 / p95 / p99 | Paired median saved by Rust, forward / reverse |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -19,6 +19,8 @@ Transcribe 30B-A4B checkpoint. [Qualified Rust profile](rust-metal-verifier.md#u
 | Eight disjoint 5–15 s holdouts | Registered | 16 | 102.3 / 157.0 / 157.0 ms | 106.8 / 155.4 / 155.4 ms | −0.49 / −0.72 ms |
 | Same seven speech endings | SIMD grouping | 14 | 106.1 / 145.5 / 145.5 ms | 101.9 / 159.1 / 159.1 ms | +2.18 / +4.14 ms |
 | Same eight holdouts | SIMD grouping | 16 | 105.7 / 162.9 / 162.9 ms | 107.9 / 156.8 / 156.8 ms | −0.63 / +5.22 ms |
+| Same seven speech endings | Mapped FC1 input | 14 | 107.2 / 140.2 / 140.2 ms | 103.1 / 172.6 / 172.6 ms | +4.89 / +4.78 ms |
+| Same eight holdouts | Mapped FC1 input | 16 | 108.8 / 159.1 / 159.1 ms | 101.1 / 153.7 / 153.7 ms | +6.41 / +2.53 ms |
 
 The two orders used the same controller and frozen public WAVs. Their recipe
 includes one PCM16 quantization before the controller's own conversion.
@@ -28,11 +30,10 @@ shorter clips twice, each Rust worker matched all 36 raw and formatted
 transcripts, reached end-of-sequence on all 30 native attempts, and served
 six short requests through MLX.
 Registering the same Metal library at startup removed a measured 142.5 ms
-first-use compile from a repair. Registration took 14–15 ms in the paced
-visits. Total model load to readiness took 10.0–11.8 s for research Rust
-and 2.9 s for stock. In a separate same-worker test, prepared prefix state
+first-use compile from a repair. In the registered-worker comparison, registration took 14–15 ms. Total
+model load to readiness took 10.0–11.8 s for that worker and 2.9 s for stock. In a separate same-worker test, prepared prefix state
 added 126–137 MiB of warm physical memory. The registered worker remains
-the research baseline. Neither worker passed both cohorts in both orders.
+the research baseline.
 
 ### Next experiment and promotion criteria
 
@@ -59,33 +60,50 @@ On the 6.115 s speech ending, the first score held at 62 ms while the
 second score took 65 ms forward and 22 ms reverse. The grouping variant
 remains available for experiments. [Stable SIMD grouping recipe](https://github.com/nu-sync/nemo/blob/4b17ebda937d3d987ca367c51095df942bfb494c/experiments/native-continuation/README.md#stable-simd-bucketing-in-prepared-expert-passes)
 
-1. **Integrate direct input gathering for the first expert projection.** The
-   continuation worker packs a BF16 input row for each of six selected
-   experts. The qualified terminal verifier instead reads the row via a
-   sorted offset. At expert layers 3 and 49 on the two one-pass holdouts,
-   a direct comparison of packing plus FC1 against offsets plus FC1 saved
-   0.071–0.103 ms per tested block and preserved every BF16 output. If
-   all 23 blocks benefited equally, the saving would be 1.6–2.4 ms per
-   first score. Test that prediction in the full worker with the usual
-   command grouping. Require identical outputs from both projections and
-   identical state after a rejected draft. [Qualified mapped FC1 experiment](rust-metal-experiments.md)
-2. **Qualify through the controller.** Require identical raw and formatted
-   text, the expected native and fallback routes, a paired median saving
-   **strictly above 0.50 ms in each order**, and stable or improved p95 and
-   p99. Apply those gates separately to the speech endings and holdouts
-   against stock. Then run the frozen 24 clips against the qualified Rust
-   control in both orders, including the 8.95 s and 10.87 s guards. A
-   rollout decision also needs live Stop-to-dispatch, startup, memory and
-   power evidence. [Qualification procedure](../.agents/skills/drive-mlx-rust-port/references/metal-profiling.md#qualify-and-promote-a-control)
+The mapped FC1 candidate starts from the registered worker and
+uses sorted offsets to read input rows directly in the first expert
+projection. This removes the six BF16 input copies per token. Comparisons
+at two expert layers predicted a 1.6–2.4 ms saving per first score.
+Integrated across the decoder, it saved 1.64 and 2.73 ms at the paired
+median against the registered worker in two resident visit orders (seven
+frozen captures, 98 pairs per order). On four captured recordings, all
+six initial and repair scores matched on target IDs, hidden rows, both
+checked expert projections and retained state.
+
+In paced replay, mapped FC1 cleared both holdout orders and the reverse
+speech-ending order. In the forward speech-ending order, the slowest
+request rose from 136.0 ms on stock to 172.6 ms. On that 6.115 s clip,
+both Rust visits accepted 15 of 16 proposed IDs and finished in one more
+score. First score plus IPC took 58.3 and 59.5 ms forward and reverse.
+The repair took 83.0 and 23.2 ms. Across both visits, the median first
+score took 68.3 ms (30 requests), and the median follow-up score after a
+correction took 25.4 ms (14 scores). Mapped FC1 remains experimental.
+Measure what happens on the first repair of a fresh worker and retest the
+tail on this endpoint before advancing the candidate to the 24-clip gate. [Mapped FC1 build and replay recipe](https://github.com/nu-sync/nemo/blob/d6f52790c5171e257c90f5b62bbef850e6f24220/experiments/native-continuation/README.md#mapped-fc1-input-on-prepared-expert-passes)
+
+**Qualification.** Require identical raw and formatted
+text, the expected native and fallback routes, a paired median saving
+**strictly above 0.50 ms in each order**, and stable or improved p95 and
+p99. Apply those gates separately to the speech endings and holdouts
+against stock. Then run the frozen 24 clips against the qualified Rust
+control in both orders, including the 8.95 s and 10.87 s guards. A
+rollout decision also needs live Stop-to-dispatch, startup, memory and
+power evidence. [Qualification procedure](../.agents/skills/drive-mlx-rust-port/references/metal-profiling.md#qualify-and-promote-a-control)
 
 **Budget for 50 ms.** The two one-pass recordings spent 17–18 ms outside
 the first score. If that time holds, reaching 50 ms to formatted text
-leaves 32–33 ms for scoring and IPC, before paste dispatch. Measure which
-expert kernels set the critical path and how much weight data they actually
-read. Test whether any of that work can finish during recording using inputs
-invariant to the final audio. Discard reuse if the retained state differs
-bitwise from recomputation on the completed recording. Measure the effect
-on memory and power before considering rollout.
+leaves 32–33 ms for scoring and IPC, before paste dispatch.
+
+The first 56 text rows are already cached. In a same-recording probe on
+the 9.31 s and 11.39 s clips, replacing the last 100 ms with silence
+while preserving final length changed every acoustic BF16 row (117/117
+and 143/143). The same happened at 160 ms. Across 24 clips the 100 ms
+forecast matched the complete prompt on nine and changed every acoustic row
+on each of the other 15. To test whether ordinary recording previews can
+save more, compare their per-row embeddings with final inputs on the same
+recording and record when each preview was ready. A decoder checkpoint
+beyond row 56 needs identical input rows through the split and identical
+retained state. [Recording-preview reuse evidence](#what-can-be-reused-from-a-recording-preview)
 
 ### Reproduce the paced comparison
 
