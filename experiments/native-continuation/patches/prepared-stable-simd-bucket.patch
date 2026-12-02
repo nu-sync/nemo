@@ -1,0 +1,54 @@
+--- a/src/expert_waves.rs
++++ b/src/expert_waves.rs
+@@ -147,10 +147,10 @@
+         let inverse = self.scratch(routed_rows * 4)?;
+         self.run(
+             e,
+-            "bucket",
++            "bucket_prepared",
+             &[&ids, &schedule, &inverse],
+             &[routed_rows as u32],
+-            size(128, 1, 1),
++            size(128 * 32, 1, 1),
+             size(32, 1, 1),
+         );
+         barrier(e); // Inverse -> pack.
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -215,7 +215,7 @@
+         for (source, names, key) in [
+             (
+                 include_str!("verify.metal").to_owned(),
+-                "linear norm convolution scan_parameters scan keep_history append_kv gate_norm attention sdpa_vector_rows route route_logits bucket pack combine combine_precise relu2 residual greedy copy_tail cast_f32 scale_bf16",
++                "linear norm convolution scan_parameters scan keep_history append_kv gate_norm attention sdpa_vector_rows route route_logits bucket bucket_prepared pack combine combine_precise relu2 residual greedy copy_tail cast_f32 scale_bf16",
+                 "",
+             ),
+             (
+--- a/src/verify.metal
++++ b/src/verify.metal
+@@ -359,3 +359,25 @@
+                        device bfloat *out, uint index [[thread_position_in_grid]]) {
+     out[index] = bfloat(input[index] * scale[0]);
+ }
++
++kernel void bucket_prepared(device const uint *ids, device int *offsets, device uint *inverse,
++                   constant uint &rows, uint expert [[threadgroup_position_in_grid]],
++                   uint lane [[thread_index_in_simdgroup]]) {
++    uint lower_count = 0;
++    for (uint i = lane; i < rows; i += 32)
++        lower_count += ids[i] < expert;
++    uint start = simd_sum(lower_count);
++    if (lane == 0)
++        offsets[expert] = start;
++
++    // Each SIMD group owns one expert and visits the route indices in order.
++    // The lane prefix plus the preceding tiles' count preserves stable order.
++    for (uint base = 0; base < rows; base += 32) {
++        const uint i = base + lane;
++        const uint matches = (i < rows && ids[i] == expert);
++        const uint before = simd_prefix_exclusive_sum(matches);
++        if (matches != 0)
++            inverse[i] = start + before;
++        start += simd_sum(matches);
++    }
++}

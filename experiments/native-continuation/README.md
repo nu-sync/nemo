@@ -119,6 +119,48 @@ The pinned source and its original MLX license are in [assets/mamba-dt](assets/m
 
 The paced comparison matched transcripts in both orders. The disjoint holdout missed the forward performance gate, with pooled 5–15 s request medians of 102.31 ms on stock MLX and 106.84 ms on the registered profile across 16 requests per arm. This profile remains a separately selectable research arm.
 
+## Stable SIMD bucketing in prepared expert passes
+
+The candidate builds on the registered time-step worker. It assigns one
+32-lane SIMD group to each of the 128 experts. The group counts inputs
+assigned to lower-numbered experts, then computes a prefix sum over each
+tile of 32 routes to preserve their original order within an expert. The
+existing prepared expert-wave path selects the new kernel. Ordinary initial
+passes and cached repairs keep their existing dispatches.
+
+From this checkout, use a new build directory and the pinned MLX package
+directory containing `lib/libmlx.dylib`. The two arms use the same staging
+arguments as the registered time-step experiment, including
+`--prepared-expert-waves` and `--mamba-dt-source`. Use each arm's generated
+`worker.json` for its `--build-receipt`.
+
+```sh
+p=experiments/native-continuation/patches
+uv run --no-project python experiments/native-continuation/build_worker.py \
+  "$native_build_dir" --variant exact-dense --mlx-root "$pinned_mlx_package" \
+  --boundary-patch "$p/native-short-mamba.patch" \
+  --boundary-patch "$p/async-core.patch" \
+  --boundary-patch "$p/prepared-geometry.patch" \
+  --boundary-patch "$p/geometry-in-stream-store.patch" \
+  --boundary-patch "$p/vector-prefill.patch" \
+  --boundary-patch "$p/expert-waves-initial-only.patch" \
+  --boundary-patch "$p/mamba-dt-registration.patch" \
+  --boundary-patch "$p/prepared-stable-simd-bucket.patch" \
+  --expect-worker-sha256 5f82a5e3858840c114a8b455680fda8273106479d4d18480103f70bb22161fbd
+```
+
+To reproduce the registered control, omit the last boundary patch and use
+its expected worker SHA-256 `faf0ae6c533d6484759b44a49ff1ebf8a99bfb7f938c6f66f854c5507a688bc9`.
+
+On the M5 Max, the seven frozen first-score captures had the same greedy
+IDs, acceptance counts and BF16 hidden output in both arms. The resident
+request and reply saved 0.766 ms with the control first and 2.232 ms with
+the candidate first (98 measured pairs per order). The four holdout
+captures used for diagnosis also matched the control on the initial target
+scores and both subsequent repair frames, including the traced routed
+expert projections and retained state. Paced Stop-to-formatted-text
+qualification is a separate decision.
+
 ## Resident short-attention diagnostic
 
 Use `patches/short-sdpa-resident-event.patch` alone as the boundary patch on `exact-dense`. The recorded worker SHA-256 is `fec427e891a4777015eeeb48c3ed74774b9e6fbe7702a72f2a86d232e29ebf17`. The held-input diagnostic selects `NEMO_RUST_VERIFIER_MLX_SSM=repair` and `NEMO_RUST_VERIFIER_SDPA_RESIDENT=event`. On the two frozen three-row repair inputs, score and hidden bytes matched and the paired median savings were 0.750 and 1.962 ms across the two visit orders.
