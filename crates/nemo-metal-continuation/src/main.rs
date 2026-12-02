@@ -10,6 +10,7 @@ use std::{
     path::Path,
 };
 
+mod blocked_bank;
 mod continuation;
 mod terminal;
 
@@ -17,6 +18,7 @@ type Metal<T> = Retained<ProtocolObject<T>>;
 type Buffer = Metal<dyn MTLBuffer>;
 
 pub struct BankRef<'a> {
+    blocked_experts: bool,
     device: &'a Metal<dyn MTLDevice>,
     blocks: &'a [u8],
     weights: &'a HashMap<String, Buffer>,

@@ -22,7 +22,31 @@ impl GatherQmv {
         device: &Metal<dyn MTLDevice>,
         library: &Metal<dyn MTLLibrary>,
     ) -> Result<Self> {
-        let name = "nvfp4_gather_qmv_bfloat16_t_gs_16_b_4_hgs";
+        Self::load_named(device, library, "nvfp4_gather_qmv_bfloat16_t_gs_16_b_4_hgs")
+    }
+
+    pub(crate) fn load_n8(device: &Metal<dyn MTLDevice>) -> Result<Self> {
+        let options = MTLCompileOptions::new();
+        options.setLanguageVersion(MTLLanguageVersion::Version4_0);
+        options.setMathMode(MTLMathMode::Safe);
+        let library = device
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(include_str!("short_n8.metal")),
+                Some(&options),
+            )
+            .map_err(|error| anyhow::anyhow!("N8 short expert library: {error}"))?;
+        Self::load_named(
+            device,
+            &library,
+            "nvfp4_gather_qmv_bfloat16_t_gs_16_b_4_hgs_n8_u32",
+        )
+    }
+
+    fn load_named(
+        device: &Metal<dyn MTLDevice>,
+        library: &Metal<dyn MTLLibrary>,
+        name: &str,
+    ) -> Result<Self> {
         let function = library
             .newFunctionWithName(&NSString::from_str(name))
             .with_context(|| format!("missing {name}"))?;

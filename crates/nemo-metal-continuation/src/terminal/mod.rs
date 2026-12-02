@@ -16,6 +16,7 @@ mod resident;
 mod routed;
 mod scratch_arena;
 
+use crate::blocked_bank;
 use cache::{Cache, Layer, Mamba, Window};
 use encoder::Encoder;
 use scratch_arena::ScratchArena;
@@ -70,6 +71,7 @@ struct Verifier {
     queue: Metal<dyn MTLCommandQueue>,
     pipelines: HashMap<String, Metal<dyn MTLComputePipelineState>>,
     weights: HashMap<String, Buffer>,
+    blocked_experts: bool,
     blocks: Vec<u8>,
     profile: bool,
     concurrent: bool,
@@ -210,11 +212,17 @@ impl Verifier {
             && build_routed_scale_tables
             && std::env::var_os("NEMO_RUST_VERIFIER_STATIC_TILE_DESCRIPTORS")
                 .is_some_and(|value| value == "1");
+        let blocked_experts = blocked_bank::requested();
+        ensure!(
+            !blocked_experts || expert_replay.is_none(),
+            "N8 bank cannot export canonical row-major expert weights"
+        );
         let mut this = Self {
             device,
             queue,
             pipelines: HashMap::new(),
             weights: HashMap::new(),
+            blocked_experts,
             blocks,
             mlx_dense,
             expert_replay,
@@ -318,6 +326,11 @@ impl Verifier {
         .chain(lut_pipelines.into_iter().flatten())
         .chain(descriptor_pipelines.into_iter().flatten())
         {
+            let source = if this.blocked_experts && names.starts_with("project:") {
+                blocked_bank::shader(source)?
+            } else {
+                source
+            };
             let lib = this
                 .device
                 .newLibraryWithSource_options_error(&NSString::from_str(&source), Some(&options))
@@ -441,13 +454,41 @@ impl Verifier {
                 }
             }
         }
+        let (mut blocked_count, mut blocked_bytes) = (0usize, 0usize);
+        let mut pack_time = std::time::Duration::ZERO;
         for (key, len) in entries {
             let path = dir.join(&key);
             ensure!(
                 fs::metadata(&path).with_context(|| key.clone())?.len() == len as u64,
                 "invalid weight {key}"
             );
-            this.weights.insert(key, this.buffer(&fs::read(path)?)?);
+            let raw = fs::read(path)?;
+            let buffer = match this
+                .blocked_experts
+                .then(|| blocked_bank::Layout::for_key(&key))
+                .flatten()
+            {
+                Some(layout) => {
+                    let start = Instant::now();
+                    let out = layout.write(&this.device, &raw)?;
+                    pack_time += start.elapsed();
+                    blocked_count += 1;
+                    blocked_bytes += raw.len();
+                    out
+                }
+                None => this.buffer(&raw)?,
+            };
+            this.weights.insert(key, buffer);
+        }
+        if this.blocked_experts {
+            ensure!(
+                blocked_count == this.blocks.iter().filter(|&&kind| kind == b'E').count() * 4,
+                "not every routed projection was replaced exactly once"
+            );
+            eprintln!(
+                "[shared-expert-n8] buffers={blocked_count} bytes={blocked_bytes} repack_ms={:.3}",
+                pack_time.as_secs_f64() * 1000.0,
+            );
         }
         this.weights
             .insert("one".into(), this.buffer(&1f32.to_le_bytes())?);
@@ -1510,6 +1551,7 @@ impl Worker {
 
     pub fn bank(&self) -> crate::BankRef<'_> {
         crate::BankRef {
+            blocked_experts: self.engine.blocked_experts,
             device: &self.engine.device,
             blocks: &self.engine.blocks,
             weights: &self.engine.weights,

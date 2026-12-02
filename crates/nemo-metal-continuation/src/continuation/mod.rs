@@ -188,7 +188,11 @@ impl Verifier {
                     packed.is_some(),
                     "short experts require packed shared projections",
                 );
-                mlx_expert::GatherQmv::load(&device, &dense.library)
+                if bank.blocked_experts {
+                    mlx_expert::GatherQmv::load_n8(&device)
+                } else {
+                    mlx_expert::GatherQmv::load(&device, &dense.library)
+                }
             })
             .transpose()?;
         let mut this = Self {
@@ -245,6 +249,11 @@ impl Verifier {
                 "fc2",
             ),
         ] {
+            let source = if bank.blocked_experts && matches!(key, "mapped_fc1" | "fc1" | "fc2") {
+                crate::blocked_bank::shader(source)?
+            } else {
+                source
+            };
             let lib = this
                 .device
                 .newLibraryWithSource_options_error(&NSString::from_str(&source), Some(&options))
