@@ -49,15 +49,15 @@ decision. Group outstanding decisions in the hand-back.
 
 Start the clock when the coordinator selects a new candidate, before design
 or implementation. Give it a unique ID and record the predicted saving,
-control, affected recording and guard. Use one SQLite file for the campaign,
-on the same host and boot. Set `cycle_clock` to the standalone
-`experiment_clock.py` and `campaign_db` to the shared database path.
+control, affected recording and guard as they become known. Set
+`campaign_db` to one absolute SQLite path shared across the campaign's
+worktrees on the same host. Run the repository clock from the checkout.
 
 ```sh
-uv run --no-project "$cycle_clock" --db "$campaign_db" start "$id" "$hypothesis"
-uv run --no-project "$cycle_clock" --db "$campaign_db" phase "$id" "$phase"
-uv run --no-project "$cycle_clock" --db "$campaign_db" stop "$id" "$outcome" "$receipt"
-uv run --no-project "$cycle_clock" --db "$campaign_db" report
+uv run --no-project scripts/experiment_clock.py --db "$campaign_db" start "$id" "$hypothesis"
+uv run --no-project scripts/experiment_clock.py --db "$campaign_db" phase "$id" "$phase"
+uv run --no-project scripts/experiment_clock.py --db "$campaign_db" stop "$id" "$outcome" "$receipt"
+uv run --no-project scripts/experiment_clock.py --db "$campaign_db" report
 ```
 
 Start opens the design phase. The worker responsible for the next step on
@@ -71,10 +71,10 @@ never recorded.
 
 Report counts by outcome and open count, plus cycle p50 and p95 for all
 closed candidates and separately for decisive ones (advance or drop).
-Measure campaign wall time from first selection to last completed decision.
-Divide decisive counts by those elapsed hours for throughput. Sum overlapping
-candidates' phase durations separately as candidate time to show where
-the work went.
+Use the report's campaign elapsed time and decisive experiments per hour.
+Elapsed time runs from first selection to the latest close, or through the
+present while a candidate is open. Phase totals count overlapping candidates
+separately in candidate-seconds.
 
 ## A session
 
