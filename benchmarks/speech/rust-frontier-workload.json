@@ -1,0 +1,213 @@
+{
+  "sample_rate": 48000,
+  "source_pcm": "frozen captured PCM16",
+  "model_index_sha256": "841f8f120aca973398891436b32e5de7444ce784a61217ccbf46e26738a7bd92",
+  "mlx": "0.32.4",
+  "mlx_audio_revision": "93cfb9ff82c10e610ce65570b1c2efc1f0f9411d",
+  "acoustic_payload_sha256": "0cf41f089084e9b7b9553519ad863dce8b3328a214315a767f5798716b99dabc",
+  "stock_sources": {
+    "mlx-serve.py": "e16bc11cf49e9c4c28d0e9d415f129141489a56d844467d3b44121d2cc045293",
+    "mlx-serve.py.lock": "4595ed71f4c452b6bec8664bcf45aa9c7356ad34099171fd76044ab40088645f",
+    "nemo_mtp.py": "0fef9ec1a058304beab5a45b9a3ea1062d32d7cd3ae166639ab19a8b6080e925"
+  },
+  "clips": [
+    {
+      "id": "field-short-2.069",
+      "cohort": "speech_ending",
+      "fixture": "100s-incident-handoff",
+      "start_frame": 648480,
+      "end_frame": 747808,
+      "wav_sha256": "c74fdc5c1c77fd637b68af5c438c2498aaba940abe972ac11f3d2ed7185fa86f",
+      "reference": "Failure, we check the database.",
+      "native_final": false,
+      "native_audio": false
+    },
+    {
+      "id": "short-two-quiet-field-shaped",
+      "cohort": "speech_ending",
+      "fixture": "020s-weekend",
+      "start_frame": 803937,
+      "end_frame": 935520,
+      "wav_sha256": "22f669c3ed3b4d3657fa7ce3e037579ea52563baa38bb2d0754d3d516c81a9a0",
+      "reference": "We do not need to book tickets in advance.",
+      "native_final": false,
+      "native_audio": false
+    },
+    {
+      "id": "short-three-hard-field-shaped",
+      "cohort": "speech_ending",
+      "fixture": "090s-field-report",
+      "start_frame": 2402655,
+      "end_frame": 2582880,
+      "wav_sha256": "391af66f87c1c99d8e744d97553572ac731a77db31a577c1d508b6b3df0d12d0",
+      "reference": "Both sets of notes will remain in the record with an explanation.",
+      "native_final": false,
+      "native_audio": false
+    },
+    {
+      "id": "archived-incident-stop-6115",
+      "cohort": "speech_ending",
+      "fixture": "100s-incident-handoff",
+      "start_frame": 157920,
+      "end_frame": 451440,
+      "wav_sha256": "616ac8ea66c158b7fe0823a25fce7ff9a4efb3a8bc8cce1dd438f09c2220d1b4",
+      "reference": "The application remained available throughout the morning, but several scheduled reports arrived later than ex-",
+      "native_final": true,
+      "native_audio": false
+    },
+    {
+      "id": "typical-six-just-past-preview-field-shaped",
+      "cohort": "speech_ending",
+      "fixture": "100s-incident-handoff",
+      "start_frame": 3690528,
+      "end_frame": 3985440,
+      "wav_sha256": "d837014cbd11c2de5f13447b77506564f2c2bd501b10ba0cc3ff5b38039d34e8",
+      "reference": "Pause the optional enrichment step rather than disabling the entire report pipeline.",
+      "native_final": true,
+      "native_audio": false
+    },
+    {
+      "id": "archived-incident-stop-6151",
+      "cohort": "speech_ending",
+      "fixture": "100s-incident-handoff",
+      "start_frame": 157920,
+      "end_frame": 453168,
+      "wav_sha256": "38a69e31a7dad1991b5e59b058d7afa73344aa95cf5cd4f3cb26189f06177295",
+      "reference": "The application remained available throughout the morning, but several scheduled reports arrived later than ex-",
+      "native_final": true,
+      "native_audio": false
+    },
+    {
+      "id": "grid-582",
+      "cohort": "speech_ending",
+      "fixture": "030s-project-update",
+      "start_frame": 242400,
+      "end_frame": 540384,
+      "wav_sha256": "e4d53afc67e3c452f0949539b446413672dc170616cfc807978d03f487852306",
+      "reference": "And the sample queries now return useful results. We still need to check what happens when a document is",
+      "native_final": true,
+      "native_audio": false
+    },
+    {
+      "id": "typical-13-design-review",
+      "cohort": "speech_ending",
+      "fixture": "060s-design-review",
+      "start_frame": 695040,
+      "end_frame": 1124640,
+      "wav_sha256": "b55fa48976c9d3fe3673bc16d4bb69a59811188c3a11fa6872202b4517ac7e34",
+      "reference": "And understand which files finished and which still need attention. The screen should show a useful summary before offering detailed logs.",
+      "native_final": true,
+      "native_audio": true
+    },
+    {
+      "id": "typical-18-field-report",
+      "cohort": "speech_ending",
+      "fixture": "090s-field-report",
+      "start_frame": 2737920,
+      "end_frame": 3259680,
+      "wav_sha256": "3f6e1c23a1f85c300f89359179f3869c20b0db6717bf8b47a52b505b5616a813",
+      "reference": "by midmorning clouds were gathering beyond the headland covered the spare instruments checked that the storage cabinet was locked and moved the remaining work indoors",
+      "native_final": true,
+      "native_audio": true
+    },
+    {
+      "id": "typical-21-river-restoration",
+      "cohort": "speech_ending",
+      "fixture": "300s-river-restoration",
+      "start_frame": 3367200,
+      "end_frame": 3960480,
+      "wav_sha256": "2798c07172bad4101a1f7025f777f565434b4a2406beede8eabc6d3739e3c142",
+      "reference": "Gates should be easy to operate with one hand, and passing places should be visible before the path narrows. Benches need a firm area beside them so that people can sit together without blocking the route.",
+      "native_final": true,
+      "native_audio": true
+    },
+    {
+      "id": "typical-02-library-proposal",
+      "cohort": "holdout",
+      "fixture": "200s-library-proposal",
+      "start_frame": 2465760,
+      "end_frame": 2706240,
+      "wav_sha256": "1a3367312a009505f0e7571eca1eab29319f1af0d061d2fa94e543500652e093",
+      "reference": "People are more likely to remember a rule when they understand the service it protects.",
+      "native_final": true,
+      "native_audio": false
+    },
+    {
+      "id": "typical-04-recipe",
+      "cohort": "holdout",
+      "fixture": "050s-recipe",
+      "start_frame": 438720,
+      "end_frame": 728160,
+      "wav_sha256": "3bccbd685353430df1bb4b4ef8414b869d78e6d01f41286abd2ee5574c3da8c0",
+      "reference": "Stir in the garlic only after the onion becomes translucent because garlic burns quickly.",
+      "native_final": true,
+      "native_audio": true
+    },
+    {
+      "id": "typical-09-recipe",
+      "cohort": "holdout",
+      "fixture": "050s-recipe",
+      "start_frame": 59040,
+      "end_frame": 409920,
+      "wav_sha256": "c80c3f9c857a3b89bf79d63c5018381558b9beea25b3b52abe9877ae35891c21",
+      "reference": "Start by warming a little olive oil in a wide pan. Add the chopped onion and let it soften slowly while you rinse the rice.",
+      "native_final": true,
+      "native_audio": false
+    },
+    {
+      "id": "typical-14-library-proposal",
+      "cohort": "holdout",
+      "fixture": "200s-library-proposal",
+      "start_frame": 1650720,
+      "end_frame": 2097600,
+      "wav_sha256": "287d5a08a3557505d2b3155d824ffe5f364fd70d53afb5dcfd9e29341f8d0d29",
+      "reference": "The orientation should begin with what a visitor can do today. Show where to return a book, how to find a reserved item, and where to ask for help.",
+      "native_final": true,
+      "native_audio": true
+    },
+    {
+      "id": "typical-16-garden",
+      "cohort": "holdout",
+      "fixture": "010s-garden",
+      "start_frame": 0,
+      "end_frame": 456960,
+      "wav_sha256": "6966e0e5b553d70d0e110737376911d0a530dcafbcc4907e4ab305561b9c5eb5",
+      "reference": "The tomatoes need water before sunset, but the herbs can wait until tomorrow. Leave the blue watering can beside the gate, and remember to close the garden shed.",
+      "native_final": true,
+      "native_audio": false
+    },
+    {
+      "id": "typical-19-library-proposal",
+      "cohort": "holdout",
+      "fixture": "200s-library-proposal",
+      "start_frame": 5679360,
+      "end_frame": 6226080,
+      "wav_sha256": "32634e1daf22ec6e0b72f878491299790cbf00e94323786c300d21fe2a107e20",
+      "reference": "Before printing a large batch, ask someone unfamiliar with the building to follow it without assistance. Watch where they hesitate, then revise the confusing parts.",
+      "native_final": true,
+      "native_audio": true
+    },
+    {
+      "id": "typical-20-customer-feedback",
+      "cohort": "holdout",
+      "fixture": "040s-customer-feedback",
+      "start_frame": 247200,
+      "end_frame": 814560,
+      "wav_sha256": "4504886a8c6355110e5d862472a6051da317b25d46708fe91eb5889de381dfcf",
+      "reference": "She likes being able to start a recording without switching windows, but she sometimes forgets whether the microphone is still active. A clearer recording indicator would help more than another settings page.",
+      "native_final": true,
+      "native_audio": false
+    },
+    {
+      "id": "typical-23-project-update",
+      "cohort": "holdout",
+      "fixture": "030s-project-update",
+      "start_frame": 771360,
+      "end_frame": 1410240,
+      "wav_sha256": "09573338ce2880a46e6452ee22ee72cb8f6c84e0d7bc0c54aacfbb734e3e2c4c",
+      "reference": "Until we have tested the migration on a copy of the data, I would rather spend another day on that check than ask the support team to recover missing records later. After the review, we can choose a launch date.",
+      "native_final": true,
+      "native_audio": true
+    }
+  ]
+}
