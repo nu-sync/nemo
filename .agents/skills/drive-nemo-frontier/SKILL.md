@@ -45,6 +45,37 @@ When a check needs additional access, record the pending check and continue
 independent work. Park the idea only if the missing evidence blocks its
 decision. Group outstanding decisions in the hand-back.
 
+## Measure Experiment Cycle Time
+
+Start the clock when the coordinator selects a new candidate, before design
+or implementation. Give it a unique ID and record the predicted saving,
+control, affected recording and guard. Use one SQLite file for the campaign,
+on the same host and boot. Set `cycle_clock` to the standalone
+`experiment_clock.py` and `campaign_db` to the shared database path.
+
+```sh
+uv run --no-project "$cycle_clock" --db "$campaign_db" start "$id" "$hypothesis"
+uv run --no-project "$cycle_clock" --db "$campaign_db" phase "$id" "$phase"
+uv run --no-project "$cycle_clock" --db "$campaign_db" stop "$id" "$outcome" "$receipt"
+uv run --no-project "$cycle_clock" --db "$campaign_db" report
+```
+
+Start opens the design phase. The worker responsible for the next step on
+the critical path records each phase as it begins. The phases
+are `design`, `implement`, `build`, `queue`, `screen` and `review`. Use
+the [15-second evidence cutoff](../drive-mlx-rust-port/SKILL.md#decide-a-warm-two-recording-screen-at-15-seconds)
+for comparable native screens. After review and cleanup, the coordinator
+stops the clock with `advance`, `drop` or `inconclusive` and a nonempty
+decision receipt. Leave historical selection times unknown when they were
+never recorded.
+
+Report counts by outcome and open count, plus cycle p50 and p95 for all
+closed candidates and separately for decisive ones (advance or drop).
+Measure campaign wall time from first selection to last completed decision.
+Divide decisive counts by those elapsed hours for throughput. Sum overlapping
+candidates' phase durations separately as candidate time to show where
+the work went.
+
 ## A session
 
 1. **Identify the baseline.** Read the frontier report and latest native

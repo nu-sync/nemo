@@ -75,6 +75,24 @@ percentage, and cheapest observation that would disprove the hypothesis.
 Parallelize independent source research and isolated prototypes where
 authorized. Keep timed GPU visits exclusive.
 
+## Decide a warm two-recording screen at 15 seconds
+
+For a built candidate, compare one affected terminal recording and one guard
+through EOS in both visit orders. Carry forward a verdict completed within
+15 seconds. For a screen still running at 15 seconds, use pairs through
+second 13, matching the calibration's cleanup reserve. Require three or
+more pairs per case and order for a timing decision. Advance when outputs
+are exact and, in each order, the affected median saves over 0.50 ms, at
+least two thirds of its pairs improve, and the guard median regresses by
+at most 0.50 ms. Drop for a verified mismatch or repeatable regression on
+either case. Record an inconclusive result when the evidence cannot decide.
+Reopen it only for a specific unresolved question.
+
+Keep the 60-second hard supervisor limit, including its two-second cleanup
+reserve. Record supervisor or cleanup failures as inconclusive. The cutoff
+agreed with all 20 full-screen decisions on this warm workload. Use paced
+replay to qualify the resulting candidate. [20-candidate screen calibration](../../../docs/performance.md#20-candidate-screen-calibration)
+
 ## Qualify one change at a time
 
 1. Work in an isolated checkout or snapshot of the baseline under test.
