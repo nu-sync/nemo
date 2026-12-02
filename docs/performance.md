@@ -14,9 +14,11 @@ The registered worker and two variants, stable SIMD grouping and mapped FC1
 input, each ran against fresh stock visits on a 128 GB M5 Max using the
 pinned Nemotron 3.5 Transcribe 30B-A4B checkpoint. [Qualified Rust profile](rust-metal-verifier.md#use-the-optional-rust-profile)
 
+The [December 2 campaign checkpoint](rust-metal-dec02-checkpoint.md) records the paired public and microphone results, the daily release decision, and the first comparison to resume.
+
 ### December 2 continuation baseline
 
-The M5 Max campaign uses the opt-in tagged continuation worker
+The M5 Max campaign started with the opt-in tagged continuation worker
 `6eb01770` as its working baseline. The maintainer chose it for
 dictations that previously paid for a native score and an MLX recovery.
 The one-pass profile remains the qualified frozen-24 control.
