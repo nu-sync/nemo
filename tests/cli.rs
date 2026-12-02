@@ -52,9 +52,17 @@ fn cli(root: &std::path::Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
-fn register_rust_metal(root: &std::path::Path, launcher: &std::path::Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_nemo"))
-        .args(["backend", "register-rust-metal"])
+fn register_rust_metal(
+    root: &std::path::Path,
+    launcher: &std::path::Path,
+    continuation: bool,
+) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nemo"));
+    command.args(["backend", "register-rust-metal"]);
+    if continuation {
+        command.arg("--continuation");
+    }
+    command
         .arg(launcher)
         .env("NEMO_DATA_DIR", root.join("data"))
         .env("NEMO_APP_PATH", root.join("Nemo.app"))
@@ -91,19 +99,32 @@ fn registering_a_rust_metal_launcher_preserves_the_selected_engine_and_preferenc
         fs::write(&launcher, "#!/bin/sh\ntouch launcher-invoked\n").unwrap();
         fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
 
-        let output = register_rust_metal(root.path(), &launcher);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(String::from_utf8_lossy(&output.stdout).contains("Rust/Metal (Experimental)"));
-        let saved: toml::Value = toml::from_slice(&fs::read(config_path).unwrap()).unwrap();
         expected.as_table_mut().unwrap().insert(
             "rust_metal_runtime".into(),
             launcher.to_str().unwrap().into(),
         );
-        assert_eq!(saved, expected);
+        for continuation in [true, false] {
+            let output = register_rust_metal(root.path(), &launcher, continuation);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("Rust/Metal (Experimental)"));
+            if continuation {
+                expected
+                    .as_table_mut()
+                    .unwrap()
+                    .insert("rust_metal_continuation".into(), true.into());
+            } else {
+                expected
+                    .as_table_mut()
+                    .unwrap()
+                    .remove("rust_metal_continuation");
+            }
+            let saved: toml::Value = toml::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+            assert_eq!(saved, expected);
+        }
         assert!(!root.path().join("launcher-invoked").exists());
         assert!(!root.path().join("Nemo.app").exists());
         assert!(!data.join("models").exists());
@@ -134,7 +155,7 @@ fn registering_an_invalid_rust_metal_launcher_leaves_configuration_untouched() {
         root.path(),
         &non_executable,
     ] {
-        let output = register_rust_metal(root.path(), launcher);
+        let output = register_rust_metal(root.path(), launcher, true);
         assert!(!output.status.success(), "Accepted {}", launcher.display());
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("absolute path to an executable file")

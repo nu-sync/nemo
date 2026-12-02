@@ -209,6 +209,9 @@ enum BackendCommand {
     RegisterRustMetal {
         /// Absolute path to the prepared executable launcher.
         launcher: PathBuf,
+        /// The launcher supports native continuation and tagged scheduled previews.
+        #[arg(long)]
+        continuation: bool,
     },
 }
 
@@ -663,9 +666,13 @@ fn execute() -> Result<()> {
                     println!("Selected backend: {}", backend.label());
                     Ok(())
                 }
-                BackendCommand::RegisterRustMetal { launcher } => {
+                BackendCommand::RegisterRustMetal {
+                    launcher,
+                    continuation,
+                } => {
                     Config::update(|saved| {
                         saved.rust_metal_runtime = Some(launcher);
+                        saved.rust_metal_continuation = continuation;
                         anyhow::ensure!(
                             saved.rust_metal_available(),
                             "The Rust/Metal launcher must be an absolute path to an executable file"

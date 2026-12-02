@@ -4,8 +4,9 @@ use reqwest::blocking::{Client, multipart};
 use serde::Deserialize;
 use std::{
     fs::{self, File},
-    io::Read,
+    io::{self, Read},
     net::TcpListener,
+    os::unix::process::CommandExt,
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
@@ -69,10 +70,10 @@ impl ProcessState {
             Self::Starting(child) | Self::Ready { child, .. } => child,
             Self::Unloaded | Self::Shutdown => return Ok(false),
         };
-        if child.try_wait()?.is_none() {
+        if !helper_exited(child)? {
             return Ok(true);
         }
-        *self = Self::Unloaded;
+        self.retire(false);
         Ok(false)
     }
 
@@ -85,10 +86,36 @@ impl ProcessState {
         let previous = std::mem::replace(self, next);
         let loaded = matches!(previous, Self::Ready { .. });
         if let Self::Starting(mut child) | Self::Ready { mut child, .. } = previous {
+            // The unreaped leader reserves the group ID until wait. The helper
+            // and its cached scorer both belong to this private group.
+            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
             let _ = child.kill();
             let _ = child.wait();
         }
         loaded
+    }
+}
+
+// Observe exit without consuming the leader's identity before group retirement.
+fn helper_exited(child: &Child) -> io::Result<bool> {
+    loop {
+        // The no-status result may leave the structure untouched on Unix.
+        let mut status: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id(),
+                &mut status,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            return Ok(unsafe { status.si_pid() } != 0);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     }
 }
 
@@ -110,7 +137,10 @@ impl Process {
             matches!(*state, ProcessState::Unloaded) && !canceled.load(Ordering::Acquire),
             "Canceled"
         );
-        let child = command.spawn().context("Cannot start inference runtime")?;
+        let child = command
+            .process_group(0)
+            .spawn()
+            .context("Cannot start inference runtime")?;
         *state = ProcessState::Starting(child);
         Ok(())
     }
@@ -301,6 +331,7 @@ impl Engine for MlxAudio {
             "runtime": self.0.runtime_path(),
             "model": self.0.model_path(),
             "mtp_draft_tokens": self.0.mtp_draft(),
+            "rust_metal_continuation": self.0.uses_rust_continuation(),
         })
     }
 }
@@ -310,6 +341,7 @@ pub struct Backend {
     pub process: Process,
     key: String,
     client: Client,
+    scheduled_preview_tags: bool,
 }
 
 impl Backend {
@@ -321,6 +353,7 @@ impl Backend {
             engine: engine(&config),
             process,
             key,
+            scheduled_preview_tags: config.uses_rust_continuation(),
             client: Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
@@ -374,6 +407,11 @@ impl Backend {
         };
         let pause = matches!(work, crate::audio::RecordingWork::PausePreview { .. })
             .then(|| recording.pause_tag(index));
+        let scheduled_partial = if self.scheduled_preview_tags {
+            recording.track_scheduled_preview(pause.is_none().then_some(index))
+        } else {
+            None
+        };
         let seed = recording.seed_for(index);
         let recording = Arc::downgrade(recording);
         let client = self.client.clone();
@@ -396,6 +434,9 @@ impl Backend {
                         .body(wav);
                     if let Some(pause) = &pause {
                         request = request.header("X-Nemo-Pause-Preview", pause);
+                    }
+                    if let Some(tag) = &scheduled_partial {
+                        request = request.header("X-Nemo-Scheduled-Preview", tag);
                     }
                     if !seed.is_empty() {
                         request =
@@ -548,6 +589,11 @@ impl Backend {
             }
             if let Some(pause) = &hint.pause {
                 request = request.header("X-Nemo-Pause-Preview", pause);
+            }
+            if self.scheduled_preview_tags
+                && let Some(tag) = &hint.scheduled_partial
+            {
+                request = request.header("X-Nemo-Scheduled-Preview", tag);
             }
             let response = request.send().context("Transcription request failed")?;
             let status = response.status();
@@ -745,9 +791,12 @@ mod tests {
                 unreachable!()
             };
             child.kill().unwrap();
-            child.wait().unwrap();
         }
-        assert!(process.endpoint().unwrap().is_none());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while process.endpoint().unwrap().is_some() {
+            assert!(Instant::now() < deadline, "the exited runtime stayed ready");
+            thread::sleep(Duration::from_millis(5));
+        }
         process
             .start(Command::new("/bin/sleep").arg("60"), &canceled)
             .unwrap();
@@ -774,6 +823,25 @@ mod tests {
                 Backend::new(config, Process::default()).unwrap().backend(),
                 kind
             );
+        }
+    }
+
+    #[test]
+    fn scheduled_preview_tags_require_explicit_opt_in_and_rust_metal() {
+        for (backend, rust_metal, continuation, expected) in [
+            (config::Backend::MlxAudio, true, true, true),
+            (config::Backend::MlxAudio, true, false, false),
+            (config::Backend::MlxAudio, false, true, false),
+            (config::Backend::NemoSpeech, false, true, false),
+        ] {
+            let config = Config {
+                backend,
+                rust_metal,
+                rust_metal_continuation: continuation,
+                ..Config::default()
+            };
+            let instance = Backend::new(config, Process::default()).unwrap();
+            assert_eq!(instance.scheduled_preview_tags, expected);
         }
     }
 
@@ -911,3 +979,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod continuation_cancel_tests;

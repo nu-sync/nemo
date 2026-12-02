@@ -219,6 +219,7 @@ pub struct RecordingPreview {
     submitted: AtomicUsize,
     id: usize,
     latest_pause: AtomicUsize,
+    latest_scheduled: AtomicUsize,
     in_flight: AtomicBool,
     tokens: Arc<PreviewSlots>,
 }
@@ -230,6 +231,7 @@ pub struct ReadyPreview {
     published: [bool; PREVIEW_SECONDS.len()],
     sample_rate: usize,
     pause: Option<(usize, String)>,
+    scheduled_partial: Option<(usize, usize)>,
 }
 
 #[derive(Default)]
@@ -237,6 +239,7 @@ pub struct RecordingHint {
     pub tokens: Vec<u32>,
     pub pause: Option<String>,
     pub alternates: Vec<Vec<u32>>,
+    pub scheduled_partial: Option<String>,
 }
 
 impl ReadyPreview {
@@ -264,6 +267,17 @@ impl ReadyPreview {
             return (None, hint);
         };
         hint.tokens = primary.clone();
+        if let Some((slot, id)) = self.scheduled_partial
+            && hint.pause.is_none()
+            && primary.len() >= 8
+            && !self.published[slot]
+            && (5 * self.sample_rate..=15 * self.sample_rate).contains(&frames)
+        {
+            let end = PREVIEW_SECONDS[slot] * self.sample_rate;
+            if (end..=end + self.sample_rate / 4).contains(&frames) {
+                hint.scheduled_partial = Some(format!("{id}-{slot}"));
+            }
+        }
         if frames > 15 * self.sample_rate && frames <= 30 * self.sample_rate {
             for (_, older) in offers {
                 // A correction must leave eight rejected primary tokens and three later
@@ -295,6 +309,7 @@ impl RecordingPreview {
             samples: Arc::downgrade(samples),
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             latest_pause: AtomicUsize::new(0),
+            latest_scheduled: AtomicUsize::new(0),
             sample_rate,
             submitted: AtomicUsize::new(0),
             in_flight: AtomicBool::new(false),
@@ -390,6 +405,13 @@ impl RecordingPreview {
         format!("{}-{slot}", self.id)
     }
 
+    pub fn track_scheduled_preview(&self, slot: Option<usize>) -> Option<String> {
+        let slot = slot.filter(|&slot| (5..=15).contains(&PREVIEW_SECONDS[slot]));
+        self.latest_scheduled
+            .store(slot.map_or(0, |slot| slot + 1), Ordering::Release);
+        slot.map(|slot| self.pause_tag(slot))
+    }
+
     pub fn seed_for(&self, slot: usize) -> Vec<u32> {
         if PREVIEW_SECONDS[slot] > 16 {
             return Vec::new();
@@ -414,6 +436,11 @@ impl RecordingPreview {
                 .load(Ordering::Acquire)
                 .checked_sub(1)
                 .map(|slot| (15 * self.sample_rate as usize, self.pause_tag(slot))),
+            scheduled_partial: self
+                .latest_scheduled
+                .load(Ordering::Acquire)
+                .checked_sub(1)
+                .map(|slot| (slot, self.id)),
         }
     }
 }
@@ -997,6 +1024,54 @@ mod tests {
             [1, 2]
         );
         assert_eq!(ready.ready().for_frames(48).tokens, [9, 8]);
+    }
+
+    #[test]
+    fn a_recent_unpublished_scheduled_preview_is_scoped_to_its_recording() {
+        let samples = Arc::new(Mutex::new(vec![1.0; 6000]));
+        let recording = RecordingPreview::new(&samples, 1000);
+        recording.publish(RecordingPreview::slot(5), vec![1; 20]);
+        let (six, _, _) = recording.take_prefix(RecordingWork::Preview).unwrap();
+        assert!(
+            recording
+                .ready()
+                .for_frames(6144)
+                .scheduled_partial
+                .is_none()
+        );
+        let tag = recording.track_scheduled_preview(Some(six));
+        let hint = recording.ready().for_frames(6144);
+        assert_eq!(hint.tokens, [1; 20]);
+        assert_eq!(hint.scheduled_partial, tag);
+        let previous_tag = hint.scheduled_partial;
+        assert!(
+            recording
+                .ready()
+                .for_frames(6251)
+                .scheduled_partial
+                .is_none()
+        );
+        assert!(
+            recording
+                .ready()
+                .for_frames(5999)
+                .scheduled_partial
+                .is_none()
+        );
+        recording.publish(six, vec![2; 28]);
+        recording.finished();
+        assert!(
+            recording
+                .ready()
+                .for_frames(6144)
+                .scheduled_partial
+                .is_none()
+        );
+
+        let next = RecordingPreview::new(&samples, 1000);
+        let (slot, _, _) = next.take_prefix(RecordingWork::Preview).unwrap();
+        assert!(next.ready().for_frames(6144).scheduled_partial.is_none());
+        assert_ne!(next.track_scheduled_preview(Some(slot)), previous_tag);
     }
 
     #[test]

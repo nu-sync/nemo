@@ -104,6 +104,9 @@ pub struct Config {
     pub rust_metal: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rust_metal_runtime: Option<PathBuf>,
+    /// The registered launcher supports native continuation and tagged scheduled previews.
+    #[serde(skip_serializing_if = "is_default")]
+    pub rust_metal_continuation: bool,
     /// Tokens the MLX engine drafts per verification step. 0 disables speculation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mtp_draft_tokens: Option<u8>,
@@ -155,6 +158,7 @@ impl Default for Config {
             mlx_runtime: None,
             rust_metal: false,
             rust_metal_runtime: None,
+            rust_metal_continuation: false,
             mtp_draft_tokens: None,
             idle_unload_seconds: None,
             stay_loaded_while_present: None,
@@ -283,9 +287,11 @@ impl Config {
                 self.backend == Backend::MlxAudio,
                 "rust_metal requires the mlx-audio backend"
             );
+        }
+        if self.rust_metal || self.rust_metal_continuation {
             ensure!(
                 self.rust_metal_runtime.is_some(),
-                "rust_metal requires a rust_metal_runtime launcher path"
+                "Rust/Metal requires a rust_metal_runtime launcher path"
             );
         }
         if let Some(tokens) = self.mtp_draft_tokens {
@@ -331,6 +337,10 @@ impl Config {
             Backend::MlxAudio => SpeechProfile::MlxAudio,
             Backend::NemoSpeech => SpeechProfile::NemoSpeech,
         }
+    }
+
+    pub fn uses_rust_continuation(&self) -> bool {
+        self.rust_metal_continuation && self.speech_profile() == SpeechProfile::RustMetal
     }
 
     pub fn select_speech_profile(&mut self, profile: SpeechProfile) -> Result<()> {
