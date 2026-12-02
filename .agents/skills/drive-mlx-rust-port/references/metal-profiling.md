@@ -286,12 +286,14 @@ and a discriminating timing response.
 
 ## Qualify and promote a control
 
-1. Use the uninstrumented paced controller with matching controller build,
-   worker flags, weight bank, fixture sequence, and helper settings. Visit
-   control then candidate and candidate then control. Include pinned MLX
-   as the oracle and product reference. Preserve the 8.95 s design-review
-   and 10.87 s field-report regressions. Use the [optional Rust profile guide](../../../../docs/rust-metal-verifier.md#use-the-optional-rust-profile)
-   and the [paced qualification rules](../../../../docs/benchmarking.md#hill-climb-the-request-after-stop).
+1. Start with the [current stock comparison and independent holdout](../../../../docs/performance.md#rustmetal-performance-frontier).
+   Once both cohorts clear the stock gate, compare the candidate against the
+   qualified Rust control on the standard 24 frozen identities in both
+   orders (48 requests per arm), with the 8.95 s design-review and 10.87 s
+   field-report guards. Use the same uninstrumented controller and original
+   waveforms. Reverse both the arm and clip orders. Match worker flags,
+   weight bank and helper settings apart from the change under test.
+   See the [optional Rust profile guide](../../../../docs/rust-metal-verifier.md#use-the-optional-rust-profile).
    The [combined qualification](../../../../docs/rust-metal-experiments.md#qualified-paced-stop-to-formatted-text-on-the-128-gib-m5-max)
    shows the evidence shape. Label the final request, Stop to formatted
    text, and actual Stop-to-paste dispatch boundaries separately.
@@ -348,8 +350,10 @@ correctness evidence, and the disposition. Include startup, scratch or
 residency costs when affected. Keep null results, slower ideas, and
 competing explanations with the condition that would justify revisiting
 them. Record diagnostic and release timing boundaries separately. When an
-idea is in the product frontier, use the existing frontier ledger and
-attach its runs there.
+idea is in the product frontier, link its native receipts in the decision.
+The existing frontier ledger accepts Stop-helper `results.json` via
+`attach` and can cite other evidence with `close --evidence`. Evaluate
+the native gates directly from the paired native summaries.
 
 Move on after an exact screen is flat or slower. Revisit an inconclusive
 result when another comparison can resolve its uncertainty. When a

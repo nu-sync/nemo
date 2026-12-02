@@ -20,6 +20,8 @@ Use `cargo xtask install` to update your local app. It preserves the signing-ide
 
 Keep modules focused, follow the existing Rust naming conventions, and cover changed behavior with regression tests. The main event loop owns recording state and native UI updates; microphone setup and inference belong off the UI thread. Preserve pinned model/runtime revisions and bundled license notices.
 
+For dictation latency work, start with the [Rust/Metal performance frontier](docs/performance.md#rustmetal-performance-frontier). It identifies the current bottleneck and the public recordings used to compare the native worker with stock MLX. Report paced Stop-to-formatted-text latency and exact transcript matches when proposing a performance change.
+
 A pull request should explain the problem, resulting behavior, and exact verification commands. Include screenshots for visible UI changes. State which microphone, paste, signing, and installation paths were actually exercised; successful compilation does not prove those paths.
 
 Use the [development guide](docs/development.md) for configuration and the [verify-nemo skill](.agents/skills/verify-nemo/SKILL.md) for authorized real-audio checks. Those checks can play speech and open the microphone. Respect requests to keep verification silent.

@@ -1,12 +1,13 @@
 ---
 name: fast-benchmark-nemo
-description: Screen a Nemo MLX helper change in about 15 seconds with the warm Stop benchmark, confirm it, and keep the loop fast. Use for "is this change faster", a quick benchmark, hill-climbing the wait after Stop toward 50 ms, saving or refreshing the reference, a "not judged" or surprising result, or making benchmark runs shorter.
+description: Screen and confirm a change to Nemo’s MLX helper with the warm Stop benchmark. Use for helper A/B tests, reference refreshes, paced helper comparisons, or a surprising helper verdict.
 ---
 
 # Fast-benchmark Nemo
 
-Answer "is this change faster, and is the text intact?" in seconds, so many ideas
-can be tried in one sitting. Run commands from the repository root.
+Use this loop for changes to the MLX helper. For a Rust/Metal worker or
+controller change, use the [native replay protocol](../drive-mlx-rust-port/SKILL.md#qualify-one-change-at-a-time).
+Run commands from the repository root.
 
 ## What we are optimising
 

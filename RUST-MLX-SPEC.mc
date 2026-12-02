@@ -1,8 +1,11 @@
 # Nemo Rust/Metal inference specification
 
-Status is experimental. This specification governs the native verifier and its
-integration into Nemo. [Build, replay, and benchmark instructions](docs/rust-metal-verifier.md)
-describe the existing prototype.
+Rust/Metal is the primary performance research track and an optional speech
+profile. This specification governs the native verifier and its integration
+into Nemo. The [performance frontier](docs/performance.md#rustmetal-performance-frontier)
+records the current research candidate, its measured limits and the next
+experiment. The [mainline verifier guide](docs/rust-metal-verifier.md)
+describes the qualified profile.
 
 ## Scope and reference
 
@@ -55,8 +58,9 @@ limit stop decoding. A preview is provisional until final verification.
 | Startup failure, timeout, malformed reply, or worker exit | Before product rollout, retire the failed worker and give a still-live final request one clean attempt through MLX. Discard incomplete native results. |
 | Cancellation or unload | Before product rollout, demonstrate that stale replies cannot be delivered and the worker releases its model allocations. |
 
-The last two rows are acceptance requirements. The prototype's process and
-pipe handling still needs failure and cancellation coverage.
+Verify failure, cancellation and unload through each candidate's process and
+pipe implementation before rollout. Record the runtime and controller revisions
+used to exercise recovery and final delivery.
 
 ## Implementation milestones
 
@@ -166,17 +170,16 @@ to run both loops end to end.
    Begin with one terminal draft and one rejection case. Keep the binaries
    under distinct paths, alternate arm order, and compare exact greedy IDs,
    accepted length, and corrected state where applicable. Measure full pass
-   wall time along with the stage the change targets. The existing `NVR1`
-   protocol can support a replay driver. Capturing MLX fixtures and automating
-   the comparison are early tooling deliverables.
-2. **Screen and confirm on the helper.** Use [fast-benchmark-nemo](.agents/skills/fast-benchmark-nemo/SKILL.md)
-   for warm Stop runs with saved hints. Start with `--quick`; confirm a
-   promising change on the typical suite with bracketed or alternating arms.
-   The native prototype can exceed the MLX screen's usual budget. Use focused
-   replays as the fast screen when it does. Pass the saved worker through
-   `--baseline-env NEMO_RUST_VERIFIER=...` and the rebuilt worker through
-   `--env NEMO_RUST_VERIFIER=...`, with the same bank in both arms unless
-   layout is the single variable under test.
+   wall time along with the stage the change targets. Use the
+   [target-pass capture and replay instructions](docs/rust-metal-verifier.md#capture-and-replay-target-passes)
+   for the mainline verifier and the recorded research worker's protocol for
+   cached continuation.
+2. **Confirm the native scoring change.** Repeat the comparison with
+   uninstrumented workers in both visit orders on the same captures. Check
+   terminal and rejected drafts against the pinned MLX scorer. Compare
+   full-request time and repeat spread with the [Rust/Metal promotion
+   criteria](docs/performance.md#rustmetal-performance-frontier). For an
+   MLX helper change, use the [warm Stop screen](.agents/skills/fast-benchmark-nemo/SKILL.md).
 3. **Confirm in paced replay.** Recheck final-request changes at their
    intended integration boundary. Use paced replay from the start when an
    idea depends on when a preview finishes or how long the GPU idles.

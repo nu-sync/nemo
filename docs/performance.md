@@ -1,5 +1,121 @@
 # Performance on the M5 Max
 
+## Rust/Metal performance frontier
+
+Nemo's primary performance work is reducing the Rust/Metal path to **50 ms
+from Stop to paste dispatch** at p50, p95 and p99 for 5–15 s dictations.
+Stock MLX-Audio with MLX 0.32.4 remains the default engine and the reference
+for latency, greedy tokens and exact text. The opt-in Rust profile on main
+verifies eligible terminal drafts and hands other requests to MLX. The
+research worker can continue scoring after correcting a token. The research
+baseline (`d6fb5ea`) registers the fused Mamba time-step library at startup.
+Both it and an experimental SIMD grouping variant (`4b17ebd`) were compared
+with fresh stock visits on a 128 GB M5 Max using the pinned Nemotron 3.5
+Transcribe 30B-A4B checkpoint. [Qualified Rust profile](rust-metal-verifier.md#use-the-optional-rust-profile)
+
+| December 1, 2026, paced Stop to formatted text | Rust worker | Requests per engine | Stock MLX p50 / p95 / p99 | Rust p50 / p95 / p99 | Paired median saved by Rust, forward / reverse |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Seven 5–15 s speech endings | Registered | 14 | 105.9 / 142.3 / 142.3 ms | 101.7 / 121.3 / 121.3 ms | +1.09 / +3.39 ms |
+| Eight disjoint 5–15 s holdouts | Registered | 16 | 102.3 / 157.0 / 157.0 ms | 106.8 / 155.4 / 155.4 ms | −0.49 / −0.72 ms |
+| Same seven speech endings | SIMD grouping | 14 | 106.1 / 145.5 / 145.5 ms | 101.9 / 159.1 / 159.1 ms | +2.18 / +4.14 ms |
+| Same eight holdouts | SIMD grouping | 16 | 105.7 / 162.9 / 162.9 ms | 107.9 / 156.8 / 156.8 ms | −0.63 / +5.22 ms |
+
+The two orders used the same controller and frozen public WAVs. Their recipe
+includes one PCM16 quantization before the controller's own conversion.
+A change to that recipe requires new measurements for both engines. At these
+sample sizes p95 and p99 both select the slowest request. Including three
+shorter clips twice, each Rust worker matched all 36 raw and formatted
+transcripts, reached end-of-sequence on all 30 native attempts, and served
+six short requests through MLX.
+Registering the same Metal library at startup removed a measured 142.5 ms
+first-use compile from a repair. Registration took 14–15 ms in the paced
+visits. Total model load to readiness took 10.0–11.8 s for research Rust
+and 2.9 s for stock. In a separate same-worker test, prepared prefix state
+added 126–137 MiB of warm physical memory. The registered worker remains
+the research baseline. Neither worker passed both cohorts in both orders.
+
+### Next experiment and promotion criteria
+
+The 9.31 s and 11.39 s holdouts both finished in one target pass. In the
+paced run, Rust scoring and IPC took 73.2 and 77.3 ms. A warm replay of
+the captured inputs isolated the first score, with six repeats per clip
+in each order. It took about 68 and 73 ms on Rust versus 65 and 69 ms on
+pinned MLX. The MLX timer starts with GPU-ready embeddings and stops when
+greedy IDs return. The Rust timer includes pipe transfer and readback of
+both IDs and normalized BF16 hidden rows. On the 5.01 s and 9.52 s holdouts,
+which later needed a repair, Rust's first score was already 5–11 ms faster.
+The four captures matched on greedy token IDs and acceptance. These
+recordings were held out of the original speech endings and now inform
+tuning. The separate 24-clip qualification checks whether a gain
+generalizes. [Capture and replay target passes](rust-metal-verifier.md#capture-and-replay-target-passes)
+
+A diagnostic trace with one command buffer per layer measured 48.7 and
+51.8 ms of GPU time in the 23 expert blocks on the one-pass holdouts.
+Grouping token rows by expert in parallel, preserving their order, saved
+1.01/1.10 ms across four captures and 0.77/2.23 ms across seven frozen
+captures in the two resident visit orders. In paced replay, the grouping
+variant cleared both cohort gates in reverse and missed both in forward.
+On the 6.115 s speech ending, the first score held at 62 ms while the
+second score took 65 ms forward and 22 ms reverse. The grouping variant
+remains available for experiments. [Stable SIMD grouping recipe](https://github.com/nu-sync/nemo/blob/4b17ebda937d3d987ca367c51095df942bfb494c/experiments/native-continuation/README.md#stable-simd-bucketing-in-prepared-expert-passes)
+
+1. **Integrate direct input gathering for the first expert projection.** The
+   continuation worker packs a BF16 input row for each of six selected
+   experts. The qualified terminal verifier instead reads the row via a
+   sorted offset. At expert layers 3 and 49 on the two one-pass holdouts,
+   a direct comparison of packing plus FC1 against offsets plus FC1 saved
+   0.071–0.103 ms per tested block and preserved every BF16 output. If
+   all 23 blocks benefited equally, the saving would be 1.6–2.4 ms per
+   first score. Test that prediction in the full worker with the usual
+   command grouping. Require identical outputs from both projections and
+   identical state after a rejected draft. [Qualified mapped FC1 experiment](rust-metal-experiments.md)
+2. **Qualify through the controller.** Require identical raw and formatted
+   text, the expected native and fallback routes, a paired median saving
+   **strictly above 0.50 ms in each order**, and stable or improved p95 and
+   p99. Apply those gates separately to the speech endings and holdouts
+   against stock. Then run the frozen 24 clips against the qualified Rust
+   control in both orders, including the 8.95 s and 10.87 s guards. A
+   rollout decision also needs live Stop-to-dispatch, startup, memory and
+   power evidence. [Qualification procedure](../.agents/skills/drive-mlx-rust-port/references/metal-profiling.md#qualify-and-promote-a-control)
+
+**Budget for 50 ms.** The two one-pass recordings spent 17–18 ms outside
+the first score. If that time holds, reaching 50 ms to formatted text
+leaves 32–33 ms for scoring and IPC, before paste dispatch. Measure which
+expert kernels set the critical path and how much weight data they actually
+read. Test whether any of that work can finish during recording using inputs
+invariant to the final audio. Discard reuse if the retained state differs
+bitwise from recomputation on the completed recording. Measure the effect
+on memory and power before considering rollout.
+
+### Reproduce the paced comparison
+
+From a fresh checkout on macOS, generate all 18 WAVs with the system
+`afconvert` utility and the [public workload](../benchmarks/speech/rust-frontier-workload.json).
+
+```sh
+uv run --no-project scripts/rust_frontier_workload.py --output artifacts/performance/rust-frontier-workload
+```
+
+The [mainline verifier guide](rust-metal-verifier.md#build-and-prepare-the-model)
+covers the qualified profile and preparation of the provisioned model. To
+rebuild the separate research candidate, use revision `d6fb5ea`. Its recipe
+pins the worker, patch sequence, model-bank prerequisites and launcher
+settings. [Research build and staging instructions](https://github.com/nu-sync/nemo/blob/d6fb5eac9104ce66713465a5c7dd9a4de041d986/experiments/native-continuation/README.md#register-the-mamba-time-step-library-at-startup)
+
+The four inference visits also require provisioned weights and prepared
+banks, a staged research profile with the qualified reference receipt and
+38 pinned acoustic assets, and the release controller identified in that
+receipt. Supply the profile and controller paths below. Use a fresh output
+directory and read `summary.json` for results by cohort and visit order.
+
+```sh
+uv run --no-project scripts/rust_frontier_workload.py \
+  --profile "$research_profile_dir" --controller "$nemo_release_binary" \
+  --output artifacts/performance/rust-frontier-comparison
+```
+
+## Earlier measurements
+
 For a dated reference run with a pinned reproduction command, per-clip results,
 and aggregate Stop-to-dispatch timings, see the
 [November 30 M5 Max baseline](performance-baseline-m5-max-2026-11-30.md).

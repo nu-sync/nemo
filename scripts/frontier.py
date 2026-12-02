@@ -3,13 +3,10 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""Keep the record of ideas tried on the way to the Stop-to-paste goal.
+"""Track Stop-to-paste experiments in the benchmark-stop.py ledger.
 
-Two loops reach the goal. The outer loop chooses an idea and decides its fate; the inner
-loop is one benchmark run. This script is the contract between them: an idea is proposed
-with a prediction, benchmark runs are attached to it as it moves from a screen to a
-bracketed confirmation to a real-time run, and it is closed as kept or dropped. An idea
-cannot be kept without the evidence the goal asks for.
+Record the prediction, attach the MLX helper's screen, confirmation and real-time
+runs, and close the idea with its measured outcome.
 
     uv run scripts/frontier.py propose "Preview at the last pause" --predict-ms 25 --why "hint covers all speech"
     uv run scripts/frontier.py attach I-025 artifacts/performance/stop-20261130-101500
@@ -33,6 +30,7 @@ REFERENCES = ROOT / ".agents/skills/push-nemo-frontier/references"
 IDEAS = REFERENCES / "ideas.jsonl"
 LEDGER = REFERENCES / "ledger.md"
 START, END = "<!-- ideas:start -->", "<!-- ideas:end -->"
+RUST_FRONTIER_GUIDE = "See docs/performance.md#rustmetal-performance-frontier for Rust/Metal work."
 # The inner loop's three runs, in the order an idea passes them.
 STAGES = ("screened", "confirmed", "real-time")
 # This many runs in a row without a gain, and the idea has had its chance.
@@ -229,7 +227,8 @@ def render(ideas, ledger=None):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(description=__doc__, epilog=RUST_FRONTIER_GUIDE,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     new = commands.add_parser("propose", help="record an idea before testing it")
     new.add_argument("title")
@@ -250,7 +249,7 @@ def main(argv=None):
     end.add_argument("--cost", help="memory, power or behaviour it costs")
     end.add_argument("--maintainer-accepted", action="store_true",
                      help="the maintainer accepted the transcripts this idea changed")
-    commands.add_parser("status", help="list open ideas and what each needs next")
+    commands.add_parser("status", help="list open ideas in the Stop benchmark ledger", epilog=RUST_FRONTIER_GUIDE)
     commands.add_parser("render", help="rewrite the tables in the ledger")
     args = parser.parse_args(argv)
     ideas, today = load(), date.today().isoformat()
@@ -277,6 +276,8 @@ def main(argv=None):
                          args.pr, args.cost, args.maintainer_accepted)
             print(f"{idea['id']} closed as {idea['status']}.")
         elif args.command == "status":
+            if sys.stdout.isatty() and sys.stderr.isatty():
+                print(RUST_FRONTIER_GUIDE, file=sys.stderr)
             for idea in ideas:
                 if idea["status"] not in ("kept", "dropped"):
                     print(f"{idea['id']}  {idea['status']:<10} {idea['title']}\n        next: "

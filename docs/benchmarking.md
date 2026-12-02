@@ -13,8 +13,11 @@ hashes. Nothing is recorded through a microphone or played through a speaker.
 The goal is to improve transcription latency without accepting missing words as
 a speedup. The product goal is in [AGENTS.md](../AGENTS.md#product-goal-instant-dictation):
 text pasted within 50 ms of Stop on 5–15 second recordings, at p50, p95 and p99.
-The corpus harness below measures HTTP timings, which are separate from that goal.
-To work toward it, start with the Stop benchmark.
+The corpus harness below measures HTTP latency. For Rust/Metal performance
+work, start with the frozen public waveforms, matched stock MLX and Rust
+replays, and the [current frontier and qualification criteria](performance.md#rustmetal-performance-frontier).
+The [Stop benchmark](#hill-climb-the-request-after-stop) screens changes
+to the MLX helper.
 
 ## Compare two Macs
 

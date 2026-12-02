@@ -1,4 +1,5 @@
 import importlib.util
+from io import StringIO
 import json
 from pathlib import Path
 import sys
@@ -211,6 +212,19 @@ class LedgerTests(unittest.TestCase):
                 self.assertEqual(frontier.main(["close", "I-001", "kept", "--result=-9%", "--pr", "22"]), 0)
             self.assertEqual([(entry["id"], entry["status"]) for entry in frontier.load(ideas)], [("I-001", "kept")])
             self.assertIn("| I-001 | Hold the GPU | 12 ms | -9% |", ledger.read_text())
+
+    def test_status_keeps_its_ledger_output_when_showing_the_rust_guide(self):
+        for interactive in (True, False):
+            with self.subTest(interactive=interactive), \
+                 patch.object(sys, "stdout", new_callable=StringIO) as out, \
+                 patch.object(sys, "stderr", new_callable=StringIO) as err, \
+                 patch.object(out, "isatty", return_value=interactive), \
+                 patch.object(err, "isatty", return_value=interactive), \
+                 patch.object(frontier, "load", return_value=[idea()]):
+                self.assertEqual(frontier.main(["status"]), 0)
+                self.assertEqual(out.getvalue(), "I-001  proposed   Preview at the pause\n"
+                                 "        next: screen it: `benchmark-stop.py --reference`\n")
+                self.assertEqual(err.getvalue(), frontier.RUST_FRONTIER_GUIDE + "\n" if interactive else "")
 
     def test_the_committed_ledger_matches_the_committed_records(self):
         ideas = frontier.load()

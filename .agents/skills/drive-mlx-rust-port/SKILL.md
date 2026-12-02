@@ -1,6 +1,6 @@
 ---
 name: drive-mlx-rust-port
-description: Profile and improve Nemo's opt-in Rust/Metal speech profile on Apple M5 Max. Use for field comparisons against MLX, GPU bottlenecks, exact inference changes, and rollout readiness.
+description: Measure and qualify Nemo's Rust/Metal performance frontier on Apple M5 Max. Use for native target scoring, GPU waits, field-shaped latency, exactness against stock MLX, and rollout decisions.
 ---
 
 # Drive Nemo's opt-in Rust/Metal profile
@@ -13,6 +13,11 @@ the correctness oracle and product reference.
 
 ## Start with the qualified profile and field evidence
 
+- Read the [Rust/Metal performance frontier](../../../docs/performance.md#rustmetal-performance-frontier)
+  for the research revision, build entry point, latest stock comparison
+  and experiments in priority order. Reproduce the research baseline
+  before modifying it. Keep its worker identity separate from the qualified
+  opt-in control used for promotion.
 - Open the [qualified profile guide](../../../docs/rust-metal-verifier.md#use-the-optional-rust-profile).
   Use the sealed replay receipt and launcher to identify the newest qualified
   Rust profile. On the installed app the launcher must be registered before
@@ -47,6 +52,13 @@ pinned MLX on the same input and checkpoint when tracing a divergence
 or investigating a faster upstream path. Check relevant upstream source
 and device documentation when it changes the mechanism worth testing.
 
+For the December 1 holdout, compare the first Rust and pinned MLX target
+scores on the identical inputs from the 9.310 s and 11.390 s recordings that
+finish in one score. Use the 5.010 s and 9.520 s one-repair recordings to
+check whether the same cost reaches corrected drafts. Keep input geometry,
+timed boundary and greedy IDs with each comparison. Capture diagnostics
+separately from ordinary timing.
+
 Expert blocks account for most decoder GPU command time in the measured
 Rust traces. Reprofile after a new qualification. Distinguish active packed
 weight bytes from physical DRAM traffic and count padded matrix work.
@@ -65,8 +77,8 @@ authorized. Keep timed GPU visits exclusive.
 
 ## Qualify one change at a time
 
-1. Work in an isolated checkout or snapshot of current mainline and preserve
-   in-progress source. Use separate release binaries and build outputs.
+1. Work in an isolated checkout or snapshot of the baseline under test.
+   Preserve in-progress source. Use separate release binaries and build outputs.
    Verify the worker, controller, model, prepared banks and environment
    against the qualified receipt. Check which route actually ran.
 2. Use the [expert replay screen](references/metal-profiling.md#run-an-expert-projection-screen)
@@ -75,12 +87,15 @@ authorized. Keep timed GPU visits exclusive.
    Then run ordinary resident A/B in both orders with exact pinned greedy
    IDs and acceptance on terminal and rejection captures. For recording,
    idle or residency changes, use paced replay at the affected boundary.
-3. Use the [paced qualification checklist](references/metal-profiling.md#qualify-and-promote-a-control).
-   Compare uninstrumented requests in both visit orders and preserve the
-   8.95 s design-review and 10.87 s field-report guards. Require exact raw
-   and formatted text, expected route counts, a paired median saving
-   strictly above 0.50 ms in each order beyond repeat spread, and no p95 or
-   p99 regression. Read the saved summary for each order and pooled.
+3. Compare the candidate with fresh pinned stock MLX in both visit orders
+   on original WAVs. Use the same uninstrumented controller and each engine's
+   actual profile. Judge the speech-ending and disjoint holdout cohorts
+   separately. Each needs exact raw and formatted text, expected routes, a
+   paired median saving strictly above 0.50 ms in each order and no p95 or p99
+   regression. Report repeat spread and pooled results alongside the order
+   results. If both cohorts pass, run the [24-clip qualification against the
+   qualified Rust control](references/metal-profiling.md#qualify-and-promote-a-control)
+   in both orders, including the 8.95 s and 10.87 s guards.
 4. Run `cargo xtask check` for Rust changes and relevant Python checks
    through uv for helper or harness changes. Seal the qualified opt-in
    control and retain evidence for drops. Report p50, p95 and p99, clip

@@ -6,6 +6,21 @@ Audio is processed on your Mac. No account or API key is required. After install
 
 ## Performance
 
+Nemo's performance work focuses on running Nemotron 3.5 Transcribe with
+Rust and Metal. The goal is 50 ms from Stop to paste dispatch for typical
+5–15 second recordings, at the median, p95 and p99.
+
+On an M5 Max, a Rust research build took **102 ms from Stop to formatted
+text at the median and 121 ms at p95 and p99** on seven speech-ending
+recordings played twice each. Stock MLX Audio took 106 ms and 142 ms.
+On eight independent recordings played twice each, Rust took 107 ms at the
+median and 155 ms at p95 and p99. Stock MLX took 102 ms and 157 ms.
+Including three short recordings per visit, all 36 raw and formatted
+transcript pairs matched. These replays end before paste dispatch.
+[Rust/Metal performance frontier](docs/performance.md#rustmetal-performance-frontier)
+
+### Earlier engine benchmarks
+
 With the model already loaded, a **30-second dictation took about 0.31 seconds
 after Stop** with MLX-Audio on an Apple M5 Max (128 GB). The built-in engine
 took **1.07 seconds for inference** on the same clip in a separate test.
@@ -25,11 +40,15 @@ or [run the benchmark on another Mac](docs/benchmarking.md#compare-two-macs).
 
 ## Engines
 
-Choose a local inference engine under **Settings → Speech engine**. Quit and reopen Nemo to apply the change.
+Choose a local speech profile under **Dictation settings → Speech engine**.
+**MLX Audio (Preferred)** is the default for new installations.
+**Rust/Metal (Experimental)** uses the MLX Audio checkpoint and requires a
+registered Rust/Metal launcher. Quit and reopen Nemo to apply a change.
+[Rust/Metal setup](docs/rust-metal-verifier.md#use-the-optional-rust-profile)
 
 | `backend` | What it is | Needs | Memory while loaded |
 | --- | --- | --- | --- |
-| `mlx-audio` | Preferred for new setups. MLX-Audio with speculative decoding. **1.50–1.65x faster** on 5–100 second dictations, same word errors. | `uv`, Python 3.12+, 21.6 GB of MLX weights | about 27 GB |
+| `mlx-audio` | MLX-Audio with speculative decoding. **1.50–1.65x faster** than the built-in engine on 5–100 second dictations in the November 9 comparison, with the same word errors. | `uv`, Python 3.12+, 21.6 GB of MLX weights | about 27 GB |
 | `nemo-speech` | Built-in NeMo-Speech.cpp runtime. | Its own GGUF weights | about 20 GB |
 
 Upgrades keep the engine used by the existing installation. Setup & Repair checks the selected profile and reuses its existing weights. If MLX fails to load, Nemo can still use a locally available built-in profile as a fallback.

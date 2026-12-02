@@ -1,21 +1,22 @@
 ---
 name: drive-nemo-frontier
-description: Run a whole Nemo performance session on your own, from reading the numbers to merged changes, without asking the maintainer to run anything. Use whenever the maintainer hands over the push toward 50 ms and steps back - "push the frontier", "go make it faster", "keep hill-climbing", "run a performance session", "work on latency while I'm away", "what's next for performance, and do it" - and whenever you are about to tell them to run a benchmark, a report or a frontier.py command themselves. You run it.
+description: Run an unattended Nemo performance session toward 50 ms. Start with the Rust/Metal inference path, test changes against stock MLX and the qualified native control, and report what qualifies.
 ---
 
 # Drive Nemo's frontier yourself
 
-The maintainer wants dictation to reach 50 ms after Stop and does not want to
-operate the tools that get it there. Their words: "I don't want to run any of
-those skills myself. This should be entirely agent driven." So this skill is
-about who does the work. You do: you read the numbers, choose the ideas, run
-the benchmarks, write the code, and ship what holds up. They hear about
-results and make the few decisions that are theirs.
+Drive the Rust/Metal path toward 50 ms from Stop to paste dispatch on typical
+5–15 s dictations. Start with the current research baseline, independent
+holdout results and next investigation in the
+[Rust/Metal performance frontier](../../../docs/performance.md#rustmetal-performance-frontier).
+The agent chooses experiments, runs them, and reports decisions. MLX Audio
+supplies the product reference, correctness oracle and fallback.
 
-[push-nemo-frontier](../push-nemo-frontier/SKILL.md) says how to choose and
-judge an idea, and [fast-benchmark-nemo](../fast-benchmark-nemo/SKILL.md) how to
-measure one. Read both at the start of a session. This skill is how to run them
-unattended. Run commands from the repository root.
+Use [push-nemo-frontier](../push-nemo-frontier/SKILL.md) to rank ideas and
+[drive-mlx-rust-port](../drive-mlx-rust-port/SKILL.md) for native measurement
+and promotion. When the assigned change targets the MLX helper itself, use
+[fast-benchmark-nemo](../fast-benchmark-nemo/SKILL.md) for its warm screen
+and paced confirmation. Run commands from the repository root.
 
 ## Never hand the maintainer a command
 
@@ -35,7 +36,7 @@ unless they say otherwise in the conversation.
 | --- | --- |
 | Inspect daemon identity, activity and field telemetry | Install the app, or quit, restart or reconfigure the installed one |
 | Run the silent benchmarks and scratch experiments | Keep any change that alters a transcript |
-| Propose, attach and close ideas with `frontier.py` | Keep a change that costs the person something new: memory held, power drawn, a changed default |
+| Record native experiment receipts and maintain the MLX helper ledger | Keep a change that adds retained memory, increases power draw or changes a default |
 | Edit code, tests and docs on a branch | Download or install tools |
 | Open a pull request for each kept idea, and merge it once `cargo xtask check` and the Python tests pass | An acoustic or visible-paste check whose microphone, speaker, clipboard or foreground use is outside the agreed scope |
 | Record dropped ideas with their numbers | Delete data, or touch another session's processes |
@@ -46,10 +47,12 @@ decision. Group outstanding decisions in the hand-back.
 
 ## A session
 
-1. **Orient, in five minutes.** Sync `main`. Run `uv run --no-project
-   scripts/telemetry-report.py --by build` and `uv run scripts/frontier.py
-   status`. Check whether `main` is ahead of the installed build: a build that
-   is not installed has no field numbers yet. Write the budget table.
+1. **Identify the baseline.** Read the frontier report and latest native
+   experiment receipt. Record the research worker, qualified Rust control
+   and pinned stock MLX identities. Run
+   `uv run --no-project scripts/telemetry-report.py --comparison --by profile`
+   for installed field evidence. Keep its build and actual route with the
+   Stop-to-dispatch figures.
 2. **Close what the field has answered.** Several open ideas wait on field
    data. When the log now holds it, read it and close or advance them before
    starting anything new.
@@ -64,19 +67,21 @@ decision. Group outstanding decisions in the hand-back.
    Record the source, the idea it suggested and the smallest test that could
    rule it out. Use the rules in push-nemo-frontier to choose and record the
    idea with a prediction.
-4. **Run the inner loop yourself**: screen, confirm, real time, attaching each
-   run. Follow what `attach` says, including when it says to drop the idea.
+4. **Measure the change.** For Rust, check exact tensors and token
+   decisions, screen resident target scoring in both orders, then run the
+   stock and qualified-control paced gates in the native skill. Assign
+   measurement on the M5 Max to one worker at a time.
 5. **Verify the affected behavior** using the route below.
-6. **Ship or drop.** A kept idea gets tests, docs, a pull request and a merge,
-   then `frontier.py close`. A dropped one gets `close ... dropped --why`.
+6. **Record the decision.** Retain the native timing and correctness receipts,
+   sample counts, resource costs and the winning or failing cases. Keep the
+   existing qualified control when an experiment wins on only one workload.
+   Ship qualifying changes within the maintainer's rollout authorization.
 7. **Go again** until a stop rule below applies.
 
-Use the quick screen or a replay of the affected clips for each edit. After
-a promising screen, aim for a decision in about five minutes when an eligible
-same-session baseline is available. A single paced typical arm can answer
-p95 and p99, and a faster guard replay can check exact text. State the reused
-baseline, replay order, sample sizes and pacing. Run any additional arms the
-maintainer requests, and give the timing estimate before starting them.
+Use the affected captures for a quick diagnosis. For a native qualification,
+budget time for both visit orders, the speech-ending workload and its
+disjoint holdout, then the standard corpus and guards if both workloads
+pass. Report p50, p95, p99, visit order, sample size and timing boundary.
 
 For a custom native recording replay, use the same input as
 `benchmark-stop.py --calibrate`. Pass a clip from `stop_workload.prepare(...,
@@ -159,8 +164,10 @@ percentiles.
 
 ## When to stop
 
-- Three ideas in a row dropped with no measurable gain: the cheap ideas are
-  used up. Stop and say which structural idea is next and what it would take.
+- After several drops, reprofile the stage that sets the median or tail.
+  Continue with a new mechanism when the evidence supports an experiment.
+  Hand back the measured constraint if the remaining ideas need new evidence
+  or a maintainer decision.
 - Everything left is waiting on the maintainer or on field data.
 - The machine cannot be measured: on battery, capped after sustained load, or
   busy with someone else's work. Wait and retry a few times first.
