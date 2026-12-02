@@ -5,13 +5,38 @@
 Nemo's primary performance work is reducing the Rust/Metal path to **50 ms
 from Stop to paste dispatch** at p50, p95 and p99 for 5–15 s dictations.
 Stock MLX-Audio with MLX 0.32.4 remains the default engine and the reference
-for latency, greedy tokens and exact text. The opt-in Rust profile on main
+for latency, greedy tokens and exact text. The qualified one-pass Rust profile
 verifies eligible terminal drafts and hands other requests to MLX. The
-research worker can continue scoring after correcting a token. The research
+experimental continuation profile can keep the accepted prefix and score
+the rest of a draft after correcting a token. The December 1 research
 baseline (`d6fb5ea`) registers the fused Mamba time-step library at startup.
 The registered worker and two variants, stable SIMD grouping and mapped FC1
 input, each ran against fresh stock visits on a 128 GB M5 Max using the
 pinned Nemotron 3.5 Transcribe 30B-A4B checkpoint. [Qualified Rust profile](rust-metal-verifier.md#use-the-optional-rust-profile)
+
+### December 2 continuation baseline
+
+The M5 Max campaign uses the opt-in tagged continuation worker
+`6eb01770` as its working baseline. The maintainer chose it for
+dictations that previously paid for a native score and an MLX recovery.
+The one-pass profile remains the qualified frozen-24 control.
+
+| Paced Stop to formatted text on M5 Max | Requests per arm | Comparator p50 / p95 / p99 (ms) | Continuation p50 / p95 / p99 (ms) |
+| --- | ---: | ---: | ---: |
+| 7 speech endings, stock MLX | 14 | 105.31 / 137.68 / 137.68 | 96.00 / 108.57 / 108.57 |
+| 8 public holdouts, stock MLX | 16 | 111.85 / 154.79 / 154.79 | 102.47 / 145.59 / 145.59 |
+| 24 frozen clips, qualified one-pass Rust | 48 | 76.21 / 89.88 / 91.49 | 76.55 / 91.27 / 92.48 |
+| 2 microphone recordings selected for one-pass recovery, stock MLX | 4 | 138.52 / 145.51 / 145.51 | 141.04 / 148.12 / 148.12 |
+
+Each clip ran in both visit orders. On the two microphone recordings,
+continuation saved about 60 and 68 ms relative to one qualifying
+one-pass Rust visit per clip. Continuation finished all four requests
+natively and matched stock raw and formatted text. Stock averaged
+138.78 ms and continuation averaged 142.22 ms on these recordings.
+At this sample size both tail percentiles select the maximum.
+Helper startup and paste dispatch are outside every interval in the table.
+
+### December 1 research workers
 
 | December 1, 2026, paced Stop to formatted text | Rust worker | Requests per engine | Stock MLX p50 / p95 / p99 | Rust p50 / p95 / p99 | Paired median saved by Rust, forward / reverse |
 | --- | --- | ---: | ---: | ---: | ---: |

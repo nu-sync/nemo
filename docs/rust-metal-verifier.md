@@ -1,6 +1,6 @@
 # Experimental Rust/Metal verifier on M5 Max
 
-Nemo can send final audio/prompt embeddings and a recording preview to a resident Rust process. Rust dispatches all 52 decoder blocks, final normalization, vocabulary projection and greedy token selection through Metal. In the recommended optional profile, the Rust acoustic bridge prepares the final audio and prompt for admitted shapes. The MLX helper generates recording previews, embeds draft tokens, and renders text. It also handles inputs outside the profiled shapes, requests without a preview, and nonterminal drafts. The verifier uses a separate resident copy of the decoder weights.
+Nemo can send final audio/prompt embeddings and a recording preview to a resident Rust process. Rust dispatches all 52 decoder blocks, final normalization, vocabulary projection and greedy token selection through Metal. In the recommended optional profile, the Rust acoustic bridge prepares the final audio and prompt for admitted shapes. The MLX helper generates recording previews, embeds draft tokens, and renders text. It also handles inputs outside the profiled shapes and requests without a usable preview. The qualified one-pass profile returns nonterminal drafts to MLX. The optional continuation profile can retain accepted tokens, correct a divergent token and verify subsequent proposals through the end token. The verifier uses a separate resident copy of the decoder weights.
 
 ## Use the optional Rust profile
 
@@ -32,6 +32,51 @@ references the verified worker, MLX helper, and prepared banks by absolute
 path. Keep those assets and the sealed replay files at their recorded
 locations. The verifier weights require about 20 GiB alongside the
 provisioned MLX model.
+
+### Register the experimental continuation baseline
+
+On a provisioned M5 Max, prepare the pinned continuation worker and its
+numerical banks from a local asset inventory. The profile uses the same
+Nemotron checkpoint as the MLX reference. The inventory identifies the
+precomputed model assets required by the native verifier. Keep those assets
+local. The profile is a separate install from the application.
+
+The JSON inventory contains eight absolute paths. The directories are
+`weights`, `packed`, `prefix_bank` and `acoustic_bank`. The files are
+`worker`, `fixed_prefix`, `audio_lib` and `mlx_c`. The importer verifies
+their bytes against `scripts/rust-continuation/profile.json` and uses
+APFS clones when available. Preparing this exact profile requires an
+existing asset export, a locally cached Python 3.12 interpreter and
+the packages for its locked offline Python environment. Keep the base
+interpreter available after installation. The native bank export is
+separate from the model download.
+
+```sh
+nemo="$HOME/Applications/Nemo.app/Contents/MacOS/nemo"
+data="$HOME/Library/Application Support/Nemo"
+inventory="/absolute/path/to/continuation-assets.json"
+profile="$data/profiles/continuation-6eb01770"
+launcher="$(uv run --no-project scripts/prepare-rust-continuation.py \
+  --assets "$inventory" --model "$data/models/main" --output "$profile")"
+"$nemo" backend register-rust-metal "$launcher" --continuation
+```
+
+Use **Rust/Metal (Experimental)** in Dictation settings and restart Nemo.
+Registration enables the controller to send recording-scoped scheduled
+preview identifiers for this profile. To return to one-pass Rust, register
+its launcher without `--continuation` and restart. New installations
+start with MLX Audio. The [performance comparison](performance.md#december-2-continuation-baseline)
+covers the public suite, the earlier Rust control and microphone recordings.
+
+To build a research worker from source, point the isolated crate at the
+MLX libraries from the prepared profile. This produces a new worker
+identity for qualification. The pinned importer verifies the archived
+worker's SHA-256.
+
+```sh
+NEMO_MLX_ROOT="$profile/.venv/lib/python3.12/site-packages/mlx" cargo build \
+  --release --locked --offline --manifest-path crates/nemo-metal-continuation/Cargo.toml
+```
 
 ### Replay with an isolated configuration
 
