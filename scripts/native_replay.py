@@ -41,7 +41,7 @@ def load_cases(suite):
         spec = suite[case]
         row = stock[spec["clip"]]
         require(row["decoder"] == "pinned-mlx", "expected stock MLX reference")
-        frames, generated, previous = [], [], b""
+        frames, generated, retained = [], [], b""
         require(len(spec["passes"]) in (1, 2), "expected a one- or two-pass capture")
         for i, item in enumerate(spec["passes"]):
             frame = sealed(item["frame"]).read_bytes()
@@ -52,7 +52,7 @@ def load_cases(suite):
             accepted = meta["accepted"]
             matched = next((j for j, (a, b) in enumerate(zip(ids, proposal)) if a != b), len(proposal))
             require((total, heads) == (meta["rows"], meta["scored_rows"]) and
-                    len(payload) == total * 5376 and payload.startswith(previous) and
+                    len(payload) == total * 5376 and payload.startswith(retained) and
                     len(ids) == heads and len(proposal) < heads and accepted == matched,
                     "capture geometry, prefix or acceptance differs")
             if i:
@@ -60,12 +60,14 @@ def load_cases(suite):
                         "saved continuation belongs to another first pass")
             else:
                 require(not meta["committed_before"] and meta["current"] is None, "expected fresh first pass")
-            prefix = len(previous) // 5376
-            require(0 < heads <= total - prefix, "invalid suffix geometry")
-            frames.append(dict(rows=total-prefix, heads=heads, prefix=prefix, payload=payload[len(previous):],
+            prefix = len(retained) // 5376
+            require(0 < heads <= total - prefix and meta.get("mlx_pass_rows", total - prefix) == total - prefix,
+                    "invalid suffix geometry")
+            frames.append(dict(rows=total-prefix, heads=heads, prefix=prefix, payload=payload[len(retained):],
                                ids=ids, proposal=proposal, accepted=accepted, hidden=item.get("hidden_sha256")))
             generated.extend(ids[:accepted + 1])
-            previous = payload
+            # The next pass replaces rejected proposal rows with the verified current token and a new draft.
+            retained = payload[:(total - len(proposal) + accepted) * 5376]
         require(any(t in meta["eos"] for t in generated), "capture must finish at EOS")
         cases[case] = dict(frames=frames, eos=meta["eos"], raw=row["text"], formatted=row["formatted"])
     return cases

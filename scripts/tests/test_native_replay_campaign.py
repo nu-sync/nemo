@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -12,10 +13,48 @@ import unittest
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 from experiment_clock import host_queue, report
-from native_replay import review
+from native_replay import digest, load_cases, review
 
 
 class ReplayCampaignTests(unittest.TestCase):
+    def test_two_pass_replay_keeps_only_the_accepted_prefix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def seal(name, contents):
+                path = root / name
+                path.write_bytes(contents)
+                return {"path": str(path), "sha256": digest(path)}
+
+            def capture(name, tokens, ids, proposal, accepted, committed, current):
+                payload = b"".join(bytes([token]) * 5376 for token in tokens)
+                frame = seal(name + ".nvr1", struct.pack("<II", len(tokens), len(ids)) + payload)
+                meta = {"rows": len(tokens), "scored_rows": len(ids), "mlx_ids": ids, "proposal": proposal,
+                        "accepted": accepted, "committed_before": committed, "current": current, "eos": [99],
+                        "mlx_pass_rows": len(tokens) if current is None else len(ids)}
+                return {"frame": frame, "meta": seal(name + ".json", json.dumps(meta).encode())}
+
+            stock = {"rows": [{"clip": "clip", "decoder": "pinned-mlx", "text": "text", "formatted": "Text"}]}
+            suite = {"stock_visit": seal("stock.json", json.dumps(stock).encode())}
+            for label, accepted, ids in (("affected", [1], [1, 9, 8]), ("guard", [1, 2], [1, 2, 9])):
+                first = capture(label + "-first", [30, 31, 1, 2], ids,
+                                [1, 2], len(accepted), [], None)
+                second = capture(label + "-second", [30, 31, *accepted, 9, 10], [10, 99],
+                                 [10], 1, accepted, 9)
+                suite[label] = {"clip": "clip", "passes": [first, second]}
+
+            cases = load_cases(suite)
+            for label, prefix in (("affected", 3), ("guard", 4)):
+                frame = cases[label]["frames"][1]
+                self.assertEqual((frame["rows"], frame["heads"], frame["prefix"]), (2, 2, prefix))
+                self.assertEqual(frame["payload"], b"\x09" * 5376 + b"\x0a" * 5376)
+
+            # Re-seal a frame with one corrupted retained row. Only the rejected suffix may change.
+            suite["affected"]["passes"][1] = capture("corrupt", [30, 32, 1, 9, 10], [10, 99],
+                                                      [10], 1, [1], 9)
+            with self.assertRaisesRegex(ValueError, "capture geometry, prefix or acceptance differs"):
+                load_cases(suite)
+
     def test_queue_is_excluded_from_active_ect_and_visible_while_waiting(self):
         rows = [dict(candidate="example", utc_ns=t*10**9, label=label)
                 for t,label in [(0,"design"), (5,"queue"), (25,"screen"), (32,"review"), (35,"advance")]]
