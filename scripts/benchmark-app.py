@@ -24,6 +24,7 @@ import sys
 import threading
 import time
 
+from frontier_budget import supervise_script
 from benchmark import check_daemon, command_output, gpu_info, stop
 from speech_corpus import DEFAULT_CORPUS, load_corpus, local_file, prepare_audio, sha256, word_errors
 
@@ -380,4 +381,5 @@ def main():
 
 
 if __name__ == "__main__":
+    supervise_script()
     sys.exit(main())

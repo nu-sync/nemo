@@ -18,6 +18,10 @@ and promotion. When the assigned change targets the MLX helper itself, use
 [fast-benchmark-nemo](../fast-benchmark-nemo/SKILL.md) for its warm screen
 and paced confirmation. Run commands from the repository root.
 
+## Hand off one bounded check
+
+Before starting a routine screen, supply the built candidate, one command that exercises the affected case and a guard, a predicted gain and the decision rule. Run that command once through `scripts/frontier_budget.py screen` using uv. Record the measurement or timeout and decide advance, drop or inconclusive. Include all repetitions and visits in the same deadline. Use an explicitly budgeted checkpoint for paced qualification, a specific regression investigation or promotion. Record the reason before running it. [Screen and checkpoint commands](../drive-mlx-rust-port/SKILL.md#screen-a-built-candidate-within-60-seconds)
+
 ## Never hand the maintainer a command
 
 If a step can be done with the tools you have, do it and report what it showed.
@@ -99,8 +103,11 @@ separately in candidate-seconds.
    rule it out. Use the rules in push-nemo-frontier to choose and record the
    idea with a prediction.
 4. **Measure the change.** For Rust, check exact tensors and token
-   decisions, screen resident target scoring in both orders, then run the
-   stock and qualified-control paced gates in the native skill. Assign
+   decisions and screen resident target scoring in both orders. Follow the
+   [calibrated screen budget](../drive-mlx-rust-port/SKILL.md#calibrate-the-rust-screen-budget).
+   Stack provisional winners and retain each revision so a regression can be bisected.
+   At the end of the workstream, run the stock and qualified-control paced
+   gates on the combined revision before promotion. Assign
    measurement on the M5 Max to one worker at a time.
 5. **Verify the affected behavior** using the route below.
 6. **Record the decision.** Retain the native timing and correctness receipts,

@@ -18,6 +18,7 @@ import time
 import urllib.error
 import urllib.request
 
+from frontier_budget import supervise_script
 from benchmark import candidate, check_daemon, command_output, gpu_info, identity, multipart, stop
 from speech_corpus import (DEFAULT_CORPUS, distribution, load_corpus, local_file,
                            prepare_audio, sha256, word_errors)
@@ -308,4 +309,5 @@ def main():
 
 
 if __name__ == "__main__":
+    supervise_script()
     sys.exit(main())

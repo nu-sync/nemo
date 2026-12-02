@@ -332,7 +332,7 @@ private func tensor(
 }
 
 private let usage = """
-    xcrun swift -O scripts/metal-reference-bench.swift [all|stream|tensor] [options]
+    uv run --no-project scripts/benchmark-metal.py [all|stream|tensor] [options]
 
       --size-mib N    MiB per stream buffer (default 256, two buffers total)
       --m N           TensorOps output rows, multiple of 64 (default 2048)
@@ -394,6 +394,9 @@ do {
     if arguments.contains("--help") || arguments.contains("-h") {
         print(usage)
     } else {
+        guard ProcessInfo.processInfo.environment["NEMO_FRONTIER_DEADLINE"] != nil else {
+            throw BenchError("Run uv run --no-project scripts/benchmark-metal.py to apply the benchmark deadline.")
+        }
         try run(Settings(arguments))
     }
 } catch {

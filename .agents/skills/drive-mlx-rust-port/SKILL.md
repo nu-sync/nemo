@@ -11,6 +11,28 @@ healthy and preserve exact output. Use NVIDIA Nemotron 3.5 Transcribe 30B-A4B
 NVFP4, the pinned tokenizer, and the locked MLX Audio stack with MLX 0.32.4 as
 the correctness oracle and product reference.
 
+## Screen a built candidate within 60 seconds
+
+Start the entire foreground check with `uv run --no-project scripts/frontier_budget.py screen -- COMMAND [ARGS...]`.
+The command owns warmup, one affected capture, one guard, alternating control and candidate scores, parity checks and the timing decision. For changes to recording-time scheduling, use a short paced recording that exercises the timing. Report advance for a repeatable gain with exact outputs, drop for a mismatch or repeatable regression, and inconclusive for noise or timeout. Exit zero from the wrapper means the command completed successfully; read the comparison for the performance decision.
+
+The runner reserves the last two seconds of the default minute for cleanup. Keep children in the command's process group; a supervisor that creates separate sessions must dispose of them on SIGINT. Avoid daemonizing. The final JSON line on stderr records elapsed time, budget and outcome. Exit 124 indicates deadline exhaustion. For the complete paired replay, wrap the whole visit sequence once, for example:
+
+```sh
+uv run --no-project scripts/frontier_budget.py checkpoint --reason qualification --seconds 900 -- \
+  uv run --no-project scripts/rust_frontier_workload.py --output "$new_dir" --profile "$profile" --controller "$controller"
+```
+
+## Calibrate the Rust screen budget
+
+Use a 15-second evidence cutoff for comparable warm two-recording first-score screens. It agreed with all 20 full-screen decisions. Keep the 60-second hard ceiling including cleanup. [20-candidate screen calibration](../../../docs/performance.md#20-candidate-screen-calibration)
+
+When the workload, warm state or protocol changes, recalibrate on 20 consecutive real Rust/Metal candidates, including noisy runs and timeouts. Before each run, record the candidate and control revisions, affected recording, guard, and advance/drop rule. Run each comparison once under the ordinary 60-second ceiling and let it finish or time out.
+
+Timestamp completed comparisons from screen start and retain the evidence as each arrives. From that single timeline, record **advance**, **drop**, or **inconclusive** at 15, 20, 30, and 60 seconds using only the evidence available by each cutoff. Carry a completed verdict forward if the screen finishes early. A verified mismatch can justify an immediate drop. Advancing requires exact outputs and a repeatable gain on the affected case with a passing guard.
+
+After 20 candidates, compare each cutoff with the full-screen verdicts. Select the shortest that agrees on at least 19 of 20, never drops a candidate the full screen advances, and saves total wall time after follow-ups. Record actual retry costs, and label estimates for hypothetical retries. Keep 60 seconds if the trial cannot establish a faster choice.
+
 ## Start with the qualified profile and field evidence
 
 - Read the [Rust/Metal performance frontier](../../../docs/performance.md#rustmetal-performance-frontier)

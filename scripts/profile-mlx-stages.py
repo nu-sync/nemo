@@ -25,6 +25,7 @@ import sys
 import threading
 import time
 
+from frontier_budget import supervise_script
 from nemo_status import control
 from speech_corpus import DEFAULT_CORPUS, load_corpus, local_file
 
@@ -275,4 +276,5 @@ def main():
 
 
 if __name__ == "__main__":
+    supervise_script()
     main()

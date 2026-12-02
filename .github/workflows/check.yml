@@ -16,6 +16,8 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Install Rust checks
         run: rustup toolchain install 1.95.0 --profile minimal --component clippy --component rustfmt
+      - name: Ensure uv is available for benchmark contract tests
+        run: command -v uv || brew install uv
       - name: Run the local check suite
         run: |
           rustup default 1.95.0

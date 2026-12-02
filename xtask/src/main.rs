@@ -225,6 +225,22 @@ fn built_executable(messages: &str) -> Result<PathBuf> {
 fn check() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     run(cargo().args(["fmt", "--all", "--check"]))?;
+    run(Command::new("uv")
+        .args([
+            "run",
+            "--no-project",
+            "--python",
+            ">=3.11",
+            "python",
+            "-m",
+            "unittest",
+            "discover",
+            "-s",
+            "scripts/tests",
+            "-p",
+            "test_frontier_budget*.py",
+        ])
+        .env_remove("NEMO_FRONTIER_DEADLINE"))?;
     run(cargo().args([
         "clippy",
         "--workspace",

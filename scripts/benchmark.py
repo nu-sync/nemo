@@ -19,6 +19,7 @@ import urllib.error
 import urllib.request
 import wave
 
+from frontier_budget import supervise_script
 
 def candidate(value):
     try:
@@ -331,4 +332,5 @@ def main():
 
 
 if __name__ == "__main__":
+    supervise_script()
     sys.exit(main())

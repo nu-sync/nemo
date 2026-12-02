@@ -42,6 +42,8 @@ for every real runtime run. Existing entry points are documented in
   Installed acoustic/visible-insertion checks are separate, potentially audible
   work: use [verify-nemo](../verify-nemo/SKILL.md) within existing authorization.
 
+For a full paired corpus qualification, put the complete command after `uv run --no-project scripts/frontier_budget.py checkpoint --reason qualification --seconds 900 --`. Pick the total budget before running. An ordinary benchmark gets 60 seconds across all visits and retries.
+
 ## Execute a bounded loop
 
 1. **Frame.** Write the workload, hypothesis, one changed variable, target fixtures,

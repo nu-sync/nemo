@@ -28,7 +28,9 @@ Run commands from the repository root.
 | 1. Save a reference | `uv run scripts/benchmark-stop.py --candidate installed --save-reference` | 13 s |
 | 2. Screen a change | `uv run scripts/benchmark-stop.py --reference` | 13 s |
 | 3. Confirm a difference | `uv run scripts/benchmark-stop.py --baseline installed` | 50 s |
-| 4. Keep a change | `uv run scripts/benchmark-stop.py --baseline installed --real-time` | 5 min |
+| 4. Keep a change | `uv run --no-project scripts/frontier_budget.py checkpoint --reason qualification --seconds 900 -- uv run scripts/benchmark-stop.py --baseline installed --real-time` | 5 min |
+
+Direct invocations have a 60-second total deadline, including waits and repeats. Use `screen --seconds N` on the wrapper for shorter tests, including fractional seconds. Exit 124 means the comparison is inconclusive.
 
 `--candidate` defaults to the checkout's helper, `scripts/mlx-runner.sh`. Use
 another launcher path in place of `installed` to compare against a different

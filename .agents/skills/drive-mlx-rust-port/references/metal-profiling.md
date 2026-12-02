@@ -277,7 +277,7 @@ require each expected arm and sample, check every ID list against
 The replay writes comparison evidence even when a reply differs. Check
 both correctness and repeatable full-request savings before pacing.
 
-When a mechanism needs more evidence, run `metal-reference-bench.swift`
+When a mechanism needs more evidence, run `uv run --no-project scripts/benchmark-metal.py`
 under comparable device conditions or collect a trace of the same layer.
 Compare actual counter windows using `check-metal-trace.py`. Passing the
 projection join means dispatch intervals are attributable to the worker.

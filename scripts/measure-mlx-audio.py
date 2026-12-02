@@ -31,6 +31,7 @@ import sys
 import time
 import wave
 
+from frontier_budget import supervise_script
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "artifacts" / "mlx-audio"
 CACHE = Path.home() / 'Library/Caches/nemo-mlx'
@@ -291,4 +292,5 @@ def main():
 
 
 if __name__ == '__main__':
+    supervise_script()
     sys.exit(main())

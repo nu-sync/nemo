@@ -202,8 +202,8 @@ Run the streaming and dense TensorOps references before or after projection
 replay. Use the same device and run one timed GPU session at a time.
 
 ```sh
-xcrun swift -O scripts/metal-reference-bench.swift all --compile-only
-xcrun swift -O scripts/metal-reference-bench.swift all --warmups 3 --repeats 9 \
+uv run --no-project scripts/benchmark-metal.py all --compile-only
+uv run --no-project scripts/benchmark-metal.py all --warmups 3 --repeats 9 \
   > "$evidence/metal-reference.json"
 ```
 

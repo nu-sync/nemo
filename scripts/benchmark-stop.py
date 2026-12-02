@@ -27,7 +27,8 @@ sample that such work disturbed.
     uv run scripts/benchmark-stop.py --candidate installed --save-reference   # once, 15 s
     uv run scripts/benchmark-stop.py --reference                              # each change, 15 s
     uv run scripts/benchmark-stop.py --baseline installed                     # both loaded now, 30 s
-    uv run scripts/benchmark-stop.py --baseline installed --real-time         # before keeping it
+    uv run --no-project scripts/frontier_budget.py checkpoint --reason qualification --seconds 900 -- \
+      uv run scripts/benchmark-stop.py --baseline installed --real-time       # before keeping it
 
 Limits. It times the helper's request, not the whole path: building the recording and
 pasting are outside it, and `--outside-request-ms` is their measured share of the goal.
@@ -61,6 +62,7 @@ import threading
 import time
 
 import gpu_state
+from frontier_budget import supervise_script
 from speech_corpus import DEFAULT_CORPUS, distribution
 from stop_workload import CAPTURE_RATE, SUITES, WORKLOAD, load_workload, prepare, recording_replay_wav, wav_bytes
 
@@ -1426,6 +1428,7 @@ def main():
 
 
 if __name__ == "__main__":
+    supervise_script()
     try:
         main()
     except RuntimeError as error:
