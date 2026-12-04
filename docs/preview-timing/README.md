@@ -88,7 +88,7 @@ After 12 seconds, both schedules offer a preview every 500 ms during
 continuous speech. The four extra previews occur once, between 10
 and 12 seconds. By Stop, both schedules made the same decision on each clip.
 
-![Before and after on eight clips. Both schedules accepted five drafts within 35 ms. One 29-second clip and both 45-second clips needed scoring and took 92 to 149 ms.](durations.svg)
+![Paired latency changes for two recordings near each of 15, 20, 30 and 45 seconds. Every wait changed by less than 10 ms.](durations.svg)
 
 - **Around 15 and 20 seconds**, all four drafts passed the final-word check.
   Every wait was under 35 ms.

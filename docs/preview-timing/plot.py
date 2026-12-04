@@ -8,12 +8,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 LIMIT = 50
-INK, MUTED = "#172b3e", "#485d6c"
-BEFORE, AFTER = "#b44716", "#006e83"
-
-
-ECDF_INK, ECDF_MUTED = "#101828", "#566274"
-ECDF_BEFORE, ECDF_AFTER = "#68788e", "#175ccf"
+INK, MUTED = "#101828", "#566274"
+BEFORE, AFTER = "#68788e", "#175ccf"
 ECDF_MAX_MS = 140
 
 
@@ -54,13 +50,13 @@ def chart(rows, group, title, subtitle):
         '<g font-family="Avenir Next, Arial, sans-serif">',
     ]
 
-    def label(px, py, text, size=18, color=ECDF_MUTED, anchor="start", weight=500):
+    def label(px, py, text, size=18, color=MUTED, anchor="start", weight=500):
         svg.append(f'<text x="{px}" y="{py}" font-size="{size}" fill="{color}" '
                    f'text-anchor="{anchor}" font-weight="{weight}">{text}</text>')
 
-    label(55, 59, title, 34, ECDF_INK, weight=600)
+    label(55, 59, title, 34, INK, weight=600)
     label(55, 91, subtitle, 20)
-    svg.append(f'<text x="48" y="270" fill="{ECDF_MUTED}" font-size="18" text-anchor="middle" '
+    svg.append(f'<text x="48" y="270" fill="{MUTED}" font-size="18" text-anchor="middle" '
                'transform="rotate(-90 48 270)">Replays finished</text>')
     for pct in (0, 25, 50, 75, 100):
         py = y(pct / 100)
@@ -72,7 +68,7 @@ def chart(rows, group, title, subtitle):
         if ms == LIMIT:
             continue
         label(x(ms), 409, ms, 16, anchor="middle")
-    label(x(LIMIT), 409, LIMIT, 16, ECDF_INK, "middle", 700)
+    label(x(LIMIT), 409, LIMIT, 16, INK, "middle", 700)
     label(x(ECDF_MAX_MS), 445, "Stop to formatted text (ms)", anchor="end")
 
     # Shade only intervals where the new curve has completed more replays.
@@ -89,8 +85,8 @@ def chart(rows, group, title, subtitle):
                'stroke-width="1.4" stroke-dasharray="2 4"/>')
 
     for name, times, color, left, dash in (
-        ("Before", before, ECDF_BEFORE, 591, ' stroke-dasharray="7 4"'),
-        ("After", after, ECDF_AFTER, 697, ""),
+        ("Before", before, BEFORE, 591, ' stroke-dasharray="7 4"'),
+        ("After", after, AFTER, 697, ""),
     ):
         width = 2.7 if dash else 3.15
         style = f'fill="none" stroke="{color}" stroke-width="{width}"{dash}'
@@ -100,12 +96,12 @@ def chart(rows, group, title, subtitle):
 
     if before_count == after_count:
         py = y(after_count / size)
-        svg.append(f'<circle cx="{threshold}" cy="{py:.3f}" r="4.5" fill="white" stroke="{ECDF_INK}" />')
-        label(threshold + 13, py + 25, f"{after_count} of {size} on both", 17, ECDF_INK)
+        svg.append(f'<circle cx="{threshold}" cy="{py:.3f}" r="4.5" fill="white" stroke="{INK}" />')
+        label(threshold + 13, py + 25, f"{after_count} of {size} on both", 17, INK)
     else:
         for count, color, fill in (
-            (before_count, ECDF_BEFORE, "white"),
-            (after_count, ECDF_AFTER, ECDF_AFTER),
+            (before_count, BEFORE, "white"),
+            (after_count, AFTER, AFTER),
         ):
             py = y(count / size)
             svg.append(f'<circle cx="{threshold}" cy="{py:.3f}" r="4.8" fill="{fill}" '
@@ -201,66 +197,73 @@ def latency_by_recording_time(rows):
 
 
 def durations(rows):
-    """Show each pair directly. Two clips per duration cannot estimate a tail."""
-    from xml.sax.saxutils import escape
+    """Show the paired change in Stop latency for the two clips near each length."""
+    targets = (15, 20, 30, 45)
+    rows = sorted(rows, key=lambda row: float(row["seconds"]))
+    pairs = {target: [] for target in targets}
+    for row in rows:
+        seconds = float(row["seconds"])
+        target = min(targets, key=lambda value: abs(value - seconds))
+        delta = float(row["after_ms"]) - float(row["before_ms"])
+        assert abs(delta) < 10
+        pairs[target].append(delta)
+    assert all(len(pair) == 2 for pair in pairs.values())
 
-    rows = sorted(rows, key=lambda r: float(r["seconds"]))
-    limit = max(75, 25 * math.ceil(max(float(r[k]) for r in rows for k in ("before_ms", "after_ms")) / 25))
-    height = 206 + 42 * len(rows)
-    svg = [f'<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="{height}" '
-           f'viewBox="0 0 1000 {height}" role="img" aria-labelledby="title desc">',
-           '<title id="title">Time from Stop to formatted text by recording length</title>',
-           '<desc id="desc">Each row compares the same audio. Orange circles show the original '
-           'schedule and teal diamonds show staggered previews. Further left is faster. '
-           'The change is the new time minus the original time.</desc>',
-           '<rect width="100%" height="100%" fill="white"/>',
-           '<g font-family="Arial, Helvetica, sans-serif">']
+    svg = [
+        '<svg xmlns="http://www.w3.org/2000/svg" width="840" height="418" '
+        'viewBox="0 0 840 418" role="img" aria-labelledby="title desc">',
+        '<title id="title">Every wait changed by less than 10 ms</title>',
+        '<desc id="desc">Eight paired replays, shown in four groups of two near 15, 20, 30 and 45 seconds. '
+        'Each bar is the new Stop-to-formatted-text time minus the original time. '
+        'Blue bars below zero are faster and gray bars above zero are slower. '
+        'The same three clips took over 50 milliseconds on both schedules.</desc>',
+        '<rect width="840" height="418" fill="white"/>',
+        '<g font-family="Avenir Next, Arial, sans-serif">',
+    ]
 
-    def label(px, py, value, size=18, color=INK, anchor="start", weight=400):
-        svg.append(f'<text x="{px}" y="{py}" font-size="{size}" fill="{color}" '
-                   f'text-anchor="{anchor}" font-weight="{weight}">{escape(str(value))}</text>')
+    def label(px, py, value, size=16, color=MUTED, weight=500, anchor="start"):
+        svg.append(f'<text x="{px:.2f}" y="{py:.2f}" font-size="{size}" fill="{color}" '
+                   f'font-weight="{weight}" text-anchor="{anchor}">{value}</text>')
 
-    def pos(ms):
-        return round(378 + ms * 277 / limit, 2)
+    def position(delta):
+        return 243 - delta * 9.7
 
-    def marker(px, py, before):
-        if before:
-            svg.append(f'<circle cx="{px}" cy="{py}" r="6" fill="{BEFORE}"/>')
-        else:
-            svg.append(f'<path d="M{px} {py-8}l8 8 -8 8 -8 -8z" fill="{AFTER}"/>')
+    def signed(value, precision):
+        return f"{value:+.{precision}f}".replace("-", "−")
 
-    label(24, 37, "The same three clips needed scoring on both schedules", 28, weight=700)
-    label(24, 67, "Two clips near each duration  ·  One replay per clip and schedule  ·  Lower is faster", 19, MUTED)
-    label(24, 108, "Audio", weight=700)
-    label(110, 108, "Recording", weight=700)
-    label(273, 108, "At Stop", weight=700)
-    label(516, 108, "Stop to formatted text (ms)", anchor="middle", weight=700)
-    for px, title, color in [(777, "Before", BEFORE), (877, "After", AFTER), (974, "Change", INK)]:
-        label(px, 108, title, color=color, anchor="end", weight=700)
-    marker(700, 101, True)
-    marker(811, 101, False)
-    bottom = 127 + 42 * len(rows)
-    for i in range(0, len(rows) + 1, 2):
-        svg.append(f'<path d="M24 {127 + 42*i}H976" stroke="#ced8df"/>')
-    for ms in range(0, limit + 1, 25 if limit <= 200 else 50):
-        style = f'stroke="{MUTED}" stroke-dasharray="5 4"' if ms == LIMIT else 'stroke="#e2e8ec"'
-        svg.append(f'<path d="M{pos(ms)} 127V{bottom}" {style}/>')
-        label(pos(ms), bottom + 25, ms, 16, MUTED, "middle", 700 if ms == LIMIT else 400)
-    for i, row in enumerate(rows):
-        py = 148 + i * 42
-        old, new = float(row["before_ms"]), float(row["after_ms"])
-        label(24, py + 6, f'{float(row["seconds"]):.2f} s', weight=700)
-        label(110, py + 6, row["recording"])
-        assert row["before_decision"] == row["after_decision"] in ("words", "score")
-        label(273, py + 6, "Score" if row["before_decision"] == "score" else "Accept")
-        svg.append(f'<path d="M{pos(old)} {py-6}L{pos(new)} {py+6}" stroke="#83939d" stroke-width="2"/>')
-        marker(pos(old), py - 6, True)
-        marker(pos(new), py + 6, False)
-        label(777, py + 6, f"{old:.2f}", color=BEFORE, anchor="end")
-        label(877, py + 6, f"{new:.2f}", color=AFTER, anchor="end")
-        change = "≈0" if abs(new - old) < 0.005 else f"{new-old:+.2f}".replace("-", "−")
-        label(974, py + 6, change, anchor="end")
-    label(24, height - 17, "All times and changes are in milliseconds. The dashed line marks 50 ms. Changes use unrounded times.", 17, MUTED)
+    label(48, 55, "Every wait changed by less than 10 ms", 34, INK, 600)
+    label(48, 86, "Eight paired replays · Stop to formatted text", 20)
+    label(48, 121, "Change (ms)")
+    for tick in (-10, -5, 0, 5, 10):
+        py = position(tick)
+        color, width = ("#aab6c8", 1.35) if tick == 0 else ("#e6ebf2", 1)
+        svg.append(f'<path d="M100 {py:.2f}H781" stroke="{color}" stroke-width="{width}"/>')
+        label(85, py + 5, signed(tick, 0) if tick else "0", 15, anchor="end")
+    label(107, position(10) - 8, "Slower", 14)
+    label(107, position(-10) + 18, "Faster", 14, AFTER)
+
+    for index, (target, pair) in enumerate(pairs.items()):
+        midpoint = 185 + index * 169
+        if index:
+            divider = midpoint - 84.5
+            svg.append(f'<path d="M{divider:.2f} {position(10):.2f}V{position(-10):.2f}" stroke="#e6ebf2"/>')
+        label(midpoint, 392, f"≈{target} s", 18, INK, 600, "middle")
+        for px, delta in zip((midpoint - 26, midpoint + 26), pair, strict=True):
+            py = position(delta)
+            faster = delta <= -.05
+            if abs(delta) < .05:
+                svg.append(f'<circle cx="{px:.2f}" cy="{position(0):.2f}" r="3.5" '
+                           f'fill="white" stroke="{BEFORE}" stroke-width="1.65"/>')
+                value = "≈0"
+            else:
+                top = min(position(0), py)
+                height = abs(py - position(0))
+                color = AFTER if faster else "#75859a"
+                svg.append(f'<rect x="{px - 8:.2f}" y="{top:.2f}" width="16" height="{height:.2f}" '
+                           f'rx="1" fill="{color}"/>')
+                value = signed(delta, 1)
+            label(px, py + (20 if faster else -10), value, 15, AFTER if faster else MUTED, 650, "middle")
+
     svg.extend(["</g>", "</svg>"])
     (HERE / "durations.svg").write_text("\n".join(svg) + "\n")
 
