@@ -1,14 +1,17 @@
 # Keeping the draft current between 10 and 12 seconds
 
-On the original schedule, continuous speech could go from 10 to 12 seconds
-without another draft. At 11.4 seconds, for example, the most recent draft
-could be missing the last 1.4 seconds of speech. All four slow recordings in the
-5–15 second benchmark ended between 10.57 and 12.00 seconds.
+Nemo Fast drafts the transcript while you speak. On the original schedule,
+it could go from 10 to 12 seconds of continuous speech without updating
+that draft. All four recordings that took over 50 ms in the 5–15 second
+benchmark ended between 10.57 and 12.00 seconds. Each needed an extra
+scoring pass after Stop.
 
-Nemo Fast now tries a preview at **10.25, 10.75, 11.25 and 11.75 seconds**.
-Busy slots can still be skipped. The quiet gate, the refresh at 12 seconds
-and the checks at Stop stay in place. A newer draft can pass the existing
-ending checks and save a final scoring pass.
+Nemo Fast now tries to update the draft at **10.25, 10.75, 11.25 and
+11.75 seconds**. If the newer draft passes the same ending checks, Nemo
+can skip that extra pass. The model, pause handling and 12-second refresh
+stay in place. Nemo can still skip a preview when busy.
+
+![On the same 12-second clip, four extra preview slots let Nemo accept the draft at Stop. The wait fell from 121.5 to 28.8 ms with identical text.](schedule.svg)
 
 ## How long did Stop take?
 
@@ -81,13 +84,13 @@ opposite order (82.62 ms before, 81.96 ms after).
 [Paired timings](timings.csv) contain the public clip IDs, timings and ending
 decisions. The first three workloads use one observation per clip per arm.
 For the repeat workload, visit 1 ran the new schedule first and visit 2 ran
-the original first. From the repository root, regenerate the charts with
+the original first. From the repository root, regenerate the four eCDFs with
 
 ```sh
 uv run --no-project docs/preview-timing/plot.py
 ```
 
-For a fresh comparison, package the parent revision and this change in
+For a fresh comparison, package the baseline (`d13e81a`) and this change in
 separate checkouts with `cargo xtask package`. Use the same prepared model
 store on the M5 Max. Set `BEFORE` and `AFTER` to the absolute paths of the
 two resulting app bundles. This runs the public workload once per arm,
