@@ -85,6 +85,17 @@ A dictation is cold when a `model_load` belongs to it. `reused_model` cannot
 tell you that: the load starts at the record request, ahead of the
 transcription request, so the field stays true even when the dictation waited.
 
+For the product goal, filter to 5–15 seconds inclusive and identify automatic
+paste dispatches. Some builds emit the same delivery fields for clipboard-only
+and Setup tests. Label mixed or uncertain samples. Report p50, p95, p99, count
+and the fraction above 50 ms. Dispatch cannot establish visible insertion.
+
+For Nemo Fast check the runtime profile and the original transcription event.
+A legacy engine label or zero hint tokens can coexist with successful streaming.
+Inspect `nemo_fast_mode`, `nemo_fast_decision`, `pending_ms` and preview work
+where available. Older hint schedules and derived gaps below apply to legacy
+helpers. Time between worker completion and delivery can also explain a miss.
+
 ## Read the tail and the previews
 
 `--tail` lists each delivered dictation above the p95 `stop_to_dispatch_ms`,

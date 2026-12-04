@@ -1,4 +1,0 @@
-interface:
-  display_name: "Push Nemo's frontier"
-  short_description: "Choose and test the next Rust/Metal latency improvement"
-  default_prompt: "Use $push-nemo-frontier to identify a measured Rust/Metal bottleneck, predict the saving and test it on both speech endings and holdouts."

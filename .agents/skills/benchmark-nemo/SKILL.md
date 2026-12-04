@@ -1,13 +1,16 @@
 ---
 name: benchmark-nemo
-description: Benchmark Nemo transcription and hill-climb latency with the frozen speech corpus, paired runtime/model experiments, WER regression checks, and preserved evidence. Use for Nemo performance baselines, p95 goals, runtime or quantization comparisons, benchmark regressions, and deciding whether an optimization is worth keeping.
+description: Measure whole-file HTTP transcription on the frozen speech corpus, compare runtimes and investigate word errors. For end-to-end Nemo Fast improvements use continuous-hill-climbing.
 ---
-# Benchmark and hill-climb Nemo
+# Benchmark whole-file transcription
+
+For [Nemo Fast](../../../docs/nemo-fast.md#measure-the-right-interval), use paced
+replay through the [autonomous workflow](../continuous-hill-climbing/SKILL.md).
 
 Improve latency without accepting lost words as a speedup. The product objective
 is in [AGENTS.md](../../../AGENTS.md): text pasted within 50 ms of Stop on 5–15
 second recordings. This harness measures **HTTP request latency**, not that
-end-to-end objective. For MLX helper changes, start with the faster
+end-to-end objective. For legacy MLX Audio helper changes, start with the faster
 [Stop benchmark](../../../docs/benchmarking.md#hill-climb-the-request-after-stop).
 Do not add an estimated paste constant or pool the equally spaced fixtures into
 a production p95.

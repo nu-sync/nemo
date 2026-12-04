@@ -1,23 +1,20 @@
 # Repeatable speech benchmarks
 
-For the agent workflow, use the [benchmark-nemo skill](../.agents/skills/benchmark-nemo/SKILL.md)
-for bounded experiments, paired accuracy/latency gates, evidence, and cleanup.
-For what the request actually does and where its milliseconds go, see
-[the inference pipeline](inference-pipeline.md).
+For autonomous work, invoke [$continuous-hill-climbing](../.agents/skills/continuous-hill-climbing/SKILL.md).
+Choose a measurement that covers the part of the [dictation experience](dictation-spec.md)
+you want to improve.
 
-Nemo's benchmark corpus covers exact file durations of **1, 5, 10, 20, 30, 40,
-50, 60, 90, 100, 200, and 300 seconds**. Each clip has an original, distinct
-passage, an English synthetic voice, a UTF-8 reference, and pinned audio/text
-hashes. Nothing is recorded through a microphone or played through a speaker.
+| Question | Where to start |
+| --- | --- |
+| How long do people actually wait? | [Live telemetry](#observe-real-usage-separately) measures Stop to paste dispatch. [Installed verification](verification.md) checks visible insertion when authorized. |
+| Did a Nemo Fast change help? | Compare isolated packaged builds with [paced replay](nemo-fast.md#measure-the-right-interval). Replay ends at formatted text. The [projection comparison](nemo-fast.md#reproduce-the-projection-comparison) illustrates a larger workload with energy, memory and transcript checks. |
+| Did the older MLX Audio helper improve? | The [Stop benchmark](#hill-climb-the-request-after-stop) targets that helper. |
+| Did a Rust/Metal change qualify? | Follow the [native controls and qualification criteria](performance.md#rustmetal-performance-frontier). |
+| How does a whole-file request behave? | The [corpus harness](../.agents/skills/benchmark-nemo/SKILL.md) measures HTTP latency on synthetic speech from 1 to 300 seconds with pinned audio and reference text. |
 
-The goal is to improve transcription latency without accepting missing words as
-a speedup. The product goal is in [AGENTS.md](../AGENTS.md#product-goal-instant-dictation):
-text pasted within 50 ms of Stop on 5–15 second recordings, at p50, p95 and p99.
-The corpus harness below measures HTTP latency. For Rust/Metal performance
-work, start with the frozen public waveforms, matched stock MLX and Rust
-replays, and the [current frontier and qualification criteria](performance.md#rustmetal-performance-frontier).
-The [Stop benchmark](#hill-climb-the-request-after-stop) screens changes
-to the MLX helper.
+For the **50 ms** target report live p50, p95 and p99 and the sample size for
+5–15 second recordings. Keep failures, cancellations and clipboard-only results
+separate. If a build cannot distinguish delivery modes, label the uncertainty.
 
 ## Experiment cycle time for Rust/Metal
 
@@ -162,7 +159,7 @@ summary.md, and any aggregate field export. Leave the evidence on disk.
 
 ## Hill-climb the request after Stop
 
-`scripts/benchmark-stop.py` times the MLX helper's final request on 24 clips sized
+`scripts/benchmark-stop.py` times the legacy MLX Audio helper's final request on 24 clips sized
 like real dictations, and fails when a transcript differs from the accepted one.
 It uses no microphone, speaker, clipboard or keystroke. The helper under test
 runs in the app's local-only sandbox and is stopped afterwards; the installed
@@ -173,7 +170,7 @@ app keeps running.
 | Save a reference | `uv run scripts/benchmark-stop.py --candidate installed --save-reference` | 15 s | Record the helper you are trying to beat, once per session |
 | Screen a change | `uv run scripts/benchmark-stop.py --reference` | 15 s | Reject a change, or mark it as promising |
 | Confirm a difference | `uv run scripts/benchmark-stop.py --baseline installed` | 50 s | Load both helpers, the baseline before and after the candidate |
-| Keep a change | `uv run scripts/benchmark-stop.py --baseline installed --real-time` | 5 min | Replay the wait before Stop; the number that counts against the goal |
+| Keep a change | `uv run scripts/benchmark-stop.py --baseline installed --real-time` | 5 min | Measure the request with previews at speaking pace |
 
 `--candidate` defaults to the checkout's `scripts/mlx-runner.sh`. `--env NAME=VALUE`
 sets the candidate helper's environment. Each run writes `results.json` and
@@ -553,6 +550,11 @@ engine's warm repeats on a clip spread more than 1.25x. The
 [November 9 comparison](engine-comparison-2026-11-09.md) is its first result.
 
 ## Observe real usage separately
+
+Use the [telemetry guide](../.agents/skills/read-nemo-telemetry/SKILL.md) to
+match the installed build and inspect individual slow dictations. Start with
+`uv run --no-project scripts/telemetry-report.py --comparison --by build`.
+For an aggregate report that also reads older logs, run the following command.
 
 ```sh
 uv run --no-project scripts/latency-report.py \

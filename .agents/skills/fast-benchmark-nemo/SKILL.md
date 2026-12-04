@@ -1,9 +1,12 @@
 ---
 name: fast-benchmark-nemo
-description: Screen and confirm a change to Nemo’s MLX helper with the warm Stop benchmark. Use for helper A/B tests, reference refreshes, paced helper comparisons, or a surprising helper verdict.
+description: Screen and confirm changes to the legacy MLX Audio helper using benchmark-stop.py and its experiment ledger. For Nemo Fast use continuous-hill-climbing.
 ---
 
-# Fast-benchmark Nemo
+# Benchmark the legacy MLX Audio helper
+
+For the preferred Nemo Fast engine, use [continuous hill climbing](../continuous-hill-climbing/SKILL.md)
+and [packaged replay](../../../docs/nemo-fast.md#measure-the-right-interval).
 
 Use this loop for changes to the MLX helper. For a Rust/Metal worker or
 controller change, use the [native replay protocol](../drive-mlx-rust-port/SKILL.md#qualify-one-change-at-a-time).
@@ -42,7 +45,7 @@ hold or improve, and text is exact. Read repeat spread alongside the
 interval. A warm screen still needs a live paired confirmation.
 
 When the change belongs to an idea recorded by
-[push-nemo-frontier](../push-nemo-frontier/SKILL.md), attach each run to it:
+the [helper ledger](references/ledger.md), attach each run to it:
 `uv run scripts/frontier.py attach I-NNN RUN_DIRECTORY`. The script reads the
 verdict and says which step comes next.
 

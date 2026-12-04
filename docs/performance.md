@@ -1,11 +1,49 @@
 # Performance on the M5 Max
 
+## Start or resume a session
+
+Open a chat in this checkout and invoke
+[$continuous-hill-climbing](../.agents/skills/continuous-hill-climbing/SKILL.md).
+On its own it works for up to an hour. You can give it a duration or a focus.
+
+```text
+$continuous-hill-climbing for 30 minutes
+$continuous-hill-climbing overnight, focusing on delays after inference
+```
+
+Keep using Nemo. The agent tests locally and leaves candidates for review.
+The next session reads `artifacts/performance/hill-climbing/current.md` in the
+primary checkout. The handoff and experiment history stay on this Mac.
+
+## Where to start
+
+[Nemo Fast](nemo-fast.md) is the preferred engine.
+Start with recent [live measurements](benchmarking.md#observe-real-usage-separately)
+from the installed build. The [dictation spec](dictation-spec.md) defines success
+and the [performance mapping](performance-mapping.md) connects each delay to code.
+
+For 5–15 second recordings, aim for **50 ms or less from Stop to paste dispatch**
+at p50, p95 and p99. Once all three hold, track how often people still wait
+longer, how long they wait and why. Protect accuracy, reliability and the gains
+already measured. Look for improvements in readiness, longer recordings, energy
+and memory as well.
+
+### What the Fast replay tells us
+
+In the [December 4 packed run](nemo-fast.md#what-the-extra-11-gb-bought-on-the-m5-max),
+24 paced recordings took **20.1 / 103.0 / 112.8 ms** at p50 / p95 / p99 from
+Stop to formatted text. Four needed extra scoring. The slowest observation
+sets p99 here. Use this as a clue when investigating similar delays. Only live
+dispatch measurements can establish whether the installed app meets the goal.
+
+The sections below preserve earlier experiments and their original controls.
+Check the engine, build and timing boundary before reusing a result.
+
 ## Rust/Metal performance frontier
 
-Nemo's primary performance work is reducing the Rust/Metal path to **50 ms
-from Stop to paste dispatch** at p50, p95 and p99 for 5–15 s dictations.
-Stock MLX-Audio with MLX 0.32.4 remains the default engine and the reference
-for latency, greedy tokens and exact text. The qualified one-pass Rust profile
+For work specifically on the native port, the December campaign used stock
+MLX Audio with MLX 0.32.4 as its reference for latency, greedy tokens and exact
+text. The qualified one-pass Rust profile
 verifies eligible terminal drafts and hands other requests to MLX. The
 experimental continuation profile can keep the accepted prefix and score
 the rest of a draft after correcting a token. The December 1 research

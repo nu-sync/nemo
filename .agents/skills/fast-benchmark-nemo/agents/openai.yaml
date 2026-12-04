@@ -1,4 +1,4 @@
 interface:
-  display_name: "Fast-benchmark Nemo"
+  display_name: "Benchmark legacy MLX Audio"
   short_description: "Screen an MLX helper change with the warm Stop benchmark"
-  default_prompt: "Use $fast-benchmark-nemo to screen my MLX helper change and check whether its transcripts match the reference."
+  default_prompt: "Use $fast-benchmark-nemo to screen my legacy MLX Audio change and check its transcripts against the reference."

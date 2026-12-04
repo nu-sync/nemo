@@ -10,6 +10,12 @@ at a time. On the maintainer's MacBook, use saved speech files exclusively for
 experiments. Leave the speakers, microphone, clipboard, foreground app and
 dictation shortcut alone. Run commands from the repository root.
 
+For a full session use [continuous hill climbing](../continuous-hill-climbing/SKILL.md).
+For Nemo Fast, trace the [rolling runtime](../../../scripts/nemo_fast/rolling.py)
+and use [packaged replay](../../../docs/nemo-fast.md#measure-the-right-interval).
+The MLX Audio profiler, Stop benchmark and historical thresholds below apply
+to the older helper. Use a matched Fast control for current product decisions.
+
 ## Establish the baseline
 
 The reference MacBook Pro is a Mac17,6 with an M5 Max, 18 CPU cores, 40 GPU
@@ -59,7 +65,7 @@ For a bandwidth hypothesis, count the weights actually read across verification
 passes and compare against measured bandwidth on this machine. For speculation,
 record proposed and accepted tokens, verification passes and emitted length.
 Trace the actual engine launch and request timing in [the Rust backend](../../../src/backend.rs).
-For MLX, follow the [bundled helper](../../../scripts/mlx-serve.py) into the
+For legacy MLX Audio, follow the [bundled helper](../../../scripts/mlx-serve.py) into the
 decoder shipped with that bundle. A helper-only change can alter latency while
 the Rust controller payload stays identical.
 

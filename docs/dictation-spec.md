@@ -9,6 +9,8 @@ This is the intended behavior of interactive dictation on Mac. The streaming
 requirements apply to Nemo Fast, using NVIDIA Nemotron 3.5 Transcribe 30B-A4B.
 The 50 ms goal and quality criteria below are acceptance targets. Current
 results and known differences are documented in [Nemo Fast](nemo-fast.md).
+See the [performance mapping](performance-mapping.md) to find the code behind
+each part of the interaction and decide where to improve it.
 
 ## The everyday interaction
 

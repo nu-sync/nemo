@@ -15,7 +15,7 @@ runs, and close the idea with its measured outcome.
     uv run scripts/frontier.py status        # open ideas and what each needs next
     uv run scripts/frontier.py render        # rewrite the tables in the ledger
 
-Records live in `.agents/skills/push-nemo-frontier/references/ideas.jsonl`, one idea a
+Records live in `.agents/skills/fast-benchmark-nemo/references/ideas.jsonl`, one idea a
 line, and `ledger.md` beside it is rendered from them.
 """
 
@@ -26,7 +26,7 @@ from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-REFERENCES = ROOT / ".agents/skills/push-nemo-frontier/references"
+REFERENCES = ROOT / ".agents/skills/fast-benchmark-nemo/references"
 IDEAS = REFERENCES / "ideas.jsonl"
 LEDGER = REFERENCES / "ledger.md"
 START, END = "<!-- ideas:start -->", "<!-- ideas:end -->"

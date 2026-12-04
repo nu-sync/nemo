@@ -1,4 +1,0 @@
-interface:
-  display_name: "Drive Nemo's frontier"
-  short_description: "Run Nemo's Rust/Metal performance session end to end"
-  default_prompt: "Use $drive-nemo-frontier to run the next Rust/Metal performance session, compare it with stock MLX and report the exactness and latency results."
