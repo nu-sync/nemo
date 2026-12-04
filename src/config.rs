@@ -143,6 +143,9 @@ pub struct Config {
     pub encoder_batch_size: u32,
     pub max_recording_seconds: u64,
     pub paste: bool,
+    /// Keep draft text off screen while sharing a display.
+    #[serde(skip_serializing_if = "is_default")]
+    pub hide_live_draft: bool,
     #[serde(skip_serializing_if = "is_default")]
     pub keep_recent_recordings: bool,
     #[serde(skip_serializing_if = "is_default")]
@@ -187,6 +190,7 @@ impl Default for Config {
             encoder_batch_size: 1,
             max_recording_seconds: 120,
             paste: true,
+            hide_live_draft: false,
             keep_recent_recordings: false,
             remove_trailing_period: false,
             sound_pack: crate::sounds::SoundPack::default(),
@@ -240,7 +244,18 @@ pub fn path() -> PathBuf {
     data_dir().join("config.toml")
 }
 
+pub const FAST_LIMIT: std::time::Duration = std::time::Duration::from_millis(999_990);
+
 impl Config {
+    pub fn recording_limit(&self) -> std::time::Duration {
+        let limit = if self.uses_bundled_fast() {
+            FAST_LIMIT
+        } else {
+            std::time::Duration::from_secs(300)
+        };
+        std::time::Duration::from_secs(self.max_recording_seconds).min(limit)
+    }
+
     pub fn idle_seconds(&self) -> u64 {
         self.idle_unload_seconds.unwrap_or(match self.backend {
             Backend::MlxAudio => 20 * 60,
@@ -299,8 +314,8 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            (1..=300).contains(&self.max_recording_seconds),
-            "max_recording_seconds must be 1–300"
+            (1..=1000).contains(&self.max_recording_seconds),
+            "max_recording_seconds must be 1–1000"
         );
         ensure!(
             self.inference_threads <= 256,
@@ -700,6 +715,18 @@ mod tests {
     }
 
     #[test]
+    fn fast_deadline_caps_at_hundredths_and_respects_shorter_limits() {
+        let mut c = Config::fresh_install();
+        c.max_recording_seconds = 1000;
+        c.validate().unwrap();
+        assert_eq!(c.recording_limit().as_millis(), 999_990);
+        c.nemo_fast = false;
+        assert_eq!(c.recording_limit().as_secs(), 300);
+        c.max_recording_seconds = 42;
+        assert_eq!(c.recording_limit().as_secs(), 42);
+    }
+
+    #[test]
     fn existing_configuration_keeps_inference_defaults() {
         let config: Config = toml::from_str(
             "hotkey = 'RightOption'\nmodel = '/models/decoder.gguf'\nruntime = '/runtime/nemo-speech'\nidle_unload_seconds = 60\nmax_recording_seconds = 120\npaste = true\n",
@@ -707,6 +734,7 @@ mod tests {
         .unwrap();
         config.validate().unwrap();
         assert!(!config.remove_trailing_period);
+        assert!(!config.hide_live_draft);
         assert_eq!(config.sound_pack, crate::sounds::SoundPack::HandyMarimba);
         assert!(!config.preload_model);
         assert!(!config.model_warmup);

@@ -4,6 +4,7 @@ use super::Backend;
 use crate::audio::{self, RecordingPreview};
 use reqwest::blocking::Client;
 use std::{
+    io::Read,
     sync::{Arc, Weak, mpsc},
     thread,
     time::Duration,
@@ -71,18 +72,32 @@ fn send(
             break;
         };
         let sent = post("chunk")
+            .header("X-Nemo-Draft", "1")
             .header("X-Nemo-Offset", offset)
             .header("Content-Type", "audio/wav")
             .body(wav)
             .send();
         // Consume the acknowledgement so the next update can reuse the socket.
-        if !sent.is_ok_and(|mut response| {
-            response.status().is_success() && response.copy_to(&mut std::io::sink()).is_ok()
-        }) {
-            // Delivery is uncertain. Stop always supplies the authoritative WAV.
+        let Ok(response) = sent.and_then(|r| r.error_for_status()) else {
+            break;
+        };
+        let mut body = Vec::new();
+        if response.take(256 * 1024).read_to_end(&mut body).is_err() {
             break;
         }
+        if let Some(current) = recording.upgrade() {
+            // Older helpers return {}. An absent or malformed draft is display-only.
+            let ack = serde_json::from_slice::<serde_json::Value>(&body).ok();
+            let ack = ack.unwrap_or_default();
+            current.set_draft(
+                ack["draft"].as_str().unwrap_or(""),
+                ack["busy"].as_bool().unwrap_or(false),
+            );
+        }
         offset += samples.len();
+    }
+    if let Some(current) = recording.upgrade() {
+        current.set_draft("", false);
     }
     // A failed chunk must not close the ID before the authoritative final
     // request arrives. Drain notifications until the last hint is dropped.
@@ -146,7 +161,17 @@ mod tests {
                 } else {
                     "200 OK"
                 };
-                write!(socket, "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 13\r\n\r\n{{\"text\":\"ok\"}}").unwrap();
+                let reply = if headers.starts_with("POST /v1/audio/chunk ") {
+                    r#"{"draft":"still speaking","busy":true}"#
+                } else {
+                    r#"{"text":"ok"}"#
+                };
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
                 tx.send(Request { headers, body }).unwrap();
                 if cancel {
                     return;
@@ -184,6 +209,7 @@ mod tests {
                     .contains(&format!("authorization: Bearer {key}"))
             );
             assert!(req.headers.contains(&session));
+            assert!(req.headers.contains("x-nemo-draft: 1\r\n"));
             assert!(
                 req.headers
                     .contains(&format!("x-nemo-offset: {offset}\r\n"))
@@ -192,6 +218,12 @@ mod tests {
             pcm.extend_from_slice(&req.body[44..]);
             samples.lock().unwrap().extend(vec![-0.3; 2205]);
         }
+        let deadline = Instant::now() + WAIT;
+        while recording.draft().0.is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(recording.draft(), (Arc::from("still speaking"), true));
+        assert!(RecordingPreview::new(&samples, 44100).draft().0.is_empty());
         let ready = recording.ready();
         drop(recording);
         let hint = ready.for_frames(6615);

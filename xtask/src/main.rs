@@ -31,6 +31,9 @@ enum Task {
     Package {
         #[arg(long)]
         output: Option<PathBuf>,
+        /// Include the local WAV demonstration and frame exporter.
+        #[arg(long)]
+        preview_tools: bool,
     },
     /// Build and safely update the installed application, then confirm the running build.
     Install {
@@ -84,8 +87,11 @@ fn execute() -> Result<()> {
             println!("{}", timed("Runtime", || native::build(&root))?.display());
             Ok(())
         }
-        Task::Package { output } => {
-            let binary = timed("Build", build)?;
+        Task::Package {
+            output,
+            preview_tools,
+        } => {
+            let binary = timed("Build", || build_with_tools(preview_tools))?;
             let destination = destination(None)?;
             let mut options = package_options(&root, binary, output)?;
             if options.sign_identity.is_none() {
@@ -189,9 +195,17 @@ fn workspace_root() -> Result<PathBuf> {
 }
 
 fn build() -> Result<PathBuf> {
-    let result = cargo()
+    build_with_tools(false)
+}
+
+fn build_with_tools(preview_tools: bool) -> Result<PathBuf> {
+    let mut command = cargo();
+    command.arg("build");
+    if preview_tools {
+        command.args(["--features", "nemo-dictate/preview-tools"]);
+    }
+    let result = command
         .args([
-            "build",
             "--release",
             "--locked",
             "-p",

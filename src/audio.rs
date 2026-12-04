@@ -243,6 +243,8 @@ pub struct RecordingPreview {
     submitted: AtomicUsize,
     pub(crate) id: usize,
     pub(crate) stream: OnceLock<crate::backend::Stream>,
+    // Owned only by this recording. Never used for finalization or delivery.
+    draft: Mutex<(Arc<str>, bool)>,
     latest_pause: AtomicUsize,
     latest_scheduled: AtomicUsize,
     in_flight: AtomicBool,
@@ -337,6 +339,7 @@ impl RecordingPreview {
             samples: Arc::downgrade(samples),
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             stream: OnceLock::new(),
+            draft: Mutex::default(),
             latest_pause: AtomicUsize::new(0),
             latest_scheduled: AtomicUsize::new(0),
             sample_rate,
@@ -344,6 +347,18 @@ impl RecordingPreview {
             in_flight: AtomicBool::new(false),
             tokens: Default::default(),
         })
+    }
+
+    pub fn draft(&self) -> (Arc<str>, bool) {
+        self.draft.lock().unwrap().clone()
+    }
+
+    pub(crate) fn set_draft(&self, text: &str, busy: bool) {
+        let mut current = self.draft.lock().unwrap();
+        if current.0.as_ref() != text {
+            current.0 = Arc::from(text);
+        }
+        current.1 = busy;
     }
 
     pub(crate) fn tail(&self, offset: usize) -> Option<(Vec<f32>, u32)> {
@@ -481,9 +496,13 @@ impl RecordingPreview {
     }
 }
 
+fn frame_limit(rate: u32, limit: std::time::Duration) -> usize {
+    (u128::from(rate) * limit.as_millis() / 1000) as usize
+}
+
 impl Recording {
     pub fn start(
-        max_seconds: u64,
+        limit: std::time::Duration,
         selected: Option<&Microphone>,
         on_recording_work: Option<RecordingCallback>,
     ) -> Result<Self> {
@@ -491,7 +510,7 @@ impl Recording {
         let microphone = inputs
             .resolve(selected)
             .context("No microphone available. Connect one or choose an input in Nemo Settings")?;
-        match Self::open(max_seconds, microphone, on_recording_work.clone()) {
+        match Self::open(limit, microphone, on_recording_work.clone()) {
             Ok(recording) => Ok(recording),
             Err(error) => {
                 // macOS may have changed the default while the first input was opening.
@@ -502,7 +521,7 @@ impl Recording {
                     .filter(|device| device.id != microphone.id);
                 if let Some(fallback) = fallback {
                     eprintln!("Could not open {}: {error:#}", microphone.name);
-                    return Self::open(max_seconds, fallback, on_recording_work)
+                    return Self::open(limit, fallback, on_recording_work)
                         .with_context(|| format!("Could not open {}", fallback.name));
                 }
                 Err(error).with_context(|| {
@@ -516,7 +535,7 @@ impl Recording {
     }
 
     fn open(
-        max_seconds: u64,
+        limit: std::time::Duration,
         microphone: &Microphone,
         on_recording_work: Option<RecordingCallback>,
     ) -> Result<Self> {
@@ -539,7 +558,7 @@ impl Recording {
             .as_ref()
             .map(|_| RecordingPreview::new(&samples, sample_rate));
         let notify = on_recording_work.zip(preview.as_ref().map(Arc::downgrade));
-        let cap = sample_rate as usize * max_seconds as usize;
+        let cap = frame_limit(sample_rate, limit);
         let stream = match supported.sample_format() {
             cpal::SampleFormat::F32 => {
                 build::<f32>(&device, &config, &samples, &error, &level, cap, notify)?
@@ -859,6 +878,13 @@ mod tests {
     }
 
     #[test]
+    fn capture_never_exceeds_the_last_displayable_hundredth() {
+        assert_eq!(frame_limit(48_000, crate::config::FAST_LIMIT), 47_999_520);
+        assert_eq!(frame_limit(44_100, crate::config::FAST_LIMIT), 44_099_559);
+        assert_eq!(frame_limit(192_000, crate::config::FAST_LIMIT), 191_998_080);
+    }
+
+    #[test]
     #[ignore = "requires an available microphone and macOS microphone permission"]
     fn real_microphone_opens_by_id_and_automatically_falls_back() {
         let inputs = Inputs::current().unwrap();
@@ -871,7 +897,8 @@ mod tests {
             "Disconnected test input",
         );
         for selection in [Some(&missing), None, Some(default)] {
-            let recording = Recording::start(1, selection, None).unwrap();
+            let recording =
+                Recording::start(std::time::Duration::from_secs(1), selection, None).unwrap();
             assert_eq!(recording.microphone.id, default.id);
             std::thread::sleep(std::time::Duration::from_millis(400));
             assert!(recording.error().is_none(), "{:?}", recording.error());

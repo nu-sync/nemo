@@ -17,7 +17,7 @@ from . import Engine
 CHUNK = "/v1/audio/chunk"
 FINAL = "/v1/audio/transcriptions"
 CANCEL = "/v1/audio/cancel"
-MAX_BODY = 256 * 1024 * 1024
+MAX_BODY = 384 * 1024 * 1024
 
 
 class Stale(Exception):
@@ -92,7 +92,7 @@ class Sessions:
                 self.engine.cancel()
             self.latest, self.phase = sid, "closed"
 
-    def chunk(self, sid, offset, rate, pcm):
+    def chunk(self, sid, offset, rate, pcm, *, show_draft=False):
         with self.lock:
             self._select(sid)
             if self.phase == "whole":
@@ -103,10 +103,12 @@ class Sessions:
                 self.phase = "whole"
                 return
             if self.phase == "new":
-                self.engine.start(rate)
+                self.engine.start(rate, show_draft=show_draft)
                 self.phase, self.rate = "active", rate
             self.engine.push_audio(pcm)
             self.frames += len(pcm) // 2
+            if show_draft:
+                return self.engine.draft()
 
     def reject_chunk(self, sid):
         """Lost or malformed input makes this session whole-only until its final WAV."""
@@ -199,7 +201,11 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("Incomplete request")
             sessions = self.server.sessions
             if self.path == CHUNK:
-                sessions.chunk(sid, number(self.one("X-Nemo-Offset")), *waveform(body))
+                show = self.one("X-Nemo-Draft") == "1"
+                state = sessions.chunk(sid, number(self.one("X-Nemo-Offset")), *waveform(body),
+                                       show_draft=show)
+                text, busy = state or ("", False)
+                return self.reply(200, {"draft": text, "busy": busy} if show else {})
             elif self.path == CANCEL:
                 if body:
                     raise ValueError("Expected an empty cancellation")

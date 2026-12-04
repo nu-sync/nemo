@@ -93,6 +93,15 @@ enum Command {
     },
     /// Run the menu bar daemon directly, without installing an app.
     Run,
+    #[cfg(feature = "preview-tools")]
+    /// Try one live draft without hotkeys, paste, or a daemon. Optionally replay a WAV.
+    PreviewDictation {
+        #[arg(long)]
+        wav: Option<PathBuf>,
+        /// Render WAV drafts offscreen as PNGs for inspection.
+        #[arg(long, requires = "wav")]
+        frames: Option<PathBuf>,
+    },
     /// Preview the recording indicator without microphone access or sound.
     PreviewIndicator {
         /// Save a PNG of each visible phase in this directory.
@@ -558,6 +567,8 @@ fn execute() -> Result<()> {
             unreachable!()
         }
         Command::Run => run(config),
+        #[cfg(feature = "preview-tools")]
+        Command::PreviewDictation { wav, frames } => indicator::demo(config, wav, frames),
         Command::CopyLast => checked_control("copy-last", &["copied"]),
         Command::SaveNextRecording => {
             let response = control::send("save-next-recording")?;
@@ -975,13 +986,13 @@ fn startup_action(config: &Config) -> Option<&'static str> {
 fn start_recording(
     proxy: tao::event_loop::EventLoopProxy<Event>,
     id: u64,
-    seconds: u64,
+    limit: Duration,
     microphone: Option<audio::Microphone>,
     on_recording_work: Option<audio::RecordingCallback>,
 ) {
     let requested = Instant::now();
     thread::spawn(move || {
-        let result = audio::Recording::start(seconds, microphone.as_ref(), on_recording_work);
+        let result = audio::Recording::start(limit, microphone.as_ref(), on_recording_work);
         telemetry::emit_result(
             "capture_start",
             &result,
@@ -1330,7 +1341,7 @@ fn run(mut config: Config) -> Result<()> {
             "stay_loaded_while_present": config.stays_loaded_while_present(),
             "preload_model": config.preload_model,
             "paste": config.paste,
-            "max_recording_seconds": config.max_recording_seconds,
+            "max_recording_seconds": config.recording_limit().as_secs_f64(),
         }),
     );
     let socket_status = status.clone();
@@ -1546,8 +1557,27 @@ fn run(mut config: Config) -> Result<()> {
         cancel_item.set_enabled(!matches!(state, State::Idle));
         warm_item.set_enabled(matches!(state, State::Idle));
     };
+    let hide_live_draft = config.hide_live_draft;
     let mut animate_indicator = move |state: &State| {
         indicator.set_phase(state.indicator_phase());
+        if let State::Recording { audio, started, .. } = state {
+            let (text, busy) = audio
+                .preview
+                .as_ref()
+                .map(|p| p.draft())
+                .unwrap_or_default();
+            indicator.recording(
+                *started,
+                (
+                    if hide_live_draft {
+                        Default::default()
+                    } else {
+                        text
+                    },
+                    busy,
+                ),
+            );
+        }
         indicator.animate(|| match state {
             State::Recording { audio, .. } => audio.take_level(),
             _ => 0.0,
@@ -2104,7 +2134,7 @@ fn run(mut config: Config) -> Result<()> {
             }
             TaoEvent::NewEvents(tao::event::StartCause::ResumeTimeReached { .. }) => match &state {
                 State::Recording { started, .. }
-                    if started.elapsed() >= Duration::from_secs(config.max_recording_seconds) =>
+                    if started.elapsed() >= config.recording_limit() =>
                 {
                     Some("toggle".into())
                 }
@@ -2265,7 +2295,7 @@ fn run(mut config: Config) -> Result<()> {
         }
         let deadline = match &state {
             State::Recording { started, .. } => next_permissions_check
-                .min(*started + Duration::from_secs(config.max_recording_seconds)),
+                .min(*started + config.recording_limit()),
             _ => next_permissions_check,
         };
         let frame = animate_indicator(&state);
@@ -2419,9 +2449,9 @@ fn run(mut config: Config) -> Result<()> {
                         }
                         set_status("Opening microphone");
                         let proxy = recording_proxy.clone();
-                        let seconds = config.max_recording_seconds;
+                        let limit = config.recording_limit();
                         let microphone = config.microphone.clone();
-                        start_recording(proxy, id, seconds, microphone, on_recording_work.clone());
+                        start_recording(proxy, id, limit, microphone, on_recording_work.clone());
                     }
                     State::Recording {
                         mut audio, canceled, ..
@@ -2479,7 +2509,7 @@ fn run(mut config: Config) -> Result<()> {
         if !matches!(*flow, ControlFlow::Exit) {
             let deadline = match &state {
                 State::Recording { started, .. } => next_permissions_check
-                    .min(*started + Duration::from_secs(config.max_recording_seconds)),
+                    .min(*started + config.recording_limit()),
                 _ => next_permissions_check,
             };
             *flow = ControlFlow::WaitUntil(frame.map_or(deadline, |frame| frame.min(deadline)));
