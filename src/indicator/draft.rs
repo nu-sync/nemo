@@ -199,6 +199,10 @@ impl Draft {
         Some(size)
     }
 
+    pub fn set_origin(&self, y: f64) {
+        self.clip.setFrameOrigin(NSPoint::new(0., y));
+    }
+
     // Reveal a wrapping line from the top, keeping the controls stationary.
     // Text is measured only when it changes, never on animation ticks.
     fn reveal_height(&self, height: f64, target: f64) -> NSSize {

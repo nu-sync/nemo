@@ -321,6 +321,10 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         ensure!(
+            (crate::theme::Theme::MIN_OPACITY..=100).contains(&self.theme.opacity_percent),
+            "theme.opacity_percent must be 25–100"
+        );
+        ensure!(
             (1..=1000).contains(&self.max_recording_seconds),
             "max_recording_seconds must be 1–1000"
         );
@@ -816,6 +820,40 @@ mod tests {
         let restored: Config = toml::from_str(&serialized).unwrap();
         restored.validate().unwrap();
         assert_eq!(toml::to_string_pretty(&restored).unwrap(), serialized);
+    }
+
+    #[test]
+    fn recording_appearance_has_compatible_defaults_and_bounds() {
+        use crate::theme::{BarSize, Position};
+        let old: Config = toml::from_str("[theme]\npreset = 'cloud'").unwrap();
+        assert_eq!(old.theme.position, Position::Bottom);
+        assert_eq!(old.theme.bar_size, BarSize::Medium);
+        assert_eq!(old.theme.bar_size.scale(), 0.875);
+        assert_eq!(old.theme.alpha(), 1.);
+        let saved = toml::to_string(&old.theme).unwrap();
+        assert!(!saved.contains("bar_size"));
+        assert!(!saved.contains("position") && !saved.contains("opacity_percent"));
+        for percent in [0, 24, 25, 63, 100, 101] {
+            let config: Config = toml::from_str(&format!(
+                "[theme]\nposition = 'top'\nopacity_percent = {percent}"
+            ))
+            .unwrap();
+            assert_eq!(config.validate().is_ok(), (25..=100).contains(&percent));
+            assert_eq!(config.theme.position, Position::Top);
+            assert_eq!(config.theme.alpha(), f64::from(percent) / 100.);
+        }
+        assert!(toml::from_str::<Config>("[theme]\nposition = 'left'").is_err());
+        assert!(toml::from_str::<Config>("[theme]\nbar_size = 'tiny'").is_err());
+    }
+
+    #[test]
+    fn bar_size_scales_the_panel_independently_of_draft_text_size() {
+        use crate::theme::{BarSize, Size};
+        let config: Config = toml::from_str("[theme]\nbar_size = 'small'\nsize = 'large'").unwrap();
+        assert_eq!(config.theme.bar_size.scale(), 0.75);
+        assert_eq!(config.theme.style().size, Size::Large);
+        assert_eq!(BarSize::Medium.scale(), 0.875);
+        assert_eq!(BarSize::Large.scale(), 1.);
     }
 
     #[test]

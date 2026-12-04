@@ -49,6 +49,10 @@ impl Sample {
         }
     }
 
+    pub fn view(&self) -> &NSView {
+        self.overlay.view()
+    }
+
     pub fn animate(&mut self) -> Option<Instant> {
         let start = self.started?;
         let now = Instant::now();
@@ -74,14 +78,11 @@ impl Sample {
                 .draft
                 .update((*words).into(), now, playing && !overlay.theme.instant_text);
             let size = overlay.layout(143.);
-            overlay.view.setFrame(NSRect::new(
-                NSPoint::new(crate::window_style::GUTTER, 323.),
-                size,
-            ));
+            place(overlay, size);
             overlay.refresh_status();
         }
-        if let Some(size) = overlay.draft.animate(now) {
-            overlay.view.setFrameSize(size);
+        if let Some(size) = overlay.animate_draft(now) {
+            place(overlay, size);
         }
         overlay
             .timer
@@ -95,4 +96,15 @@ impl Sample {
         }
         overlay.view.setNeedsDisplay(true);
     }
+}
+
+fn place(overlay: &Overlay, size: NSSize) {
+    let y = match overlay.theme.position {
+        Position::Bottom => 323.,
+        Position::Top => 323. + 143. - size.height,
+    };
+    overlay.view().setFrame(NSRect::new(
+        NSPoint::new((crate::window_style::WIDTH - size.width) / 2., y),
+        size,
+    ));
 }

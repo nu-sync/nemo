@@ -28,7 +28,7 @@ mod draft;
 mod drawing;
 mod sample;
 use crate::{
-    theme::{Style, Theme},
+    theme::{BarSize, Position, Style, Theme},
     window_style::frame,
 };
 pub(crate) use drawing::swatch;
@@ -80,6 +80,7 @@ fn displayed_level(rms: f32) -> f32 {
 }
 
 struct Frame {
+    strip_y: f64,
     style: Style,
     phase: Phase,
     levels: [f32; WAVE_BARS],
@@ -90,6 +91,7 @@ struct Frame {
 impl Frame {
     fn new(phase: Phase) -> Self {
         Self {
+            strip_y: 0.,
             phase,
             style: Theme::default().style(),
             levels: [0.0; WAVE_BARS],
@@ -275,7 +277,9 @@ fn field(view: &NSView, title: &str, size: f64) -> Retained<NSTextField> {
 
 // Settings embeds the very same views, with sample data and local actions.
 pub(crate) struct Overlay {
+    container: Retained<NSView>,
     view: Retained<IndicatorView>,
+    controls: Retained<NSView>,
     draft: draft::Draft,
     label: Retained<NSTextField>,
     timer: Retained<NSTextField>,
@@ -288,28 +292,34 @@ pub(crate) struct Overlay {
 impl Overlay {
     pub fn new(mtm: MainThreadMarker, on_action: impl Fn(Action) + 'static) -> Self {
         let bounds = NSRect::new(NSPoint::new(0., 0.), SIZE);
+        let container = NSView::initWithFrame(NSView::alloc(mtm), bounds);
         let view = IndicatorView::alloc(mtm).set_ivars(RefCell::new(Frame::new(Phase::Hidden)));
         let view: Retained<IndicatorView> = unsafe { msg_send![super(view),initWithFrame:bounds] };
-        let label = field(&view, "Transcribing", 13.);
+        container.addSubview(&view);
+        let controls = NSView::initWithFrame(NSView::alloc(mtm), bounds);
+        view.addSubview(&controls);
+        let label = field(&controls, "Transcribing", 13.);
         label.setFrame(frame(36., FOOT / 2. - 9., WIDTH - 90., 18.));
-        let timer = field(&view, "", 13.);
+        let timer = field(&controls, "", 13.);
 
         timer.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
             13.,
             unsafe { NSFontWeightMedium },
         )));
         timer.setAccessibilityLabel(Some(&NSString::from_str("Recording duration in seconds")));
-        let activity = field(&view, "Listening", 12.);
+        let activity = field(&controls, "Listening", 12.);
         activity.setAccessibilityLabel(Some(&NSString::from_str("Draft processing")));
         let action: Rc<dyn Fn(Action)> = Rc::new(on_action);
         let stop = IndicatorButton::new(Action::Stop, action.clone(), mtm);
         let cancel = IndicatorButton::new(Action::Cancel, action, mtm);
         cancel.setFrame(frame(WIDTH - 42., FOOT / 2. - 16., 32., 32.));
-        view.addSubview(&stop);
-        view.addSubview(&cancel);
+        controls.addSubview(&stop);
+        controls.addSubview(&cancel);
         let draft = draft::Draft::new(&view);
         let mut result = Self {
+            container,
             view,
+            controls,
             draft,
             label,
             timer,
@@ -324,7 +334,7 @@ impl Overlay {
     }
 
     pub fn view(&self) -> &NSView {
-        &self.view
+        &self.container
     }
 
     pub fn configure(&mut self, theme: Theme) {
@@ -388,9 +398,45 @@ impl Overlay {
     }
 
     fn layout(&mut self, limit: f64) -> NSSize {
-        let height = self.draft.layout(WIDTH, FOOT, limit);
+        let height = self
+            .draft
+            .layout(WIDTH, FOOT, limit / self.theme.bar_size.scale());
+        self.arrange(height)
+    }
+
+    fn animate_draft(&mut self, now: Instant) -> Option<NSSize> {
+        let size = self.draft.animate(now)?;
+        Some(self.arrange(size.height))
+    }
+
+    // Keep the buttons against the chosen screen edge throughout a line wrap.
+    fn arrange(&self, height: f64) -> NSSize {
+        let (strip_y, draft_y) = match self.theme.position {
+            Position::Bottom => (0., FOOT),
+            Position::Top => (height - FOOT, 0.),
+        };
+        self.controls.setFrameOrigin(NSPoint::new(0., strip_y));
+        self.draft.set_origin(draft_y);
+        self.view.ivars().borrow_mut().strip_y = strip_y;
+        self.fit(height)
+    }
+
+    // Lay out in the original coordinates. AppKit scales native text, drawing,
+    // scrolling and hit testing together. Round only the outer window height.
+    fn fit(&self, height: f64) -> NSSize {
+        let scale = self.theme.bar_size.scale();
+        let scaled = height * scale;
+        let y = match self.theme.position {
+            Position::Bottom => 0.,
+            Position::Top => scaled.ceil() - scaled,
+        };
+        let target = frame(0., y, WIDTH * scale, scaled);
+        if self.view.frame() != target {
+            self.view.setFrame(target);
+            self.view.setBoundsSize(NSSize::new(WIDTH, height));
+        }
         self.view.setNeedsDisplay(true);
-        NSSize::new(WIDTH, height)
+        NSSize::new(WIDTH * scale, scaled.ceil())
     }
 
     fn tick(&mut self, elapsed: Duration, level: f32) {
@@ -429,6 +475,11 @@ impl Indicator {
     }
 
     pub fn set_theme(&mut self, theme: Theme) {
+        // Changing transparency alone should leave an in-progress wrap alone.
+        if self.overlay.theme.opacity_percent != theme.opacity_percent {
+            self.panel.setAlphaValue(theme.alpha());
+            self.overlay.theme.opacity_percent = theme.opacity_percent;
+        }
         if self.overlay.theme != theme {
             self.overlay.configure(theme);
             self.layout();
@@ -436,20 +487,30 @@ impl Indicator {
     }
 
     fn layout(&mut self) {
-        let origin = self.panel.frame().origin;
-        let limit = self.panel.screen().map_or(700., |s| {
-            let screen = s.visibleFrame();
-            screen.origin.y + screen.size.height - origin.y - 12.
-        });
+        self.layout_on(self.panel.screen().map(|s| s.visibleFrame()));
+    }
+
+    fn layout_on(&mut self, visible: Option<NSRect>) {
+        let limit = visible.map_or(700., |r| r.size.height - EDGE_MARGIN - 12.);
         let size = self.overlay.layout(limit);
-        self.resize(size);
+        let origin = visible.map_or(self.panel.frame().origin, |r| {
+            panel_origin(r, size, self.overlay.theme.position)
+        });
+        self.set_frame(NSRect::new(origin, size));
     }
 
     fn resize(&self, size: NSSize) {
-        let origin = self.panel.frame().origin;
-        if self.panel.frame().size != size {
-            self.panel
-                .setFrame_display(NSRect::new(origin, size), false);
+        let current = self.panel.frame();
+        let mut origin = current.origin;
+        if self.overlay.theme.position == Position::Top {
+            origin.y += current.size.height - size.height;
+        }
+        self.set_frame(NSRect::new(origin, size));
+    }
+
+    fn set_frame(&self, frame: NSRect) {
+        if self.panel.frame() != frame {
+            self.panel.setFrame_display(frame, false);
             self.panel.invalidateShadow();
         }
     }
@@ -467,21 +528,20 @@ impl Indicator {
         self.draft_activity = DraftActivity::Listening;
         if phase == Phase::Hidden {
             self.panel.orderOut(None);
-        } else if self.phase == Phase::Hidden {
+        }
+        let screen = if self.phase == Phase::Hidden {
             let mtm = self.panel.mtm();
             let pointer = NSEvent::mouseLocation();
-            let screen = NSScreen::screens(mtm)
+            NSScreen::screens(mtm)
                 .iter()
                 .find(|s| contains(s.frame(), pointer))
-                .or_else(|| NSScreen::mainScreen(mtm));
-            if let Some(screen) = screen {
-                self.panel
-                    .setFrameOrigin(bottom_center(screen.visibleFrame()));
-            }
-        }
+                .or_else(|| NSScreen::mainScreen(mtm))
+        } else {
+            self.panel.screen()
+        };
         self.phase = phase;
         self.overlay.phase(phase);
-        self.layout();
+        self.layout_on(screen.map(|s| s.visibleFrame()));
         if phase != Phase::Hidden && !self.offscreen {
             self.panel.orderFrontRegardless();
         }
@@ -521,7 +581,7 @@ impl Indicator {
             if self.phase == Phase::Recording {
                 self.refresh_activity(now);
             }
-            if let Some(size) = self.overlay.draft.animate(now) {
+            if let Some(size) = self.overlay.animate_draft(now) {
                 self.resize(size);
             }
             self.overlay.tick(elapsed, level());
@@ -565,6 +625,18 @@ impl Indicator {
                 && self.overlay.cancel.acceptsFirstMouse(None),
             "Indicator controls require activation before clicking"
         );
+        for button in [&self.overlay.stop, &self.overlay.cancel] {
+            let button: &NSView = button;
+            if !button.isHidden() {
+                let center = NSPoint::new(button.bounds().size.width / 2., 16.);
+                let point = button.convertPoint_toView(center, None);
+                let hit = self.overlay.container.hitTest(point);
+                ensure!(
+                    hit.as_deref() == Some(button),
+                    "Indicator button is covered or outside the panel"
+                );
+            }
+        }
         ensure!(
             self.overlay.timer.isHidden() == (phase != Phase::Recording),
             "Timer visibility disagrees with phase"
@@ -586,7 +658,7 @@ impl Indicator {
 
     fn verify_draft(&mut self, output: Option<&Path>) -> Result<()> {
         let origin = self.panel.frame().origin;
-        let controls = self.overlay.stop.frame();
+        let controls = self.overlay.controls.frame();
         self.set_draft("Meet me on Tuesday".into());
         self.set_draft("Meet me on Thursday afternoon.".into());
         ensure!(
@@ -601,20 +673,20 @@ impl Indicator {
         if let Some(output) = output {
             self.snapshot(&output.join("draft-entering.png"))?;
         }
-        if let Some(size) = self.overlay.draft.animate(now + Duration::from_millis(60)) {
+        if let Some(size) = self.overlay.animate_draft(now + Duration::from_millis(60)) {
             self.resize(size);
             ensure!(
                 size.height > short.size.height && self.panel.frame().origin == origin,
                 "Wrapping text failed to grow upward"
             );
         }
-        if let Some(size) = self.overlay.draft.animate(now + Duration::from_secs(1)) {
+        if let Some(size) = self.overlay.animate_draft(now + Duration::from_secs(1)) {
             self.resize(size);
         }
         ensure!(
             self.panel.frame().origin == origin
                 && self.panel.frame().size.height > short.size.height
-                && self.overlay.stop.frame() == controls
+                && self.overlay.controls.frame() == controls
                 && self.overlay.draft.current.as_ref() == paragraph,
             "Draft did not grow above fixed controls"
         );
@@ -647,15 +719,106 @@ impl Indicator {
         self.set_draft("Short draft".into());
         self.set_draft(paragraph.into());
         ensure!(
-            self.overlay.draft.animate(Instant::now()).is_none(),
+            self.overlay.animate_draft(Instant::now()).is_none(),
             "Instant text animated a line wrap"
         );
+        for &bar_size in BarSize::ALL {
+            self.set_draft(paragraph.into());
+            self.set_theme(Theme {
+                bar_size,
+                ..Default::default()
+            });
+            let panel = self.panel.frame();
+            ensure!(
+                panel.size.width == WIDTH * bar_size.scale()
+                    && panel.origin.y == origin.y
+                    && panel.origin.x + panel.size.width / 2. == origin.x + short.size.width / 2.,
+                "Resizing moved the bottom anchor"
+            );
+            self.verify(Phase::Recording)?;
+            self.verify_top(output, paragraph, &long)?;
+        }
         self.set_theme(Theme::default());
+        self.set_draft(paragraph.into());
+        ensure!(
+            self.panel.frame().origin == origin && self.panel.alphaValue() == 1.,
+            "Returning to the default did not restore placement and opacity"
+        );
+        Ok(())
+    }
+
+    fn verify_top(&mut self, output: Option<&Path>, paragraph: &str, long: &str) -> Result<()> {
+        let bar_size = self.overlay.theme.bar_size;
+        self.set_theme(Theme {
+            position: Position::Top,
+            opacity_percent: 25,
+            bar_size,
+            ..Default::default()
+        });
+        let visible = self
+            .panel
+            .screen()
+            .context("Missing indicator screen")?
+            .visibleFrame();
+        let top = visible.origin.y + visible.size.height - EDGE_MARGIN;
+        let check_top = |ui: &Self| -> Result<()> {
+            let panel = ui.panel.frame();
+            let controls = ui
+                .overlay
+                .controls
+                .convertPoint_toView(NSPoint::new(0., FOOT), None);
+            ensure!(
+                panel.origin.y + panel.size.height == top
+                    && (panel.origin.y + controls.y - top).abs() < 0.01
+                    && panel.size.width == WIDTH * bar_size.scale()
+                    && panel.origin.y >= visible.origin.y
+                    && (ui.panel.alphaValue() - 0.25).abs() < 0.005,
+                "Top controls moved, overflowed the display or lost opacity"
+            );
+            Ok(())
+        };
+        ensure!(
+            self.overlay.draft.current.as_ref() == paragraph,
+            "Moving lost the draft"
+        );
+        check_top(self)?;
+        self.verify(Phase::Recording)?;
+        if let Some(output) = output
+            && bar_size == BarSize::Large
+        {
+            self.snapshot(&output.join("draft-top.png"))?;
+        }
+        self.set_draft("Short draft".into());
+        let now = Instant::now();
+        for ms in [60, 200] {
+            if let Some(size) = self.overlay.animate_draft(now + Duration::from_millis(ms)) {
+                self.resize(size);
+            }
+            check_top(self)?;
+        }
+        self.set_draft(long.into());
+        check_top(self)?;
+        ensure!(
+            self.overlay.draft.scroll.hasVerticalScroller(),
+            "Top draft did not scroll"
+        );
+        let text = &self.overlay.draft.text;
+        text.scrollPoint(NSPoint::new(0., 0.));
+        let start = text.visibleRect();
+        text.scrollPoint(NSPoint::new(0., text.frame().size.height));
+        ensure!(
+            text.visibleRect().origin.y > start.origin.y,
+            "Could not scroll the scaled draft"
+        );
+        self.set_phase(Phase::Transcribing);
+        check_top(self)?;
+        self.verify(Phase::Transcribing)?;
+        self.set_phase(Phase::Recording);
         Ok(())
     }
 
     fn snapshot(&self, path: &Path) -> Result<()> {
-        snapshot(&self.overlay.view, path)
+        snapshot(self.overlay.view(), path)
     }
 }
 
@@ -677,10 +840,16 @@ fn contains(frame: NSRect, point: NSPoint) -> bool {
         && point.y < frame.origin.y + frame.size.height
 }
 
-fn bottom_center(visible: NSRect) -> NSPoint {
+const EDGE_MARGIN: f64 = 16.;
+
+fn panel_origin(visible: NSRect, size: NSSize, position: Position) -> NSPoint {
     NSPoint::new(
-        visible.origin.x + (visible.size.width - SIZE.width) / 2.0,
-        visible.origin.y + 16.0,
+        visible.origin.x + (visible.size.width - size.width) / 2.,
+        visible.origin.y
+            + match position {
+                Position::Bottom => EDGE_MARGIN,
+                Position::Top => visible.size.height - EDGE_MARGIN - size.height,
+            },
     )
 }
 
@@ -998,10 +1167,11 @@ mod tests {
     #[test]
     fn indicator_sits_above_the_dock_on_the_visible_screen() {
         assert_eq!(
-            bottom_center(NSRect::new(
-                NSPoint::new(0.0, 80.0),
-                NSSize::new(1440.0, 798.0)
-            )),
+            panel_origin(
+                NSRect::new(NSPoint::new(0.0, 80.0), NSSize::new(1440.0, 798.0)),
+                SIZE,
+                Position::Bottom
+            ),
             NSPoint::new(488.0, 96.0)
         );
     }
@@ -1009,12 +1179,22 @@ mod tests {
     #[test]
     fn indicator_centers_on_a_display_left_of_and_below_the_primary_display() {
         assert_eq!(
-            bottom_center(NSRect::new(
-                NSPoint::new(-1920.0, -1080.0),
-                NSSize::new(1920.0, 1056.0)
-            )),
+            panel_origin(
+                NSRect::new(NSPoint::new(-1920.0, -1080.0), NSSize::new(1920.0, 1056.0)),
+                SIZE,
+                Position::Bottom
+            ),
             NSPoint::new(-1192.0, -1064.0)
         );
+    }
+
+    #[test]
+    fn top_stays_below_the_menu_bar_as_the_panel_grows_on_another_display() {
+        let visible = frame(-1920., -1080., 1920., 1056.);
+        for height in [FOOT, 152., 1028.] {
+            let origin = panel_origin(visible, NSSize::new(WIDTH, height), Position::Top);
+            assert_eq!(origin, NSPoint::new(-1192., -40. - height));
+        }
     }
 
     #[test]

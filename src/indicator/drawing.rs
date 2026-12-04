@@ -129,17 +129,22 @@ impl Frame {
         outline.fill();
         if self.phase != Phase::Hidden {
             color(p.strip).setFill();
-            NSBezierPath::fillRect(frame(0., 0., w, FOOT));
+            NSBezierPath::fillRect(frame(0., self.strip_y, w, FOOT));
             if h > FOOT {
                 color(p.secondary).colorWithAlphaComponent(0.19).setFill();
-                NSBezierPath::fillRect(frame(0., FOOT, w, 1.));
+                let divider = if self.strip_y == 0. {
+                    FOOT
+                } else {
+                    self.strip_y - 1.
+                };
+                NSBezierPath::fillRect(frame(0., divider, w, 1.));
             }
         }
         NSGraphicsContext::restoreGraphicsState_class();
         color(p.secondary).colorWithAlphaComponent(0.36).setStroke();
         outline.setLineWidth(1.);
         outline.stroke();
-        let y = FOOT / 2.;
+        let y = self.strip_y + FOOT / 2.;
         let row = footer(self.style);
         if self.phase == Phase::Recording {
             color(p.dot).colorWithAlphaComponent(0.16).setFill();

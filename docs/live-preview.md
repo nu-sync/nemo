@@ -1,6 +1,6 @@
 # Live dictation preview
 
-Nemo Fast shows its current prediction above the controls in one recording panel. The draft can
+Nemo Fast shows its current prediction alongside the controls in one recording panel. The draft can
 change anywhere as more speech arrives. Only the final text goes to the
 clipboard and paste target. Anyone who can see your screen can see the draft.
 
@@ -14,15 +14,21 @@ existing animation clock. The waveform follows microphone level.
   to **Listening**. In layouts without a Draft label, **Live draft** identifies provisional text. Stop and Cancel skip the delay.
 
 In **Settings… → Themes**, choose one of 20 presets or combine individual parts.
+**Bar size** scales the panel, including the timer, meter, buttons and draft. Large is the original size. Medium, the default, uses 87.5% of each dimension and Small uses 75%. **Draft text size** lets you adjust the words independently.
+
+<img src="images/recording-sizes.png" alt="The same Midnight draft at Small (348 points wide), Medium (406) and Large (464)" width="520">
+
+**Position** keeps the controls at the bottom by default, with the draft above them. Choose **Top** to put the controls below the menu bar and the draft beneath them. **Opacity** adjusts the whole panel from 25% to 100% (default). Size, position and opacity also apply while transcribing.
+
 Midnight uses the Cloud meter. Every meter shows the same measured history with the newest level on the right.
 **Play sample** uses example text and levels. Changing a theme during recording keeps the draft and timer.
 
-By default, changed text starts partially visible and fades in over 220 ms. Short line wraps ease upward over 160 ms. Unchanged beginnings and endings retain their opacity during corrections. Turning off **Fade in new words** or enabling macOS **Reduce Motion** makes these updates immediate. Neither animation delays transcript delivery.
+By default, changed text starts partially visible and fades in over 220 ms. Short line wraps animate over 160 ms. Unchanged beginnings and endings retain their opacity during corrections. Turning off **Fade in new words** or enabling macOS **Reduce Motion** makes these updates immediate. Neither animation delays transcript delivery.
 
 The helper reports activity and text together with each authenticated audio
 acknowledgement. Very short updates can finish between acknowledgements.
 No extra polling connection or transcription pass is needed to display a draft.
-The panel grows upward and scrolls if the draft fills the display. Stop and
+The panel grows away from the controls and scrolls if the draft fills the display. Stop and
 cancel clear it. A display error leaves the final transcript path available.
 
 ## Try it locally
@@ -115,7 +121,7 @@ across each cut, but punctuation and word choices can change.
 
 - Run `cargo xtask check` and `cargo clippy --locked --features preview-tools --all-targets -- -D warnings`.
 - The packaged `preview-indicator --output DIRECTORY` exercises focus, fixed
-  controls, timer width, activity changes without text changes, overflow and cleanup.
+  controls at both screen edges in all three sizes, opacity, timer width, activity changes without text changes, overflow and cleanup.
 - The ten-second public video produced 26 different drafts, switched from
   Listening to Updating once and matched the final reference. A 40-second replay retained the opening.
 - An accelerated 100-second public recording split at 83.25 seconds and matched

@@ -191,7 +191,7 @@ pub fn demo(config: Config, wav: Option<PathBuf>, frames: Option<PathBuf>) -> Re
             draft.tag.setStringValue(&NSString::from_str("Final"));
             draft.update(text.as_str().into(), Instant::now(), false);
             let height = draft.layout(WIDTH, 0., 100_000.);
-            ui.panel.setContentSize(NSSize::new(WIDTH, height));
+            ui.panel.setContentSize(ui.overlay.fit(height));
             ui.snapshot(&dir.join("final.png"))?;
         }
         println!("{text}");
