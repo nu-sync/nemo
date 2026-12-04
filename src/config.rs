@@ -206,6 +206,12 @@ fn default_runtime() -> PathBuf {
     if let Some(path) = std::env::var_os("NEMO_RUNTIME") {
         return path.into();
     }
+    bundled_runtime()
+}
+
+// The legacy GGUF runtime may point outside the current installation.
+// Resolve bundled helpers from the app even when upgrading such a config.
+fn bundled_runtime() -> PathBuf {
     let executable = std::env::current_exe().expect("executable path is available");
     let bundled = executable
         .parent()
@@ -466,7 +472,7 @@ impl Config {
             return self
                 .nemo_fast_runtime
                 .clone()
-                .unwrap_or_else(|| self.runtime.with_file_name("nemo-fast.sh"));
+                .unwrap_or_else(|| bundled_runtime().with_file_name("nemo-fast.sh"));
         }
         if self.speech_profile() == SpeechProfile::RustMetal
             && let Some(launcher) = &self.rust_metal_runtime
@@ -549,11 +555,7 @@ impl Config {
     }
 
     pub fn check_assets(&self) -> Result<()> {
-        if self.uses_bundled_fast() {
-            self.managed_model_at(&data_dir())
-                .expect("managed Fast model")
-                .check_code()?;
-        } else if self.nemo_fast {
+        if self.nemo_fast && self.nemo_fast_runtime.is_some() {
             return self.check_registered_fast();
         }
         if self.speech_profile() == SpeechProfile::RustMetal {
@@ -854,6 +856,29 @@ mod tests {
         assert_eq!(legacy.backend, Backend::NemoSpeech);
         assert_eq!(legacy.speech_profile(), SpeechProfile::NemoSpeech);
         assert_eq!(legacy.runtime_path(), legacy.runtime);
+    }
+
+    #[test]
+    fn switching_to_fast_ignores_the_legacy_runtime_but_keeps_it_for_rollback() {
+        let mut config = Config {
+            runtime: "/custom/legacy/nemo-speech".into(),
+            backend: Backend::NemoSpeech,
+            ..Config::default()
+        };
+        config
+            .select_speech_profile(SpeechProfile::NemoFast)
+            .unwrap();
+        assert_eq!(
+            config.runtime_path(),
+            bundled_runtime().with_file_name("nemo-fast.sh")
+        );
+        config
+            .select_speech_profile(SpeechProfile::NemoSpeech)
+            .unwrap();
+        assert_eq!(
+            config.runtime_path(),
+            Path::new("/custom/legacy/nemo-speech")
+        );
     }
 
     #[test]

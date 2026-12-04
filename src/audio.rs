@@ -689,6 +689,50 @@ where
     )?)
 }
 
+/// File transcription also accepts stereo and higher precision WAVs. Convert
+/// only those files to the helper's capture format, outside the live Stop path.
+pub fn fast_file_wav(bytes: Vec<u8>) -> Result<Vec<u8>> {
+    use hound::SampleFormat::{Float, Int};
+    let mut reader = hound::WavReader::new(bytes.as_slice()).context("Cannot read WAV input")?;
+    let spec = reader.spec();
+    let channels = usize::from(spec.channels);
+    ensure!(
+        channels > 0 && (8000..=192000).contains(&spec.sample_rate),
+        "Nemo Fast requires WAV audio at 8–192 kHz"
+    );
+    ensure!(
+        reader.duration() > 0 && reader.duration() <= 300 * spec.sample_rate,
+        "WAV input must contain up to five minutes of audio"
+    );
+    if channels == 1 && spec.sample_format == Int && spec.bits_per_sample == 16 {
+        return Ok(bytes);
+    }
+    let mut mono = vec![0.0; reader.duration() as usize];
+    let mut mix = |i: usize, sample: f32| -> Result<()> {
+        ensure!(sample.is_finite(), "Non-finite WAV sample");
+        *mono.get_mut(i / channels).context("Incomplete WAV frame")? += sample / channels as f32;
+        Ok(())
+    };
+    match spec.sample_format {
+        Float => {
+            for (i, sample) in reader.samples::<f32>().enumerate() {
+                mix(i, sample?)?;
+            }
+        }
+        Int => {
+            ensure!(
+                (1..=32).contains(&spec.bits_per_sample),
+                "Unsupported WAV bit depth"
+            );
+            let scale = 2.0_f32.powi(i32::from(spec.bits_per_sample) - 1);
+            for (i, sample) in reader.samples::<i32>().enumerate() {
+                mix(i, sample? as f32 / scale)?;
+            }
+        }
+    }
+    wav(&mono, spec.sample_rate)
+}
+
 /// Mono PCM16 WAV bytes, written in one pass. A sample-by-sample writer took 0.28 ms per
 /// second of audio, inside the wait after Stop.
 pub fn wav(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>> {
@@ -722,6 +766,40 @@ pub fn wav(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_file_input_preserves_capture_and_downmixes_other_wavs() {
+        let original = wav(&[0.1, -0.3], 48000).unwrap();
+        assert_eq!(fast_file_wav(original.clone()).unwrap(), original);
+        for (sample_format, bits_per_sample) in [
+            (hound::SampleFormat::Int, 24),
+            (hound::SampleFormat::Float, 32),
+        ] {
+            let mut data = std::io::Cursor::new(Vec::new());
+            let mut writer = hound::WavWriter::new(
+                &mut data,
+                hound::WavSpec {
+                    channels: 2,
+                    sample_rate: 44100,
+                    bits_per_sample,
+                    sample_format,
+                },
+            )
+            .unwrap();
+            for sample in [0.5_f32, -0.5, 0.5, 0.0] {
+                if sample_format == hound::SampleFormat::Float {
+                    writer.write_sample(sample).unwrap();
+                } else {
+                    writer.write_sample((sample * 8388608.0) as i32).unwrap();
+                }
+            }
+            writer.finalize().unwrap();
+            assert_eq!(
+                fast_file_wav(data.into_inner()).unwrap(),
+                wav(&[0.0, 0.25], 44100).unwrap()
+            );
+        }
+    }
     use std::io::Cursor;
     fn microphone(id: &str, name: &str) -> Microphone {
         Microphone {

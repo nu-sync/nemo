@@ -67,7 +67,7 @@ const CORRUPT_MARKER: &str = ".corrupt";
 pub enum ProfileState {
     /// Not every pinned file is on disk at the pinned length.
     Unprovisioned { missing: usize, total: usize },
-    /// Every pinned file is present and the right length; hashes unchecked.
+    /// Sizes and executable sources match. Full tensor hashes require verification.
     Present,
     /// Every pinned file matched its pinned digest.
     Verified,
@@ -160,9 +160,29 @@ impl Store {
             // corrupt if its files are not even there.
             return ProfileState::Unprovisioned { missing, total };
         }
-        match self.recorded_mismatches() {
-            Some(mismatched) => ProfileState::Corrupt { mismatched },
-            None => ProfileState::Present,
+        if let Some(mismatched) = self.recorded_mismatches() {
+            return ProfileState::Corrupt { mismatched };
+        }
+        // Setup, readiness and cold launch must agree. The checkpoint imports
+        // four small Python files, so check those even when sizes still match.
+        let mismatched = self
+            .manifest
+            .files
+            .iter()
+            .filter(|asset| asset.name.ends_with(".py"))
+            .filter(|asset| {
+                !file_digest_matches(
+                    &self.directory.join(&asset.name),
+                    asset,
+                    &AtomicBool::new(false),
+                )
+                .unwrap_or(false)
+            })
+            .count();
+        if mismatched == 0 {
+            ProfileState::Present
+        } else {
+            ProfileState::Corrupt { mismatched }
         }
     }
 
@@ -277,24 +297,6 @@ impl Store {
             ),
         };
         format!("https://huggingface.co/{repo}/resolve/{revision}/{name}")
-    }
-
-    // Unlike tensors, checkpoint Python modules execute during import.
-    // Check the short source files on each cold launch, even after setup.
-    pub fn check_code(&self) -> Result<()> {
-        for asset in self
-            .manifest
-            .files
-            .iter()
-            .filter(|a| a.name.ends_with(".py"))
-        {
-            verify_file(
-                &self.directory.join(&asset.name),
-                asset,
-                &AtomicBool::new(false),
-            )?;
-        }
-        Ok(())
     }
 
     pub fn download(&self, canceled: &AtomicBool) -> Result<()> {
@@ -588,7 +590,7 @@ fn file_digest_matches(path: &Path, asset: &Asset, canceled: &AtomicBool) -> Res
         path.display()
     );
     let mut checksum = Sha256::new();
-    let mut buffer = vec![0; 1024 * 1024];
+    let mut buffer = vec![0; asset.bytes.clamp(1, 1024 * 1024) as usize];
     loop {
         ensure!(!canceled.load(Ordering::Acquire), "Canceled");
         let read = file.read(&mut buffer)?;
@@ -606,7 +608,7 @@ mod tests {
     use std::process::Command;
 
     #[test]
-    fn fast_verifies_executable_sources_and_uses_the_pinned_timestamp_origin() {
+    fn fast_uses_the_pinned_timestamp_origin() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::profile_at(dir.path(), "nemo-fast").unwrap();
         let head = store
@@ -619,23 +621,22 @@ mod tests {
             store.asset_url(head),
             "https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-NVFP4/resolve/66c6adc4020179567074d0399cda2a4eeb2bb347/model-ctc-bf16.safetensors"
         );
-        fs::create_dir_all(store.directory.join("nemo_mlx")).unwrap();
-        for asset in &store.manifest.files {
-            if asset.name.ends_with(".py") {
-                fs::write(
-                    store.directory.join(&asset.name),
-                    vec![0; asset.bytes as usize],
-                )
-                .unwrap();
-            }
-        }
-        assert!(
-            store
-                .check_code()
-                .unwrap_err()
-                .to_string()
-                .contains("Checksum mismatch")
-        );
+    }
+
+    #[test]
+    fn setup_detects_changed_checkpoint_code_even_when_the_size_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = fixture(dir.path());
+        store.manifest.files[0].name = "pipeline.py".into();
+        fs::create_dir_all(&store.directory).unwrap();
+        let path = store.directory.join("pipeline.py");
+        let original = b"GGUF test weights";
+        fs::write(&path, original).unwrap();
+        assert_eq!(store.state(), ProfileState::Present);
+        fs::write(&path, vec![0; original.len()]).unwrap();
+        assert_eq!(store.state(), ProfileState::Corrupt { mismatched: 1 });
+        fs::write(&path, original).unwrap();
+        assert_eq!(store.state(), ProfileState::Present);
     }
 
     #[test]

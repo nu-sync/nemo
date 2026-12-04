@@ -255,7 +255,7 @@ def main():
                 if config.get("nemo_fast_runtime"):
                     return [pid for pid, parent, _, arguments in rows
                             if parent == daemon_pid and "nemo_fast.helper" in arguments]
-                helper = runtime.parent / "nemo-fast.py"
+                helper = binary.parents[1] / "Resources/runtime/nemo-fast.py"
             else:
                 runner = Path(config.get("mlx_runtime", runtime.parent / "mlx-runner.sh")).resolve()
                 helper = runner.parent / "mlx-serve.py"

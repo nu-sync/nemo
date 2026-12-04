@@ -867,7 +867,13 @@ fn execute() -> Result<()> {
                     }
                     continue;
                 }
-                let text = engines.transcribe(fs::read(&file)?, &canceled, &Default::default())?;
+                let wav = fs::read(&file)?;
+                let wav = if config.nemo_fast {
+                    audio::fast_file_wav(wav)?
+                } else {
+                    wav
+                };
+                let text = engines.transcribe(wav, &canceled, &Default::default())?;
                 let text = output::format_transcript(&text, remove_trailing_period);
                 if copy || paste {
                     output::deliver(text, paste, &AtomicBool::new(false))?;
