@@ -6,6 +6,8 @@ Audio is processed on your Mac. No account or API key is required. After install
 
 ## Dictation while you speak
 
+The [dictation product spec](docs/dictation-spec.md) defines what to expect from Start through paste, including the 50 ms target and how to test it.
+
 **Nemo Fast is the default for new installations.** It displays a live draft
 about one second into a recording and revises it as you speak. At Stop it checks
 the ending against the complete recording, corrects uncertain text and sends

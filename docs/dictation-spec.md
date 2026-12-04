@@ -1,0 +1,134 @@
+# Dictation product specification
+
+**I want to press Start, speak naturally, press Stop on my last word, and keep
+writing.** I should be able to look at my document the entire time. I can
+ignore every draft, pause mid-sentence, and stop without leaving a gap for
+Nemo to catch up.
+
+This is the intended behavior of interactive dictation on Mac. The streaming
+requirements apply to Nemo Fast, using NVIDIA Nemotron 3.5 Transcribe 30B-A4B.
+The 50 ms goal and quality criteria below are acceptance targets. Current
+results and known differences are documented in [Nemo Fast](nemo-fast.md).
+
+## The everyday interaction
+
+Imagine the cursor is in a message. I say “Move the review to Thursday at
+three” and press Stop immediately after “three.” The last draft I saw was
+“Move the review to Tuesday.” Nemo should paste “Move the review to Thursday
+at three” once, with my configured formatting. Both the earlier correction
+and the last word matter.
+
+```mermaid
+sequenceDiagram
+    actor Person
+    participant Nemo
+    participant Editor
+    Person->>Nemo: Start
+    Nemo-->>Person: Recording indicator when capture is ready
+    loop While speaking or pausing
+        Person->>Nemo: Audio
+        Nemo->>Nemo: Keep audio, reuse work, revise the draft
+    end
+    Person->>Nemo: Stop
+    Note over Nemo,Editor: The latency clock starts here
+    Nemo->>Nemo: Finish the recording, resolve uncertainty, format
+    Nemo->>Editor: Dispatch one paste
+    Note over Nemo,Editor: The measured interval ends here
+```
+
+| What I need | Expected behavior |
+| --- | --- |
+| Know when I can speak | Right Option starts capture. The red indicator means the microphone is recording. Speech from that point counts, even while the model loads. If capture fails, explain how to recover. |
+| Think between phrases | Silence leaves the recording open within its configured limit. A pause can give inference time to catch up. It never commits a sentence. |
+| Watch or hide the words | A visible draft may change anywhere. Hiding it keeps streaming active. The panel preserves keyboard focus and keeps Stop and Cancel accessible as text grows. Drafts stay out of the clipboard and editor. |
+| Finish in one action | Right Option again or the Stop button ends capture. Clear the draft and show Transcribing while work remains. Deliver as soon as ready, without a confirmation, animation delay, or minimum spinner duration. |
+| Continue in my document | I keep the destination focused through delivery. Nemo formats the final text, copies it, and sends one paste to the frontmost app. Clipboard-only mode ends after copying. Clear the busy indicator on completion. |
+| Dictate again | Once ready, Start creates an independent recording. Repeated controls while busy cannot duplicate delivery. Late results from a previous recording cannot appear in the next one. |
+
+## What streaming owes the person speaking
+
+The complete captured audio through Stop is authoritative. The draft is a
+prediction. Nemo should spend the time available during speech reducing the
+work left at Stop, even when the person never sees a word of the draft.
+
+1. **Keep capture independent of inference.** Retain the recording while
+   processing incoming audio locally. If inference falls behind, skip obsolete
+   preview updates and work toward the latest audio. Preserve every captured
+   frame needed for finalization.
+2. **Reuse valid work.** Carry forward compatible audio computations and
+   matching text prefixes within this recording. New context can invalidate
+   earlier words. Recompute affected work when the evidence changes. A loaded
+   model may serve successive recordings. Their speech and drafts stay isolated.
+3. **Give Stop priority.** Freeze the audio boundary immediately. Supersede
+   queued previews and interrupt speculative work where possible. Account for
+   audio since the last completed inference, including a partial final chunk.
+   Waiting for a running preview counts against latency.
+4. **Choose the least work that preserves quality.** A supported draft can
+   finish quickly. Resolve uncertain words before delivery. If reusable state
+   is missing, inconsistent or too old to trust, use the complete recording.
+   Missing the speed target is preferable to silently dropping speech.
+
+Preview frequency, cache layout and verification algorithms can evolve.
+See the [current implementation](nemo-fast.md#what-happens-during-a-recording)
+and [recording panel behavior](live-preview.md).
+
+## Interruptions and recovery
+
+| Situation | Required outcome |
+| --- | --- |
+| First use or missing permission | Identify the missing model, microphone access or paste permission and provide a route through Setup & Repair. Let me test delivery before returning to my document. |
+| Cold model, slow draft or failed preview | Keep captured speech available for finalization. Show progress while waiting and allow cancellation. A recording shorter than the first preview still works. |
+| Cancel during capture or finalization | Discard pending delivery, suppress retries and ignore late results. Preserve the previous clipboard if cancellation wins before copying. An already dispatched paste cannot be recalled. |
+| Silence or empty result | Return to ready without pasting, clearing the clipboard or presenting an older transcript as this result. |
+| Final inference fails | Bound the wait. If a configured local retry succeeds, deliver once. Otherwise surface the failure and a recovery action. Never substitute an unchecked draft. |
+| Paste fails or text does not appear | Distinguish known errors from dispatch. Keep the completed transcript available through **Copy Last Dictation** until replaced or Nemo quits. Let me paste manually without risking an automatic duplicate. |
+
+After setup, dictation must work offline. Discard audio by default after use.
+Retaining recordings for replay requires opt-in. The system clipboard can
+outlive Nemo. See [privacy](privacy-review.md) and [recovery time limits](nemo-fast.md#when-stop-waits-too-long).
+
+## What counts as fast
+
+For **5–15 seconds of speech recording** (inclusive, measured by
+`audio_seconds`), target **50 ms or less at each of p50, p95 and p99** from
+Stop to paste dispatch. Include natural pauses in recording duration. People
+should get the same experience when they finish abruptly.
+
+| Question | Evidence |
+| --- | --- |
+| How long did I wait? | Report live `stop_to_dispatch_ms` for successful automatic paste dispatches, with sample size, hardware, engine and settings. Include audio finalization, worker wait, inference, formatting, clipboard and dispatch. Count failures, cancellations and clipboard-only outcomes separately. |
+| Did text appear where I expected? | Check actual insertion and duplicate count in a focused test field. Dispatch telemetry ends when Nemo sends the keystroke. The destination app can take additional time to display text. |
+| Did streaming help? | Replay identical audio at speaking pace. Compare work outstanding at Stop, worker wait, `request_ms` and Stop-to-formatted-text time. Record draft age, uncovered audio and whether reuse, correction or full inference finished the request where observable. |
+| What did it cost? | Compare energy during capture, peak memory and idle behavior. Report cold loads, retries and slow outliers alongside the overall distribution. Break out warm runs and abrupt endings so an easy subset cannot stand in for typical use. |
+
+Report all three percentiles and counts for each timing comparison. Include
+distinct clips and requests per arm for repeated trials. A faster median with
+a slower p95 or p99 is a regression. Label sparse tail estimates and investigate
+the slow recordings individually. Report shorter and longer recordings separately.
+
+## Acceptance checks for streaming changes
+
+Use the same recordings, settings and Stop boundaries for the baseline and
+candidate. Exercise the installed app for focus, cancellation and delivery.
+For each successful case check the complete final text and exactly one
+insertion with automatic paste enabled.
+
+| Exercise | Check |
+| --- | --- |
+| Stop during the last word’s preview update, just after speaking | The final word survives. Repeat with a trailing pause and compare latency and text. |
+| Give a name, number or phrase whose interpretation changes late | An earlier mistake can be revised even if the ending already matches. |
+| Stop before the first draft, then repeat with drafts hidden | Both produce a complete result. Hidden mode still performs useful work during speech when time permits. |
+| Pause mid-sentence, resume, then dictate beyond several draft refreshes | No premature paste, missing segment or repeated overlap. |
+| Delay or drop a preview, then Stop | Finalization includes the gap. Record how much work had to be redone. |
+| Cancel with work pending, then dictate different words | Only the second recording reaches the editor. |
+| Record silence, disable paste, then simulate failed delivery in separate trials | Verify clipboard contents, visible outcome and recovery against the rules above. |
+
+Compare **exact raw and formatted transcripts** on the frozen corpus against
+the approved baseline. Also score word errors against human references and
+inspect changed names, numbers and endings. Any transcript change needs a
+maintainer decision, even if aggregate word error rate improves. Existing Fast
+comparisons show both latency savings and word errors. Preserve that distinction
+when evaluating a new change.
+
+See [benchmarking](benchmarking.md), [live verification](verification.md)
+and [delivery timing](delivery-latency.md).
