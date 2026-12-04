@@ -67,7 +67,11 @@ pub enum RuntimePreparation {
 
 impl RuntimePreparation {
     pub fn for_config(config: &Config) -> Self {
-        if config.backend == crate::config::Backend::MlxAudio && config.mlx_runtime.is_none() {
+        if config.uses_bundled_fast()
+            || (config.backend == crate::config::Backend::MlxAudio
+                && !config.nemo_fast
+                && config.mlx_runtime.is_none())
+        {
             Self::Unchecked
         } else {
             Self::Ready
@@ -745,10 +749,7 @@ impl Setup {
         } else {
             "Check model files"
         };
-        let engine = match config.backend {
-            crate::config::Backend::NemoSpeech => "Built-in engine",
-            crate::config::Backend::MlxAudio => "MLX Audio",
-        };
+        let engine = config.speech_profile().settings_title();
         let model = format!("{engine} · {model}");
         for (index, detail) in [microphone, &shortcut, &model].into_iter().enumerate() {
             self.steps[index].render(detail, complete[index], active == Some(index));
@@ -761,7 +762,7 @@ impl Setup {
             self.render_repair(
                 snapshot,
                 permissions,
-                config.paste,
+                config,
                 download_size,
                 &status,
                 active,
@@ -775,7 +776,7 @@ impl Setup {
         &self,
         snapshot: &Readiness,
         permissions: Snapshot,
-        paste: bool,
+        config: &Config,
         download_size: Option<&str>,
         status: &Status<'_>,
         active: usize,
@@ -796,8 +797,17 @@ impl Setup {
                 "Nemo still needs microphone access. Check its Microphone entry in System Settings.".into(),
                 Some((Action::MicrophoneSettings, "Open Microphone Settings")),
             ),
-            _ => next_step(snapshot, permissions, paste, download_size, status.runtime),
+            _ => next_step(snapshot, permissions, config.paste, download_size, status.runtime),
         };
+        let step =
+            if matches!(step.1, Some((Action::PrepareRuntime, _))) && config.uses_bundled_fast() {
+                (
+                    "Run nemo backend setup nemo-fast in Terminal, then retry here.".into(),
+                    step.1,
+                )
+            } else {
+                step
+            };
         let in_progress = !matches!(snapshot.activity, Activity::Checking | Activity::Idle);
         let (mut guidance, mut action) = if downloading {
             let (received, total) = status.download.unwrap_or_default();

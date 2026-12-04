@@ -237,6 +237,7 @@ pub fn build(options: &Options) -> Result<PathBuf> {
     for &name in crate::RUNTIME_FILES {
         let source = options.root.join("scripts").join(name);
         let destination = runtime.join(name);
+        fs::create_dir_all(destination.parent().expect("runtime directory"))?;
         fs::copy(&source, &destination)
             .with_context(|| format!("Cannot bundle {}", source.display()))?;
         let mode = fs::metadata(&destination)?.permissions().mode();
@@ -269,6 +270,7 @@ pub fn build(options: &Options) -> Result<PathBuf> {
             continue;
         }
         let destination = runtime.join(&name);
+        fs::create_dir_all(destination.parent().expect("runtime directory"))?;
         fs::copy(&source, &destination)
             .with_context(|| format!("Cannot copy {}", source.display()))?;
         let mode = fs::metadata(&destination)?.permissions().mode();
@@ -428,6 +430,14 @@ mod tests {
             let path = root.path().join(path);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, bytes).unwrap();
+        }
+        for name in crate::RUNTIME_FILES
+            .iter()
+            .filter(|n| n.starts_with("nemo-fast") || n.starts_with("nemo_fast/"))
+        {
+            let path = root.path().join("scripts").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"# Fast helper fixture").unwrap();
         }
         let shader_notices = root.path().join(MLX_SHADER_ASSETS);
         fs::create_dir_all(&shader_notices).unwrap();

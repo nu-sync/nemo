@@ -23,7 +23,7 @@ set -eu
 CAP="${NEMO_ENGINE_CAP:-2}"
 # Match the interpreter running the helper, not any shell that merely mentions the path:
 # a `pgrep` on the bare filename counts the terminal command that started the comparison.
-running() { pgrep -f "bin/python .*mlx-serve\.py" 2>/dev/null | wc -l | tr -d ' '; }
+running() { pgrep -f "bin/python .*(mlx-serve|nemo-fast)\.py" 2>/dev/null | wc -l | tr -d ' '; }
 
 PREPARE_ONLY=false
 if [ "${1:-}" = "--nemo-prepare-runtime" ]; then
@@ -32,7 +32,7 @@ fi
 
 if [ "$PREPARE_ONLY" = false ] && [ "$(running)" -ge "$CAP" ]; then
     echo "mlx-runner: refusing to start - $CAP engine process(es) already running (cap $CAP)." >&2
-    echo "mlx-runner: reap them first: pkill -f mlx-serve.py" >&2
+    echo "Close an unused Nemo helper and retry." >&2
     exit 75
 fi
 

@@ -10,7 +10,7 @@ use std::process::Command;
 
 pub fn prepare_mlx(config: &crate::config::Config) -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
-    let tools = Observed::current().state();
+    let tools = Observed::current().for_helper(config.uses_bundled_fast());
     ensure!(
         tools.is_ready(),
         "{}. Run `{}` first.",
@@ -18,10 +18,14 @@ pub fn prepare_mlx(config: &crate::config::Config) -> anyhow::Result<()> {
         tools.remedy().unwrap_or_default()
     );
     // Custom helpers may manage their dependencies separately.
-    if config.mlx_runtime.is_some() {
+    if !config.nemo_fast && config.mlx_runtime.is_some() {
         return Ok(());
     }
-    let script = config.runtime_path().with_file_name("mlx-serve.py");
+    let script = config.runtime_path().with_file_name(if config.nemo_fast {
+        "nemo-fast.py"
+    } else {
+        "mlx-serve.py"
+    });
     ensure!(
         script.is_file(),
         "Reinstall Nemo to restore the bundled MLX helper."
@@ -66,6 +70,16 @@ impl Observed {
         Self {
             uv: version_of("uv"),
             python: version_of("python3"),
+        }
+    }
+
+    // The bundled Fast script pins its interpreter. uv can install it even
+    // when the system python3 is Apple's older Command Line Tools version.
+    pub fn for_helper(&self, fast: bool) -> PrerequisiteState {
+        if fast && self.uv.is_some() {
+            PrerequisiteState::Ready
+        } else {
+            self.state()
         }
     }
 
@@ -163,6 +177,14 @@ mod tests {
         assert!(state.is_ready());
         assert!(state.reason().is_none());
         assert!(state.remedy().is_none());
+    }
+
+    #[test]
+    fn fast_uses_uv_managed_python_even_with_old_system_python() {
+        let tools = observed(Some("uv"), Some("Python 3.9"));
+        assert!(tools.for_helper(true).is_ready());
+        assert!(!tools.for_helper(false).is_ready());
+        assert!(!observed(None, None).for_helper(true).is_ready());
     }
 
     #[test]

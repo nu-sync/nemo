@@ -82,11 +82,12 @@ pub fn transcribe(
         drop(captured);
         if end < pcm.len()
             && let Some(preview) = &preview
-            && let Some(work) = triggers.observe(start, end, sample_rate, rms)
         {
-            engines.recording_work(preview, work);
-            speech_boundary_submissions +=
-                usize::from(work == audio::RecordingWork::SpeechBoundary);
+            triggers.dispatch(start..end, sample_rate, rms, config.nemo_fast, |work| {
+                engines.recording_work(preview, work);
+                speech_boundary_submissions +=
+                    usize::from(work == audio::RecordingWork::SpeechBoundary);
+            });
         }
     }
 

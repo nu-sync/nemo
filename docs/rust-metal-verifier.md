@@ -25,9 +25,9 @@ launcher="$(uv run --no-project python scripts/prepare-rust-profile.py --launche
 "$nemo" backend register-rust-metal "$launcher"
 ```
 
-Reopen **Dictation settings** and choose **Rust/Metal (Experimental)**
+Reopen **Dictation settings** and choose **Rust/Metal (Deprecated)**
 under **Speech engine**. Quit and reopen Nemo to use the selected profile.
-Choose **MLX Audio (Preferred)** and restart to switch back. The launcher
+Choose **MLX Audio (Deprecated)** and restart to switch back. The launcher
 references the verified worker, MLX helper, and prepared banks by absolute
 path. Keep those assets and the sealed replay files at their recorded
 locations. The verifier weights require about 20 GiB alongside the
@@ -61,7 +61,7 @@ launcher="$(uv run --no-project scripts/prepare-rust-continuation.py \
 "$nemo" backend register-rust-metal "$launcher" --continuation
 ```
 
-Use **Rust/Metal (Experimental)** in Dictation settings and restart Nemo.
+Use **Rust/Metal (Deprecated)** in Dictation settings and restart Nemo.
 Registration enables the controller to send recording-scoped scheduled
 preview identifiers for this profile. To return to one-pass Rust, register
 its launcher without `--continuation` and restart. New installations
@@ -97,10 +97,10 @@ NEMO_DATA_DIR="$profile" "$controller" transcribe --replay-recording --json reco
 The generator verifies the standard MLX launcher, archived Rust launcher,
 benchmark controller, verifier, and model index. It creates a
 `config.toml`, a Rust helper launcher, and a model symlink. The isolated
-configuration selects **Rust/Metal (Experimental)** with paste disabled.
+configuration selects **Rust/Metal (Deprecated)** with paste disabled.
 Start the isolated instance with `NEMO_DATA_DIR="$profile" "$controller" run`.
 In its **Dictation settings**, use **Speech engine** to switch to
-**MLX Audio (Preferred)**. Quit and reopen Nemo with the same `NEMO_DATA_DIR`
+**MLX Audio (Deprecated)**. Quit and reopen Nemo with the same `NEMO_DATA_DIR`
 to apply the choice. Each choice has its own launcher. Preserve the sealed
 helper and bank artifacts while using the profile.
 

@@ -156,8 +156,8 @@ fn speech_engine_status(
         "The Rust/Metal launcher is missing. Prepare the profile again."
     } else if selected != running {
         "Quit and reopen Nemo to use this engine."
-    } else if !rust_metal_available {
-        "Prepare a Rust/Metal profile to enable it."
+    } else if selected != SpeechProfile::NemoFast {
+        "Deprecated. Choose Nemo Fast for rolling dictation."
     } else {
         ""
     }
@@ -392,9 +392,28 @@ impl Settings {
         )) {
             item.setEnabled(rust_metal_available);
         }
+        if let Some(item) = self.engine.itemWithTitle(&NSString::from_str(
+            SpeechProfile::NemoFast.settings_title(),
+        )) {
+            item.setEnabled(
+                saved.nemo_fast_runtime.is_none() || saved.check_registered_fast().is_ok(),
+            );
+        }
         self.saved_engine.set(selected);
         self.restore_engine_choice();
-        let message = speech_engine_status(selected, running, rust_metal_available);
+        let message = if selected == SpeechProfile::NemoFast
+            && saved.nemo_fast_runtime.is_some()
+            && saved.check_registered_fast().is_err()
+        {
+            "Nemo Fast is unavailable. Check the registered launcher and weights."
+        } else if selected == SpeechProfile::NemoFast
+            && selected == running
+            && saved.check_assets().is_err()
+        {
+            "Open Setup & Repair to prepare Nemo Fast."
+        } else {
+            speech_engine_status(selected, running, rust_metal_available)
+        };
         self.engine_status
             .setStringValue(&NSString::from_str(message));
     }
@@ -470,10 +489,13 @@ mod tests {
             speech_engine_status(RustMetal, MlxAudio, true),
             "Quit and reopen Nemo to use this engine."
         );
-        assert_eq!(speech_engine_status(RustMetal, RustMetal, true), "");
+        assert_eq!(
+            speech_engine_status(SpeechProfile::NemoFast, SpeechProfile::NemoFast, false),
+            ""
+        );
         assert_eq!(
             speech_engine_status(MlxAudio, MlxAudio, false),
-            "Prepare a Rust/Metal profile to enable it."
+            "Deprecated. Choose Nemo Fast for rolling dictation."
         );
         assert_eq!(
             speech_engine_status(RustMetal, RustMetal, false),

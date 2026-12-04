@@ -78,7 +78,11 @@ pub struct FinishedRecording {
 const PREVIEW_SECONDS: [usize; 17] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 24];
 type PreviewSlots = [OnceLock<Vec<u32>>; PREVIEW_SECONDS.len()];
 
-pub type RecordingCallback = Arc<dyn Fn(Weak<RecordingPreview>, RecordingWork) + Send + Sync>;
+#[derive(Clone)]
+pub struct RecordingCallback {
+    pub stream: bool,
+    pub submit: Arc<dyn Fn(Weak<RecordingPreview>, RecordingWork) + Send + Sync>,
+}
 
 pub fn block_rms(samples: &[f32]) -> f32 {
     let power = samples.iter().map(|sample| sample * sample).sum::<f32>();
@@ -105,6 +109,7 @@ fn trailing_quiet_ms(samples: &[f32], sample_rate: u32) -> f64 {
 pub enum RecordingWork {
     /// The first audio arrived. Nothing has run for this recording yet.
     Started,
+    Chunk,
     Preview,
     PausePreview {
         frames: usize,
@@ -126,6 +131,25 @@ pub struct RecordingTriggers {
 }
 
 impl RecordingTriggers {
+    /// Live capture and replay use the same frame boundaries. Keep the standard
+    /// triggers available if the primary has already failed over to MLX.
+    pub fn dispatch(
+        &mut self,
+        range: std::ops::Range<usize>,
+        rate: u32,
+        rms: f32,
+        stream: bool,
+        mut submit: impl FnMut(RecordingWork),
+    ) {
+        let interval = (rate as usize / 20).max(1);
+        if stream && range.start / interval != range.end / interval {
+            submit(RecordingWork::Chunk);
+        }
+        if let Some(work) = self.observe(range.start, range.end, rate, rms) {
+            submit(work);
+        }
+    }
+
     pub fn observe(
         &mut self,
         start: usize,
@@ -217,7 +241,8 @@ pub struct RecordingPreview {
     samples: Weak<Mutex<Vec<f32>>>,
     sample_rate: u32,
     submitted: AtomicUsize,
-    id: usize,
+    pub(crate) id: usize,
+    pub(crate) stream: OnceLock<crate::backend::Stream>,
     latest_pause: AtomicUsize,
     latest_scheduled: AtomicUsize,
     in_flight: AtomicBool,
@@ -227,6 +252,7 @@ pub struct RecordingPreview {
 /// Offers that had finished when the user pressed Stop.
 #[derive(Default)]
 pub struct ReadyPreview {
+    stream: Option<crate::backend::Stream>,
     slots: Option<Arc<PreviewSlots>>,
     published: [bool; PREVIEW_SECONDS.len()],
     sample_rate: usize,
@@ -236,6 +262,7 @@ pub struct ReadyPreview {
 
 #[derive(Default)]
 pub struct RecordingHint {
+    pub(crate) stream: Option<crate::backend::Stream>,
     pub tokens: Vec<u32>,
     pub pause: Option<String>,
     pub alternates: Vec<Vec<u32>>,
@@ -249,6 +276,7 @@ impl ReadyPreview {
             .filter(|(limit, _)| frames <= *limit)
             .map(|(_, tag)| tag);
         let mut hint = RecordingHint {
+            stream: self.stream,
             pause,
             ..Default::default()
         };
@@ -308,6 +336,7 @@ impl RecordingPreview {
         Arc::new(Self {
             samples: Arc::downgrade(samples),
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            stream: OnceLock::new(),
             latest_pause: AtomicUsize::new(0),
             latest_scheduled: AtomicUsize::new(0),
             sample_rate,
@@ -315,6 +344,12 @@ impl RecordingPreview {
             in_flight: AtomicBool::new(false),
             tokens: Default::default(),
         })
+    }
+
+    pub(crate) fn tail(&self, offset: usize) -> Option<(Vec<f32>, u32)> {
+        let samples = self.samples.upgrade()?;
+        let samples = samples.lock().unwrap();
+        Some((samples.get(offset..)?.to_vec(), self.sample_rate))
     }
 
     pub fn crosses_threshold(start: usize, end: usize, sample_rate: u32) -> bool {
@@ -428,6 +463,7 @@ impl RecordingPreview {
         // Retain the immutable token vectors without keeping the recording or its
         // microphone callback alive. A publication after this snapshot cannot enter it.
         ReadyPreview {
+            stream: self.stream.get().cloned(),
             slots: Some(self.tokens.clone()),
             published: std::array::from_fn(|slot| self.tokens[slot].get().is_some()),
             sample_rate: self.sample_rate as usize,
@@ -640,10 +676,10 @@ where
             let rms = level.publish(&samples[start..]);
             let end = samples.len();
             drop(samples);
-            if let Some((submit, preview)) = &notify
-                && let Some(work) = triggers.observe(start, end, rate, rms)
-            {
-                submit(preview.clone(), work);
+            if let Some((callback, preview)) = &notify {
+                triggers.dispatch(start..end, rate, rms, callback.stream, |work| {
+                    (callback.submit)(preview.clone(), work);
+                });
             }
         },
         move |err| {
@@ -651,6 +687,50 @@ where
         },
         None,
     )?)
+}
+
+/// File transcription also accepts stereo and higher precision WAVs. Convert
+/// only those files to the helper's capture format, outside the live Stop path.
+pub fn fast_file_wav(bytes: Vec<u8>) -> Result<Vec<u8>> {
+    use hound::SampleFormat::{Float, Int};
+    let mut reader = hound::WavReader::new(bytes.as_slice()).context("Cannot read WAV input")?;
+    let spec = reader.spec();
+    let channels = usize::from(spec.channels);
+    ensure!(
+        channels > 0 && (8000..=192000).contains(&spec.sample_rate),
+        "Nemo Fast requires WAV audio at 8–192 kHz"
+    );
+    ensure!(
+        reader.duration() > 0 && reader.duration() <= 300 * spec.sample_rate,
+        "WAV input must contain up to five minutes of audio"
+    );
+    if channels == 1 && spec.sample_format == Int && spec.bits_per_sample == 16 {
+        return Ok(bytes);
+    }
+    let mut mono = vec![0.0; reader.duration() as usize];
+    let mut mix = |i: usize, sample: f32| -> Result<()> {
+        ensure!(sample.is_finite(), "Non-finite WAV sample");
+        *mono.get_mut(i / channels).context("Incomplete WAV frame")? += sample / channels as f32;
+        Ok(())
+    };
+    match spec.sample_format {
+        Float => {
+            for (i, sample) in reader.samples::<f32>().enumerate() {
+                mix(i, sample?)?;
+            }
+        }
+        Int => {
+            ensure!(
+                (1..=32).contains(&spec.bits_per_sample),
+                "Unsupported WAV bit depth"
+            );
+            let scale = 2.0_f32.powi(i32::from(spec.bits_per_sample) - 1);
+            for (i, sample) in reader.samples::<i32>().enumerate() {
+                mix(i, sample? as f32 / scale)?;
+            }
+        }
+    }
+    wav(&mono, spec.sample_rate)
 }
 
 /// Mono PCM16 WAV bytes, written in one pass. A sample-by-sample writer took 0.28 ms per
@@ -686,6 +766,40 @@ pub fn wav(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_file_input_preserves_capture_and_downmixes_other_wavs() {
+        let original = wav(&[0.1, -0.3], 48000).unwrap();
+        assert_eq!(fast_file_wav(original.clone()).unwrap(), original);
+        for (sample_format, bits_per_sample) in [
+            (hound::SampleFormat::Int, 24),
+            (hound::SampleFormat::Float, 32),
+        ] {
+            let mut data = std::io::Cursor::new(Vec::new());
+            let mut writer = hound::WavWriter::new(
+                &mut data,
+                hound::WavSpec {
+                    channels: 2,
+                    sample_rate: 44100,
+                    bits_per_sample,
+                    sample_format,
+                },
+            )
+            .unwrap();
+            for sample in [0.5_f32, -0.5, 0.5, 0.0] {
+                if sample_format == hound::SampleFormat::Float {
+                    writer.write_sample(sample).unwrap();
+                } else {
+                    writer.write_sample((sample * 8388608.0) as i32).unwrap();
+                }
+            }
+            writer.finalize().unwrap();
+            assert_eq!(
+                fast_file_wav(data.into_inner()).unwrap(),
+                wav(&[0.0, 0.25], 44100).unwrap()
+            );
+        }
+    }
     use std::io::Cursor;
     fn microphone(id: &str, name: &str) -> Microphone {
         Microphone {
@@ -1194,6 +1308,23 @@ mod tests {
         );
         let spoken = recording(&[(48_000, 0.5), (19_200, 0.0)]);
         assert_eq!(trailing_quiet_ms(&spoken, 48_000), 400.0);
+    }
+
+    #[test]
+    fn incremental_notifications_are_opt_in_and_follow_frames() {
+        for stream in [false, true] {
+            let mut triggers = RecordingTriggers::default();
+            let mut chunks = 0;
+            let mut previews = 0;
+            for start in (0..88_200).step_by(441) {
+                triggers.dispatch(start..start + 441, 44_100, 0.1, stream, |work| {
+                    chunks += usize::from(work == RecordingWork::Chunk);
+                    previews += usize::from(work == RecordingWork::Preview);
+                });
+            }
+            assert_eq!(chunks, if stream { 40 } else { 0 });
+            assert_eq!(previews, 1);
+        }
     }
 
     #[test]
