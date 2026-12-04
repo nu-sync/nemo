@@ -554,7 +554,13 @@ impl Backend {
         let mut pending_ms = None;
         let mut updates = None;
         let result = (|| {
-            blameless(audio.len() <= 64 * 1024 * 1024, "WAV input exceeds 64 MiB")?;
+            let fast = self.runtime_profile() == config::SpeechProfile::NemoFast;
+            // A full-length mono PCM16 capture at 192 kHz is just under 384 MiB.
+            let max_bytes = if fast { 384 } else { 64 } * 1024 * 1024;
+            blameless(
+                audio.len() <= max_bytes,
+                "WAV input exceeds the engine size limit",
+            )?;
             let wav = hound::WavReader::new(std::io::Cursor::new(&audio))
                 .map_err(|_| Blameless("Input must be a readable WAV file"))?;
             blameless(
@@ -564,8 +570,13 @@ impl Backend {
             let seconds = wav.duration() as f64 / wav.spec().sample_rate as f64;
             audio_seconds = Some(seconds);
             blameless(
-                seconds <= 300.0,
-                "WAV input exceeds the five-minute dictation limit",
+                seconds
+                    <= if fast {
+                        config::FAST_LIMIT.as_secs_f64()
+                    } else {
+                        300.0
+                    },
+                "WAV input exceeds the engine dictation limit",
             )?;
             let loading = Instant::now();
             let ready = self.ready(canceled);

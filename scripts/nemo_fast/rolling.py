@@ -100,6 +100,13 @@ class Runtime:
         finally:
             self.sync()
 
+    def draft(self, saved):
+        if not isinstance(saved, Publication):
+            return ""
+        text = self.tr.tok.decode(saved.offer, skip_special_tokens=True)
+        # A token may end partway through a UTF-8 character. Keep the entire draft.
+        return " ".join(text.rstrip("\ufffd").split())
+
     def decision(self, saved, rows, features):
         if features is None or saved.partial:
             return None

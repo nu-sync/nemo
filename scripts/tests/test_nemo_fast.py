@@ -91,6 +91,9 @@ class Fake:
             raise Interrupted
         return elapsed
 
+    def draft(self, saved):
+        return f"tentative {saved}"
+
     def finish(self, pcm, rate, saved):
         self.owners.add(get_ident())
         self.results.append((pcm, rate, saved))
@@ -114,6 +117,99 @@ class LiveTests(unittest.TestCase):
         self.sessions.chunk(sid, 0, 48000, self.pcm)
         self.assertTrue(self.fake.began.wait(2))
         self.engine._active.pending.result(timeout=2)
+
+    def test_drafts_replace_instead_of_append_and_never_cross_sessions(self):
+        def chunk(sid, start, data):
+            return self.sessions.chunk(sid, start, 48000, data, show_draft=True)
+
+        chunk(1, 0, self.pcm)
+        self.engine._active.pending.result(2)
+        self.assertEqual(chunk(1, 144000, bytes(24000))[0], "tentative 3000")
+        self.engine._active.pending.result(2)
+        self.assertEqual(chunk(1, 156000, bytes(2)), ("tentative 3250", False))
+        self.assertIsNone(chunk(1, 1, bytes(2)))  # Lost frames force whole mode.
+        self.assertEqual(chunk(2, 0, bytes(2)), ("", False))
+        self.sessions.cancel(2)
+        with self.assertRaises(Stale):
+            chunk(2, 1, bytes(2))
+
+    def test_busy_changes_even_when_the_words_stay_the_same(self):
+        with patch.object(self.fake, "draft", return_value="same"):
+            self.sessions.chunk(1, 0, 48000, self.pcm, show_draft=True)
+            self.engine._active.pending.result(2)
+            self.assertEqual(self.engine.draft(), ("same", False))
+            self.fake.release.clear()
+            self.sessions.chunk(1, 144000, 48000, bytes(24000), show_draft=True)
+            self.assertEqual(self.engine.draft(), ("same", True))
+            self.fake.release.set()
+            self.engine._active.pending.result(2)
+            self.assertEqual(self.engine.draft(), ("same", False))
+
+    def test_display_failure_keeps_the_final_proposal(self):
+        with patch.object(self.fake, "draft", side_effect=ValueError):
+            self.sessions.chunk(1, 0, 48000, self.pcm, show_draft=True)
+            self.engine._active.pending.result(2)
+        self.assertEqual(self.engine.draft(), ("", False))
+        self.assertEqual(self.sessions.finish(1, 48000, self.pcm).text, "hello")
+        self.assertEqual(self.fake.results[-1][2], 3000)
+
+    def test_draft_only_decodes_text_publications(self):
+        calls = []
+        def decode(ids, *, skip_special_tokens):
+            calls.append((ids, skip_special_tokens))
+            return "  Café\n is  open\ufffd"
+        runtime = SimpleNamespace(tr=SimpleNamespace(tok=SimpleNamespace(decode=decode)))
+        self.assertEqual(Runtime.draft(runtime, Prepared(None)), "")
+        self.assertEqual(Runtime.draft(runtime, Publication(None, None, (2, 3))), "Café is open")
+        self.assertEqual(calls, [((2, 3), True)])
+
+    def test_full_draft_preserves_opening_after_512_characters(self):
+        paragraph = "Starting here. " + "More words. " * 100 + "The end."
+        runtime = SimpleNamespace(tr=SimpleNamespace(tok=SimpleNamespace(decode=lambda *a, **kw: paragraph)))
+        self.assertEqual(Runtime.draft(runtime, Publication(None, None, (1,))), paragraph)
+
+    def test_full_timer_range_preserves_every_sample_without_waiting(self):
+        rate = 8000
+        frames = 7_999_920
+        pcm = (bytes(range(256)) * (frames // 128 + 1))[:frames * 2]
+        self.engine.start(rate, show_draft=True)
+        self.engine.push_audio(pcm)
+        self.engine._active.pending.result(5)
+        self.assertTrue(self.engine.draft()[0].startswith("hello "))
+        result = self.engine.finish()
+        self.assertEqual(result.decision, "segmented")
+        self.assertEqual(b"".join(chunk for chunk, _, _ in self.fake.results), pcm)
+        self.assertTrue(all(len(chunk) <= rate * 200 for chunk, _, _ in self.fake.results))
+        self.assertEqual(len(result.text.split()), len(self.fake.results))
+
+    def test_stop_during_rollover_reuses_only_matching_completed_audio(self):
+        rate = 8000
+        pcm = bytes(rate * 200)
+        self.engine.start(rate)
+        self.fake.return_final.clear()
+        self.engine.push_audio(pcm)
+        self.assertTrue(self.fake.in_final.wait(2))
+        future = self.engine.submit_finish(pcm + b"xx", rate)
+        self.fake.return_final.set()
+        self.assertEqual(future.result(2).text, "hello hello")
+        self.assertEqual(b"".join(chunk for chunk, _, _ in self.fake.results), pcm + b"xx")
+
+    def test_changed_authoritative_audio_discards_completed_segments(self):
+        self.engine.start(8000)
+        self.engine.push_audio(bytes(1_600_000))
+        self.engine._active.pending.result(2)
+        self.assertEqual(self.engine.submit_finish(b"xx", 8000).result(2).text, "hello")
+        self.assertEqual(self.fake.results[-1], (b"xx", 8000, None))
+
+    def test_exhausted_token_budget_retries_with_smaller_windows(self):
+        def limited(pcm, rate, saved):
+            if len(pcm) > 3 * rate * 2:
+                return Transcript("truncated", (1,) * 512, {})
+            return Transcript("part", (2,), {})
+        with patch.object(self.fake, "finish", side_effect=limited):
+            result = self.engine.submit_whole(bytes(4 * 8000 * 2), 8000).result(2)
+        self.assertEqual(result.text, "part part")
+        self.assertEqual(result.tokens, (2, 2))
 
     def test_elapsed_boundaries_and_busy_skip(self):
         self.assertEqual([slot(t) for t in (499, 500, 999, 1000, 1249, 1250, 2999, 3000,
@@ -285,7 +381,7 @@ class LiveTests(unittest.TestCase):
             sid = {**auth, "X-Nemo-Session": "42"}
             chunk = {**sid, "X-Nemo-Offset": "0"}
             body = bytes(range(256)) + self.pcm
-            self.assertEqual(request(CHUNK, wav(body), **chunk)[0], 200)
+            self.assertEqual(request(CHUNK, wav(body), **chunk)[2], {})
             self.assertTrue(self.fake.began.wait(2))
             header = {"Content-Type": "multipart/form-data; boundary=test"}
             self.assertEqual(request(FINAL, form(wav(body)), **sid, **header),
@@ -301,8 +397,13 @@ class LiveTests(unittest.TestCase):
             self.assertEqual(request(CHUNK, b"invalid", **raw, **{"X-Nemo-Offset": "1"})[0], 400)
             self.assertEqual(request(FINAL, wav(body), **raw)[1], "whole")
             raw["X-Nemo-Session"] = "44"
+            raw["X-Nemo-Draft"] = "1"
             self.assertEqual(request(CHUNK, wav(body), **raw, **{"X-Nemo-Offset": "0"})[0], 200)
             self.engine._active.pending.result(2)
+            self.assertEqual(request(CHUNK, wav(bytes(2)), **raw,
+                                     **{"X-Nemo-Offset": str(len(body) // 2)})[2],
+                             {"draft": "tentative 3000", "busy": False})
+            body += bytes(2)
             self.assertEqual(request(FINAL, wav(body), **raw)[1], "streamed")
             self.assertEqual(request(FINAL, wav(body), **raw)[0], 409)
 

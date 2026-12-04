@@ -6,11 +6,15 @@ Audio is processed on your Mac. No account or API key is required. After install
 
 ## Dictation while you speak
 
-**Nemo Fast is the default for new installations.** It starts a private draft
+**Nemo Fast is the default for new installations.** It displays a live draft
 about one second into a recording and revises it as you speak. At Stop it checks
 the ending against the complete recording, corrects uncertain text and sends
 one transcript to the focused app. A short request can finish in milliseconds
 when the draft is already right. Cold starts and corrections take longer.
+
+[![Watch Nemo revise a live draft and return the final transcript](docs/images/live-dictation.gif)](docs/images/live-dictation.mp4)
+
+[Watch with sound](docs/images/live-dictation.mp4) · [Record a demo with your own audio](docs/live-preview.md#record-a-demonstration)
 
 Fast spends more compute during speech and can change words. In a
 [20-recording comparison](docs/nemo-fast.md#paced-long-recordings), p95
@@ -63,7 +67,7 @@ Wait for the model download to finish, then:
 
 1. Enable **Nemo** in **System Settings → Privacy & Security → Accessibility**. This enables right Option and automatic paste.
 2. Click where you want the text to go.
-3. Tap **right Option**. Allow **Microphone** access when prompted. Speak when **Recording** appears at the bottom of the screen.
+3. Tap **right Option**. Allow **Microphone** access when prompted. Speak when the red recording dot appears at the bottom of the screen.
 4. Tap **right Option** again. The indicator changes to **Transcribing**, then disappears when Nemo finishes copying and pasting your words.
 
 Keep the destination app focused until paste finishes. **Cancel** in Nemo’s menu discards the current operation. **Quit** closes Nemo and releases the model.
@@ -74,7 +78,9 @@ Agents can run `nemo start` and `nemo stop` to control recording. Use `nemo stat
 
 The menu bar dot is gray when idle, red when recording, and amber during setup or transcription. Left Option and Option used with another key keep their normal behavior.
 
-The indicator appears above the Dock on the display containing your pointer. It lets clicks pass through and keeps your destination app focused.
+The recording bar appears above the Dock on the display containing your pointer. The timer shows elapsed seconds. **Updating** means Nemo Fast is working on a draft. **Idle** means the draft worker is between updates. The red dot stays on while the microphone records.
+
+Drafts grow upward without taking keyboard focus. If you share your screen, other people can read them. To hide the words, set `hide_live_draft = true` in [configuration](docs/development.md#configure) and reopen Nemo.
 
 ## Settings
 

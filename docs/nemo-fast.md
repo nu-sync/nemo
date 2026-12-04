@@ -9,6 +9,8 @@ model assets. A separate application or source checkout is unnecessary.
 
 ![Nemo Fast selected in Dictation settings](nemo-fast-settings.png)
 
+[Watch a live dictation](images/live-dictation.mp4) or read about [the draft, timer and recording limits](live-preview.md).
+
 ## Switch an existing installation
 
 Update Nemo first. Existing MLX Audio, Rust/Metal and built-in selections

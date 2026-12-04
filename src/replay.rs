@@ -52,6 +52,17 @@ pub fn transcribe(
     config: &Config,
     canceled: &AtomicBool,
 ) -> Result<ReplayResult> {
+    with_frames(path, input, engines, config, canceled, |_, _| {})
+}
+
+pub fn with_frames(
+    path: &Path,
+    input: Input,
+    engines: &mut Engines,
+    config: &Config,
+    canceled: &AtomicBool,
+    mut frame: impl FnMut(f32, &RecordingPreview),
+) -> Result<ReplayResult> {
     let (pcm, sample_rate) = read_pcm(path, input)?;
     let chunk_frames = (sample_rate as usize / 100).max(1);
     let scale = match input {
@@ -83,6 +94,7 @@ pub fn transcribe(
         if end < pcm.len()
             && let Some(preview) = &preview
         {
+            frame(rms, preview);
             triggers.dispatch(start..end, sample_rate, rms, config.nemo_fast, |work| {
                 engines.recording_work(preview, work);
                 speech_boundary_submissions +=

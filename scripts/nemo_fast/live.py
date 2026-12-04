@@ -6,11 +6,33 @@ import logging
 from threading import Event, Lock
 from time import perf_counter
 
+from . import Transcript
 from .rolling import Interrupted, PREPARE_MS
 
 log = logging.getLogger(__name__)
 
 FIRST_PREVIEW_MS = 1000
+WINDOW_SECONDS = 100
+
+
+def quiet_cut(pcm, rate, start_ms, end_ms):
+    """Pick a low-energy boundary using 200 ms around each candidate."""
+    samples = memoryview(pcm).cast("h")  # PCM16 little endian on Apple silicon
+    radius = rate // 10
+    def energy(ms):
+        center = ms * rate // 1000
+        return sum(v * v for v in samples[center-radius:center+radius:max(1, rate // 2000)])
+    ms = min(range(start_ms, end_ms + 1, 250), key=energy)
+    return (ms * rate // 1000) * 2
+
+
+def joined(parts, tail):
+    if not parts:
+        return tail
+    all_parts = [*parts, tail]
+    return Transcript(" ".join(p.text for p in all_parts if p.text),
+                      tuple(t for p in all_parts for t in p.tokens),
+                      dict(tail.stages_ms), tail.mode, "segmented")
 
 
 def slot(ms):
@@ -34,6 +56,10 @@ class Recording:
     earlier_ms: float = 0
     updates: int = 0
     disabled: bool = False
+    show_draft: bool = False
+    draft: str = ""
+    offset: int = 0
+    completed: list = field(default_factory=list)
 
 
 class LiveEngine:
@@ -50,13 +76,19 @@ class LiveEngine:
     def warm(self):
         self._pool.submit(self._runtime.warm).result()
 
-    def start(self, sample_rate):
+    def start(self, sample_rate, *, show_draft=False):
         if type(sample_rate) is not int or not 8000 <= sample_rate <= 192000:
             raise ValueError("Expected mono PCM16 at 8–192 kHz")
         with self._lock:
             if self._active is not None:
                 raise RuntimeError("A recording is already active")
-            self._active = Recording(sample_rate)
+            self._active = Recording(sample_rate, show_draft=show_draft)
+
+    def draft(self):
+        # Only immutable text crosses the worker boundary. Never wait for inference.
+        with self._lock:
+            r = self._recording()
+            return r.draft, r.pending is not None and not r.pending.done()
 
     def push_audio(self, pcm16_le):
         if len(pcm16_le) % 2:
@@ -64,34 +96,79 @@ class LiveEngine:
         with self._lock:
             r = self._recording()
             r.pcm.extend(pcm16_le)
-            elapsed = slot(len(r.pcm) * 500 // r.rate)
+            elapsed = slot((len(r.pcm) - r.offset) * 500 // r.rate)
             if elapsed <= r.last or r.disabled:
                 return
             r.last = elapsed
             if r.pending is not None and not r.pending.done():
                 return
-            end = (elapsed * r.rate // 1000) * 2
-            r.pending = self._pool.submit(self._update, r, bytes(r.pcm[:end]), elapsed)
+            end = r.offset + (elapsed * r.rate // 1000) * 2
+            r.pending = self._pool.submit(self._update, r, bytes(memoryview(r.pcm)[r.offset:end]), elapsed)
 
     def _recording(self):
         if self._active is None:
             raise RuntimeError("No active recording")
         return self._active
 
+    def _segment(self, pcm, rate, saved=None):
+        result = self._runtime.finish(pcm, rate, saved)
+        # The decoder stops at 512 tokens. Retry smaller windows instead of
+        # silently treating an exhausted token budget as the end of speech.
+        if len(result.tokens) >= 512 and len(pcm) >= rate * 4:
+            middle = len(pcm) * 250 // rate
+            cut = quiet_cut(pcm, rate, middle - 250, middle + 250)
+            return joined([self._segment(pcm[:cut], rate)], self._segment(pcm[cut:], rate))
+        return result
+
+    def _complete(self, pcm, rate, saved=None, completed=()):
+        # Whole-WAV fallback and a Stop racing rollover use the same boundaries.
+        parts = list(completed)
+        while len(pcm) >= WINDOW_SECONDS * rate * 2:
+            cut = quiet_cut(pcm, rate, 75_000, 90_000)
+            parts.append(self._segment(pcm[:cut], rate))
+            pcm, saved = pcm[cut:], None
+        return joined(parts, self._segment(pcm, rate, saved))
+
     def _update(self, r, pcm, elapsed):
         if r.stop.is_set():
             return
         start = perf_counter()
         try:
+            # Bound model context even during very long dictation. Keep original
+            # PCM for the exact prefix check against the authoritative Stop WAV.
+            while len(pcm) >= WINDOW_SECONDS * r.rate * 2:
+                cut = quiet_cut(pcm, r.rate, 75_000, 90_000)
+                completed = self._segment(pcm[:cut], r.rate)
+                pcm = pcm[cut:]
+                elapsed = len(pcm) * 500 // r.rate
+                with self._lock:
+                    r.completed.append(completed)
+                    r.offset += cut
+                    r.saved = None
+                    r.last = slot(elapsed)
+                if r.stop.is_set():
+                    return
             new = self._runtime.update(pcm, r.rate, elapsed, r.saved, r.stop.is_set)
             if new is not None:
                 r.saved = new
+                if r.show_draft and not r.stop.is_set():
+                    try:
+                        tail = self._runtime.draft(new)
+                        text = " ".join([p.text for p in r.completed] + [tail]).strip()
+                    except Exception:
+                        # A cosmetic failure must never invalidate the final proposal.
+                        text = ""
+                    with self._lock:
+                        if self._active is r:
+                            r.draft = text
         except Interrupted:
             pass
         except Exception as exc:
             # Never publish possibly damaged state. The final WAV is always available.
             r.saved = None
-            r.disabled = True
+            with self._lock:
+                r.disabled = True
+                r.draft = ""
             log.warning("Preview disabled for this recording (%s).", type(exc).__name__)
         finally:
             if elapsed != PREPARE_MS:
@@ -114,14 +191,17 @@ class LiveEngine:
     def _finish(self, r, pcm, rate, reuse, start):
         pending = (perf_counter() - start) * 1000
         try:
-            result = self._runtime.finish(pcm, rate, r.saved if reuse else None)
+            if reuse:
+                result = self._complete(pcm[r.offset:], rate, r.saved, r.completed)
+            else:
+                result = self._complete(pcm, rate)
             result.stages_ms.update(pending=pending, earlier=r.earlier_ms, updates=r.updates)
             return result
         finally:
             r.saved = None
 
     def submit_whole(self, pcm, rate):
-        return self._pool.submit(self._runtime.finish, pcm, rate, None)
+        return self._pool.submit(self._complete, pcm, rate)
 
     def finish(self):
         return self.submit_finish().result()
