@@ -13,6 +13,8 @@ model assets. A separate application or source checkout is unnecessary.
 
 See [quiet previews](quiet-previews.md) for the experimental pause scheduler and its measured tradeoffs.
 
+[Why we deferred Silero and lower preview thresholds](preview-detection.md) covers the speech, noise and latency comparisons.
+
 ## Switch an existing installation
 
 Update Nemo first. Existing MLX Audio, Rust/Metal and built-in selections

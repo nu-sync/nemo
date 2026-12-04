@@ -6,6 +6,8 @@ Speaking again brings back normal draft updates. Stop always receives the
 entire recording, including quiet speech and any audio that arrived too late
 for a preview.
 
+[Why we deferred Silero and lower preview thresholds](preview-detection.md) covers the speech, noise and latency comparisons.
+
 To try it in a build containing this change, quit Nemo and set
 `quiet_previews = true` at the top level of
 `~/Library/Application Support/Nemo/config.toml`, before any table headings.
