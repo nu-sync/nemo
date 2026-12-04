@@ -8,9 +8,10 @@ The recording bar stays the same width. The red dot means the microphone is
 recording. The timer shows elapsed seconds to two decimal places, using the
 existing animation clock. The waveform follows microphone level.
 
-- **Updating** and a blue spinner mean the preview worker has a pending update.
-- **Idle** means the last acknowledgement reported no pending update. The
-  microphone is still recording. The next words can change the draft.
+- **Listening** means the microphone is recording and the draft worker is between updates.
+- **Updating** appears when the worker starts a draft. The blue spinner keeps
+  turning across short gaps. After 600 ms with no pending work, the bar returns
+  to **Listening**. New text appears immediately. Stop and Cancel skip the delay.
 
 The helper reports activity and text together with each authenticated audio
 acknowledgement. Very short updates can finish between acknowledgements.
@@ -59,7 +60,8 @@ on-screen controls in the microphone demo. Its final text prints in Terminal.
 Install uv and FFmpeg, including ffprobe. The first invocation provisions the
 locked Python video dependencies. The standard example uses a public ten-second
 clip, checks its transcript and both activity states, and writes an MP4 under
-`artifacts`. Choose a fresh output name for each run.
+`artifacts`. The report counts visible switches between Listening and Updating
+while recording. Choose a fresh output name for each run.
 
 ```sh
 uv run --locked scripts/record-preview.py
@@ -108,8 +110,8 @@ across each cut, but punctuation and word choices can change.
 - Run `cargo xtask check` and `cargo clippy --locked --features preview-tools --all-targets -- -D warnings`.
 - The packaged `preview-indicator --output DIRECTORY` exercises focus, fixed
   controls, timer width, activity changes without text changes, overflow and cleanup.
-- A ten-second public video produced 26 different drafts, showed both activity
-  states and matched the final reference. A 40-second replay retained the opening.
+- The ten-second public video produced 26 different drafts, switched from
+  Listening to Updating once and matched the final reference. A 40-second replay retained the opening.
 - An accelerated 100-second public recording split at 83.25 seconds and matched
   all 246 reference words. A synthetic 999.99-second input with a fake decoder
   verified complete sample coverage. Full-length speech accuracy remains untested.
