@@ -85,7 +85,7 @@ fn retiring_an_inference_helper_ends_a_stalled_cached_scorer() {
             fs::write(directory.path().join("exit-parent"), b"").unwrap();
             wait_for(|| (!process.running().unwrap()).then_some(()));
         } else {
-            crate::stop_worker(&process, &canceled);
+            process.stop_confirmed().unwrap();
         }
         wait_for(|| (!pid_is_running(scorer.0)).then_some(()));
         assert!(!process.loaded());
@@ -198,8 +198,17 @@ fn canceled_continuation_does_not_deliver_a_late_reply_or_reuse_its_request() {
             .contains("x-nemo-preview: [15,19]")
     );
 
-    assert!(matches!(state.request_cancel(), CancelAction::StopWorker));
-    crate::stop_worker(&process, &preload_canceled);
+    assert!(matches!(
+        state.request_cancel(),
+        CancelAction::StopWorker(101)
+    ));
+    let (tx, rx) = mpsc::channel();
+    crate::stop_worker(&process, &preload_canceled, move |result| {
+        tx.send(result).unwrap()
+    })
+    .unwrap();
+    rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+    assert!(!state.finish_cancellation(first_id, Completion::Retirement));
     assert!(!process.loaded());
     let stale = Ok(Outcome::Transcript(
         "stale transcript".into(),

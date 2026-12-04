@@ -514,6 +514,10 @@ impl Indicator {
         }
     }
 
+    pub fn set_progress_label(&self, text: &str) {
+        self.label.setStringValue(&NSString::from_str(text));
+    }
+
     pub fn set_phase(&mut self, phase: Phase) {
         if self.phase == phase {
             return;

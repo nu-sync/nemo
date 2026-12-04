@@ -1,6 +1,6 @@
 {
   "src/main.rs": {
-    "sha256": "1ba33a92539b9e6ce48aa8d7ee47b8436eb2ec0db2ac864bbe3ffda64b043f3d",
+    "sha256": "726a413667f1f04db3727370b79100614f48d97aa393f06f1d86feb0ad585a93",
     "symbols": "run; Job::Download; recording worker",
     "mapping": "ChooseStartup, LockSuccess/Failure, BeginDownload, DropDownloadHelper, ReapDownloadHelper, Record"
   },
@@ -10,9 +10,9 @@
     "mapping": "HelperReady, CancelPublishedResult, DropDownloadHelper, ReapDownloadHelper, ParentWatchdog, HelperKilled; fixed pipe has no audio parameter"
   },
   "src/backend.rs": {
-    "sha256": "f41d1ee1c7d1ba0381649266b96a46fcd3a2c4eebedd0bc83f29507324bbf4f1",
-    "symbols": "Process::start/stop; Backend::load/transcribe; sandboxed Engine commands",
-    "mapping": "Infer, InferenceExits; native child ownership only"
+    "sha256": "c74175bd327d8d455fbd09ede071b97f6ea1957325c0fd418fc58d96e7099b58",
+    "symbols": "Process::start/stop_confirmed; ProcessState::retire; Backend::load/transcribe; sandboxed Engine commands",
+    "mapping": "Infer, InferenceExits; one confined inference owner"
   },
   "src/network.rs": {
     "sha256": "01e058ce936ec59f2722e52f5fb7e15a33333ae958a2ca06b9b540fa2fe06040",
@@ -25,8 +25,13 @@
     "mapping": "confined means no direct external IP connections; loopback/Unix sockets excluded"
   },
   "src/model.rs": {
-    "sha256": "d57b30e2de52c5a8220bfc317682dd70ab9f1a46965c54936295d5f83d27159e",
-    "symbols": "Store::ready/download; publish/verify_file",
-    "mapping": "StartTransfer, TransferCompletes, CancelCompletes, VerifySuccess/Failure; HTTP activity belongs to helper; cached presence/size differs from hash verification"
+    "sha256": "6631da7fdfb5290419df3103039a4b1472f47bf6f3e98798dfa5798cd066bade",
+    "symbols": "Store::state/download; publish/verify_file",
+    "mapping": "StartTransfer, TransferCompletes, CancelCompletes, VerifySuccess/Failure; helper owns HTTP, cached profile readiness differs from full verification"
+  },
+  "src/engines.rs": {
+    "symbols": "Engines::demote",
+    "mapping": "InferenceExits before replacement Infer; the alternate shares the process slot",
+    "sha256": "f7d9fe530ed0123c1ff9b06691e3d2d3d34dbba1cde765e38094f0cd0d1046fa"
   }
 }

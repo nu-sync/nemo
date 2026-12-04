@@ -854,3 +854,78 @@ fn managed_fast_can_be_selected_before_setup_and_legacy_choices_survive_restart(
     assert!(!dir.join("data/models").exists());
     assert!(!cli(dir, &["model", "verify"]).status.success());
 }
+
+#[test]
+fn deferred_upgrade_marks_the_next_launch_without_claiming_permissions() {
+    let root = tempfile::tempdir().unwrap();
+    let output = cli(root.path(), &["upgrade-status", "--deferred"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Permissions unchecked"));
+    assert!(root.path().join("data/setup-after-update").is_file());
+    assert!(!root.path().join("data/run/control.sock").exists());
+}
+
+#[test]
+fn upgrade_rejects_an_unresponsive_daemon_instead_of_claiming_readiness() {
+    let output = with_control_reply("upgrade-status\n", "unresponsive", &["upgrade-status"]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn bundled_upgrade_checks_the_reporting_executable_before_opening_repair() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::net::UnixListener,
+        thread,
+    };
+    for matching in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let app = root.path().join("Nemo.app");
+        let exe = app.join("Contents/MacOS/nemo");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::copy(env!("CARGO_BIN_EXE_nemo"), &exe).unwrap();
+        let hash = if matching {
+            nemo_build::sha256(&exe).unwrap()
+        } else {
+            "old-build".into()
+        };
+        let report = serde_json::json!({
+            "identity": {"pid": 1, "executable": exe, "sha256": hash},
+            "message": "Needs Accessibility",
+            "checking": false,
+            "repair": true,
+        });
+        fs::create_dir_all(data.join("run")).unwrap();
+        let listener = UnixListener::bind(data.join("run/control.sock")).unwrap();
+        let server = thread::spawn(move || {
+            let reply = |expected: &str, response: &str| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                BufReader::new(&stream).read_line(&mut request).unwrap();
+                assert_eq!(request.trim(), expected);
+                writeln!(stream, "{response}").unwrap();
+            };
+            reply("upgrade-status", &report.to_string());
+            if matching {
+                reply("setup", "accepted");
+            }
+        });
+        let output = Command::new(&exe)
+            .arg("upgrade-status")
+            .env("NEMO_APP_PATH", app)
+            .env("NEMO_DATA_DIR", data)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), matching, "{output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).contains("Needs Accessibility"),
+            matching
+        );
+        if !matching {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("does not match"));
+        }
+        server.join().unwrap();
+    }
+}

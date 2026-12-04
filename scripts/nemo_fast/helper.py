@@ -7,12 +7,14 @@ import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
+import logging
 from pathlib import Path
 import re
 from threading import Lock
 import wave
 
 from . import Engine
+from .live import stages
 
 CHUNK = "/v1/audio/chunk"
 FINAL = "/v1/audio/transcriptions"
@@ -103,7 +105,7 @@ class Sessions:
                 self.phase = "whole"
                 return
             if self.phase == "new":
-                self.engine.start(rate, show_draft=show_draft)
+                self.engine.start(rate, show_draft=show_draft, session=sid)
                 self.phase, self.rate = "active", rate
             self.engine.push_audio(pcm)
             self.frames += len(pcm) // 2
@@ -128,7 +130,7 @@ class Sessions:
             if self.phase == "active":
                 future = self.engine.submit_finish(pcm, rate)
             else:
-                future = self.engine.submit_whole(pcm, rate)
+                future = self.engine.submit_whole(pcm, rate, session=sid)
             self.phase = "finishing"
         try:
             return future.result()
@@ -254,6 +256,9 @@ def main():
     serve.add_argument("--port", type=int, required=True)
     serve.add_argument("--api-key", required=True)
     args = cli.parse_args()
+    stages.addHandler(logging.StreamHandler())
+    stages.setLevel(logging.INFO)
+    stages.propagate = False
     engine = Engine.from_model_path(args.asr_model)
     try:
         engine.warm()

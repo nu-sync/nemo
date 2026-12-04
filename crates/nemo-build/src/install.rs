@@ -115,7 +115,23 @@ pub fn launch_and_confirm(app: &Path, query: impl Fn() -> Result<Value>) -> Resu
     result
 }
 
-fn validate_identity(identity: &Value, executable: &Path, expected: &str) -> Result<()> {
+/// Run only after the replacement transaction has succeeded. Missing grants or
+/// a failed readiness query should never roll back a verified, running build.
+pub fn report_install(app: &Path, launched: bool) {
+    let mut command = Command::new(app.join("Contents/MacOS/nemo"));
+    command.arg("upgrade-status");
+    if !launched {
+        command.arg("--deferred");
+    }
+    match crate::run(&mut command) {
+        Ok(report) => print!("{report}"),
+        Err(error) => eprintln!(
+            "Installed. Readiness unverified. Open Setup & Repair to check permissions. {error:#}"
+        ),
+    }
+}
+
+pub fn validate_identity(identity: &Value, executable: &Path, expected: &str) -> Result<()> {
     ensure!(
         identity["pid"].as_u64().is_some_and(|pid| pid > 0),
         "Daemon identity has no process ID"

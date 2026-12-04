@@ -1,15 +1,28 @@
-"""One inference owner. Audio delivery and Stop never wait on a running preview."""
+"""One inference owner. Stop queues immediately, then waits behind any running preview."""
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+import json
 import logging
+import os
 from threading import Event, Lock
-from time import perf_counter
+from time import perf_counter, time_ns
 
 from . import Transcript
 from .rolling import Interrupted, PREPARE_MS
 
 log = logging.getLogger(__name__)
+stages = logging.getLogger(__name__ + ".stages")
+clock_start = perf_counter()
+
+
+def stage(event, session):
+    # StreamHandler flushes every line. A killed helper cannot report timings
+    # in response headers, so record each boundary as it happens.
+    if stages.isEnabledFor(logging.INFO):
+        stages.info(json.dumps(dict(event=event, session=session, helper_pid=os.getpid(),
+                                    unix_ms=time_ns() // 1_000_000,
+                                    monotonic_ms=(perf_counter() - clock_start) * 1000)))
 
 FIRST_PREVIEW_MS = 1000
 WINDOW_SECONDS = 100
@@ -47,6 +60,8 @@ def slot(ms):
 @dataclass
 class Recording:
     rate: int
+    session: int | None = None
+    observed: bool = False
     pcm: bytearray = field(default_factory=bytearray)
     stop: Event = field(default_factory=Event)
     last: int = 0
@@ -60,6 +75,20 @@ class Recording:
     draft: str = ""
     offset: int = 0
     completed: list = field(default_factory=list)
+
+    def request_stop(self):
+        if self.pending is not None and not self.pending.done():
+            stage("preview_stop_requested", self.session)
+        self.stop.set()
+
+    def stopped(self):
+        # Only the inference worker calls this checkpoint.
+        if not self.stop.is_set():
+            return False
+        if not self.observed:
+            self.observed = True
+            stage("preview_stop_observed", self.session)
+        return True
 
 
 class LiveEngine:
@@ -76,13 +105,13 @@ class LiveEngine:
     def warm(self):
         self._pool.submit(self._runtime.warm).result()
 
-    def start(self, sample_rate, *, show_draft=False):
+    def start(self, sample_rate, *, show_draft=False, session=None):
         if type(sample_rate) is not int or not 8000 <= sample_rate <= 192000:
             raise ValueError("Expected mono PCM16 at 8–192 kHz")
         with self._lock:
             if self._active is not None:
                 raise RuntimeError("A recording is already active")
-            self._active = Recording(sample_rate, show_draft=show_draft)
+            self._active = Recording(sample_rate, show_draft=show_draft, session=session)
 
     def draft(self):
         # Only immutable text crosses the worker boundary. Never wait for inference.
@@ -130,9 +159,11 @@ class LiveEngine:
         return joined(parts, self._segment(pcm, rate, saved))
 
     def _update(self, r, pcm, elapsed):
-        if r.stop.is_set():
+        if r.stopped():
+            stage("preview_skipped", r.session)
             return
         start = perf_counter()
+        stage("preview_started", r.session)
         try:
             # Bound model context even during very long dictation. Keep original
             # PCM for the exact prefix check against the authoritative Stop WAV.
@@ -146,12 +177,12 @@ class LiveEngine:
                     r.offset += cut
                     r.saved = None
                     r.last = slot(elapsed)
-                if r.stop.is_set():
+                if r.stopped():
                     return
-            new = self._runtime.update(pcm, r.rate, elapsed, r.saved, r.stop.is_set)
+            new = self._runtime.update(pcm, r.rate, elapsed, r.saved, r.stopped)
             if new is not None:
                 r.saved = new
-                if r.show_draft and not r.stop.is_set():
+                if r.show_draft and not r.stopped():
                     try:
                         tail = self._runtime.draft(new)
                         text = " ".join([p.text for p in r.completed] + [tail]).strip()
@@ -171,6 +202,7 @@ class LiveEngine:
                 r.draft = ""
             log.warning("Preview disabled for this recording (%s).", type(exc).__name__)
         finally:
+            stage("preview_exited", r.session)
             if elapsed != PREPARE_MS:
                 r.updates += 1
             r.earlier_ms += (perf_counter() - start) * 1000
@@ -181,12 +213,12 @@ class LiveEngine:
         with self._lock:
             r = self._recording()
             self._active = None
-            r.stop.set()
+            r.request_stop()
             if pcm is None:
                 pcm, rate = bytes(r.pcm), r.rate
             reuse = rate == r.rate and pcm.startswith(r.pcm)
             r.pcm.clear()
-            return self._pool.submit(self._finish, r, pcm, rate, reuse, start)
+            return self._queue_final(r.session, self._finish, r, pcm, rate, reuse, start)
 
     def _finish(self, r, pcm, rate, reuse, start):
         pending = (perf_counter() - start) * 1000
@@ -200,8 +232,22 @@ class LiveEngine:
         finally:
             r.saved = None
 
-    def submit_whole(self, pcm, rate):
-        return self._pool.submit(self._complete, pcm, rate)
+    def _queue_final(self, session, run, *args):
+        def final():
+            stage("final_started", session)
+            try:
+                result = run(*args)
+            except Exception:
+                stage("final_failed", session)
+                raise
+            stage("final_finished", session)
+            return result
+
+        stage("final_queued", session)
+        return self._pool.submit(final)
+
+    def submit_whole(self, pcm, rate, *, session=None):
+        return self._queue_final(session, self._complete, pcm, rate)
 
     def finish(self):
         return self.submit_finish().result()
@@ -210,7 +256,7 @@ class LiveEngine:
         with self._lock:
             if self._active is not None:
                 r, self._active = self._active, None
-                r.stop.set()
+                r.request_stop()
                 r.pcm.clear()
                 self._pool.submit(setattr, r, "saved", None)
 

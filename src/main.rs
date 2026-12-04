@@ -25,6 +25,7 @@ mod sounds;
 mod startup;
 mod storage;
 mod telemetry;
+mod upgrade;
 mod window_style;
 
 use anyhow::Result;
@@ -140,7 +141,10 @@ enum Command {
     /// Open the running daemon's menu-bar menu.
     Menu,
     /// Report readiness after an upgrade and open Setup & Repair if attention is needed.
-    UpgradeStatus,
+    UpgradeStatus {
+        #[arg(long, hide = true)]
+        deferred: bool,
+    },
     /// Print the daemon's current state.
     Status {
         /// Print machine-readable activity, dictation IDs and recall availability.
@@ -255,6 +259,7 @@ enum Event {
     RecordingFinished(u64, Result<(Vec<u8>, audio::RecordingHint)>, Instant),
     InputsChanged(Instant, Result<audio::Inputs>),
     Finished(u64, Result<Outcome>),
+    Retired(u64, Result<()>),
     WorkerUnloaded,
     /// The person came back and the model is loaded again.
     WorkerLoaded,
@@ -287,6 +292,8 @@ enum Completion {
     Microphone,
     Audio,
     Worker,
+    Retirement,
+    WorkerAndRetirement,
 }
 
 enum CancelAction {
@@ -296,7 +303,7 @@ enum CancelAction {
     /// The audio or delivery thread is finishing; the engine is not involved.
     WaitThread,
     /// The work may be running on the engine, so the engine is stopped under it.
-    StopWorker,
+    StopWorker(u64),
 }
 
 enum State {
@@ -305,6 +312,7 @@ enum State {
         id: u64,
         canceled: Arc<AtomicBool>,
         awaiting: Completion,
+        warn_at: Option<Instant>,
     },
     Starting {
         id: u64,
@@ -341,9 +349,10 @@ impl State {
                 let (awaiting, action) = match kind {
                     WorkKind::FinalizeAudio => (Completion::Audio, CancelAction::WaitThread),
                     WorkKind::Deliver => (Completion::Worker, CancelAction::WaitThread),
-                    WorkKind::Warm | WorkKind::Download | WorkKind::Transcribe => {
-                        (Completion::Worker, CancelAction::StopWorker)
-                    }
+                    WorkKind::Warm | WorkKind::Download | WorkKind::Transcribe => (
+                        Completion::WorkerAndRetirement,
+                        CancelAction::StopWorker(*id),
+                    ),
                 };
                 (*id, canceled.clone(), awaiting, action)
             }
@@ -353,6 +362,8 @@ impl State {
             id,
             canceled,
             awaiting,
+            warn_at: (awaiting == Completion::WorkerAndRetirement)
+                .then(|| Instant::now() + Duration::from_secs(5)),
         };
         action
     }
@@ -403,13 +414,33 @@ impl State {
     }
 
     fn finish_cancellation(&mut self, id: u64, completion: Completion) -> bool {
-        if matches!(self, Self::Canceling { id: current, awaiting, .. } if *current == id && *awaiting == completion)
-        {
-            *self = Self::Idle;
-            true
-        } else {
-            false
+        let Self::Canceling {
+            id: current,
+            awaiting,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        if *current != id {
+            return false;
         }
+        // Hold this attempt until both the job and its stop thread have finished.
+        // In particular, a late stop can never land on the next recording's helper.
+        match (*awaiting, completion) {
+            (Completion::WorkerAndRetirement, Completion::Worker) => {
+                *awaiting = Completion::Retirement
+            }
+            (Completion::WorkerAndRetirement, Completion::Retirement) => {
+                *awaiting = Completion::Worker
+            }
+            (expected, actual) if expected == actual => {
+                *self = Self::Idle;
+                return true;
+            }
+            _ => {}
+        }
+        false
     }
 
     /// Whether an operation is under way, which holds off the idle unload.
@@ -483,7 +514,12 @@ fn execute() -> Result<()> {
         }) => {
             let app = bootstrap::install(allow_permission_reset)?;
             println!("Installed {}. Run `nemo` to open it.", app.display());
+            nemo_build::install::report_install(&app, false);
             return Ok(());
+        }
+        Some(Command::UpgradeStatus { deferred }) => {
+            network::local_only()?;
+            return upgrade::report(deferred);
         }
         Some(Command::Assist { silent, dry_run }) => {
             network::local_only()?;
@@ -561,6 +597,7 @@ fn execute() -> Result<()> {
     match command {
         Command::DownloadWorker { .. }
         | Command::Install { .. }
+        | Command::UpgradeStatus { .. }
         | Command::Assist { .. }
         | Command::PreviewIndicator { .. }
         | Command::PrepareApp { .. } => {
@@ -591,7 +628,6 @@ fn execute() -> Result<()> {
             println!("{snapshot}");
             Ok(())
         }
-        Command::UpgradeStatus => report_upgrade(&config),
         Command::Identity => remote("identity"),
         Command::Settings => remote("settings"),
         Command::Menu => {
@@ -843,12 +879,13 @@ fn execute() -> Result<()> {
                 files.len() == 1 || !(copy || paste),
                 "--copy and --paste deliver one transcript; pass a single file"
             );
-            let process = backend::Process::default();
+            let process = backend::Process::for_transcription();
             let stopping = process.clone();
             let canceled = Arc::new(AtomicBool::new(false));
             let interrupt = canceled.clone();
             ctrlc::set_handler(move || {
                 interrupt.store(true, Ordering::Release);
+                telemetry::emit("cancel_received", serde_json::json!({"source":"interrupt"}));
                 stopping.shutdown();
             })?;
             let remove_trailing_period = config.remove_trailing_period;
@@ -902,42 +939,6 @@ fn execute() -> Result<()> {
             Ok(())
         }
     }
-}
-
-fn report_upgrade(config: &Config) -> Result<()> {
-    use readiness::{Activity, Blocker, Readiness};
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let state = loop {
-        let state: Readiness = serde_json::from_str(&control::send("readiness")?)?;
-        if (state.activity != Activity::Checking
-            && !state.blockers.contains(&Blocker::CheckingMicrophones))
-            || Instant::now() >= deadline
-        {
-            break state;
-        }
-        thread::sleep(Duration::from_millis(100));
-    };
-    let grants: serde_json::Value = serde_json::from_str(&control::send("permissions")?)?;
-    println!(
-        "{} · microphone {} · Accessibility {} · engine {}",
-        state.summary(),
-        grants["microphone"].as_str().unwrap_or("unknown"),
-        if grants["accessibility"] == true {
-            "granted"
-        } else {
-            "unavailable"
-        },
-        config.speech_profile().label()
-    );
-    if state
-        .blockers
-        .iter()
-        .any(|b| *b != Blocker::CheckingMicrophones)
-        || (config.paste && grants["accessibility"] == false)
-    {
-        remote("setup")?;
-    }
-    Ok(())
 }
 
 fn checked_control(command: &str, successes: &[&str]) -> Result<()> {
@@ -1102,12 +1103,18 @@ fn worker(
                 if result.as_ref().is_err_and(backend::at_fault) {
                     backend.unload();
                 }
+                telemetry::emit(
+                    "worker_completed",
+                    serde_json::json!({"job":id, "success":result.is_ok()}),
+                );
                 if !report(Event::Finished(id, result)) {
                     break;
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) if left => {
-                if presence::returned(since_input()) {
+                // A return preload resets the shared stop flag. Never let it race
+                // an outstanding cancellation or replace the helper under its stop.
+                if !busy.load(Ordering::Acquire) && presence::returned(since_input()) {
                     left = false;
                     // A stop of the engine during this load must read as a cancel.
                     stopped.store(false, Ordering::Release);
@@ -1147,9 +1154,20 @@ fn worker(
 
 /// Stop the engine under canceled work. A load nobody is waiting for may be the job the
 /// stop lands on, so it is canceled too: the worker then sees a cancel, not a broken engine.
-fn stop_worker(process: &backend::Process, preload_canceled: &AtomicBool) {
+fn stop_worker(
+    process: &backend::Process,
+    preload_canceled: &AtomicBool,
+    report: impl FnOnce(Result<()>) + Send + 'static,
+) -> std::io::Result<()> {
     preload_canceled.store(true, Ordering::Release);
-    process.stop();
+    let process = process.clone();
+    // Even acquiring the process lock can wait behind a spawn or another retirement.
+    thread::Builder::new()
+        .name("nemo-retire".into())
+        .spawn(move || {
+            report(process.stop_confirmed());
+        })?;
+    Ok(())
 }
 
 /// The load a recording starts. It belongs to the engine, not to the dictation: discarding
@@ -1170,10 +1188,12 @@ fn fail(set_status: &impl Fn(&str), message: String) {
 
 /// What a finished cancellation reports. A cancel can arrive after the paste happened.
 fn canceled_status(result: &Result<Outcome>) -> &'static str {
-    if matches!(result, Ok(Outcome::DeliveryFinished(_, Ok(())))) {
-        "Transcript delivered"
-    } else {
-        "Canceled"
+    match result {
+        Ok(Outcome::DeliveryFinished(_, Ok(()))) => "Transcript delivered",
+        Ok(Outcome::DeliveryFinished(_, Err(error))) if error.is::<output::PasteCanceled>() => {
+            "Text copied. Paste canceled."
+        }
+        _ => "Canceled",
     }
 }
 
@@ -1305,6 +1325,7 @@ fn run(mut config: Config) -> Result<()> {
         } else if event.id == toggle_id {
             "toggle"
         } else if event.id == cancel_id {
+            telemetry::emit("cancel_received", serde_json::json!({"source":"menu"}));
             "cancel"
         } else if event.id == copy_last_id {
             "copy-last"
@@ -1344,6 +1365,12 @@ fn run(mut config: Config) -> Result<()> {
             "max_recording_seconds": config.recording_limit().as_secs_f64(),
         }),
     );
+    let identity = serde_json::json!({
+        "pid": std::process::id(),
+        "executable": std::env::current_exe().ok(),
+        "sha256": executable_sha256,
+    });
+    let socket_identity = identity.to_string();
     let socket_status = status.clone();
     let socket_readiness = readiness.clone();
     let socket_engine = engine_status.clone();
@@ -1361,7 +1388,7 @@ fn run(mut config: Config) -> Result<()> {
                 let snapshot = socket_readiness.lock().unwrap();
                 let reported =
                     format!("{} · {}", snapshot.summary(), socket_status.lock().unwrap());
-                match socket_engine.lock().unwrap().clone() {
+                match *socket_engine.lock().unwrap() {
                     Some(engine) => format!("{reported} · {engine}"),
                     None => reported,
                 }
@@ -1370,19 +1397,17 @@ fn run(mut config: Config) -> Result<()> {
             } else if command == "permissions" {
                 serde_json::to_string(&permissions::Snapshot::current()).unwrap()
             } else if command == "identity" {
-                serde_json::json!({
-                    "pid": std::process::id(),
-                    "executable": std::env::current_exe().ok(),
-                    "sha256": executable_sha256,
-                })
-                .to_string()
+                socket_identity.clone()
             } else if command == "save-next-recording" {
                 let deadline = Instant::now() + Duration::from_secs(2);
                 if stream.set_nonblocking(true).is_ok() {
                     let _ = proxy.send_event(Event::SaveNextRecording(stream, deadline));
                 }
                 continue;
-            } else if matches!(command, "copy-last" | "status-json" | "start" | "stop") {
+            } else if matches!(
+                command,
+                "copy-last" | "status-json" | "upgrade-status" | "start" | "stop"
+            ) {
                 let (reply, receiver) = mpsc::channel();
                 if proxy
                     .send_event(Event::Control(command.into(), reply))
@@ -1410,6 +1435,9 @@ fn run(mut config: Config) -> Result<()> {
             ]
             .contains(&command)
             {
+                if command == "cancel" {
+                    telemetry::emit("cancel_received", serde_json::json!({"source":"control"}));
+                }
                 if proxy.send_event(Event::Action(command.into())).is_ok() {
                     "accepted".into()
                 } else {
@@ -1476,6 +1504,9 @@ fn run(mut config: Config) -> Result<()> {
     );
     let proxy = event_loop.create_proxy();
     let setup = setup::Setup::new(preferences.content(Pane::Setup), move |action| {
+        if matches!(action, setup::Action::CancelDownload) {
+            telemetry::emit("cancel_received", serde_json::json!({"source":"setup"}));
+        }
         let _ = proxy.send_event(Event::SetupAction(action));
     });
     let show_setup = config::data_dir().join("setup-seen");
@@ -1495,6 +1526,9 @@ fn run(mut config: Config) -> Result<()> {
     let sounds = sounds::Player::new()?;
     let indicator_proxy = event_loop.create_proxy();
     let mut indicator = indicator::Indicator::new(move |action| {
+        if action == indicator::Action::Cancel {
+            telemetry::emit("cancel_received", serde_json::json!({"source":"indicator"}));
+        }
         let _ = indicator_proxy.send_event(Event::IndicatorAction(action));
     });
     let mut state = State::Idle;
@@ -1558,8 +1592,27 @@ fn run(mut config: Config) -> Result<()> {
         warm_item.set_enabled(matches!(state, State::Idle));
     };
     let hide_live_draft = config.hide_live_draft;
+    let indicator_process = process.clone();
+    let indicator_engine = engine_status.clone();
+    let mut previous_label = None;
     let mut animate_indicator = move |state: &State| {
-        indicator.set_phase(state.indicator_phase());
+        let phase = state.indicator_phase();
+        indicator.set_phase(phase);
+        let label = (phase == indicator::Phase::Transcribing).then(|| {
+            if let Some(recovery) = *indicator_engine.lock().unwrap() {
+                recovery.label()
+            } else if indicator_process.loading() {
+                "Loading model"
+            } else {
+                "Transcribing"
+            }
+        });
+        if label != previous_label {
+            if let Some(label) = label {
+                indicator.set_progress_label(label);
+            }
+            previous_label = label;
+        }
         if let State::Recording { audio, started, .. } = state {
             let (text, busy) = audio
                 .preview
@@ -1691,6 +1744,12 @@ fn run(mut config: Config) -> Result<()> {
     }
     event_loop.run(move |event, _, flow| {
         let _keep_alive = (&server, &hotkeys);
+        if let State::Canceling { warn_at, .. } = &mut state
+            && warn_at.is_some_and(|at| Instant::now() >= at)
+        {
+            *warn_at = None;
+            set_status("Still canceling. Waiting for the previous job and helper to stop.");
+        }
         if Instant::now() >= next_permissions_check {
             let observed = permissions::Snapshot::current();
             observed_permissions = observed;
@@ -2064,6 +2123,16 @@ fn run(mut config: Config) -> Result<()> {
                 return;
             }
             TaoEvent::UserEvent(Event::Control(command, reply)) => {
+                if command == "upgrade-status" {
+                    let grants = permissions::Snapshot::current();
+                    let readiness = readiness::Readiness::observe(
+                        state.activity(), &config.hotkey, grants, hotkeys.is_some(),
+                        &input_readiness, assets.0, assets.1,
+                    );
+                    let report = upgrade::Report::new(&identity, &config, grants, &readiness);
+                    let _ = reply.send(serde_json::to_string(&report).unwrap());
+                    return;
+                }
                 if command == "status-json" {
                     let snapshot = telemetry::operation_status(state.activity(), last_dictation.is_some());
                     let _ = reply.send(snapshot.to_string());
@@ -2166,6 +2235,24 @@ fn run(mut config: Config) -> Result<()> {
                 }
                 None
             }
+            TaoEvent::UserEvent(Event::Retired(id, result)) => {
+                if let Err(error) = result {
+                    if let State::Canceling { id: current, warn_at, .. } = &mut state
+                        && *current == id
+                    {
+                        *warn_at = None;
+                        eprintln!("Cannot confirm retirement: {error:#}");
+                        set_status("Cannot confirm the helper stopped. Reopen Nemo before recording again.");
+                    }
+                } else if state.finish_cancellation(id, Completion::Retirement) {
+                    set_status("Canceled");
+                    telemetry::finish_dictation(telemetry::Ending::Canceled);
+                    if std::mem::take(&mut copy_after_delivery) {
+                        copy_dictation(&last_dictation);
+                    }
+                }
+                None
+            }
             TaoEvent::UserEvent(Event::Finished(id, result)) => {
                 if state.finish_cancellation(id, Completion::Worker) {
                     set_status(canceled_status(&result));
@@ -2173,7 +2260,9 @@ fn run(mut config: Config) -> Result<()> {
                         Ok(Outcome::DeliveryFinished(_, Ok(()))) => telemetry::Ending::Delivered,
                         _ => telemetry::Ending::Canceled,
                     });
-                    if let Ok(Outcome::DeliveryFinished(text, Ok(()))) = result {
+                    if let Ok(Outcome::DeliveryFinished(text, delivery)) = result
+                        && (delivery.is_ok() || delivery.is_err_and(|e| e.is::<output::PasteCanceled>()))
+                    {
                         remember(&mut last_dictation, text);
                     }
                     if std::mem::take(&mut copy_after_delivery) {
@@ -2313,7 +2402,7 @@ fn run(mut config: Config) -> Result<()> {
                 {
                     canceled.store(true, Ordering::Release);
                 }
-                telemetry::finish_dictation(telemetry::Ending::Canceled);
+                telemetry::quit_dictation();
                 preload_canceled.store(true, Ordering::Release);
                 process.shutdown();
                 *flow = ControlFlow::Exit;
@@ -2362,11 +2451,17 @@ fn run(mut config: Config) -> Result<()> {
                 }
             }
             "cancel" => {
+                telemetry::emit("cancel_handled", serde_json::json!({}));
                 replay_capture.cancel();
                 match state.request_cancel() {
-                    CancelAction::StopWorker => {
-                        stop_worker(&process, &preload_canceled);
+                    CancelAction::StopWorker(id) => {
                         set_status("Canceling");
+                        let proxy = recording_proxy.clone();
+                        if let Err(error) = stop_worker(&process, &preload_canceled, move |result| {
+                            let _ = proxy.send_event(Event::Retired(id, result));
+                        }) {
+                            let _ = recording_proxy.send_event(Event::Retired(id, Err(error.into())));
+                        }
                     }
                     CancelAction::WaitThread => set_status("Canceling"),
                     CancelAction::DiscardRecording => {
@@ -2454,9 +2549,13 @@ fn run(mut config: Config) -> Result<()> {
                         start_recording(proxy, id, limit, microphone, on_recording_work.clone());
                     }
                     State::Recording {
-                        mut audio, canceled, ..
+                        mut audio, canceled, started
                     } => {
                         let stopped = Instant::now();
+                        if config.nemo_fast {
+                            process.begin_fast_stop(stopped, stopped.duration_since(started), &canceled);
+                        }
+                        telemetry::emit("stop", serde_json::json!({}));
                         telemetry::advance_dictation(telemetry::Phase::Audio);
                         let preview = audio.preview.take().map(|session| session.ready()).unwrap_or_default();
                         next_id += 1;
@@ -2550,7 +2649,8 @@ mod indicator_tests {
         state.request_cancel();
         assert_eq!(state.activity(), readiness::Activity::Canceling);
         assert!(!state.finish_cancellation(7, Completion::Audio));
-        assert!(state.finish_cancellation(7, Completion::Worker));
+        assert!(!state.finish_cancellation(7, Completion::Worker));
+        assert!(state.finish_cancellation(7, Completion::Retirement));
         assert_eq!(state.activity(), readiness::Activity::Idle);
     }
 
@@ -2599,7 +2699,9 @@ mod indicator_tests {
                     kind,
                 },
             };
-            state.request_cancel();
+            if matches!(state.request_cancel(), CancelAction::StopWorker(9)) {
+                assert!(!state.finish_cancellation(9, Completion::Retirement));
+            }
             assert!(canceled.load(Ordering::Acquire));
             assert!(matches!(state.request_cancel(), CancelAction::None));
             assert!(!state.finish_cancellation(8, completion));
@@ -2608,6 +2710,33 @@ mod indicator_tests {
             assert!(state.finish_cancellation(9, completion));
             assert!(!state.finish_cancellation(9, completion));
             assert!(matches!(state, State::Idle));
+        }
+    }
+
+    #[test]
+    fn canceled_transcription_needs_both_acknowledgments_in_either_order() {
+        for (first, last) in [
+            (Completion::Worker, Completion::Retirement),
+            (Completion::Retirement, Completion::Worker),
+        ] {
+            let mut state = State::Working {
+                id: 42,
+                canceled: Arc::new(AtomicBool::new(false)),
+                kind: WorkKind::Transcribe,
+            };
+            assert!(matches!(
+                state.request_cancel(),
+                CancelAction::StopWorker(42)
+            ));
+            assert!(!state.finish_cancellation(42, first));
+            assert!(!state.finish_cancellation(42, first));
+            assert!(!state.finish_cancellation(41, last));
+            assert!(state.busy());
+            assert!(
+                !state.accepts_result(42, &Ok(Outcome::Transcript("late".into(), Instant::now())))
+            );
+            assert!(state.finish_cancellation(42, last));
+            assert!(!state.busy());
         }
     }
 
@@ -2622,7 +2751,7 @@ mod indicator_tests {
             .request_cancel()
         };
         for kind in [WorkKind::Warm, WorkKind::Download, WorkKind::Transcribe] {
-            assert!(matches!(cancel(kind), CancelAction::StopWorker));
+            assert!(matches!(cancel(kind), CancelAction::StopWorker(1)));
         }
         // The worker is not serving these, so a loaded model survives the cancel.
         for kind in [WorkKind::FinalizeAudio, WorkKind::Deliver] {
@@ -2935,7 +3064,12 @@ mod worker_tests {
         ));
         assert!(dictation.load(Ordering::Acquire));
         assert!(!load.load(Ordering::Acquire), "the load goes on");
-        stop_worker(&engine.process, &stopped);
+        let (tx, rx) = mpsc::channel();
+        stop_worker(&engine.process, &stopped, move |result| {
+            tx.send(result).unwrap()
+        })
+        .unwrap();
+        rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
         assert!(load.load(Ordering::Acquire), "stopping the engine ends it");
     }
 
@@ -2943,7 +3077,12 @@ mod worker_tests {
     fn stopping_the_worker_cancels_the_launch_preload_it_may_land_on() {
         let (engine, _server) = fake::engine(fake::NO_SPEECH);
         let preload = flag(false);
-        stop_worker(&engine.process, &preload);
+        let (tx, rx) = mpsc::channel();
+        stop_worker(&engine.process, &preload, move |result| {
+            tx.send(result).unwrap()
+        })
+        .unwrap();
+        rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
         assert!(preload.load(Ordering::Acquire));
         assert!(!engine.process.loaded());
         // With its flag set, the preload's failure is a cancel, never an engine fault.
@@ -2956,6 +3095,13 @@ mod worker_tests {
 
     #[test]
     fn a_cancel_that_loses_the_race_with_the_paste_says_so() {
+        assert_eq!(
+            canceled_status(&Ok(Outcome::DeliveryFinished(
+                "hi".into(),
+                Err(output::PasteCanceled.into())
+            ))),
+            "Text copied. Paste canceled."
+        );
         assert_eq!(
             canceled_status(&Ok(Outcome::DeliveryFinished("hi".into(), Ok(())))),
             "Transcript delivered"

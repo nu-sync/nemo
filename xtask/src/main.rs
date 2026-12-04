@@ -345,6 +345,9 @@ fn install_checkout(
     } {
         install::verify(&destination)?;
         println!("Installed payload is current: {}", destination.display());
+        if launch {
+            timed("Startup", || confirm_running(&binary, &destination))?;
+        }
     } else {
         if options.sign_identity.is_none() {
             options.sign_identity = package::signing_identity(&destination)?;
@@ -376,12 +379,8 @@ fn install_checkout(
             }
         })?;
         println!("Installed {}", destination.display());
-        return Ok(());
     }
-    if launch {
-        timed("Startup", || confirm_running(&binary, &destination))?;
-    }
-    println!("Installed {}", destination.display());
+    install::report_install(&destination, launch);
     Ok(())
 }
 

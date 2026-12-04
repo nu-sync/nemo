@@ -19,10 +19,14 @@ pub(crate) struct Stream {
 impl Backend {
     pub fn stream_audio(&self, recording: &Arc<RecordingPreview>) {
         if recording.stream.get().is_none() {
-            let Ok(Some(base)) = self.process.endpoint() else {
+            let Ok(Some((base, helper_pid))) = self.process.endpoint_with_pid() else {
                 return;
             };
             let id = recording.id;
+            crate::telemetry::emit(
+                "stream_started",
+                serde_json::json!({"helper_pid":helper_pid, "session":id}),
+            );
             let weak = Arc::downgrade(recording);
             let client = self.client.clone();
             let key = self.key.clone();

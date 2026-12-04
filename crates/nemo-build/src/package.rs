@@ -76,12 +76,13 @@ pub fn signing_identity(existing: &Path) -> Result<Option<String>> {
         .find_map(|line| line.strip_prefix("Authority="))
     else {
         eprintln!(
-            "Installed Nemo uses ad hoc signing. Changed builds may need permission approval again."
+            "Installed Nemo uses ad hoc signing. Changed builds may need permission approval again. To migrate, set NEMO_SIGN_IDENTITY to an approved Apple certificate fingerprint and allow the identity change once."
         );
         return Ok(None);
     };
     for (hash, name) in identities(&available_identities()?) {
-        if name == authority {
+        // Renewed certificates can share a display name. Reuse the actual leaf.
+        if name == authority && signer_matches(existing, hash)? {
             return Ok(Some(hash.to_owned()));
         }
     }

@@ -81,12 +81,12 @@ gate is **not** Rust-to-TLA translation or a refinement proof.
 | --- | --- |
 | `ChooseStartup`, `LockSuccess/Failure` | `run`: cached/custom models skip the helper; an unprovisioned selected managed profile can reserve one helper before confinement; the user starts the transfer from Setup & Repair. Confinement precedes UI/audio. |
 | `HelperReady` | `worker`: parent/group/handler/watchdog, restrictive policy, then ready reply. |
-| `StartTransfer`, `TransferCompletes` | In-process `model::transfer`; sequential HEAD/body requests and both assets coalesce into one owned activity. No subprocess registration step remains. |
+| `StartTransfer`, `TransferCompletes` | In-process `model::transfer`; sequential HEAD/body requests and all profile assets coalesce into one owned activity. No subprocess registration step remains. |
 | `Cancel`, `CancelCompletes` | SIGINT sets the helper's cancellation flag; transfer/hash checks stop the attempt before its error reply. |
-| `VerifySuccess/Failure` | Hash-checked publication; cached `Store::ready` checks size/presence rather than a fresh full hash. |
+| `VerifySuccess/Failure` | Hash-checked publication; cached readiness checks pinned sizes and also checks executable Fast model sources. |
 | `CancelPublishedResult` | Late cancellation marks the request canceled but stays in retirement, not idle. |
 | `DropDownloadHelper`, `ReapDownloadHelper` | `Downloader::retire` kills the child then waits; these remain separate model actions. Only after wait can cancellation return to idle. |
-| `Record`, `Infer`, `InferenceExits` | Capture belongs to controller; native inference uses the confined wrapper. |
+| `Record`, `Infer`, `InferenceExits` | Capture belongs to the controller. Native and Fast helpers launch through confined wrappers. The model tracks one inference owner. It abstracts warm reuse, preview scheduling and replacement after confirmed exit. The [reliability model](../reliability/README.md) separately checks cancellation and replacement ordering. |
 | `ControllerExits`, `ParentWatchdog`, `HelperKilled` | Controller death, watchdog termination, and abrupt helper death are separate events. |
 
 The model assumes OS sandbox enforcement and successful process termination. It

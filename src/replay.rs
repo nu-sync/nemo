@@ -104,6 +104,7 @@ pub fn with_frames(
     }
 
     let stopped = Instant::now();
+    let _budget = engines.replay_stop(stopped, stopped.duration_since(started));
     let hint = preview
         .map(|preview| preview.ready())
         .unwrap_or_default()

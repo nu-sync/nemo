@@ -130,9 +130,21 @@ pub fn advance_dictation(phase: Phase) {
     TRACKER.lock().unwrap().advance(phase);
 }
 
+/// Called once the event loop has released the dictation and accepts another.
 pub fn finish_dictation(ending: Ending) {
+    close_dictation(ending, true);
+}
+
+pub fn quit_dictation() {
+    close_dictation(Ending::Canceled, false);
+}
+
+fn close_dictation(ending: Ending, idle: bool) {
     let finished = TRACKER.lock().unwrap().finish(ending);
     if let Some((id, fields)) = finished {
+        if idle {
+            write(Some(id), "dictation_idle", json!({}));
+        }
         write(Some(id), "dictation", fields);
     }
 }
@@ -149,11 +161,22 @@ pub fn emit(event: &str, fields: Value) {
 }
 
 fn write(dictation: Option<u64>, event: &str, fields: Value) {
-    let build = BUILD.get().map(String::as_str);
-    let speech_profile = SPEECH_PROFILE.get().copied();
-    let mut line = envelope(unix_ms(), build, speech_profile, dictation, event, fields).to_string();
+    let mut line = record(dictation, event, fields).to_string();
     line.push('\n');
     eprint!("{line}");
+}
+
+fn record(dictation: Option<u64>, event: &str, fields: Value) -> Value {
+    let build = BUILD.get().map(String::as_str);
+    let speech_profile = SPEECH_PROFILE.get().copied();
+    // Process-local elapsed time survives wall clock adjustments. Never subtract
+    // these values across a restart or from the helper's independent clock.
+    static CLOCK: OnceLock<Instant> = OnceLock::new();
+    let elapsed = CLOCK.get_or_init(Instant::now).elapsed();
+    let mut record = envelope(unix_ms(), build, speech_profile, dictation, event, fields);
+    record["process_pid"] = std::process::id().into();
+    record["monotonic_ms"] = (elapsed.as_secs_f64() * 1000.0).into();
+    record
 }
 
 /// Write one event for a step that can fail, with `success` and the failure's reason.
@@ -253,6 +276,21 @@ mod tests {
         t.finish(Ending::Failed("device unavailable".into()));
         t.finish(Ending::Canceled);
         assert_eq!(t.last_finished, Some((12, "failed")));
+    }
+
+    #[test]
+    fn cancellation_and_idle_share_a_process_clock_and_dictation() {
+        let received = record(Some(13), "cancel_received", json!({"source":"indicator"}));
+        let handled = record(Some(13), "cancel_handled", json!({}));
+        let idle = record(Some(13), "dictation_idle", json!({}));
+        let mut previous = 0.0;
+        for row in [received, handled, idle] {
+            assert_eq!(row["dictation"], 13);
+            assert_eq!(row["process_pid"], std::process::id());
+            let elapsed = row["monotonic_ms"].as_f64().unwrap();
+            assert!(elapsed >= previous);
+            previous = elapsed;
+        }
     }
 
     #[test]

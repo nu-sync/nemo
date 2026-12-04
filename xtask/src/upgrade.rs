@@ -73,8 +73,7 @@ pub(super) fn run_upgrade(root: &Path, allow_permission_reset: bool) -> Result<(
         install.arg("--allow-permission-reset");
         eprintln!("You allowed an identity change. macOS may ask you to grant permissions again.");
     }
-    run(&mut install)?;
-    run(Command::new(app.join("Contents/MacOS/nemo")).arg("upgrade-status"))
+    run(&mut install)
 }
 
 #[cfg(test)]
@@ -84,12 +83,27 @@ mod tests {
 
     #[test]
     fn concurrent_upgrade_can_retry_after_owner_exits() {
+        // Another test can fork while we hold the file, briefly keeping the
+        // lock alive after drop. Give the owner its own process and test exit.
+        const OWNER: &str = "NEMO_TEST_UPGRADE_LOCK";
+        if let Some(path) = std::env::var_os(OWNER) {
+            let path = Path::new(&path);
+            let _owner = upgrade_lock(path).unwrap();
+            assert!(upgrade_lock(path).is_err());
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("upgrade.lock");
-        let owner = upgrade_lock(&path).unwrap();
-        assert!(upgrade_lock(&path).is_err());
-        drop(owner);
-        assert!(upgrade_lock(&path).is_ok());
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "upgrade::tests::concurrent_upgrade_can_retry_after_owner_exits",
+            ])
+            .env(OWNER, &path)
+            .status()
+            .unwrap();
+        assert!(status.success() && path.exists());
+        upgrade_lock(&path).unwrap();
     }
 
     #[test]

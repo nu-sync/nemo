@@ -46,6 +46,28 @@ itself fails, Nemo can retry with a provisioned MLX Audio profile, or the
 previously selected Rust/Metal launcher when configured. The fallback lasts
 until restart. Cancellation and silence do not trigger it. A fresh install
 only needs Fast. No other model downloads automatically as a fallback.
+If the registered Rust/Metal launcher is missing on startup, Nemo checks for
+standard MLX Audio instead. The alternate engine must already have its files.
+Its maximum input is 300 seconds and 64 MiB.
+
+### When Stop waits too long
+
+Live dictation and paced replay start the same clock at Stop. A warm helper
+gets eight seconds for up to 15 seconds of audio, including time spent waiting
+behind a preview. Longer recordings add one second per three extra seconds
+of audio, up to a five-minute request limit. These are provisional recovery
+limits, independent of the 50 ms latency goal.
+
+A load still underway at Stop gets up to 90 seconds from Stop, subject to
+the existing 120-second total load limit. Once ready, only the request budget
+remains. Health polling may take another poll interval to notice expiry.
+Retirement and UI delivery take additional time. On failure, a provisioned
+alternate gets one fresh attempt after retirement. Cancel vetoes retry.
+Standalone whole-file transcription retains its existing limits.
+
+Release this change together with confirmed helper retirement. A worker
+return or closed connection alone cannot authorize a replacement. If exit
+cannot be confirmed, leave the process slot unavailable and report the error.
 
 ## What happens during a recording
 

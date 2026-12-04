@@ -287,6 +287,38 @@ class LiveTests(unittest.TestCase):
                 score.assert_called_once_with(runtime.tr, runtime.bank, "rebuilt" if fresh < 25 else rows,
                                               runtime.instructions, saved.offer, final=True, strict=True)
 
+    def test_diagnostics_identify_a_blocked_preview_before_final_returns(self):
+        self.fake.release.clear()
+        self.fake.interrupt = True
+        with self.assertLogs("nemo_fast.live.stages", level="INFO") as captured:
+            self.sessions.chunk(42, 0, 48000, self.pcm)
+            self.assertTrue(self.fake.began.wait(2))
+            result = self.engine.submit_finish()
+            self.assertFalse(result.done())
+            self.assertEqual([json.loads(r.getMessage())["event"] for r in captured.records],
+                             ["preview_started", "preview_stop_requested", "final_queued"])
+            self.fake.release.set()
+            self.assertEqual(result.result(2).text, "hello")
+        rows = [json.loads(r.getMessage()) for r in captured.records]
+        self.assertEqual([r["event"] for r in rows[3:]],
+                         ["preview_stop_observed", "preview_exited", "final_started", "final_finished"])
+        self.assertEqual({r["session"] for r in rows}, {42})
+        self.assertEqual(len({r["helper_pid"] for r in rows}), 1)
+        elapsed = [r["monotonic_ms"] for r in rows]
+        self.assertEqual(elapsed, sorted(elapsed))
+        for row in rows:
+            self.assertEqual(set(row), {"event", "session", "helper_pid", "unix_ms", "monotonic_ms"})
+
+    def test_whole_failure_records_the_boundary_without_the_exception_body(self):
+        with patch.object(self.fake, "finish", side_effect=RuntimeError("private detail")):
+            with self.assertLogs("nemo_fast.live.stages", level="INFO") as captured:
+                with self.assertRaises(RuntimeError):
+                    self.sessions.finish(9, 48000, self.pcm)
+        rows = [json.loads(r.getMessage()) for r in captured.records]
+        self.assertEqual([r["event"] for r in rows], ["final_queued", "final_started", "final_failed"])
+        self.assertEqual({r["session"] for r in rows}, {9})
+        self.assertNotIn("private detail", str(rows))
+
     def test_interruption_keeps_older_publication_and_all_tail_bytes(self):
         self.publish()
         self.fake.began.clear()

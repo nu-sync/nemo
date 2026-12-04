@@ -21,7 +21,35 @@ use std::sync::{
 
 /// What the daemon reports about which engine is actually serving, when that differs
 /// from the one the user selected.
-pub type Status = Arc<Mutex<Option<String>>>;
+pub type Status = Arc<Mutex<Option<Recovery>>>;
+
+#[derive(Clone, Copy)]
+pub struct Recovery {
+    failed: SpeechProfile,
+    active: SpeechProfile,
+}
+
+impl Recovery {
+    pub fn label(self) -> &'static str {
+        match self.active {
+            SpeechProfile::MlxAudio => "Using MLX Audio",
+            SpeechProfile::RustMetal => "Using Rust/Metal",
+            SpeechProfile::NemoSpeech => "Using built-in",
+            SpeechProfile::NemoFast => "Using Nemo Fast",
+        }
+    }
+}
+
+impl std::fmt::Display for Recovery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} failed; using {}",
+            self.failed.label(),
+            self.active.label()
+        )
+    }
+}
 
 /// The selected runtime and its fallback, if configured.
 pub struct Engines {
@@ -37,10 +65,13 @@ impl Engines {
     /// demotion costs a load but never doubles resident memory.
     pub fn new(config: Config, process: Process, status: Status) -> Result<Self> {
         let fallback_config = if config.nemo_fast {
-            Some(Config {
-                nemo_fast: false,
-                ..config.clone()
-            })
+            let mut alternate = config.clone();
+            alternate.nemo_fast = false;
+            // A removed native launcher must not hide installed standard MLX.
+            if alternate.rust_metal && !alternate.rust_metal_available() {
+                alternate.select_backend(Engine::MlxAudio);
+            }
+            Some(alternate)
         } else if config.speech_profile() == SpeechProfile::RustMetal {
             let mut standard = config.clone();
             standard.select_backend(Engine::MlxAudio);
@@ -67,6 +98,20 @@ impl Engines {
             demoted: None,
             status: Status::default(),
         }
+    }
+
+    /// The replay caller reuses its interrupt flag across files. Give the Stop
+    /// clock its own lifetime so it expires before the next file's preparation.
+    pub fn replay_stop(
+        &self,
+        stopped: std::time::Instant,
+        audio: std::time::Duration,
+    ) -> Arc<AtomicBool> {
+        let owner = Arc::new(AtomicBool::new(false));
+        if self.primary.runtime_profile() == SpeechProfile::NemoFast {
+            self.primary.process.begin_fast_stop(stopped, audio, &owner);
+        }
+        owner
     }
 
     /// Whether an engine is loaded and answering.
@@ -112,7 +157,9 @@ impl Engines {
         if self.demoted.is_none() {
             match self.primary.ready(canceled) {
                 Ok(reused) => return Ok(reused),
-                Err(error) if self.can_fall_back(canceled, &error) => self.demote(&error),
+                Err(error) if self.can_fall_back(canceled, &error) => {
+                    self.demote(&error, canceled)?
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -139,8 +186,15 @@ impl Engines {
         match self.primary.transcribe(audio, canceled, hint) {
             Ok(text) => Ok(text),
             Err(error) if retry.is_some() && self.can_fall_back(canceled, &error) => {
-                self.demote(&error);
                 let audio = retry.expect("checked above");
+                if self.primary.runtime_profile() == SpeechProfile::NemoFast
+                    && !crate::backend::fits_standard_request(&audio)
+                {
+                    return Err(
+                        error.context("This recording exceeds the alternate engine's limits")
+                    );
+                }
+                self.demote(&error, canceled)?;
                 self.transcribe_fallback(audio, canceled, hint)
                     .with_context(|| {
                         format!(
@@ -185,26 +239,28 @@ impl Engines {
         });
         should_fall_back(
             available,
-            canceled.load(Ordering::Acquire) || !crate::backend::at_fault(error),
+            canceled.load(Ordering::Acquire)
+                || self.primary.process.check_dictation().is_err()
+                || !crate::backend::at_fault(error),
             &error.to_string(),
         )
     }
 
-    fn demote(&mut self, error: &anyhow::Error) {
+    fn demote(&mut self, error: &anyhow::Error, canceled: &AtomicBool) -> Result<()> {
         let reason = format!("{error:#}");
         let selected = self.primary.backend();
         let failed_profile = self.primary.runtime_profile();
         let fallback = self.fallback.as_ref().expect("fallback checked");
         let standing_in = fallback.backend();
         let fallback_profile = fallback.runtime_profile();
-        self.primary.unload();
-        // The fallback engine is about to truncate inference.log, so keep the failed engine's
-        // output, which is the only record of why it failed.
-        let data = crate::config::data_dir();
-        let kept = data.join("inference-failed.log");
-        let kept = std::fs::rename(data.join("inference.log"), &kept)
-            .is_ok()
-            .then_some(kept);
+        self.primary.process.stop_confirmed()?;
+        // Retirement may take time. Honor cancellation even when the worker
+        // is still processing a preload with its own independent flag.
+        anyhow::ensure!(!canceled.load(Ordering::Acquire), "Canceled");
+        self.primary.process.begin_retry()?;
+        let kept = crate::backend::log::keep_failure(&self.primary.process.log_dir())
+            .ok()
+            .flatten();
         crate::telemetry::emit(
             "backend_demoted",
             serde_json::json!({
@@ -216,12 +272,12 @@ impl Engines {
                 "log": kept,
             }),
         );
-        *self.status.lock().unwrap() = Some(format!(
-            "{} failed; using {}",
-            failed_profile.label(),
-            fallback_profile.label()
-        ));
+        *self.status.lock().unwrap() = Some(Recovery {
+            failed: failed_profile,
+            active: fallback_profile,
+        });
         self.demoted = Some(reason);
+        Ok(())
     }
 }
 
@@ -308,7 +364,7 @@ mod tests {
             nemo_fast: true,
             rust_metal: true,
             rust_metal_continuation: true,
-            rust_metal_runtime: Some("/native".into()),
+            rust_metal_runtime: Some("/usr/bin/true".into()),
             nemo_fast_runtime: Some("/fast".into()),
             nemo_fast_model: Some("/weights".into()),
             ..Config::default()
@@ -330,11 +386,30 @@ mod tests {
     }
 
     #[test]
+    fn missing_native_launcher_does_not_hide_the_standard_mlx_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let config = Config {
+            nemo_fast: true,
+            rust_metal: true,
+            rust_metal_runtime: Some(root.path().join("missing-native")),
+            ..Config::default()
+        };
+        let engines = Engines::new(config, Process::default(), Status::default()).unwrap();
+        assert_eq!(
+            engines.fallback.unwrap().runtime_profile(),
+            SpeechProfile::MlxAudio
+        );
+    }
+
+    #[test]
     fn fast_without_an_installed_fallback_keeps_its_primary_error() {
         let root = tempfile::tempdir().unwrap();
         let config = Config {
             nemo_fast: true,
             runtime: root.path().join("absent"),
+            nemo_fast_runtime: Some(root.path().join("missing-fast")),
+            nemo_fast_model: Some(root.path().join("missing-weights")),
+            mlx_runtime: Some(root.path().join("missing-mlx")),
             ..Config::default()
         };
         let mut engines = Engines::new(config, Process::default(), Status::default()).unwrap();

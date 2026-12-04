@@ -840,7 +840,7 @@ impl Setup {
         let mut showing_accessibility_help = false;
         if let Some(help) = &self.accessibility_help {
             let requested = help.requested.get();
-            showing_accessibility_help = accessibility_step && requested;
+            showing_accessibility_help = accessibility_step;
             help.set_visible(showing_accessibility_help);
             if accessibility_step {
                 let (message, title) = accessibility_prompt_step(&help.name, requested);
@@ -849,9 +849,8 @@ impl Setup {
             }
         }
         self.guidance.setStringValue(&NSString::from_str(&guidance));
-        self.guidance.setToolTip(showing_accessibility_help.then(|| {
-            NSString::from_str("If the switch is on but Nemo still reports that it needs access, remove the stale entry and add this running app.")
-        }).as_deref());
+        self.guidance
+            .setToolTip(Some(&NSString::from_str(&guidance)));
         self.target
             .ivars()
             .repair
@@ -1063,27 +1062,23 @@ fn next_step(
 
 fn accessibility_step() -> (&'static str, Option<(Action, &'static str)>) {
     (
-        "Allow Nemo in System Settings to use your shortcut and paste into other apps.",
+        "Turn on Nemo in Accessibility. If it already looks enabled, remove its entry with −, then add the running app again and turn it on.",
         Some((Action::AccessibilitySettings, "Open Accessibility Settings")),
     )
 }
 
 fn accessibility_prompt_step(name: &str, requested: bool) -> (String, &'static str) {
-    if requested {
-        (
-            format!(
-                "Turn on {name}. If it’s missing, drag it in or click +, press Shift–Command–G, and paste the app path."
-            ),
-            "Open Accessibility Settings",
-        )
+    let button = if requested {
+        "Open Accessibility Settings"
     } else {
-        (
-            format!(
-                "Use the macOS prompt to add {name}, then turn on its switch in System Settings."
-            ),
-            "Enable Accessibility",
-        )
-    }
+        "Enable Accessibility"
+    };
+    (
+        format!(
+            "Turn on {name} in Accessibility. If it already looks enabled, select it and click − to remove it. Drag the app below into the list and turn it on. Nemo checks automatically."
+        ),
+        button,
+    )
 }
 
 #[cfg(test)]
@@ -1098,8 +1093,11 @@ mod tests {
         let (fallback, button) = accessibility_prompt_step("Nemo Review", true);
         assert_eq!(button, "Open Accessibility Settings");
         assert!(fallback.contains("Turn on Nemo Review"));
-        assert!(fallback.contains("drag it in"));
-        assert!(fallback.contains("Shift–Command–G"));
+        for message in [first, fallback] {
+            assert!(message.contains("− to remove"));
+            assert!(message.contains("Drag the app below"));
+            assert!(message.contains("checks automatically"));
+        }
     }
 
     #[test]
@@ -1125,7 +1123,7 @@ mod tests {
         let (guidance, action) =
             next_step(&snapshot, grants, true, None, RuntimePreparation::Ready);
         assert_eq!(action.unwrap().0, Action::AccessibilitySettings);
-        assert!(guidance.contains("Allow Nemo in System Settings"));
+        assert!(guidance.contains("remove its entry"));
     }
 
     #[test]

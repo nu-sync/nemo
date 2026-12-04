@@ -1,3 +1,5 @@
+mod deadline;
+pub(crate) mod log;
 mod stream;
 use crate::config::{self, Config};
 use anyhow::{Context, Result, bail, ensure};
@@ -64,6 +66,8 @@ enum ProcessState {
         base: String,
     },
     Shutdown,
+    // Never reuse a slot whose previous owner could not be confirmed dead.
+    RetirementFailed,
 }
 
 impl ProcessState {
@@ -71,30 +75,67 @@ impl ProcessState {
         let child = match self {
             Self::Starting(child) | Self::Ready { child, .. } => child,
             Self::Unloaded | Self::Shutdown => return Ok(false),
+            Self::RetirementFailed => bail!("Cannot confirm helper exit. Reopen Nemo."),
         };
         if !helper_exited(child)? {
             return Ok(true);
         }
-        self.retire(false);
+        self.retire(false)?;
         Ok(false)
     }
 
-    fn retire(&mut self, shutdown: bool) -> bool {
-        let next = if shutdown || matches!(self, Self::Shutdown) {
-            Self::Shutdown
-        } else {
-            Self::Unloaded
-        };
-        let previous = std::mem::replace(self, next);
+    fn retire(&mut self, shutdown: bool) -> Result<bool> {
+        self.retire_with(shutdown, Child::wait)
+    }
+
+    fn retire_with(
+        &mut self,
+        shutdown: bool,
+        wait: impl FnOnce(&mut Child) -> io::Result<std::process::ExitStatus>,
+    ) -> Result<bool> {
+        ensure!(
+            !matches!(self, Self::RetirementFailed),
+            "Cannot confirm helper exit. Reopen Nemo."
+        );
+        let terminal = shutdown || matches!(self, Self::Shutdown);
+        // Hold the slot through wait. Any error leaves it closed, even if a second
+        // stop or a fallback load follows. Never signal an uncertain PID again.
+        let previous = std::mem::replace(self, Self::RetirementFailed);
         let loaded = matches!(previous, Self::Ready { .. });
         if let Self::Starting(mut child) | Self::Ready { mut child, .. } = previous {
             // The unreaped leader reserves the group ID until wait. The helper
             // and its cached scorer both belong to this private group.
-            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+            crate::telemetry::emit(
+                "helper_termination_requested",
+                serde_json::json!({"helper_pid": child.id()}),
+            );
+            let group = unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+            let group_error = (group != 0).then(io::Error::last_os_error);
             let _ = child.kill();
-            let _ = child.wait();
+            let result = wait(&mut child);
+            crate::telemetry::emit(
+                "helper_exit",
+                serde_json::json!({"helper_pid": child.id(), "confirmed": result.is_ok()}),
+            );
+            result.context("Cannot confirm inference helper exit")?;
+            if let Some(error) = group_error
+                && error.raw_os_error() != Some(libc::ESRCH)
+            {
+                // macOS can report EPERM for a group containing only the exited
+                // leader. After reaping, only check existence. Never signal again.
+                let missing = unsafe { libc::killpg(child.id() as libc::pid_t, 0) } != 0
+                    && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+                if !missing {
+                    return Err(error).context("Cannot stop inference helper group");
+                }
+            }
         }
-        loaded
+        *self = if terminal {
+            Self::Shutdown
+        } else {
+            Self::Unloaded
+        };
+        Ok(loaded)
     }
 }
 
@@ -122,37 +163,67 @@ fn helper_exited(child: &Child) -> io::Result<bool> {
 }
 
 #[derive(Clone, Default)]
-pub struct Process(Arc<Mutex<ProcessState>>);
+pub struct Process {
+    state: Arc<Mutex<ProcessState>>,
+    budget: Arc<Mutex<Option<deadline::Budget>>>,
+    cli_logs: bool,
+}
 
 impl Process {
-    pub fn stop(&self) {
-        self.0.lock().unwrap().retire(false);
+    /// A standalone transcription must not rotate the running daemon's log.
+    /// Explicit isolated replay directories retain their historical layout.
+    pub fn for_transcription() -> Self {
+        Self {
+            cli_logs: std::env::var_os("NEMO_DATA_DIR").is_none()
+                || crate::control::socket().exists(),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn log_dir(&self) -> std::path::PathBuf {
+        let data = config::data_dir();
+        if self.cli_logs {
+            data.join("cli")
+        } else {
+            data
+        }
+    }
+
+    pub fn stop_confirmed(&self) -> Result<()> {
+        self.state.lock().unwrap().retire(false).map(|_| ())
     }
 
     pub fn shutdown(&self) {
-        self.0.lock().unwrap().retire(true);
+        if let Err(error) = self.state.lock().unwrap().retire(true) {
+            eprintln!("Inference shutdown failed: {error:#}");
+        }
     }
 
     fn start(&self, command: &mut Command, canceled: &AtomicBool) -> Result<()> {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         ensure!(
             matches!(*state, ProcessState::Unloaded) && !canceled.load(Ordering::Acquire),
             "Canceled"
         );
+        self.load_remaining()?;
         let child = command
             .process_group(0)
             .spawn()
             .context("Cannot start inference runtime")?;
+        crate::telemetry::emit(
+            "helper_started",
+            serde_json::json!({"helper_pid":child.id()}),
+        );
         *state = ProcessState::Starting(child);
         Ok(())
     }
 
     fn running(&self) -> Result<bool> {
-        self.0.lock().unwrap().running()
+        self.state.lock().unwrap().running()
     }
 
     fn mark_ready(&self, base: String, canceled: &AtomicBool) -> Result<()> {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         ensure!(
             !canceled.load(Ordering::Acquire) && state.running()?,
             "Canceled"
@@ -161,11 +232,19 @@ impl Process {
             matches!(*state, ProcessState::Starting(_)),
             "Inference runtime is not starting"
         );
+        self.request_remaining()?;
         let ProcessState::Starting(child) = std::mem::take(&mut *state) else {
             unreachable!();
         };
         *state = ProcessState::Ready { child, base };
         Ok(())
+    }
+
+    /// UI polling must never wait behind process startup or retirement.
+    pub fn loading(&self) -> bool {
+        self.state
+            .try_lock()
+            .is_ok_and(|state| matches!(*state, ProcessState::Starting(_)))
     }
 
     /// Whether the engine is loaded and still running.
@@ -174,11 +253,15 @@ impl Process {
     }
 
     fn endpoint(&self) -> Result<Option<String>> {
-        let mut state = self.0.lock().unwrap();
+        Ok(self.endpoint_with_pid()?.map(|(base, _)| base))
+    }
+
+    fn endpoint_with_pid(&self) -> Result<Option<(String, u32)>> {
+        let mut state = self.state.lock().unwrap();
         if state.running()?
-            && let ProcessState::Ready { base, .. } = &*state
+            && let ProcessState::Ready { base, child } = &*state
         {
-            return Ok(Some(base.clone()));
+            return Ok(Some((base.clone(), child.id())));
         }
         Ok(None)
     }
@@ -385,7 +468,15 @@ impl Backend {
     }
 
     pub fn unload(&mut self) -> bool {
-        self.process.0.lock().unwrap().retire(false)
+        self.process
+            .state
+            .lock()
+            .unwrap()
+            .retire(false)
+            .unwrap_or_else(|error| {
+                eprintln!("Inference unload failed: {error:#}");
+                false
+            })
     }
 
     /// Wake the GPU and have the helper keep it at speed for the request that follows.
@@ -476,7 +567,16 @@ impl Backend {
             return Ok(true);
         }
         let started = Instant::now();
+        crate::telemetry::emit(
+            "model_load_started",
+            serde_json::json!({"runtime_profile": self.runtime_profile().label()}),
+        );
         let result = self.load(canceled);
+        // Expiry or cancellation can arrive during health polling, even for
+        // a preload whose caller will never submit a transcription.
+        if result.is_err() {
+            self.unload();
+        }
         crate::telemetry::emit_result(
             "model_load",
             &result,
@@ -496,10 +596,9 @@ impl Backend {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         drop(listener);
-        fs::create_dir_all(config::data_dir())?;
-        let log = File::create(config::data_dir().join("inference.log"))?;
-        use std::os::unix::fs::PermissionsExt;
-        log.set_permissions(fs::Permissions::from_mode(0o600))?;
+        let logs = self.process.log_dir();
+        fs::create_dir_all(&logs)?;
+        let log = log::open(&logs).context("Cannot preserve inference diagnostics")?;
         let mut command = self.engine.command(port, &self.key);
         command
             .stdin(Stdio::null())
@@ -510,18 +609,21 @@ impl Backend {
         let start = Instant::now();
         loop {
             if canceled.load(Ordering::Acquire) {
-                self.unload();
                 bail!("Canceled");
             }
             ensure!(
                 self.process.running()?,
                 "Inference runtime exited. See {}",
-                config::data_dir().join("inference.log").display()
+                logs.join("inference.log").display()
             );
+            let mut poll = Duration::from_millis(500);
+            if let Some(remaining) = self.process.load_remaining()? {
+                poll = poll.min(remaining);
+            }
             if let Ok(mut response) = self
                 .client
                 .get(format!("{base}/health"))
-                .timeout(Duration::from_millis(500))
+                .timeout(poll)
                 .send()
                 && response.status().is_success()
                 && (self.runtime_profile() != config::SpeechProfile::NemoFast
@@ -531,8 +633,10 @@ impl Backend {
                 return Ok(());
             }
             if start.elapsed() > Duration::from_secs(120) {
-                self.unload();
-                bail!("Model loading timed out. See inference.log");
+                bail!(
+                    "Model loading timed out. See {}",
+                    logs.join("inference.log").display()
+                );
             }
             thread::sleep(Duration::from_millis(100));
         }
@@ -556,7 +660,11 @@ impl Backend {
         let result = (|| {
             let fast = self.runtime_profile() == config::SpeechProfile::NemoFast;
             // A full-length mono PCM16 capture at 192 kHz is just under 384 MiB.
-            let max_bytes = if fast { 384 } else { 64 } * 1024 * 1024;
+            let max_bytes = if fast {
+                384 * 1024 * 1024
+            } else {
+                STANDARD_BYTES
+            };
             blameless(
                 audio.len() <= max_bytes,
                 "WAV input exceeds the engine size limit",
@@ -574,7 +682,7 @@ impl Backend {
                     <= if fast {
                         config::FAST_LIMIT.as_secs_f64()
                     } else {
-                        300.0
+                        STANDARD_SECONDS
                     },
                 "WAV input exceeds the engine dictation limit",
             )?;
@@ -587,14 +695,13 @@ impl Backend {
             }
             blameless(!canceled.load(Ordering::Acquire), "Canceled")?;
             request_started = Some(Instant::now());
+            let (base, helper_pid) = self
+                .process
+                .endpoint_with_pid()?
+                .context("Inference runtime is not ready")?;
             let mut request = self
                 .client
-                .post(format!(
-                    "{}/v1/audio/transcriptions",
-                    self.process
-                        .endpoint()?
-                        .context("Inference runtime is not ready")?
-                ))
+                .post(format!("{base}/v1/audio/transcriptions"))
                 .bearer_auth(&self.key);
             if self.runtime_profile() == config::SpeechProfile::NemoFast {
                 // The helper also accepts standard multipart. Raw WAV avoids parsing
@@ -631,7 +738,17 @@ impl Backend {
                     request = request.header("X-Nemo-Scheduled-Preview", tag);
                 }
             }
-            let response = request.send().context("Transcription request failed")?;
+            if let Some(remaining) = self.process.request_remaining()? {
+                request = request.timeout(remaining);
+            }
+            crate::telemetry::emit(
+                "final_submitted",
+                serde_json::json!({
+                    "helper_pid": helper_pid,
+                    "session": hint.stream.as_ref().map(|stream| stream.id),
+                }),
+            );
+            let response = request.send().map_err(request_error)?;
             let status = response.status();
             if self.runtime_profile() == config::SpeechProfile::NemoFast {
                 let number = |name: &str| {
@@ -659,7 +776,8 @@ impl Backend {
                     },
                 );
             }
-            let body = response.text()?;
+            let body = response.text().map_err(request_error)?;
+            self.process.request_remaining()?;
             if status.is_server_error() {
                 // An engine that answers 5xx may be broken for good: the bundled runtime's
                 // Metal backend stays in an error state after one failed command buffer.
@@ -706,7 +824,28 @@ impl Backend {
                 "preview_tokens": hint.tokens.len(),
             }),
         );
+        // Keep the transport error in diagnostics. Killing a helper can close
+        // the socket before it replies, but the caller explicitly canceled.
+        blameless(!canceled.load(Ordering::Acquire), "Canceled")?;
         result
+    }
+}
+
+const STANDARD_BYTES: usize = 64 * 1024 * 1024;
+const STANDARD_SECONDS: f64 = 300.0;
+
+pub(crate) fn fits_standard_request(audio: &[u8]) -> bool {
+    audio.len() <= STANDARD_BYTES
+        && hound::WavReader::new(std::io::Cursor::new(audio)).is_ok_and(|wav| {
+            f64::from(wav.duration()) / f64::from(wav.spec().sample_rate) <= STANDARD_SECONDS
+        })
+}
+
+fn request_error(error: reqwest::Error) -> anyhow::Error {
+    if error.is_timeout() {
+        anyhow::anyhow!("Dictation timed out. Retry or check the speech engine in Setup & Repair.")
+    } else {
+        anyhow::Error::new(error).context("Transcription request failed")
     }
 }
 
@@ -768,6 +907,55 @@ pub(crate) mod fake {
 mod tests {
     use super::*;
     #[test]
+    fn cancel_returns_while_the_process_lock_is_held() {
+        use std::sync::mpsc;
+        let process = Process::default();
+        let (locked, ready) = mpsc::channel();
+        let (unlock, release) = mpsc::channel();
+        let held = process.clone();
+        let holder = thread::spawn(move || {
+            let _guard = held.state.lock().unwrap();
+            locked.send(()).unwrap();
+            release.recv_timeout(Duration::from_secs(3)).unwrap();
+        });
+        ready.recv_timeout(Duration::from_secs(3)).unwrap();
+        let preload = AtomicBool::new(false);
+        let (tx, retired) = mpsc::channel();
+        crate::stop_worker(&process, &preload, move |result| tx.send(result).unwrap()).unwrap();
+        assert!(preload.load(Ordering::Acquire));
+        assert!(matches!(retired.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        unlock.send(()).unwrap();
+        holder.join().unwrap();
+        retired
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn unconfirmed_retirement_never_reopens_the_process_slot() {
+        let process = Process::default();
+        process
+            .start(
+                Command::new("/bin/sleep").arg("60"),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        let result = process.state.lock().unwrap().retire_with(false, |child| {
+            child.wait()?; // Clean up the fixture, then simulate a lost exit acknowledgment.
+            Err(io::Error::other("injected wait failure"))
+        });
+        assert!(result.is_err());
+        assert!(process.stop_confirmed().is_err());
+        assert!(process.endpoint().is_err());
+        assert!(
+            process
+                .start(&mut Command::new("/usr/bin/true"), &AtomicBool::new(false))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn stop_reaps_the_owned_child_and_is_repeatable() {
         let process = Process::default();
         process
@@ -776,13 +964,13 @@ mod tests {
                 &AtomicBool::new(false),
             )
             .unwrap();
-        let pid = match &*process.0.lock().unwrap() {
+        let pid = match &*process.state.lock().unwrap() {
             ProcessState::Starting(child) => child.id(),
             _ => unreachable!(),
         };
         assert!(process.running().unwrap());
-        process.stop();
-        process.stop();
+        process.stop_confirmed().unwrap();
+        process.stop_confirmed().unwrap();
         assert!(!process.running().unwrap());
         assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1);
     }
@@ -802,20 +990,23 @@ mod tests {
             process.endpoint().unwrap().as_deref(),
             Some("http://127.0.0.1:1")
         );
-        process.stop();
+        process.stop_confirmed().unwrap();
         assert!(process.endpoint().unwrap().is_none());
         process
             .start(Command::new("/bin/sleep").arg("60"), &canceled)
             .unwrap();
         process.shutdown();
-        process.stop();
+        process.stop_confirmed().unwrap();
         assert!(
             process
                 .start(Command::new("/bin/sleep").arg("60"), &canceled)
                 .is_err()
         );
         assert!(!process.running().unwrap());
-        assert!(matches!(*process.0.lock().unwrap(), ProcessState::Shutdown));
+        assert!(matches!(
+            *process.state.lock().unwrap(),
+            ProcessState::Shutdown
+        ));
     }
 
     #[test]
@@ -838,7 +1029,7 @@ mod tests {
                 .is_err()
         );
         assert!(process.endpoint().unwrap().is_none());
-        process.stop();
+        process.stop_confirmed().unwrap();
     }
 
     #[test]
@@ -852,7 +1043,7 @@ mod tests {
             .mark_ready("http://127.0.0.1:1".into(), &canceled)
             .unwrap();
         {
-            let mut state = process.0.lock().unwrap();
+            let mut state = process.state.lock().unwrap();
             let ProcessState::Ready { child, .. } = &mut *state else {
                 unreachable!()
             };
@@ -867,7 +1058,7 @@ mod tests {
             .start(Command::new("/bin/sleep").arg("60"), &canceled)
             .unwrap();
         assert!(process.running().unwrap());
-        process.stop();
+        process.stop_confirmed().unwrap();
     }
 
     fn arguments(command: &Command) -> Vec<String> {

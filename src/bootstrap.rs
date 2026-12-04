@@ -334,6 +334,12 @@ impl Setup {
                     .join("Contents/Resources/install-receipt.json"),
             )
             .is_ok_and(|bytes| receipt_matches(&bytes, &source))
+                && match std::env::var("NEMO_SIGN_IDENTITY") {
+                    Ok(requested) => {
+                        nemo_build::package::signer_matches(&self.paths.app, &requested)?
+                    }
+                    Err(_) => true,
+                }
             {
                 return Ok(self.paths.app.clone());
             }
@@ -439,6 +445,7 @@ pub fn install_bundle(
         },
     )?;
     println!("Installed and started {}", destination.display());
+    nemo_build::install::report_install(&destination, true);
     if let Some(backup) = backup {
         println!("Previous build: {}", backup.display());
     }
@@ -498,6 +505,7 @@ pub fn launch() -> Result<()> {
             "Nemo is already running outside this app. Quit that instance before starting Nemo.app"
         );
         println!("Nemo is already running");
+        nemo_build::install::report_install(&app, true);
         return Ok(());
     }
     eprintln!("Opening {}", app.display());
@@ -516,10 +524,9 @@ pub fn launch() -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
         ensure!(!setup.runner.canceled.load(Ordering::Acquire), "Canceled");
-        if app_running(&app)?
-            && let Ok(status) = control::send("status")
-        {
-            println!("Nemo is running: {status}");
+        if app_running(&app)? && control::send("status").is_ok() {
+            println!("Nemo is running");
+            nemo_build::install::report_install(&app, true);
             return Ok(());
         }
         thread::sleep(Duration::from_millis(100));

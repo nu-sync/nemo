@@ -1,0 +1,99 @@
+# Upgrade and dictation recovery
+
+## Upgrade permissions
+
+```mermaid
+stateDiagram-v2
+    [*] --> Installed
+    Installed --> Checking: Launch expected build
+    Checking --> Unknown: No matching daemon report
+    Unknown --> Checking: Retry
+    Checking --> Repair: Required access missing
+    Repair --> Checking: Observe grants
+    Checking --> Accessible: Daemon confirms access
+    Accessible --> Checking: Next upgrade or permission change
+```
+
+Use an approved Apple identity across builds. The [migration procedure](../../docs/development.md) preserves the two-way designated requirement check. A certificate on the build Mac can sign updates for a work Mac that has no local signing key. An ad hoc update can still require renewed approval.
+
+The [install report](../../src/upgrade.rs) checks the running app's identity, active settings and grants. A permissions problem leaves the installed build in place. Deferred installs arrange a check on launch. In Setup & Repair, if the enabled Accessibility entry no longer works, remove it and add the running app again. Nemo observes grants without resetting them.
+
+On the managed Mac, test two distinct signed builds. Grant access once, verify the shortcut, microphone and paste, upgrade again, and repeat without touching System Settings. A matching code requirement alone cannot establish permission continuity.
+
+## Fast recovery after Stop
+
+```mermaid
+stateDiagram-v2
+    [*] --> Waiting: Stop
+    Waiting --> Delivery: Current result
+    Waiting --> Retiring: Cancel or deadline
+    Delivery --> Retiring: Cancel before dispatch
+    Delivery --> Done: Dispatch committed
+    Retiring --> Retiring: Discard late result or veto retry
+    Retiring --> Blocked: Cannot confirm exit
+    Retiring --> Done: Cleanup confirmed and no retry
+    Retiring --> Retry: Cleanup confirmed and eligible timeout
+    Retry --> Delivery: Current result
+    Retry --> Retiring: Cancel or failure
+```
+
+A single inference owner serializes previews and final work. Stop requests interruption cooperatively. If a preview cannot return, the [Stop budget](../../src/backend/deadline.rs) limits how long the controller waits. See [Fast recovery limits](../../docs/nemo-fast.md) and [diagnostic events](../../docs/development.md#trace-a-slow-or-canceled-dictation).
+
+For an explicit transcription cancellation the UI invalidates the result immediately. It waits asynchronously for both the matching worker completion and retirement acknowledgment, in either order. A timeout is handled inside the worker, which confirms retirement before trying the original audio once on an available alternate. Cancellation can veto recovery. A successful alternate stays active until restart. Cleanup can outlast the request deadline. Nemo holds the slot while waiting and blocks reuse on an unconfirmed exit.
+
+Recording discard can leave useful preload running. Delivery has separate clipboard and paste commitments. A cancellation cannot retract an already dispatched keystroke. The statechart abstracts these details.
+
+## Model checks
+
+Everystate 0.4.2 explored 13 states and 31 transitions for [Upgrade](Upgrade.tla), and 60 states and 113 transitions for [Fast](Fast.tla). All configured invariants and deadlock checks passed. Each model covers one attempt, with at most one retry. A blocked outcome is terminal for that attempt. The models check ordering under their assumptions. They cannot establish bounded OS cleanup, actual grants, wall-clock responsiveness or correspondence with every implementation path.
+
+From the repository root, with the statechart skill installed, run
+
+```sh
+out=$(mktemp -d)
+for m in Upgrade Fast; do
+  sh "$HOME/.agents/skills/statechart/scripts/statechart" \
+    "verification/reliability/$m.tla" --out "$out/$m"
+done
+```
+
+As negative controls, copy each cfg, change FALSE to TRUE and pass that file with --config and a fresh output directory. Launch alone permits a false grant in one step. Reuse on worker completion alone permits overlapping helpers in three steps.
+
+## Exercise the live queue without a microphone
+
+```sh
+cargo xtask check
+uv run --no-project python -m unittest verification/reliability/test_stalled_preview.py
+```
+
+The small test gates a fake runtime under the real session queue. For the hardware check below, prepare both Fast and MLX Audio and their locked dependencies first. Each invocation requires a new output path. It uses isolated data and app paths, links existing weights and injects a blocked preview only in a disposable runtime copy. It streams the public five-second recording through Rust and the local HTTP helper at recording pace.
+
+```sh
+cargo build --release --locked
+out=$(mktemp -d)
+models="$HOME/Library/Application Support/Nemo/models"
+for mode in cancel timeout; do
+  set --
+  if [ "$mode" = cancel ]; then set -- --cancel; fi
+  uv run --no-project scripts/frontier_budget.py checkpoint --reason regression --seconds 220 -- \
+    uv run --no-project python verification/reliability/stalled_helper.py \
+    target/release/nemo "$models" "$out/$mode" "$@"
+done
+```
+
+Cancel uses the CLI interrupt after the helper records a queued final. The check requires confirmed exit, no replacement, no transcript and a canceled outcome. Timeout requires the failed queue trace to survive the next load, confirmed exit before replacement, and exactly one successful MLX Audio recovery. Inspect the resulting public-fixture transcript. Neither journey measures menu interaction, microphone capture or paste dispatch.
+
+## Local verification on December 4, 2026
+
+The release build was compared with revision `867352c`. Both used the same provisioned Nemotron weights and the same paced public audio. The one-second warm-up and four scored requests matched exactly in raw and formatted text. All four scored requests streamed, with no fallback in either ordinary run.
+
+| Stop to formatted text, 5 and 10 seconds repeated twice per build | p50 | p95 | p99 |
+| --- | ---: | ---: | ---: |
+| Original, n = 4 | 18.78 ms | 43.73 ms | 43.73 ms |
+| Combined, n = 4 | 18.85 ms | 20.49 ms | 20.49 ms |
+
+These are nearest-rank replay measurements. Both tail figures are just the maximum. The runs were sequential, other work was active, and this small check cannot establish a speedup or live paste latency.
+
+With a blocked preview, the five-second recording timed out after eight seconds. The old helper exited before the alternate started. MLX Audio returned exactly the original raw and formatted text 12.65 seconds after Stop, including loading. In the separate interrupt run, receipt to confirmed exit took 80.5 ms. No retry or text followed. These are single observations. The injected wait exercises the live queue without requiring a genuine GPU hang.
+
+For signing, two disposable app bundles contained the original and changed Nemo executables under the same test bundle identifier. With the same Apple Development certificate each passed the other's designated requirement. With ad hoc signatures both directions failed. Neither test bundle was installed. Permission continuity on the managed laptop and actual UI cancellation and paste still need device verification.

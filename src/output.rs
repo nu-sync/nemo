@@ -42,8 +42,9 @@ pub fn frontmost_app() -> String {
 
 pub fn deliver(text: &str, paste: bool, canceled: &AtomicBool) -> Result<()> {
     objc2::rc::autoreleasepool(|_| {
+        let text = NSString::from_str(text);
         ensure!(!canceled.load(Ordering::Acquire), "Canceled");
-        copy_text(&NSString::from_str(text))?;
+        copy_text(&text)?;
         post_paste(paste, canceled)
     })
 }
@@ -58,13 +59,24 @@ pub fn copy_text(text: &NSString) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
+pub struct PasteCanceled;
+
+impl std::fmt::Display for PasteCanceled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Text copied. Paste canceled.")
+    }
+}
+
+impl std::error::Error for PasteCanceled {}
+
 fn post_paste(paste: bool, canceled: &AtomicBool) -> Result<()> {
     if paste {
+        ensure!(!canceled.load(Ordering::Acquire), PasteCanceled);
         ensure!(
             trusted() && can_post_events(),
             "Text copied. Enable Nemo in System Settings → Privacy & Security → Accessibility to paste automatically"
         );
-        ensure!(!canceled.load(Ordering::Acquire), "Canceled");
         eprintln!("Pasting into {}", frontmost_app());
         unsafe {
             let down = CGEventCreateKeyboardEvent(std::ptr::null(), 9, true);
@@ -80,10 +92,16 @@ fn post_paste(paste: bool, canceled: &AtomicBool) -> Result<()> {
             }
             CGEventSetFlags(down, 1 << 20);
             CGEventSetFlags(up, 1 << 20);
-            CGEventPost(0, down);
-            CGEventPost(0, up);
+            // Commit at the last possible instant, after permission and workspace
+            // queries. Once committed, always post the matching key-up event.
+            let dispatch = !canceled.load(Ordering::Acquire);
+            if dispatch {
+                CGEventPost(0, down);
+                CGEventPost(0, up);
+            }
             CFRelease(down);
             CFRelease(up);
+            ensure!(dispatch, PasteCanceled);
         }
     }
     Ok(())
