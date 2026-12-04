@@ -18,7 +18,7 @@ name = "nemo"
 path = "src/main.rs"
 
 [features]
-preview-tools = []
+preview-tools = ["objc2-app-kit/NSAppearance"]
 
 [dependencies]
 nemo-build = { path = "crates/nemo-build" }
@@ -31,8 +31,8 @@ global-hotkey = "0.9"
 hound = "3.5"
 libc = "0.2"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAccessibilityProtocols", "NSAlert", "NSApplication", "NSOpenPanel", "NSSavePanel", "NSWorkspace", "NSPasteboard", "NSRunningApplication", "NSEvent", "NSBox", "NSButton", "NSButtonCell", "NSCell", "NSTextField", "NSPopUpButton", "NSSegmentedControl", "NSSound", "NSPanel", "NSParagraphStyle", "NSScrollView", "NSClipView", "NSWindow", "NSScreen", "NSGraphics", "NSBezierPath", "NSColor", "NSFont", "NSFontDescriptor", "NSControl", "NSText", "NSView", "NSBitmapImageRep", "NSImageRep", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSImageView", "NSProgressIndicator", "objc2-core-foundation", "libc", "block2"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSString", "NSURL", "NSGeometry", "NSObject", "NSBundle", "NSData"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAccessibilityProtocols", "NSAccessibility", "NSAttributedString", "NSAlert", "NSApplication", "NSOpenPanel", "NSSavePanel", "NSWorkspace", "NSPasteboard", "NSRunningApplication", "NSEvent", "NSBox", "NSButton", "NSButtonCell", "NSCell", "NSTextField", "NSPopUpButton", "NSSegmentedControl", "NSSound", "NSPanel", "NSParagraphStyle", "NSScrollView", "NSClipView", "NSWindow", "NSScreen", "NSGraphics", "NSGraphicsContext", "NSBezierPath", "NSColor", "NSFont", "NSFontDescriptor", "NSControl", "NSText", "NSView", "NSBitmapImageRep", "NSImageRep", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSImageView", "NSProgressIndicator", "objc2-core-foundation", "libc", "block2"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSAttributedString", "NSArray", "NSString", "NSURL", "NSGeometry", "NSObject", "NSBundle", "NSData"] }
 objc2-core-audio = { version = "0.3", default-features = false, features = ["AudioHardware"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFArray", "CFDictionary", "CFNumber", "CFString"] }
 objc2-av-foundation = { version = "0.3", default-features = false, features = ["AVCaptureDevice", "AVMediaFormat", "block2"] }

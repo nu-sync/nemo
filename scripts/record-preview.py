@@ -46,12 +46,11 @@ def panel(canvas, path, bottom, width, scale):
 
 def encode(folder, rows, duration, output):
     times = [float(row[0]) for row in rows]
-    captions = {r[2] for r in rows} - {"-"}
     heights = []
-    for name in [*captions, "final.png"]:
+    for name in [*(r[1] for r in rows), "final.png"]:
         with Image.open(folder / name) as image:
             heights.append(image.height * 1120 / image.width)
-    scale = min(1., 394 / max(heights))
+    scale = min(1., 490 / max(heights))
     base = background()
     stop = math.ceil(duration * FPS)
     command = ["ffmpeg", "-v", "error", "-nostdin", "-n", "-f", "rawvideo",
@@ -70,10 +69,7 @@ def encode(folder, rows, duration, output):
                     if index == -1:
                         panel(image, folder / "final.png", 360 + round(heights[-1] * scale / 2), 1120, scale)
                     else:
-                        _, meter, draft, _ = rows[index]
-                        if draft != "-":
-                            panel(image, folder / draft, 544, 1120, scale)
-                        panel(image, folder / meter, 544 + round(104 * scale), 768, scale)
+                        panel(image, folder / rows[index][1], 610, 1120, scale)
                     pixels = image.convert("RGB").tobytes()
                     last = index
                 encoder.stdin.write(pixels)
@@ -115,7 +111,7 @@ def main():
         rows = [line.split("\t") for line in (folder / "frames.tsv").read_text().splitlines()]
         if not rows or not run.stdout.strip() or float(rows[-1][0]) < duration - .25:
             raise RuntimeError("Incomplete replay or empty final transcript")
-        drafts = {r[2] for r in rows} - {"-"}
+        drafts = {r[2] for r in rows} - {"0"}
         busy = sum(r[3] == "true" for r in rows)
         changes = sum(a[3] != b[3] for a, b in zip(rows, rows[1:]))
         if args.audio.resolve() == SAMPLE and (len(drafts) < 2 or not 0 < busy < len(rows)):

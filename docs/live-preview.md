@@ -1,6 +1,6 @@
 # Live dictation preview
 
-Nemo Fast shows its current prediction above the recording bar. The draft can
+Nemo Fast shows its current prediction above the controls in one recording panel. The draft can
 change anywhere as more speech arrives. Only the final text goes to the
 clipboard and paste target. Anyone who can see your screen can see the draft.
 
@@ -11,7 +11,13 @@ existing animation clock. The waveform follows microphone level.
 - **Listening** means the microphone is recording and the draft worker is between updates.
 - **Updating** appears when the worker starts a draft. The blue spinner keeps
   turning across short gaps. After 600 ms with no pending work, the bar returns
-  to **Listening**. New text appears immediately. Stop and Cancel skip the delay.
+  to **Listening**. In layouts without a Draft label, **Live draft** identifies provisional text. Stop and Cancel skip the delay.
+
+In **Settings… → Themes**, choose one of 20 presets or combine individual parts.
+Midnight uses the Cloud meter. Every meter shows the same measured history with the newest level on the right.
+**Play sample** uses example text and levels. Changing a theme during recording keeps the draft and timer.
+
+By default, changed text starts partially visible and fades in over 220 ms. Short line wraps ease upward over 160 ms. Unchanged beginnings and endings retain their opacity during corrections. Turning off **Fade in new words** or enabling macOS **Reduce Motion** makes these updates immediate. Neither animation delays transcript delivery.
 
 The helper reports activity and text together with each authenticated audio
 acknowledgement. Very short updates can finish between acknowledgements.
@@ -70,8 +76,8 @@ uv run --locked scripts/record-preview.py example.flac --reference expected.txt 
 ```
 
 The script converts input to 48 kHz mono PCM16, replays it at speaking speed
-through Nemo Fast and records the native panels offscreen. It combines the
-timestamped frames with the input audio on a neutral background. The final
+through Nemo Fast and records the native panel offscreen. It combines the
+timestamped frames with the input audio on a light background. The final
 two-second card shows the returned transcript. It does not simulate typing.
 There is no desktop capture, speaker playback, microphone use or clipboard write.
 
@@ -117,5 +123,5 @@ across each cut, but punctuation and word choices can change.
   verified complete sample coverage. Full-length speech accuracy remains untested.
 
 [Handy's overlay](https://github.com/cjpais/Handy/blob/8de12e54141f24efced16be581b648b0c9f9d0e0/src/overlay/RecordingOverlay.tsx#L356-L412)
-distinguishes committed and tentative words. Nemo labels the whole line Draft
+distinguishes committed and tentative words. Nemo treats the whole text as a draft
 because its final pass can revise any part of the recording.

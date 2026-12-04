@@ -24,16 +24,26 @@ use tao::{
     },
 };
 
-const TIMER_WIDTH: f64 = 62.;
-const ACTIVITY_WIDTH: f64 = 82.;
-const SIZE: NSSize = NSSize::new(240.0 + TIMER_WIDTH + ACTIVITY_WIDTH, 44.0);
+mod draft;
+mod drawing;
+mod sample;
+use crate::{
+    theme::{Style, Theme},
+    window_style::frame,
+};
+pub(crate) use drawing::swatch;
+use drawing::{button_width, color};
+pub(crate) use sample::Sample;
+const WIDTH: f64 = crate::window_style::CONTENT;
+const FOOT: f64 = 46.;
+const SIZE: NSSize = NSSize::new(WIDTH, FOOT);
 
 fn elapsed_label(elapsed: Duration) -> String {
     let hundredths = elapsed.min(crate::config::FAST_LIMIT).as_millis() / 10;
     format!("{}.{:02}s", hundredths / 100, hundredths % 100)
 }
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
-const WAVE_BARS: usize = 32;
+const WAVE_BARS: usize = 56;
 
 // Keep the spinner continuous across the worker's usual 250–500 ms cadence.
 // Only the display waits. Stop, Cancel and new draft text bypass this delay.
@@ -64,7 +74,13 @@ impl DraftActivity {
     }
 }
 
+// Scale each captured RMS independently. Silence stays silent after a peak.
+fn displayed_level(rms: f32) -> f32 {
+    (rms / 0.20).clamp(0., 1.).sqrt()
+}
+
 struct Frame {
+    style: Style,
     phase: Phase,
     levels: [f32; WAVE_BARS],
     rotation: f64,
@@ -75,6 +91,7 @@ impl Frame {
     fn new(phase: Phase) -> Self {
         Self {
             phase,
+            style: Theme::default().style(),
             levels: [0.0; WAVE_BARS],
             rotation: 0.0,
             busy: false,
@@ -85,11 +102,9 @@ impl Frame {
         match self.phase {
             Phase::Recording => {
                 self.rotation = (elapsed.as_secs_f64() / 0.8 * 360.0) % 360.0;
-                let target = (level * 12.0).clamp(0.0, 1.0).sqrt();
-                let previous = self.levels[WAVE_BARS - 1];
-                let smoothed = target.max(previous * 0.72);
+
                 self.levels.rotate_left(1);
-                self.levels[WAVE_BARS - 1] = smoothed;
+                self.levels[WAVE_BARS - 1] = displayed_level(level);
             }
             Phase::Transcribing => self.rotation = (elapsed.as_secs_f64() / 0.8 * 360.0) % 360.0,
             Phase::Hidden => {}
@@ -121,6 +136,7 @@ impl Action {
 }
 
 struct ButtonAction {
+    style: std::cell::Cell<Style>,
     action: Action,
     on_action: Rc<dyn Fn(Action)>,
 }
@@ -134,6 +150,9 @@ define_class!(
     unsafe impl NSObjectProtocol for IndicatorButton {}
 
     impl IndicatorButton {
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) { self.paint(); }
+
         #[unsafe(method(acceptsFirstMouse:))]
         fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool { true }
 
@@ -149,26 +168,24 @@ define_class!(
 );
 
 impl IndicatorButton {
-    fn new(
-        action: Action,
-        on_action: Rc<dyn Fn(Action)>,
-        x: f64,
-        mtm: MainThreadMarker,
-    ) -> Retained<Self> {
-        let button = Self::alloc(mtm).set_ivars(ButtonAction { action, on_action });
+    fn new(action: Action, on_action: Rc<dyn Fn(Action)>, mtm: MainThreadMarker) -> Retained<Self> {
+        let button = Self::alloc(mtm).set_ivars(ButtonAction {
+            action,
+            on_action,
+            style: std::cell::Cell::new(Theme::default().style()),
+        });
         let button: Retained<Self> = unsafe {
-            msg_send![super(button), initWithFrame: NSRect::new(NSPoint::new(x, 6.0), NSSize::new(32.0, 32.0))]
+            msg_send![super(button), initWithFrame: NSRect::new(NSPoint::new(0., 6.0), NSSize::new(32.0, 32.0))]
         };
-        let (glyph, label) = match action {
-            Action::Stop => ("■", "Stop and transcribe"),
-            Action::Cancel => ("×", "Cancel"),
+        let label = match action {
+            Action::Stop => "Stop and transcribe",
+            Action::Cancel => "Cancel",
         };
         button.setButtonType(NSButtonType::MomentaryPushIn);
         button.setImagePosition(NSCellImagePosition::NoImage);
-        button.setTitle(&NSString::from_str(glyph));
-        button.setFont(Some(&NSFont::systemFontOfSize(18.0)));
+
         button.setBordered(false);
-        button.setContentTintColor(Some(&NSColor::whiteColor()));
+
         button.setAccessibilityLabel(Some(&NSString::from_str(label)));
         button.setToolTip(Some(&NSString::from_str(label)));
         unsafe {
@@ -206,50 +223,7 @@ define_class!(
     impl IndicatorView {
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
-            let bounds = self.bounds();
-            let pill = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                NSRect::new(NSPoint::new(0.5, 0.5), NSSize::new(bounds.size.width - 1.0, bounds.size.height - 1.0)),
-                21.5, 21.5,
-            );
-            NSColor::colorWithSRGBRed_green_blue_alpha(0.09, 0.10, 0.12, 0.96).setFill();
-            pill.fill();
-            NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.16).setStroke();
-            pill.setLineWidth(1.0);
-            pill.stroke();
-            let frame = self.ivars().borrow();
-            match frame.phase {
-                Phase::Recording => {
-                    NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.29, 0.32, 1.0).setFill();
-                    NSBezierPath::bezierPathWithOvalInRect(NSRect::new(NSPoint::new(TIMER_WIDTH + 19.0, 18.0), NSSize::new(8.0, 8.0))).fill();
-                    if frame.busy {
-                        NSColor::colorWithSRGBRed_green_blue_alpha(0.55, 0.78, 1., 1.).setStroke();
-                        let arc = NSBezierPath::bezierPath();
-                        arc.setLineWidth(2.);
-                        arc.appendBezierPathWithArcWithCenter_radius_startAngle_endAngle(
-                            NSPoint::new(TIMER_WIDTH + 168.,22.),5.,40.-frame.rotation,310.-frame.rotation);
-                        arc.stroke();
-                    } else {
-                        NSColor::colorWithSRGBRed_green_blue_alpha(0.65,0.69,0.75,1.).setFill();
-                        NSBezierPath::bezierPathWithOvalInRect(NSRect::new(NSPoint::new(TIMER_WIDTH+165.,19.),NSSize::new(6.,6.))).fill();
-                    }
-                    for (i, level) in frame.levels.iter().enumerate() {
-                        let height = 3.0 + f64::from(*level) * 21.0;
-                        NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.35 + i as f64 / (WAVE_BARS - 1) as f64 * 0.65).setFill();
-                        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                            NSRect::new(NSPoint::new(TIMER_WIDTH + 38.0 + i as f64 * 3.5, 22.0 - height / 2.0), NSSize::new(2.0, height)),
-                            1.0, 1.0,
-                        ).fill();
-                    }
-                }
-                Phase::Transcribing => {
-                    NSColor::colorWithSRGBRed_green_blue_alpha(0.70, 0.78, 1.0, 1.0).setStroke();
-                    let arc = NSBezierPath::bezierPath();
-                    arc.setLineWidth(2.0);
-                    arc.appendBezierPathWithArcWithCenter_radius_startAngle_endAngle(NSPoint::new(23.0, 22.0), 5.0, 40.0 - frame.rotation, 320.0 - frame.rotation);
-                    arc.stroke();
-                }
-                Phase::Hidden => {}
-            }
+            self.ivars().borrow().paint(self.bounds());
         }
     }
 );
@@ -273,7 +247,7 @@ fn overlay(bounds: NSRect, mtm: MainThreadMarker) -> Retained<IndicatorPanel> {
     panel
 }
 
-fn snapshot(view: &NSView, path: &Path) -> Result<()> {
+pub(crate) fn snapshot(view: &NSView, path: &Path) -> Result<()> {
     view.display();
     let bounds = view.bounds();
     let bitmap = view
@@ -288,149 +262,150 @@ fn snapshot(view: &NSView, path: &Path) -> Result<()> {
     Ok(())
 }
 
-// A separate click-through caption keeps Stop and Cancel stationary. The whole
-// hypothesis can change, so never mark any prefix as committed.
-struct Caption {
-    panel: Retained<IndicatorPanel>,
-    tag: Retained<NSTextField>,
-    scroll: Retained<objc2_app_kit::NSScrollView>,
-    text: Retained<NSTextField>,
-    current: std::sync::Arc<str>,
+fn medium(size: f64) -> Retained<NSFont> {
+    NSFont::systemFontOfSize_weight(size, unsafe { NSFontWeightMedium })
 }
 
-impl Caption {
-    fn new(mtm: MainThreadMarker) -> Self {
-        let bounds = NSRect::new(NSPoint::new(0., 0.), NSSize::new(360., 44.));
-        let panel = overlay(bounds, mtm);
-        panel.setIgnoresMouseEvents(true);
+fn field(view: &NSView, title: &str, size: f64) -> Retained<NSTextField> {
+    let field = NSTextField::labelWithString(&NSString::from_str(title), view.mtm());
+    field.setFont(Some(&medium(size)));
+    view.addSubview(&field);
+    field
+}
+
+// Settings embeds the very same views, with sample data and local actions.
+pub(crate) struct Overlay {
+    view: Retained<IndicatorView>,
+    draft: draft::Draft,
+    label: Retained<NSTextField>,
+    timer: Retained<NSTextField>,
+    activity: Retained<NSTextField>,
+    stop: Retained<IndicatorButton>,
+    cancel: Retained<IndicatorButton>,
+    theme: Theme,
+}
+
+impl Overlay {
+    pub fn new(mtm: MainThreadMarker, on_action: impl Fn(Action) + 'static) -> Self {
+        let bounds = NSRect::new(NSPoint::new(0., 0.), SIZE);
         let view = IndicatorView::alloc(mtm).set_ivars(RefCell::new(Frame::new(Phase::Hidden)));
-        let view: Retained<IndicatorView> =
-            unsafe { msg_send![super(view), initWithFrame: bounds] };
-        let tag = NSTextField::labelWithString(&NSString::from_str("Draft"), mtm);
-        tag.setFont(Some(&NSFont::systemFontOfSize_weight(12., unsafe {
-            NSFontWeightMedium
-        })));
-        tag.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-            0.68, 0.78, 1., 1.,
+        let view: Retained<IndicatorView> = unsafe { msg_send![super(view),initWithFrame:bounds] };
+        let label = field(&view, "Transcribing", 13.);
+        label.setFrame(frame(36., FOOT / 2. - 9., WIDTH - 90., 18.));
+        let timer = field(&view, "", 13.);
+
+        timer.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
+            13.,
+            unsafe { NSFontWeightMedium },
         )));
-        view.addSubview(&tag);
-        let text = NSTextField::wrappingLabelWithString(&NSString::from_str(""), mtm);
-        text.setFont(Some(&NSFont::systemFontOfSize(16.)));
-        text.setTextColor(Some(&NSColor::whiteColor()));
-        text.setMaximumNumberOfLines(0);
-        text.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByWordWrapping);
-        text.setAccessibilityLabel(Some(&NSString::from_str("Live dictation draft")));
-        let scroll = objc2_app_kit::NSScrollView::new(mtm);
-        scroll.setDrawsBackground(false);
-        scroll.setDocumentView(Some(&text));
-        view.addSubview(&scroll);
-        panel.setContentView(Some(&view));
-        Self {
-            panel,
-            tag,
-            scroll,
-            text,
-            current: Default::default(),
-        }
+        timer.setAccessibilityLabel(Some(&NSString::from_str("Recording duration in seconds")));
+        let activity = field(&view, "Listening", 12.);
+        activity.setAccessibilityLabel(Some(&NSString::from_str("Draft processing")));
+        let action: Rc<dyn Fn(Action)> = Rc::new(on_action);
+        let stop = IndicatorButton::new(Action::Stop, action.clone(), mtm);
+        let cancel = IndicatorButton::new(Action::Cancel, action, mtm);
+        cancel.setFrame(frame(WIDTH - 42., FOOT / 2. - 16., 32., 32.));
+        view.addSubview(&stop);
+        view.addSubview(&cancel);
+        let draft = draft::Draft::new(&view);
+        let mut result = Self {
+            view,
+            draft,
+            label,
+            timer,
+            activity,
+            stop,
+            cancel,
+            theme: Theme::default(),
+        };
+        result.configure(Theme::default());
+        result.phase(Phase::Hidden);
+        result
     }
 
-    fn update(&mut self, draft: std::sync::Arc<str>, anchor: &IndicatorPanel, visible: bool) {
-        if draft == self.current {
-            return;
-        }
-        let follow = !self.scroll.hasVerticalScroller() || {
-            let shown = self.text.visibleRect();
-            if self.text.isFlipped() {
-                shown.origin.y + shown.size.height >= self.text.frame().size.height - 2.
-            } else {
-                shown.origin.y <= 2.
-            }
-        };
-        self.current = draft;
-        self.text.setStringValue(&NSString::from_str(&self.current));
-        if self.current.is_empty() {
-            self.panel.orderOut(None);
-            self.scroll.setHasVerticalScroller(false);
-            return;
-        }
+    pub fn view(&self) -> &NSView {
+        &self.view
+    }
 
-        // The controls and the bottom of the caption stay put. Only constrain
-        // the height when the full draft would cross the top of this display.
-        let base = anchor.frame();
-        let bottom = base.origin.y + base.size.height + 8.;
-        let (width, max_height) = anchor.screen().map_or((560., 700.), |s| {
-            let screen = s.visibleFrame();
-            (
-                (screen.size.width - 32.).clamp(240., 560.),
-                (screen.origin.y + screen.size.height - bottom - 12.).max(44.),
-            )
-        });
-        let column = width - 72.;
-        let measure = |w| {
-            let bounds = NSRect::new(NSPoint::new(0., 0.), NSSize::new(w, 1_000_000.));
-            self.text
-                .cell()
-                .expect("Wrapping label has a cell")
-                .cellSizeForBounds(bounds)
-                .height
-                .ceil()
-                .max(22.)
-        };
-        let full = measure(column);
-        let height = (full + 22.).min(max_height);
-        let overflow = full + 22. > max_height;
-        let origin = NSPoint::new(
-            (base.origin.x + (base.size.width - width) / 2.).round(),
-            bottom,
-        );
-        self.panel
-            .setFrame_display(NSRect::new(origin, NSSize::new(width, height)), false);
-        self.tag.setFrame(NSRect::new(
-            NSPoint::new(15., height - 31.),
-            NSSize::new(38., 17.),
-        ));
-        self.scroll.setHasVerticalScroller(overflow);
-        self.panel.setIgnoresMouseEvents(!overflow);
-        self.scroll.setFrame(NSRect::new(
-            NSPoint::new(57., 11.),
-            NSSize::new(column, height - 22.),
-        ));
-        let content = self.scroll.contentSize();
-        let lines = if overflow {
-            measure(content.width)
+    pub fn configure(&mut self, theme: Theme) {
+        self.theme = theme;
+        let style = theme.style();
+        let p = style.colors.palette();
+        self.view.ivars().borrow_mut().style = style;
+        self.label.setTextColor(Some(&color(p.ink)));
+        self.timer.setTextColor(Some(&color(p.timer)));
+        self.draft.configure(style);
+        let row = drawing::footer(style);
+        self.timer
+            .setFrame(frame(row.dot + 11., FOOT / 2. - 9., 63., 18.));
+        let width = button_width(style);
+        self.stop
+            .setFrame(frame(WIDTH - 47. - width, FOOT / 2. - 16., width, 32.));
+        self.stop.configure(style);
+        self.cancel.configure(style);
+        self.activity
+            .setFrame(frame(row.status + 12., FOOT / 2. - 8., 74., 18.));
+        self.refresh_status();
+    }
+
+    fn phase(&mut self, phase: Phase) {
+        let mut state = Frame::new(phase);
+        state.style = self.theme.style();
+        *self.view.ivars().borrow_mut() = state;
+        self.draft.update(Default::default(), Instant::now(), false);
+        self.label.setHidden(phase != Phase::Transcribing);
+        self.label
+            .setStringValue(&NSString::from_str("Transcribing"));
+        self.timer.setHidden(phase != Phase::Recording);
+        self.activity.setHidden(phase != Phase::Recording);
+        self.timer.setStringValue(&NSString::from_str("0.00s"));
+        self.stop.setHidden(phase != Phase::Recording);
+        self.stop.setEnabled(phase == Phase::Recording);
+        self.cancel.setHidden(phase == Phase::Hidden);
+        self.cancel.setEnabled(phase != Phase::Hidden);
+        self.refresh_status();
+    }
+
+    fn refresh_status(&self) {
+        let state = self.view.ivars().borrow();
+        let p = state.style.colors.palette();
+        let text = if state.busy {
+            "Updating"
+        } else if state.style.layout == crate::theme::Layout::Plain
+            && !self.draft.current.is_empty()
+        {
+            "Live draft"
         } else {
-            full
+            "Listening"
         };
-        self.text.setFrame(NSRect::new(
-            NSPoint::new(0., 0.),
-            NSSize::new(content.width, lines),
-        ));
-        if follow || !overflow {
-            let y = if self.text.isFlipped() {
-                (lines - content.height).max(0.)
-            } else {
-                0.
-            };
-            self.text.scrollPoint(NSPoint::new(0., y));
-        }
-        self.panel.displayIfNeeded();
-        if visible && !self.panel.isVisible() {
-            self.panel.orderFrontRegardless();
-        }
+        self.activity.setStringValue(&NSString::from_str(text));
+        self.activity.setTextColor(Some(&color(if state.busy {
+            p.accent
+        } else {
+            p.secondary
+        })));
+        self.view.setNeedsDisplay(true);
+    }
+
+    fn layout(&mut self, limit: f64) -> NSSize {
+        let height = self.draft.layout(WIDTH, FOOT, limit);
+        self.view.setNeedsDisplay(true);
+        NSSize::new(WIDTH, height)
+    }
+
+    fn tick(&mut self, elapsed: Duration, level: f32) {
+        self.timer
+            .setStringValue(&NSString::from_str(&elapsed_label(elapsed)));
+        self.view.ivars().borrow_mut().advance(level, elapsed);
+        self.view.setNeedsDisplay(true);
     }
 }
 
 pub struct Indicator {
-    caption: Caption,
     offscreen: bool,
     panel: Retained<IndicatorPanel>,
-    view: Retained<IndicatorView>,
-    label: Retained<NSTextField>,
-    timer: Retained<NSTextField>,
-    activity: Retained<NSTextField>,
+    overlay: Overlay,
     draft_activity: DraftActivity,
-    stop: Retained<IndicatorButton>,
-    cancel: Retained<IndicatorButton>,
     phase: Phase,
     started: Instant,
     next_frame: Instant,
@@ -439,150 +414,77 @@ pub struct Indicator {
 impl Indicator {
     pub fn new(on_action: impl Fn(Action) + 'static) -> Self {
         let mtm = MainThreadMarker::new().expect("Indicator is created on the main thread");
-        let bounds = NSRect::new(NSPoint::new(0.0, 0.0), SIZE);
-        let panel = overlay(bounds, mtm);
-        let view = IndicatorView::alloc(mtm).set_ivars(RefCell::new(Frame::new(Phase::Hidden)));
-        let view: Retained<IndicatorView> =
-            unsafe { msg_send![super(view), initWithFrame: bounds] };
-        let label = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-        label.setFrame(NSRect::new(
-            NSPoint::new(38.0, 13.0),
-            NSSize::new(114.0, 18.0),
-        ));
-        label.setFont(Some(&NSFont::systemFontOfSize_weight(13.0, unsafe {
-            NSFontWeightMedium
-        })));
-        label.setTextColor(Some(&NSColor::whiteColor()));
-        let timer = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-        timer.setFrame(NSRect::new(
-            NSPoint::new(11., 13.),
-            NSSize::new(TIMER_WIDTH, 18.),
-        ));
-        timer.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
-            13.,
-            unsafe { NSFontWeightMedium },
-        )));
-        timer.setTextColor(Some(&NSColor::whiteColor()));
-        timer.setAlignment(objc2_app_kit::NSTextAlignment::Right);
-        timer.setAccessibilityLabel(Some(&NSString::from_str("Recording duration in seconds")));
-        timer.setHidden(true);
-        view.addSubview(&timer);
-        let activity = NSTextField::labelWithString(&NSString::from_str("Listening"), mtm);
-        activity.setFrame(NSRect::new(
-            NSPoint::new(TIMER_WIDTH + 179., 13.),
-            NSSize::new(62., 18.),
-        ));
-        activity.setFont(Some(&NSFont::systemFontOfSize_weight(12., unsafe {
-            NSFontWeightMedium
-        })));
-        activity.setHidden(true);
-        activity.setAccessibilityLabel(Some(&NSString::from_str("Draft processing")));
-        view.addSubview(&activity);
-        let on_action: Rc<dyn Fn(Action)> = Rc::new(on_action);
-        let stop = IndicatorButton::new(
-            Action::Stop,
-            on_action.clone(),
-            TIMER_WIDTH + ACTIVITY_WIDTH + 160.0,
-            mtm,
-        );
-        let cancel = IndicatorButton::new(
-            Action::Cancel,
-            on_action,
-            TIMER_WIDTH + ACTIVITY_WIDTH + 196.0,
-            mtm,
-        );
-        stop.setHidden(true);
-        cancel.setHidden(true);
-        view.addSubview(&label);
-        view.addSubview(&stop);
-        view.addSubview(&cancel);
-        panel.setContentView(Some(&view));
+        let panel = overlay(NSRect::new(NSPoint::new(0., 0.), SIZE), mtm);
+        let overlay = Overlay::new(mtm, on_action);
+        panel.setContentView(Some(overlay.view()));
         Self {
-            caption: Caption::new(mtm),
             offscreen: false,
             panel,
-            view,
-            label,
-            timer,
-            activity,
+            overlay,
             draft_activity: DraftActivity::Listening,
-            stop,
-            cancel,
             phase: Phase::Hidden,
             started: Instant::now(),
             next_frame: Instant::now(),
         }
     }
 
+    pub fn set_theme(&mut self, theme: Theme) {
+        if self.overlay.theme != theme {
+            self.overlay.configure(theme);
+            self.layout();
+        }
+    }
+
+    fn layout(&mut self) {
+        let origin = self.panel.frame().origin;
+        let limit = self.panel.screen().map_or(700., |s| {
+            let screen = s.visibleFrame();
+            screen.origin.y + screen.size.height - origin.y - 12.
+        });
+        let size = self.overlay.layout(limit);
+        self.resize(size);
+    }
+
+    fn resize(&self, size: NSSize) {
+        let origin = self.panel.frame().origin;
+        if self.panel.frame().size != size {
+            self.panel
+                .setFrame_display(NSRect::new(origin, size), false);
+            self.panel.invalidateShadow();
+        }
+    }
+
     pub fn set_progress_label(&self, text: &str) {
-        self.label.setStringValue(&NSString::from_str(text));
+        self.overlay.label.setStringValue(&NSString::from_str(text));
     }
 
     pub fn set_phase(&mut self, phase: Phase) {
         if self.phase == phase {
             return;
         }
-        self.caption.update(Default::default(), &self.panel, false);
         self.started = Instant::now();
         self.next_frame = self.started;
-        *self.view.ivars().borrow_mut() = Frame::new(phase);
-        self.label.setHidden(phase != Phase::Transcribing);
-        self.timer.setHidden(phase != Phase::Recording);
-        self.activity.setHidden(phase != Phase::Recording);
         self.draft_activity = DraftActivity::Listening;
-        self.set_busy(false);
-        if phase == Phase::Recording {
-            self.timer
-                .setStringValue(&NSString::from_str(&elapsed_label(Duration::ZERO)));
-        }
-        self.stop.setHidden(phase != Phase::Recording);
-        self.stop.setEnabled(phase == Phase::Recording);
-        self.cancel.setHidden(phase == Phase::Hidden);
-        self.cancel.setEnabled(phase != Phase::Hidden);
         if phase == Phase::Hidden {
             self.panel.orderOut(None);
-        } else {
-            if self.phase == Phase::Hidden {
-                let mtm = MainThreadMarker::new().expect("Indicator is updated on the main thread");
-                let pointer = NSEvent::mouseLocation();
-                let screen = NSScreen::screens(mtm)
-                    .iter()
-                    .find(|screen| contains(screen.frame(), pointer))
-                    .or_else(|| NSScreen::mainScreen(mtm));
-                if let Some(screen) = screen {
-                    self.panel
-                        .setFrameOrigin(bottom_center(screen.visibleFrame()));
-                }
-            }
-            self.label.setStringValue(&NSString::from_str(match phase {
-                Phase::Recording => "Recording",
-                Phase::Transcribing => "Transcribing",
-                Phase::Hidden => unreachable!(),
-            }));
-            self.view.setNeedsDisplay(true);
-            if !self.offscreen {
-                self.panel.orderFrontRegardless();
+        } else if self.phase == Phase::Hidden {
+            let mtm = self.panel.mtm();
+            let pointer = NSEvent::mouseLocation();
+            let screen = NSScreen::screens(mtm)
+                .iter()
+                .find(|s| contains(s.frame(), pointer))
+                .or_else(|| NSScreen::mainScreen(mtm));
+            if let Some(screen) = screen {
+                self.panel
+                    .setFrameOrigin(bottom_center(screen.visibleFrame()));
             }
         }
         self.phase = phase;
-    }
-
-    fn set_busy(&self, busy: bool) {
-        self.view.ivars().borrow_mut().busy = busy;
-        let (label, color) = if busy {
-            (
-                "Updating",
-                NSColor::colorWithSRGBRed_green_blue_alpha(0.55, 0.78, 1., 1.),
-            )
-        } else {
-            (
-                "Listening",
-                NSColor::colorWithSRGBRed_green_blue_alpha(0.72, 0.75, 0.80, 1.),
-            )
-        };
-        self.activity.setStringValue(&NSString::from_str(label));
-        self.activity.setTextColor(Some(&color));
-        self.view.setNeedsDisplay(true);
+        self.overlay.phase(phase);
+        self.layout();
+        if phase != Phase::Hidden && !self.offscreen {
+            self.panel.orderFrontRegardless();
+        }
     }
 
     pub fn recording(&mut self, started: Instant, (draft, busy): (std::sync::Arc<str>, bool)) {
@@ -593,14 +495,19 @@ impl Indicator {
 
     fn refresh_activity(&self, now: Instant) {
         let updating = self.draft_activity.updating(now);
-        if self.view.ivars().borrow().busy != updating {
-            self.set_busy(updating);
+        if self.overlay.view.ivars().borrow().busy != updating {
+            self.overlay.view.ivars().borrow_mut().busy = updating;
+            self.overlay.refresh_status();
         }
     }
 
     pub fn set_draft(&mut self, text: std::sync::Arc<str>) {
-        if self.phase == Phase::Recording {
-            self.caption.update(text, &self.panel, !self.offscreen);
+        if self.phase == Phase::Recording && text != self.overlay.draft.current {
+            self.overlay
+                .draft
+                .update(text, Instant::now(), !self.overlay.theme.instant_text);
+            self.overlay.refresh_status();
+            self.layout();
         }
     }
 
@@ -610,15 +517,14 @@ impl Indicator {
         }
         let now = Instant::now();
         if now >= self.next_frame {
-            // Use the same monotonic clock as auto-stop. Dropped frames never accumulate drift.
             let elapsed = now.saturating_duration_since(self.started);
             if self.phase == Phase::Recording {
                 self.refresh_activity(now);
-                self.timer
-                    .setStringValue(&NSString::from_str(&elapsed_label(elapsed)));
             }
-            self.view.ivars().borrow_mut().advance(level(), elapsed);
-            self.view.setNeedsDisplay(true);
+            if let Some(size) = self.overlay.draft.animate(now) {
+                self.resize(size);
+            }
+            self.overlay.tick(elapsed, level());
             self.next_frame = now + FRAME_INTERVAL;
         }
         Some(self.next_frame)
@@ -642,32 +548,35 @@ impl Indicator {
             "Indicator ignores its controls"
         );
         ensure!(
-            self.stop.isHidden() == (phase != Phase::Recording),
+            self.overlay.stop.isHidden() == (phase != Phase::Recording),
             "Stop visibility disagrees with phase"
         );
         ensure!(
-            self.cancel.isHidden() == (phase == Phase::Hidden),
+            self.overlay.cancel.isHidden() == (phase == Phase::Hidden),
             "Cancel visibility disagrees with phase"
         );
         ensure!(
-            !self.stop.acceptsFirstResponder() && !self.cancel.acceptsFirstResponder(),
+            !self.overlay.stop.acceptsFirstResponder()
+                && !self.overlay.cancel.acceptsFirstResponder(),
             "Indicator controls accept keyboard focus"
         );
         ensure!(
-            self.stop.acceptsFirstMouse(None) && self.cancel.acceptsFirstMouse(None),
+            self.overlay.stop.acceptsFirstMouse(None)
+                && self.overlay.cancel.acceptsFirstMouse(None),
             "Indicator controls require activation before clicking"
         );
         ensure!(
-            self.timer.isHidden() == (phase != Phase::Recording),
+            self.overlay.timer.isHidden() == (phase != Phase::Recording),
             "Timer visibility disagrees with phase"
         );
         match phase {
             Phase::Recording => ensure!(
-                self.label.isHidden() && self.view.ivars().borrow().phase == Phase::Recording,
+                self.overlay.label.isHidden()
+                    && self.overlay.view.ivars().borrow().phase == Phase::Recording,
                 "Recording waveform missing"
             ),
             Phase::Transcribing => ensure!(
-                self.label.stringValue().to_string() == "Transcribing",
+                self.overlay.label.stringValue().to_string() == "Transcribing",
                 "Transcribing label missing"
             ),
             Phase::Hidden => {}
@@ -675,8 +584,78 @@ impl Indicator {
         Ok(())
     }
 
+    fn verify_draft(&mut self, output: Option<&Path>) -> Result<()> {
+        let origin = self.panel.frame().origin;
+        let controls = self.overlay.stop.frame();
+        self.set_draft("Meet me on Tuesday".into());
+        self.set_draft("Meet me on Thursday afternoon.".into());
+        ensure!(
+            self.overlay.draft.text.stringValue().to_string() == "Meet me on Thursday afternoon."
+                && self.panel.frame().origin == origin,
+            "Draft disturbed controls or failed to replace text"
+        );
+        let short = self.panel.frame();
+        let paragraph = "The tomatoes need water before sunset, but the herbs can wait until tomorrow. Leave the blue watering can beside the gate, and remember to close the garden shed.";
+        self.set_draft(paragraph.into());
+        let now = Instant::now();
+        if let Some(output) = output {
+            self.snapshot(&output.join("draft-entering.png"))?;
+        }
+        if let Some(size) = self.overlay.draft.animate(now + Duration::from_millis(60)) {
+            self.resize(size);
+            ensure!(
+                size.height > short.size.height && self.panel.frame().origin == origin,
+                "Wrapping text failed to grow upward"
+            );
+        }
+        if let Some(size) = self.overlay.draft.animate(now + Duration::from_secs(1)) {
+            self.resize(size);
+        }
+        ensure!(
+            self.panel.frame().origin == origin
+                && self.panel.frame().size.height > short.size.height
+                && self.overlay.stop.frame() == controls
+                && self.overlay.draft.current.as_ref() == paragraph,
+            "Draft did not grow above fixed controls"
+        );
+        if let Some(output) = output {
+            self.snapshot(&output.join("draft.png"))?;
+        }
+        let long = paragraph.repeat(80);
+        self.set_draft(long.clone().into());
+        ensure!(
+            self.overlay.draft.scroll.hasVerticalScroller()
+                && self.overlay.draft.current.as_ref() == long,
+            "Long draft must remain available for scrolling"
+        );
+        self.set_draft(paragraph.into());
+        ensure!(
+            !self.overlay.draft.scroll.hasVerticalScroller(),
+            "Shortened draft did not shrink"
+        );
+
+        // Exercise a live appearance change without clearing text or moving the panel.
+        self.set_theme(Theme {
+            preset: crate::theme::Preset::Cloud,
+            instant_text: true,
+            ..Default::default()
+        });
+        ensure!(
+            self.overlay.draft.current.as_ref() == paragraph && self.panel.frame().origin == origin,
+            "Changing the theme lost the draft"
+        );
+        self.set_draft("Short draft".into());
+        self.set_draft(paragraph.into());
+        ensure!(
+            self.overlay.draft.animate(Instant::now()).is_none(),
+            "Instant text animated a line wrap"
+        );
+        self.set_theme(Theme::default());
+        Ok(())
+    }
+
     fn snapshot(&self, path: &Path) -> Result<()> {
-        snapshot(&self.view, path)
+        snapshot(&self.overlay.view, path)
     }
 }
 
@@ -718,6 +697,10 @@ pub fn preview(output: Option<&Path>) -> Result<()> {
     let mut event_loop = EventLoopBuilder::<()>::new().build();
     event_loop.set_activation_policy(ActivationPolicy::Accessory);
     event_loop.set_activate_ignoring_other_apps(false);
+    #[cfg(feature = "preview-tools")]
+    if let Some(output) = output {
+        crate::themes::verify(&event_loop, output)?;
+    }
     let actions = Rc::new(RefCell::new(Vec::new()));
     let observed = actions.clone();
     let mut indicator = Indicator::new(move |action| observed.borrow_mut().push(action));
@@ -788,90 +771,81 @@ pub fn preview(output: Option<&Path>) -> Result<()> {
             indicator.verify(phase)?;
             actions.borrow_mut().clear();
             if phase == Phase::Recording {
-                ensure!(indicator.timer.stringValue().to_string() == "0.00s", "Timer did not reset");
+                ensure!(
+                    indicator.overlay.timer.stringValue().to_string() == "0.00s",
+                    "Timer did not reset"
+                );
                 if let Some(output) = output {
-                    indicator.timer.setStringValue(&NSString::from_str(&elapsed_label(Duration::from_secs(1000))));
+                    indicator
+                        .overlay
+                        .timer
+                        .setStringValue(&NSString::from_str(&elapsed_label(Duration::from_secs(
+                            1000,
+                        ))));
                     indicator.snapshot(&output.join("timer-limit.png"))?;
-                    indicator.timer.setStringValue(&NSString::from_str("0.00s"));
+                    indicator
+                        .overlay
+                        .timer
+                        .setStringValue(&NSString::from_str("0.00s"));
                 }
                 let fixed = indicator.panel.frame();
-                ensure!(indicator.activity.stringValue().to_string() == "Listening", "Recording inherited a stale spinner");
+                ensure!(
+                    indicator.overlay.activity.stringValue().to_string() == "Listening",
+                    "Recording inherited a stale spinner"
+                );
                 indicator.recording(indicator.started, ("Unchanged words".into(), true));
                 indicator.refresh_activity(Instant::now());
-                ensure!(indicator.activity.stringValue().to_string() == "Updating", "Missing busy indication");
-                if let Some(output) = output { indicator.snapshot(&output.join("updating.png"))?; }
+                ensure!(
+                    indicator.overlay.activity.stringValue().to_string() == "Updating",
+                    "Missing busy indication"
+                );
+                if let Some(output) = output {
+                    indicator.snapshot(&output.join("updating.png"))?;
+                }
                 indicator.recording(indicator.started, ("Unchanged words".into(), false));
                 let gap = Instant::now();
                 indicator.refresh_activity(gap);
-                ensure!(indicator.activity.stringValue().to_string() == "Updating" && indicator.view.ivars().borrow().busy,
-                    "The spinner blinked between draft updates");
-                indicator.refresh_activity(gap + SETTLE_TIME);
-                ensure!(indicator.activity.stringValue().to_string() == "Listening" && indicator.panel.frame() == fixed,
-                    "Settling moved the recording bar or left it busy");
-                if let Some(output) = output { indicator.snapshot(&output.join("listening.png"))?; }
-                let origin = indicator.panel.frame().origin;
-                indicator.set_draft("Meet me on Tuesday".into());
-                indicator.set_draft("Meet me on Thursday afternoon.".into());
-                let caption = &indicator.caption;
                 ensure!(
-                    caption.panel.isVisible()
-                        && caption.panel.ignoresMouseEvents()
-                        && !caption.panel.isKeyWindow()
-                        && !caption.panel.isMainWindow()
-                        && caption.text.stringValue().to_string()
-                            == "Meet me on Thursday afternoon."
-                        && indicator.panel.frame().origin == origin,
-                    "Draft disturbed controls or failed to replace text"
+                    indicator.overlay.activity.stringValue().to_string() == "Updating"
+                        && indicator.overlay.view.ivars().borrow().busy,
+                    "The spinner blinked between draft updates"
                 );
-                let short = caption.panel.frame();
-                let paragraph = "The tomatoes need water before sunset, but the herbs can wait until tomorrow. Leave the blue watering can beside the gate, and remember to close the garden shed.";
-                indicator.set_draft(paragraph.into());
-                let caption = &indicator.caption;
-                ensure!(caption.panel.frame().origin == short.origin
-                    && caption.panel.frame().size.height > short.size.height
-                    && caption.text.stringValue().to_string() == paragraph
-                    && indicator.panel.frame().origin == origin, "Draft did not grow upward");
+                indicator.refresh_activity(gap + SETTLE_TIME);
+                ensure!(
+                    indicator.overlay.activity.stringValue().to_string() == "Listening"
+                        && indicator.panel.frame().origin == fixed.origin,
+                    "Settling moved the recording bar or left it busy"
+                );
                 if let Some(output) = output {
-                    snapshot(
-                        &caption.panel.contentView().unwrap(),
-                        &output.join("draft.png"),
-                    )?;
+                    indicator.snapshot(&output.join("listening.png"))?;
                 }
-                let long = paragraph.repeat(80);
-                indicator.set_draft(long.clone().into());
-                ensure!(indicator.caption.scroll.hasVerticalScroller()
-                    && !indicator.caption.panel.ignoresMouseEvents()
-                    && indicator.caption.text.stringValue().to_string() == long,
-                    "Long draft must remain available for scrolling");
-                indicator.set_draft(paragraph.into());
-                ensure!(indicator.caption.panel.ignoresMouseEvents()
-                    && !indicator.caption.scroll.hasVerticalScroller(), "Shortened draft did not shrink");
-                unsafe { indicator.stop.performClick(None) };
-                unsafe { indicator.stop.performClick(None) };
-                unsafe { indicator.cancel.performClick(None) };
+                indicator.verify_draft(output)?;
+                unsafe { indicator.overlay.stop.performClick(None) };
+                unsafe { indicator.overlay.stop.performClick(None) };
+                unsafe { indicator.overlay.cancel.performClick(None) };
                 ensure!(
                     *actions.borrow() == [Action::Stop, Action::Cancel],
                     "Recording buttons dispatched incorrect actions"
                 );
-                indicator.stop.setEnabled(true);
-                indicator.cancel.setEnabled(true);
+                indicator.overlay.stop.setEnabled(true);
+                indicator.overlay.cancel.setEnabled(true);
             } else if phase == Phase::Transcribing {
                 indicator.set_draft("Late result".into());
                 ensure!(
-                    !indicator.caption.panel.isVisible()
-                        && indicator.caption.text.stringValue().is_empty(),
+                    indicator.overlay.draft.scroll.isHidden()
+                        && indicator.overlay.draft.text.stringValue().is_empty(),
                     "Draft survived Stop"
                 );
-                unsafe { indicator.stop.performClick(None) };
-                unsafe { indicator.cancel.performClick(None) };
+                unsafe { indicator.overlay.stop.performClick(None) };
+                unsafe { indicator.overlay.cancel.performClick(None) };
                 ensure!(
                     *actions.borrow() == [Action::Cancel],
                     "Transcribing controls dispatched incorrect actions"
                 );
-                indicator.cancel.setEnabled(true);
+                indicator.overlay.cancel.setEnabled(true);
             } else {
-                unsafe { indicator.stop.performClick(None) };
-                unsafe { indicator.cancel.performClick(None) };
+                unsafe { indicator.overlay.stop.performClick(None) };
+                unsafe { indicator.overlay.cancel.performClick(None) };
                 ensure!(
                     actions.borrow().is_empty(),
                     "Hidden controls dispatched an action"
@@ -905,7 +879,7 @@ pub fn preview(output: Option<&Path>) -> Result<()> {
     });
     indicator.set_phase(Phase::Hidden);
     ensure!(
-        !indicator.caption.panel.isVisible(),
+        indicator.overlay.draft.scroll.isHidden(),
         "Hidden indicator left a draft onscreen"
     );
     ensure!(
@@ -992,10 +966,10 @@ mod tests {
         let mut frame = Frame::new(Phase::Recording);
         frame.advance(0.04, Duration::ZERO);
         let peak = frame.levels[WAVE_BARS - 1];
-        assert!(peak > 0.5);
+        assert!((peak - 0.2_f32.sqrt()).abs() < 1e-6);
         frame.advance(0.0, FRAME_INTERVAL);
         assert_eq!(frame.levels[WAVE_BARS - 2], peak);
-        assert!(frame.levels[WAVE_BARS - 1] < peak);
+        assert_eq!(frame.levels[WAVE_BARS - 1], 0.);
         for _ in 0..100 {
             frame.advance(0.0, FRAME_INTERVAL);
         }
@@ -1028,7 +1002,7 @@ mod tests {
                 NSPoint::new(0.0, 80.0),
                 NSSize::new(1440.0, 798.0)
             )),
-            NSPoint::new(528.0, 96.0)
+            NSPoint::new(488.0, 96.0)
         );
     }
 
@@ -1039,7 +1013,7 @@ mod tests {
                 NSPoint::new(-1920.0, -1080.0),
                 NSSize::new(1920.0, 1056.0)
             )),
-            NSPoint::new(-1152.0, -1064.0)
+            NSPoint::new(-1192.0, -1064.0)
         );
     }
 

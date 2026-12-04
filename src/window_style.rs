@@ -94,6 +94,7 @@ pub(crate) enum Topic {
     Shortcut,
     Sounds,
     General,
+    Theme,
     Test,
 }
 
@@ -104,6 +105,7 @@ impl Topic {
             Self::Microphone => ("mic.fill", NSColor::systemBlueColor()),
             Self::Shortcut => ("keyboard", NSColor::systemPurpleColor()),
             Self::Sounds => ("speaker.wave.2.fill", NSColor::systemIndigoColor()),
+            Self::Theme => ("paintpalette", NSColor::systemIndigoColor()),
             Self::General => ("gearshape", NSColor::secondaryLabelColor()),
             Self::Test => ("text.bubble", NSColor::systemIndigoColor()),
         }

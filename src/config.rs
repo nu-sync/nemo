@@ -152,6 +152,8 @@ pub struct Config {
     pub remove_trailing_period: bool,
     #[serde(skip_serializing_if = "is_default")]
     pub sound_pack: crate::sounds::SoundPack,
+    #[serde(skip_serializing_if = "is_default")]
+    pub theme: crate::theme::Theme,
 }
 
 /// The most tokens the model's MTP head drafts per verification step. Every length was
@@ -194,6 +196,7 @@ impl Default for Config {
             keep_recent_recordings: false,
             remove_trailing_period: false,
             sound_pack: crate::sounds::SoundPack::default(),
+            theme: Default::default(),
         }
     }
 }
@@ -809,6 +812,32 @@ mod tests {
         let restored: Config = toml::from_str(&serialized).unwrap();
         restored.validate().unwrap();
         assert_eq!(toml::to_string_pretty(&restored).unwrap(), serialized);
+    }
+
+    #[test]
+    fn old_preferences_use_midnight_and_custom_themes_survive_a_reload() {
+        use crate::theme::*;
+        let mut config: Config = toml::from_str("paste = false").unwrap();
+        assert_eq!(config.theme.style(), Preset::Midnight.style());
+        assert!(!config.theme.instant_text);
+        assert!(!toml::to_string(&config).unwrap().contains("[theme]"));
+        assert_eq!(Preset::ALL.len(), 20);
+        for &preset in Preset::ALL {
+            config.theme = Theme {
+                preset,
+                colors: Some(Preset::Cloud),
+                font: Some(Typeface::Georgia),
+                meter: Some(Meter::Paper),
+                instant_text: true,
+                ..Default::default()
+            };
+            let saved: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+            assert_eq!(saved.theme, config.theme);
+            assert_eq!(saved.theme.style().layout, preset.style().layout);
+            assert_eq!(saved.theme.style().colors, Preset::Cloud);
+            assert!(!saved.paste);
+        }
+        assert!(toml::from_str::<Config>("[theme]\npreset = 'unknown'").is_err());
     }
 
     #[test]
