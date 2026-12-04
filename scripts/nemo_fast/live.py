@@ -54,8 +54,10 @@ def slot(ms):
     """Latest eligible elapsed boundary. Busy slots are skipped."""
     if ms < FIRST_PREVIEW_MS:
         return PREPARE_MS if ms >= PREPARE_MS else 0
-    if ms < 12000:
-        return min(10000, ms // 250 * 250)
+    if 10000 <= ms < 12000:
+        return max(10000, (ms - 250) // 500 * 500 + 250)
+    if ms < 10000:
+        return ms // 250 * 250
     return ms // 500 * 500
 
 
@@ -185,15 +187,11 @@ class LiveEngine:
                     convert_only = not refresh and elapsed > PREPARE_MS
                     maintenance = True
                 elif r.gate.asleep and ms >= FIRST_PREVIEW_MS:
-                    # Resume on the next chunk, including the gap between 10 and 12 s.
+                    # Resume on the next chunk.
                     elapsed = ms
                 elif 10000 < ms < 12000 and r.gate.settled(len(r.pcm) // 2):
-                    # Finish the trailing draft now. Waiting for the 12 s slot
-                    # would restart the spinner well into an otherwise quiet pause.
+                    # Preserve prompt settling when speech pauses between slots.
                     elapsed = ms
-                elif 10000 < ms < 12000 and r.last > 10000:
-                    # Keep following resumed speech until the regular cadence returns.
-                    elapsed = ms // 500 * 500
             if elapsed <= r.last:
                 return
             if r.pending is not None and not r.pending.done():

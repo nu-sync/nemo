@@ -80,7 +80,8 @@ cannot be confirmed, leave the process slot unavailable and report the error.
 | During capture | Send new mono frames locally about every 50 ms. Keep the original recording for Stop. |
 | 500 ms | Convert the first samples and retain filter state. |
 | 1 second | Start the first provisional transcript. |
-| Through 10 seconds | Revisit the draft every 250 ms when idle. Reuse earlier speech and matching text computations. Skip busy slots. |
+| From 1 to 10 seconds | Revisit the draft every 250 ms when idle. Reuse earlier speech and matching text computations. Skip busy slots. |
+| Between 10 and 12 seconds | While speech continues, try updates at 10.25, 10.75, 11.25 and 11.75 seconds. This keeps the draft current before the next full refresh. |
 | From 12 seconds | Update every 500 ms and periodically refresh from the instructions. |
 | Stop | Finish the audio, interrupt speculative work where possible, check the ending and return one final transcript. |
 
@@ -92,6 +93,11 @@ For uncertain phrases under three seconds it checks all speech rows and
 corrects from the first disagreeing token. This recovered a name and verb
 that an earlier version kept getting wrong. Ending agreement alone can
 still miss an earlier mistake. Check names, numbers and late words.
+
+In [paced replay on the M5 Max](preview-timing/README.md), the four extra
+preview slots reduced p95 from 109.6 to 30.2 ms across 24 typical recordings.
+All 38 public clips kept identical raw and formatted text. The extra previews
+cost energy during speech. Replay ends at formatted text, before delivery.
 
 The helper stays resident under the existing idle policy. The first request
 can include model loading. Use `preload_model = true` to start loading when

@@ -370,7 +370,7 @@ class QuietPreviewTests(unittest.TestCase):
         self.engine.finish()
         self.assertEqual(self.fake.results[0][0], self.quiet * 100)
 
-    def test_quiet_speech_settles_then_resumes_in_the_ten_second_gap(self):
+    def test_quiet_speech_settles_then_resumes_between_slots(self):
         soft = struct.pack("<hh", 60, -60) * 400
         self.push(soft, 18)
         self.push(self.quiet, 18)
@@ -382,9 +382,16 @@ class QuietPreviewTests(unittest.TestCase):
         self.push(soft, 1)
         self.assertGreater(self.fake.calls[-1][2], 10500)
         self.push(soft, 9)
-        self.assertEqual(self.fake.calls[-1][2], 11000)
+        self.assertEqual(self.fake.calls[-1][2], 10750)
         self.engine.finish()
         self.assertEqual(self.fake.results[-1][0], soft * 18 + self.quiet * 192 + soft * 10)
+
+    def test_continuous_speech_keeps_updating_after_ten_seconds(self):
+        self.push(self.speech, 240)
+        self.assertEqual([c[2] for c in self.fake.calls if c[2] >= 10000],
+                         [10000, 10250, 10750, 11250, 11750, 12000])
+        self.engine.finish()
+        self.assertEqual(self.fake.results[0][0], self.speech * 240)
 
     def test_pause_at_ten_seconds_finishes_without_relighting_at_twelve(self):
         self.push(self.speech, 200)
@@ -585,9 +592,11 @@ class LiveTests(unittest.TestCase):
 
     def test_elapsed_boundaries_and_busy_skip(self):
         self.assertEqual([slot(t) for t in (499, 500, 999, 1000, 1249, 1250, 2999, 3000,
-                                           3249, 3250, 11999, 12000, 12700)],
+                                           3249, 3250, 9999, 10000, 10249, 10250, 10749, 10750,
+                                           11000, 11999, 12000, 12700)],
                          [0, 500, 500, 1000, 1000, 1250, 2750, 3000,
-                          3000, 3250, 10000, 12000, 12500])
+                          3000, 3250, 9750, 10000, 10000, 10250, 10250, 10750,
+                          10750, 11750, 12000, 12500])
         self.fake.release.clear()
         self.sessions.chunk(1, 0, 48000, self.pcm)
         self.assertTrue(self.fake.began.wait(2))
