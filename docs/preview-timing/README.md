@@ -11,7 +11,7 @@ Nemo Fast now tries to update the draft at **10.25, 10.75, 11.25 and
 can skip that extra pass. The model, pause handling and 12-second refresh
 stay in place. Nemo can still skip a preview when busy.
 
-![Before and after preview schedules. The new schedule adds slots at 10.25, 10.75, 11.25 and 11.75 seconds.](schedule.svg)
+![Nemo can update the draft every 250 ms before 10 seconds and every 500 ms after the 12-second refresh. The new schedule adds four chances during the old two-second gap.](schedule.svg)
 
 ## How long did Stop take?
 
