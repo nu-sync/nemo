@@ -15,6 +15,8 @@ stay in place. Nemo can still skip a preview when busy.
 
 ## How long did Stop take?
 
+![Stop latency by recording time for 24 paired replays. The four slow replays improved by 48–93 ms.](latency-by-recording-time.svg)
+
 On an Apple M5 Max on AC power, we replayed the same public recordings at
 speaking speed with the packed Nemo Fast engine. Both arms used the same
 Nemotron 3.5 Transcribe 30B-A4B model. The control used the schedule in
@@ -84,7 +86,7 @@ opposite order (82.62 ms before, 81.96 ms after).
 [Paired timings](timings.csv) contain the public clip IDs, timings and ending
 decisions. The first three workloads use one observation per clip per arm.
 For the repeat workload, visit 1 ran the new schedule first and visit 2 ran
-the original first. From the repository root, regenerate the four eCDFs with
+the original first. From the repository root, regenerate the latency chart and four eCDFs with
 
 ```sh
 uv run --no-project docs/preview-timing/plot.py
