@@ -84,6 +84,8 @@ Use Rust `#[test]` and Python `unittest`; name tests after observable behavior (
 
 Recent commits use `feat: ...` and `feat(install): ...`; prefer concise, imperative conventional subjects. PRs should explain the problem, resulting behavior, and exact validation commands/results. Link relevant issues and include screenshots for visible UI changes.
 
+For a visible change, use [demo-nemo-pr](.agents/skills/demo-nemo-pr/SKILL.md) to show a real test. Lead with one sentence, embed the video with sound using GitHub CLI `--attach`, then show the contact sheet from the same run. Verify the rendered player and keep PR-only media out of Git.
+
 ### Frontier PR benchmarks
 
 Put a `## Benchmarks` section after the summary in every frontier performance PR. Use one row per metric and workload.

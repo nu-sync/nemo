@@ -1,0 +1,4 @@
+interface:
+  display_name: "Demo Nemo in a pull request"
+  short_description: "Show a real Nemo test with inline video and a contact sheet"
+  default_prompt: "Use $demo-nemo-pr to test the app, capture a video and contact sheet, and prepare a video-first Nemo pull request."
