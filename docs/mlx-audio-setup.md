@@ -2,7 +2,7 @@
 
 The MLX-Audio engine with MTP speculative decoding measured **1.50–1.65x** faster than the included runtime on 5–100 second clips through the app's own path, with identical word errors. See [the engine comparison](engine-comparison-2026-11-09.md) for the measurements and their limits.
 
-MLX-Audio is preferred for new setups. Existing installations keep their engine. To switch, choose **MLX Audio (Preferred)** in Nemo Settings and reopen Nemo, or run `nemo backend use mlx-audio`. It requires Apple silicon, macOS 26+, user-installed `uv`, Python 3.12+, and about 22 GB for its pinned NVFP4 weights plus about 27 GB of memory while loaded (28.5 GB peak). Nemo reports missing prerequisites and how to fix them.
+MLX Audio is deprecated. [Nemo Fast](nemo-fast.md) is preferred for new setups. Existing installations keep their engine. To switch, choose **MLX Audio (Deprecated)** in Nemo Settings and reopen Nemo, or run `nemo backend use mlx-audio`. It requires Apple silicon, macOS 26+, user-installed `uv`, Python 3.12+, and about 22 GB for its pinned NVFP4 weights plus about 27 GB of memory while loaded (28.5 GB peak). Nemo reports missing prerequisites and how to fix them.
 
 ## Install and provision
 

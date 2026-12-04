@@ -40,6 +40,18 @@ pub fn sha256(path: &Path) -> Result<String> {
 }
 
 const RUNTIME_FILES: &[&str] = &[
+    "nemo-fast.sh",
+    "nemo-fast.py",
+    "nemo-fast.py.lock",
+    "nemo_fast/__init__.py",
+    "nemo_fast/acoustic.py",
+    "nemo_fast/audio.py",
+    "nemo_fast/ending.py",
+    "nemo_fast/helper.py",
+    "nemo_fast/live.py",
+    "nemo_fast/projection.py",
+    "nemo_fast/rolling.py",
+    "nemo_fast/scoring.py",
     "mlx-serve.py",
     "mlx-serve.py.lock",
     "mlx-runner.sh",

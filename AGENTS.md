@@ -12,7 +12,7 @@ Nemo is heavily inspired by [Handy](https://github.com/cjpais/Handy). Use [resea
 
 Dictation should feel instant. For a typical 5–15 second recording, aim to dispatch the transcript paste within **50 ms of Stop**, at the median and in the slow tail (p95 and p99), with no loss of transcript quality. Judge every change to the recording, inference and delivery path against this target.
 
-**Rust/Metal is the primary performance track.** Start a general latency investigation with the native path on the M5 Max. Use pinned stock MLX Audio as the speed and correctness reference. MLX Audio remains the default for new installations, and the qualified Rust/Metal profile is opt-in. The [Rust/Metal performance frontier](docs/performance.md#rustmetal-performance-frontier) records the current research candidate, the workloads it passed and the next bottleneck.
+**Nemo Fast is the preferred engine.** Start with the [rolling Python and MLX helper](docs/nemo-fast.md). Keep the model loaded during quick experiments. Measure unfinished work at Stop and qualify changes with paced replay, word errors, energy and live dispatch where available. Keep the deprecated engines working for upgrades, rollback and comparisons. The following native campaign guidance applies to Rust/Metal work only.
 
 Resume M5 Max performance work from the [December 2 campaign checkpoint and installed Rust continuation profile](docs/rust-metal-dec02-checkpoint.md). Use opt-in retained microphone recordings alongside the public suite. Keep stock MLX as the exact-text oracle and the qualified one-pass Rust profile as the frozen-24 promotion comparator.
 

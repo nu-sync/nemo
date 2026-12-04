@@ -4,96 +4,55 @@ Local voice dictation for Apple Silicon Macs. Tap **right Option** to record, th
 
 Audio is processed on your Mac. No account or API key is required. After installation and model download, dictation works offline.
 
-## Performance
+## Dictation while you speak
 
-Nemo's performance work focuses on running Nemotron 3.5 Transcribe with
-Rust and Metal. The goal is 50 ms from Stop to paste dispatch for typical
-5–15 second recordings, at the median, p95 and p99.
+**Nemo Fast is the default for new installations.** It starts a private draft
+about one second into a recording and revises it as you speak. At Stop it checks
+the ending against the complete recording, corrects uncertain text and sends
+one transcript to the focused app. A short request can finish in milliseconds
+when the draft is already right. Cold starts and corrections take longer.
 
-On an M5 Max, a Rust research build took **102 ms from Stop to formatted
-text at the median and 121 ms at p95 and p99** on seven speech-ending
-recordings played twice each. Stock MLX Audio took 106 ms and 142 ms.
-On eight independent recordings played twice each, Rust took 107 ms at the
-median and 155 ms at p95 and p99. Stock MLX took 102 ms and 157 ms.
-Including three short recordings per visit, all 36 raw and formatted
-transcript pairs matched. These replays end before paste dispatch.
-[Rust/Metal performance frontier](docs/performance.md#rustmetal-performance-frontier)
-
-### Earlier engine benchmarks
-
-With the model already loaded, a **30-second dictation took about 0.31 seconds
-after Stop** with MLX-Audio on an Apple M5 Max (128 GB). The built-in engine
-took **1.07 seconds for inference** on the same clip in a separate test.
-
-| Speech length | `nemo-speech` inference | `mlx-audio` Stop to formatted text |
-| --- | ---: | ---: |
-| 5 seconds | 0.31 s | 0.14 s |
-| 10 seconds | 0.47 s | 0.18 s |
-| 30 seconds | 1.07 s | 0.31 s |
-| 60 seconds | 1.92 s | 1.05 s |
-
-Each number is a warm median for one saved speech clip. MLX-Audio uses previews
-while you speak. Both measurements end before paste, and the wait varies with
-the Mac, the passage, and whether the model needs to load. See the
-[benchmark methods and results](docs/performance.md#benchmark-numbers-for-the-readme)
-or [run the benchmark on another Mac](docs/benchmarking.md#compare-two-macs).
+This spends more compute during speech and can change words. The largest
+observed benefit was on short requests. See [how streaming works, measurements
+and limitations](docs/nemo-fast.md).
 
 ## Engines
 
-Choose a local speech profile under **Dictation settings → Speech engine**.
-**MLX Audio (Preferred)** is the default for new installations.
-**Rust/Metal (Experimental)** uses the MLX Audio checkpoint and requires a
-registered Rust/Metal launcher. Quit and reopen Nemo to apply a change.
-[Rust/Metal setup](docs/rust-metal-verifier.md#use-the-optional-rust-profile)
+Upgrades keep the engine you selected. To switch, prepare Nemo Fast once,
+select it under **Settings → Speech engine**, then quit and reopen Nemo.
 
-| `backend` | What it is | Needs | Memory while loaded |
-| --- | --- | --- | --- |
-| `mlx-audio` | MLX-Audio with speculative decoding. **1.50–1.65x faster** than the built-in engine on 5–100 second dictations in the November 9 comparison, with the same word errors. | `uv`, Python 3.12+, 21.6 GB of MLX weights | about 27 GB |
-| `nemo-speech` | Built-in NeMo-Speech.cpp runtime. | Its own GGUF weights | about 20 GB |
+| Engine | Status | Setup |
+| --- | --- | --- |
+| Nemo Fast | Preferred | Bundled Python and MLX helper, about 15.9 GB of pinned model files |
+| [MLX Audio](docs/mlx-audio-setup.md) | Deprecated | Original NVFP4 checkpoint |
+| [Rust/Metal](docs/rust-metal-verifier.md#use-the-optional-rust-profile) | Deprecated | Registered native launcher and NVFP4 checkpoint |
+| Built-in engine | Deprecated | NeMo-Speech.cpp and GGUF weights |
 
-Upgrades keep the engine used by the existing installation. Setup & Repair checks the selected profile and reuses its existing weights. If MLX fails to load, Nemo can still use a locally available built-in profile as a fallback.
-Numbers are from the
-[November 9 engine comparison](docs/engine-comparison-2026-11-09.md) on an M5 Max.
+All three deprecated choices still work. You can return to a prepared engine
+from the same menu. No migration deletes old models. Removal would require
+a separate change. [Setup, migration and rollback](docs/nemo-fast.md#switch-an-existing-installation)
 
 ## Install
 
-You need **macOS 26 or newer**, an Apple Silicon Mac, [Rust](https://rustup.rs), and [Homebrew](https://brew.sh). Allow about **22 GB** for either model download, plus space for build files.
-
-Install Apple’s Command Line Tools if you haven’t already:
-
-```sh
-xcode-select --install
-```
-
-Finish that installer, then open Terminal and run:
+You need **macOS 26 or newer**, Apple Silicon, [Rust](https://rustup.rs),
+Homebrew and Apple's Command Line Tools (`xcode-select --install`). Allow
+space for the model, Python environment and native build. The development
+Mac was an M5 Max with 128 GB of unified memory. The loaded helper can
+occupy tens of GB. Smaller Macs still need qualification.
 
 ```sh
+brew install uv
 cargo install --locked --git https://github.com/nu-sync/nemo.git nemo-dictate
-```
-
-Choose one of the following setup paths before opening Nemo.
-
-### Preferred engine
-
-```sh
+nemo install
+nemo backend setup nemo-fast
 nemo
 ```
 
-The first `nemo` run installs build dependencies, builds the inference runtime, and creates Nemo.app. Nemo appears as a **dot in the menu bar**. Open **Setup & Repair** to grant permissions, prepare the model, and try dictation in a test field. Nemo shows the download size before you start and resumes interrupted downloads.
-
-MLX-Audio needs [uv](https://docs.astral.sh/uv/) and Python 3.12 or 3.13. If the locked dependencies are missing, run `nemo backend setup mlx-audio` and reopen Nemo. [MLX setup guide](docs/mlx-audio-setup.md)
-
-Later, open **Nemo** from Applications or run `nemo`. Choose **Settings…** from the menu bar and select **Setup & Repair** to check permissions, resume model setup, or reinstall from a signed build.
-
-### Built-in engine
-
-Choose **Built-in engine** under **Settings → Speech engine**, or select it from the command line:
-
-```sh
-nemo backend use nemo-speech
-```
-
-Open or reopen Nemo. **Setup & Repair** will offer model preparation if this engine’s weights are missing.
+Setup uses uv to provision Python 3.12 and locked dependencies. It downloads
+and verifies the selected weights. No second repository or manual launcher
+registration is needed. After setup, inference runs offline. Open **Setup &
+Repair** from the menu bar to grant permissions and try the test field.
+If you already have Nemo, follow the [upgrade instructions](#update) first.
 
 ## Dictate
 
@@ -120,6 +79,7 @@ Choose **Settings…** from Nemo’s menu and select **Settings**, or run `nemo 
 
 | Setting | What it does |
 | --- | --- |
+| Speech engine | Select Nemo Fast or a deprecated engine. Reopen Nemo to apply. |
 | Remove trailing period | Removes the final `.` from each transcript. Off by default. |
 | Keep recent recordings | Saves the ten most recent successfully delivered dictations as WAV files in a private temporary folder. Choose **Show in Finder** to open it. Off by default. |
 | Launch on startup | Opens Nemo when you log in. macOS may ask you to approve the login item. |
@@ -189,10 +149,10 @@ cargo xtask check
 cargo xtask install
 ```
 
-The update command retains the previous app and refuses to interrupt dictation. Python and Bash are not required for building or installing Nemo.
+The update command retains the previous app and refuses to interrupt dictation. Run the installed binary with `backend setup nemo-fast` to prepare the preferred engine.
 
 See [development and advanced configuration](docs/development.md) for source builds, CLI commands, packaging, tests, and the application design. See [contributing](CONTRIBUTING.md) and [release preparation](docs/releasing.md) for development and publication requirements. The project’s [verify-nemo skill](.agents/skills/verify-nemo/SKILL.md) exercises real speaker playback, microphone capture, transcription, paste, and idle unloading.
 
 ## Licenses
 
-Nemo is [MIT licensed](LICENSE). It uses [NVIDIA Nemotron 3.5 Transcribe](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B), the [AtomicChat IQ4_NL conversion](https://huggingface.co/AtomicChat/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-GGUF), and [NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp). Model, runtime, and sound licenses are included in `Nemo.app/Contents/Resources/licenses`.
+Nemo is [MIT licensed](LICENSE). It uses [NVIDIA Nemotron 3.5 Transcribe](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B), the [Divergent MLX conversion](https://huggingface.co/divergentlabs/Nemotron-3.5-Transcribe-30B-A4B-MLX), the [AtomicChat IQ4_NL conversion](https://huggingface.co/AtomicChat/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-GGUF), and [NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp). Model, runtime, and sound licenses are included in `Nemo.app/Contents/Resources/licenses`.

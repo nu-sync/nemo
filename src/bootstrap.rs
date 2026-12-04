@@ -20,6 +20,54 @@ use std::{
 const CACHE_RECIPE: &str = "metal-server-asr-v1";
 const PAYLOAD: &[(&str, &[u8])] = &[
     (
+        "scripts/nemo-fast.sh",
+        include_bytes!("../scripts/nemo-fast.sh"),
+    ),
+    (
+        "scripts/nemo-fast.py",
+        include_bytes!("../scripts/nemo-fast.py"),
+    ),
+    (
+        "scripts/nemo-fast.py.lock",
+        include_bytes!("../scripts/nemo-fast.py.lock"),
+    ),
+    (
+        "scripts/nemo_fast/__init__.py",
+        include_bytes!("../scripts/nemo_fast/__init__.py"),
+    ),
+    (
+        "scripts/nemo_fast/acoustic.py",
+        include_bytes!("../scripts/nemo_fast/acoustic.py"),
+    ),
+    (
+        "scripts/nemo_fast/audio.py",
+        include_bytes!("../scripts/nemo_fast/audio.py"),
+    ),
+    (
+        "scripts/nemo_fast/ending.py",
+        include_bytes!("../scripts/nemo_fast/ending.py"),
+    ),
+    (
+        "scripts/nemo_fast/helper.py",
+        include_bytes!("../scripts/nemo_fast/helper.py"),
+    ),
+    (
+        "scripts/nemo_fast/live.py",
+        include_bytes!("../scripts/nemo_fast/live.py"),
+    ),
+    (
+        "scripts/nemo_fast/projection.py",
+        include_bytes!("../scripts/nemo_fast/projection.py"),
+    ),
+    (
+        "scripts/nemo_fast/rolling.py",
+        include_bytes!("../scripts/nemo_fast/rolling.py"),
+    ),
+    (
+        "scripts/nemo_fast/scoring.py",
+        include_bytes!("../scripts/nemo_fast/scoring.py"),
+    ),
+    (
         "scripts/entitlements.plist",
         include_bytes!("../scripts/entitlements.plist"),
     ),
@@ -66,6 +114,34 @@ const PAYLOAD: &[(&str, &[u8])] = &[
     (
         "scripts/nemo_prepare_prompt_banks.py",
         include_bytes!("../scripts/nemo_prepare_prompt_banks.py"),
+    ),
+    (
+        "scripts/rust-continuation/mamba-dt/LICENSE",
+        include_bytes!("../scripts/rust-continuation/mamba-dt/LICENSE"),
+    ),
+    (
+        "scripts/rust-continuation/mamba-dt/LICENSE-APACHE",
+        include_bytes!("../scripts/rust-continuation/mamba-dt/LICENSE-APACHE"),
+    ),
+    (
+        "scripts/rust-continuation/mamba-dt/LICENSE-EXPM1F",
+        include_bytes!("../scripts/rust-continuation/mamba-dt/LICENSE-EXPM1F"),
+    ),
+    (
+        "scripts/rust-continuation/mamba-dt/LICENSE-FUNCTIONAL-ALGORITHMS",
+        include_bytes!("../scripts/rust-continuation/mamba-dt/LICENSE-FUNCTIONAL-ALGORITHMS"),
+    ),
+    (
+        "scripts/rust-continuation/mamba-dt/LICENSE-PYTORCH-FLOAT8",
+        include_bytes!("../scripts/rust-continuation/mamba-dt/LICENSE-PYTORCH-FLOAT8"),
+    ),
+    (
+        "scripts/rust-continuation/mamba-dt/LICENSE-PYTORCH-METAL",
+        include_bytes!("../scripts/rust-continuation/mamba-dt/LICENSE-PYTORCH-METAL"),
+    ),
+    (
+        "scripts/rust-continuation/mamba-dt/README.md",
+        include_bytes!("../scripts/rust-continuation/mamba-dt/README.md"),
     ),
     ("LICENSE", include_bytes!("../LICENSE")),
     ("models/LICENSE", include_bytes!("../models/LICENSE")),

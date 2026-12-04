@@ -1,6 +1,7 @@
 //! Dictation survives a broken engine.
 //!
-//! A failure demotes the selected runtime for the rest of the session. Standard MLX
+//! A failure demotes the selected runtime for the rest of the session. Nemo Fast
+//! returns to the previously configured MLX or Rust/Metal profile. Standard MLX
 //! Audio takes over for the Rust/Metal profile, and the included engine takes over for
 //! standard MLX Audio. Status and telemetry record the reason.
 //!
@@ -35,7 +36,12 @@ impl Engines {
     /// fallback shares the primary's process slot: only one engine runs at a time, so a
     /// demotion costs a load but never doubles resident memory.
     pub fn new(config: Config, process: Process, status: Status) -> Result<Self> {
-        let fallback_config = if config.speech_profile() == SpeechProfile::RustMetal {
+        let fallback_config = if config.nemo_fast {
+            Some(Config {
+                nemo_fast: false,
+                ..config.clone()
+            })
+        } else if config.speech_profile() == SpeechProfile::RustMetal {
             let mut standard = config.clone();
             standard.select_backend(Engine::MlxAudio);
             Some(standard)
@@ -80,7 +86,14 @@ impl Engines {
         } else {
             return;
         };
+        if engine.runtime_profile() == SpeechProfile::NemoFast {
+            if work == RecordingWork::Chunk {
+                engine.stream_audio(recording);
+            }
+            return;
+        }
         match work {
+            RecordingWork::Chunk => {}
             RecordingWork::Preview | RecordingWork::PausePreview { .. } => {
                 engine.start_preview(recording, work);
             }
@@ -165,8 +178,13 @@ impl Engines {
 
     /// Cancellation and silence do not justify sending the recording to a second engine.
     fn can_fall_back(&self, canceled: &AtomicBool, error: &anyhow::Error) -> bool {
+        // A fresh Fast install downloads only one checkpoint. Keep the primary
+        // error and allow retry if the alternate weights were never installed.
+        let available = self.fallback.as_ref().is_some_and(|fallback| {
+            self.primary.runtime_profile() != SpeechProfile::NemoFast || fallback.assets_present()
+        });
         should_fall_back(
-            self.fallback.is_some(),
+            available,
             canceled.load(Ordering::Acquire) || !crate::backend::at_fault(error),
             &error.to_string(),
         )
@@ -282,6 +300,46 @@ mod tests {
         assert_eq!(included.backend, Engine::NemoSpeech);
         assert_eq!(included.runtime, Config::default().runtime);
         assert_eq!(included.model, crate::model::Store::managed().decoder());
+    }
+
+    #[test]
+    fn nemo_fast_preserves_the_native_fallback_and_its_options() {
+        let config = Config {
+            nemo_fast: true,
+            rust_metal: true,
+            rust_metal_continuation: true,
+            rust_metal_runtime: Some("/native".into()),
+            nemo_fast_runtime: Some("/fast".into()),
+            nemo_fast_model: Some("/weights".into()),
+            ..Config::default()
+        };
+        config.validate().unwrap();
+        let command = crate::backend::engine(&config).command(1234, "test");
+        let args: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
+        assert!(
+            args.windows(4)
+                .any(|w| w == ["/fast", "serve", "--asr-model", "/weights"])
+        );
+        assert!(!args.contains(&"--mtp-draft"));
+        let engines = Engines::new(config, Process::default(), Status::default()).unwrap();
+        assert_eq!(engines.primary.runtime_profile(), SpeechProfile::NemoFast);
+        assert_eq!(
+            engines.fallback.unwrap().runtime_profile(),
+            SpeechProfile::RustMetal
+        );
+    }
+
+    #[test]
+    fn fast_without_an_installed_fallback_keeps_its_primary_error() {
+        let root = tempfile::tempdir().unwrap();
+        let config = Config {
+            nemo_fast: true,
+            runtime: root.path().join("absent"),
+            ..Config::default()
+        };
+        let mut engines = Engines::new(config, Process::default(), Status::default()).unwrap();
+        assert!(engines.ready(&AtomicBool::new(false)).is_err());
+        assert!(engines.demoted.is_none());
     }
 
     #[test]

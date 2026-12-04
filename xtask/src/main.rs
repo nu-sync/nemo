@@ -241,6 +241,21 @@ fn check() -> Result<()> {
             "test_frontier_budget*.py",
         ])
         .env_remove("NEMO_FRONTIER_DEADLINE"))?;
+    run(Command::new("uv").args([
+        "run",
+        "--no-project",
+        "--python",
+        ">=3.11",
+        "python",
+        "-B",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "scripts/tests",
+        "-p",
+        "test_nemo_fast.py",
+    ]))?;
     run(cargo().args([
         "clippy",
         "--workspace",

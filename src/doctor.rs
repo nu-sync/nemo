@@ -115,12 +115,28 @@ pub fn run(config: &Config, color: Color) {
             if runtime { "OK" } else { "MISSING" },
             &format!(
                 "Runtime ({}): {}",
-                config.backend.label(),
+                config.speech_profile().label(),
                 runtime_path.display()
             )
         )
     );
+    if config.nemo_fast {
+        let ready = config.check_assets().is_ok();
+        print!(
+            "{}",
+            row(
+                color,
+                if ready { 32 } else { 31 },
+                if ready { "OK" } else { "MISSING" },
+                &format!(
+                    "Nemo Fast checkpoint: {} (rolling previews)",
+                    config.model_path().display()
+                )
+            )
+        );
+    }
     let speculation = match config.backend {
+        crate::config::Backend::MlxAudio if config.nemo_fast => "managed by Nemo Fast".to_string(),
         crate::config::Backend::NemoSpeech => "off (not available in this runtime)".to_string(),
         crate::config::Backend::MlxAudio => match config.mtp_draft() {
             0 => "off (mtp_draft_tokens = 0)".to_string(),
@@ -138,7 +154,7 @@ pub fn run(config: &Config, color: Color) {
     );
     if config.backend != crate::config::Backend::NemoSpeech {
         let observed = crate::prerequisite::Observed::current();
-        let state = observed.state();
+        let state = observed.for_helper(config.uses_bundled_fast());
         print!(
             "{}",
             row(
@@ -149,7 +165,11 @@ pub fn run(config: &Config, color: Color) {
                     "Helper tools: {}{}{}",
                     state
                         .reason()
-                        .unwrap_or_else(|| "uv and python3 present".to_string()),
+                        .unwrap_or_else(|| if config.uses_bundled_fast() {
+                            "uv present, Python 3.12 managed by uv".into()
+                        } else {
+                            "uv and python3 present".into()
+                        }),
                     state
                         .remedy()
                         .map(|command| format!(" -- run: {command}"))
@@ -157,13 +177,14 @@ pub fn run(config: &Config, color: Color) {
                     observed
                         .python
                         .as_deref()
+                        .filter(|_| !config.uses_bundled_fast())
                         .map(|v| format!(" ({v})"))
                         .unwrap_or_default()
                 )
             )
         );
     }
-    let model = format!("Model assets [{}]", config.backend.label());
+    let model = format!("Model assets [{}]", config.weight_profile());
     let report = match config.check_model_assets() {
         Ok(()) => row(color, 32, "OK", &model),
         Err(error) => row(color, 33, "CHECK", &format!("{model}: {error:#}")),

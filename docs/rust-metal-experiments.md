@@ -2,7 +2,7 @@
 
 The qualified opt-in profile combines mapped routed FC1 input with a fused
 acoustic Q/K LayerNorm and partial rotary position encoding. Select
-**Rust/Metal (Experimental)** in Dictation settings after preparing the
+**Rust/Metal (Deprecated)** in Dictation settings after preparing the
 launcher. MLX Audio is the product default.
 [Activate the optional profile](rust-metal-verifier.md#use-the-optional-rust-profile)
 

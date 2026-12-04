@@ -15,7 +15,16 @@ use std::{
 };
 
 #[derive(Clone, Deserialize)]
+struct Source {
+    name: String,
+    repository: String,
+    revision: String,
+}
+
+#[derive(Clone, Deserialize)]
 pub struct Asset {
+    #[serde(default)]
+    source: Option<Source>,
     pub name: String,
     pub bytes: u64,
     pub sha256: String,
@@ -40,7 +49,7 @@ pub struct Manifest {
     pub profiles: std::collections::BTreeMap<String, Profile>,
 }
 
-/// The profile the shipped configuration selects, i.e. the top-level manifest.
+/// Historical top-level GGUF profile, also used for legacy migrations.
 pub const DEFAULT_PROFILE: &str = "nemo-speech";
 
 /// Records that a profile's files failed their digest check, so the finding survives a
@@ -255,14 +264,44 @@ impl Store {
         Ok(())
     }
 
+    fn asset_url(&self, asset: &Asset) -> String {
+        // Fast shares the timestamp head with NVIDIA's separate checkpoint.
+        // MLX loads all top-level tensors together. Keep this auxiliary
+        // head in a subdirectory while fetching its original filename.
+        let (repo, revision, name) = match &asset.source {
+            Some(source) => (&source.repository, &source.revision, &source.name),
+            None => (
+                &self.manifest.repository,
+                &self.manifest.revision,
+                &asset.name,
+            ),
+        };
+        format!("https://huggingface.co/{repo}/resolve/{revision}/{name}")
+    }
+
+    // Unlike tensors, checkpoint Python modules execute during import.
+    // Check the short source files on each cold launch, even after setup.
+    pub fn check_code(&self) -> Result<()> {
+        for asset in self
+            .manifest
+            .files
+            .iter()
+            .filter(|a| a.name.ends_with(".py"))
+        {
+            verify_file(
+                &self.directory.join(&asset.name),
+                asset,
+                &AtomicBool::new(false),
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn download(&self, canceled: &AtomicBool) -> Result<()> {
         fs::create_dir_all(&self.directory)?;
         let _lock = storage::Lock::acquire(&self.directory.join("install.lock"))?;
         for asset in &self.manifest.files {
-            let url = format!(
-                "https://huggingface.co/{}/resolve/{}/{}",
-                self.manifest.repository, self.manifest.revision, asset.name
-            );
+            let url = self.asset_url(asset);
             download_asset(&self.directory, asset, &url, canceled, 8)?;
         }
         // New bytes have replaced whatever failed before.
@@ -567,29 +606,61 @@ mod tests {
     use std::process::Command;
 
     #[test]
+    fn fast_verifies_executable_sources_and_uses_the_pinned_timestamp_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::profile_at(dir.path(), "nemo-fast").unwrap();
+        let head = store
+            .manifest
+            .files
+            .iter()
+            .find(|a| a.name == "ending/model-ctc-bf16.safetensors")
+            .unwrap();
+        assert_eq!(
+            store.asset_url(head),
+            "https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-NVFP4/resolve/66c6adc4020179567074d0399cda2a4eeb2bb347/model-ctc-bf16.safetensors"
+        );
+        fs::create_dir_all(store.directory.join("nemo_mlx")).unwrap();
+        for asset in &store.manifest.files {
+            if asset.name.ends_with(".py") {
+                fs::write(
+                    store.directory.join(&asset.name),
+                    vec![0; asset.bytes as usize],
+                )
+                .unwrap();
+            }
+        }
+        assert!(
+            store
+                .check_code()
+                .unwrap_err()
+                .to_string()
+                .contains("Checksum mismatch")
+        );
+    }
+
+    #[test]
     #[ignore = "contacts pinned Hugging Face model hosts with HEAD only"]
     fn pinned_model_redirects_work_inside_download_sandbox() {
         const MARKER: &str = "NEMO_MODEL_HEAD_TEST";
         if std::env::var_os(MARKER).is_some() {
             crate::network::download_only().unwrap();
-            let store = Store::managed();
-            fs::create_dir_all(&store.directory).unwrap();
-            for asset in &store.manifest.files {
-                let url = format!(
-                    "https://huggingface.co/{}/resolve/{}/{}",
-                    store.manifest.repository, store.manifest.revision, asset.name
-                );
-                let resolved = resolve_download_url(
-                    &download_client().unwrap(),
-                    &url,
-                    &AtomicBool::new(false),
-                )
-                .unwrap();
-                allowed_download_url(&resolved).unwrap();
-                println!(
-                    "Approved model download host: {}",
-                    reqwest::Url::parse(&resolved).unwrap().host_str().unwrap()
-                );
+            for profile in [DEFAULT_PROFILE, "nemo-fast"] {
+                let store = Store::profile_at(&config::data_dir(), profile).unwrap();
+                fs::create_dir_all(&store.directory).unwrap();
+                for asset in &store.manifest.files {
+                    let url = store.asset_url(asset);
+                    let resolved = resolve_download_url(
+                        &download_client().unwrap(),
+                        &url,
+                        &AtomicBool::new(false),
+                    )
+                    .unwrap();
+                    allowed_download_url(&resolved).unwrap();
+                    println!(
+                        "Approved model download host: {}",
+                        reqwest::Url::parse(&resolved).unwrap().host_str().unwrap()
+                    );
+                }
             }
             return;
         }
@@ -642,6 +713,7 @@ mod tests {
                 repository: "test/model".into(),
                 revision: "test".into(),
                 files: vec![Asset {
+                    source: None,
                     name: "decoder.gguf".into(),
                     bytes: bytes.len() as u64,
                     sha256: format!("{:x}", Sha256::digest(bytes)),
@@ -762,6 +834,7 @@ mod tests {
         let mut store = fixture(root.path());
         fs::create_dir(&store.directory).unwrap();
         store.manifest.files = vec![Asset {
+            source: None,
             name: "licenses/THIRD-PARTY.txt".into(),
             bytes: 7,
             sha256: String::new(),
@@ -826,6 +899,7 @@ mod tests {
                 repository: "test/default".into(),
                 revision: "default-rev".into(),
                 files: vec![Asset {
+                    source: None,
                     name: "decoder.gguf".into(),
                     bytes: 4,
                     sha256: String::new(),
@@ -836,6 +910,7 @@ mod tests {
                         repository: "test/alt".into(),
                         revision: "alt-rev".into(),
                         files: vec![Asset {
+                            source: None,
                             name: "alt.gguf".into(),
                             bytes: 6,
                             sha256: String::new(),
@@ -870,6 +945,7 @@ mod tests {
                 repository: "test/alt".into(),
                 revision: "alt-rev".into(),
                 files: vec![Asset {
+                    source: None,
                     name: "alt.gguf".into(),
                     bytes: 6,
                     sha256: String::new(),
@@ -942,6 +1018,7 @@ mod tests {
         let mut store = store_with_profiles(root.path());
         store.directory = root.path().join("managed");
         store.manifest.files = vec![Asset {
+            source: None,
             name: "decoder.gguf".into(),
             bytes: bytes.len() as u64,
             sha256: format!("{:x}", Sha256::digest(b"something else")),
@@ -968,6 +1045,7 @@ mod tests {
         let mut store = store_with_profiles(root.path());
         store.directory = root.path().join("managed");
         store.manifest.files = vec![Asset {
+            source: None,
             name: "decoder.gguf".into(),
             bytes: bytes.len() as u64,
             sha256: format!("{:x}", Sha256::digest(bytes)),
@@ -988,6 +1066,7 @@ mod tests {
                 repository: "test/model".into(),
                 revision: "test".into(),
                 files: vec![Asset {
+                    source: None,
                     name: "decoder.gguf".into(),
                     bytes: bytes.len() as u64,
                     sha256: format!("{:x}", Sha256::digest(digest)),

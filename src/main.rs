@@ -205,6 +205,10 @@ enum BackendCommand {
         /// Backend name as printed by `nemo backend list`.
         name: String,
     },
+    /// Register the local Nemo Fast launcher and checkpoint for selection in Settings.
+    RegisterNemoFast { launcher: PathBuf, model: PathBuf },
+    /// Forget external Fast paths and return to the bundled helper without deleting files.
+    UnregisterNemoFast,
     /// Make a prepared Rust/Metal launcher available in Settings.
     RegisterRustMetal {
         /// Absolute path to the prepared executable launcher.
@@ -505,10 +509,15 @@ fn execute() -> Result<()> {
     if let Command::Backend {
         command: BackendCommand::Setup { name },
     } = &command
-        && config::Backend::from_profile(name) == Some(config::Backend::MlxAudio)
+        && matches!(name.as_str(), "nemo-fast" | "mlx-audio")
     {
         let mut setup_config = config.clone();
         setup_config.select_backend(config::Backend::MlxAudio);
+        if name == "nemo-fast" {
+            setup_config.nemo_fast = true;
+            setup_config.nemo_fast_runtime = None;
+            setup_config.nemo_fast_model = None;
+        }
         prerequisite::prepare_mlx(&setup_config)?;
     }
     let download_profile = match &command {
@@ -519,16 +528,19 @@ fn execute() -> Result<()> {
                 config.managed_model_at(&config::data_dir()).is_some(),
                 "Restore the configured model files or select a managed profile before downloading"
             );
-            Some(config.backend.profile())
+            Some(config.weight_profile())
         }
         Command::Backend {
             command: BackendCommand::Setup { name },
-        } => config::Backend::from_profile(name).and_then(|backend| {
-            model::Store::profile_at(&config::data_dir(), backend.profile())
-                .ok()
-                .filter(|store| !store.state().is_usable())
-                .map(|_| backend.profile())
-        }),
+        } => {
+            let profile = model::Store::profile_names()
+                .find(|p| *p == name)
+                .with_context(|| format!("Unknown backend '{name}'"))?;
+            (!model::Store::profile_at(&config::data_dir(), profile)?
+                .state()
+                .is_usable())
+            .then_some(profile)
+        }
         _ => None,
     };
     let mut downloader = download_profile
@@ -612,7 +624,34 @@ fn execute() -> Result<()> {
             let data = config::data_dir();
             match command {
                 BackendCommand::List => {
-                    let selected = config.backend;
+                    let selected = config.speech_profile();
+                    let mark = |p| if selected == p { "* " } else { "  " };
+                    let mut fast = config.clone();
+                    fast.backend = config::Backend::MlxAudio;
+                    fast.nemo_fast = true;
+                    println!(
+                        "{}nemo-fast: preferred, {}, {}",
+                        mark(config::SpeechProfile::NemoFast),
+                        if fast.uses_bundled_fast() {
+                            "bundled"
+                        } else {
+                            "registered"
+                        },
+                        if fast.check_assets().is_ok() {
+                            "assets present"
+                        } else {
+                            "setup needed"
+                        }
+                    );
+                    println!(
+                        "{}rust-metal: deprecated, {}",
+                        mark(config::SpeechProfile::RustMetal),
+                        if config.rust_metal_available() {
+                            "registered"
+                        } else {
+                            "launcher unavailable"
+                        }
+                    );
                     for backend in config::Backend::all() {
                         let weights = model::Store::profile_at(&data, backend.profile())
                             .map(|store| store.state())
@@ -630,8 +669,8 @@ fn execute() -> Result<()> {
                             config::Backend::NemoSpeech => None,
                         };
                         println!(
-                            "{}{}: weights {}, engine {}{}",
-                            if backend == selected { "* " } else { "  " },
+                            "{}{}: deprecated, weights {}, engine {}{}",
+                            mark(probe.speech_profile()),
                             backend.profile(),
                             if weights.is_usable() {
                                 "ready"
@@ -649,14 +688,42 @@ fn execute() -> Result<()> {
                     }
                     Ok(())
                 }
+                BackendCommand::UnregisterNemoFast => {
+                    Config::update(|saved| {
+                        saved.nemo_fast_runtime = None;
+                        saved.nemo_fast_model = None;
+                        Ok(())
+                    })?;
+                    println!(
+                        "Nemo Fast now uses bundled paths. Run nemo backend setup nemo-fast and reopen Nemo."
+                    );
+                    Ok(())
+                }
+                BackendCommand::RegisterNemoFast { launcher, model } => {
+                    Config::update(|saved| {
+                        saved.nemo_fast_runtime = Some(launcher);
+                        saved.nemo_fast_model = Some(model);
+                        saved.check_registered_fast()
+                    })?;
+                    println!(
+                        "Nemo Fast registered. Select it in Settings or run nemo backend use nemo-fast."
+                    );
+                    Ok(())
+                }
+                BackendCommand::Use { name } if name == "nemo-fast" || name == "rust-metal" => {
+                    let profile = if name == "nemo-fast" {
+                        config::SpeechProfile::NemoFast
+                    } else {
+                        config::SpeechProfile::RustMetal
+                    };
+                    Config::update(|saved| saved.select_speech_profile(profile))?;
+                    println!("Selected {}. Reopen Nemo to apply.", profile.label());
+                    Ok(())
+                }
                 BackendCommand::Use { name } => {
                     let backend = config::Backend::from_profile(&name).ok_or_else(|| {
                         anyhow::anyhow!(
-                            "Unknown backend '{name}'. Known backends: {}",
-                            config::Backend::all()
-                                .map(config::Backend::profile)
-                                .collect::<Vec<_>>()
-                                .join(", ")
+                            "Unknown backend '{name}'. Run nemo backend list for available engines."
                         )
                     })?;
                     Config::update(|config| {
@@ -680,14 +747,12 @@ fn execute() -> Result<()> {
                         Ok(())
                     })?;
                     println!(
-                        "Rust/Metal launcher registered. Choose Rust/Metal (Experimental) in Settings."
+                        "Rust/Metal launcher registered. Choose Rust/Metal (Deprecated) in Settings."
                     );
                     Ok(())
                 }
                 BackendCommand::Setup { name } => {
-                    let backend = config::Backend::from_profile(&name)
-                        .with_context(|| format!("Unknown backend '{name}'"))?;
-                    let store = model::Store::profile_at(&data, backend.profile())?;
+                    let store = model::Store::profile_at(&data, &name)?;
                     let canceled = Arc::new(AtomicBool::new(false));
                     let mut state = store.state();
                     if !state.is_usable() {
@@ -708,7 +773,7 @@ fn execute() -> Result<()> {
                     }
                     println!(
                         "Weights [{}]: {}",
-                        backend.profile(),
+                        name,
                         match state {
                             model::ProfileState::Verified => "verified",
                             _ => "present, hashes not checked",
@@ -735,7 +800,7 @@ fn execute() -> Result<()> {
                         config.check_model_assets()?;
                         println!(
                             "Configured model files are present: {}",
-                            config.model.display()
+                            config.model_path().display()
                         );
                         return Ok(());
                     }
@@ -845,7 +910,7 @@ fn report_upgrade(config: &Config) -> Result<()> {
         } else {
             "unavailable"
         },
-        config.backend.profile()
+        config.speech_profile().label()
     );
     if state
         .blockers
@@ -1122,10 +1187,10 @@ fn run(mut config: Config) -> Result<()> {
     if !config::path().exists() {
         config = Config::update(|_| Ok(()))?;
     }
-    let selected_store = model::Store::profile_at(&config::data_dir(), config.backend.profile())?;
+    let selected_store = model::Store::profile_at(&config::data_dir(), config.weight_profile())?;
     let can_download = config.managed_model_at(&config::data_dir()).is_some();
     let downloader = (can_download && !selected_store.state().is_usable())
-        .then(|| download::Downloader::spawn(config.backend.profile()))
+        .then(|| download::Downloader::spawn(config.weight_profile()))
         .transpose();
     network::local_only()?;
     fs::create_dir_all(config::data_dir())?;
@@ -1347,9 +1412,12 @@ fn run(mut config: Config) -> Result<()> {
     let idle_timeout = Duration::from_secs(config.idle_seconds());
     let on_recording_work = config.recording_previews().then(|| {
         let jobs = jobs.clone();
-        Arc::new(move |session, work| {
-            let _ = jobs.send(Job::DuringRecording(session, work));
-        }) as audio::RecordingCallback
+        audio::RecordingCallback {
+            stream: config.nemo_fast,
+            submit: Arc::new(move |session, work| {
+                let _ = jobs.send(Job::DuringRecording(session, work));
+            }),
+        }
     });
     // Set while the event loop is anything but idle, so the idle timer cannot unload the
     // model in the middle of a dictation that outlasts it.
@@ -1644,7 +1712,11 @@ fn run(mut config: Config) -> Result<()> {
             && runtime_preparation == setup::RuntimePreparation::Unchecked && assets.1
         {
             runtime_preparation = setup::RuntimePreparation::Checking;
-            let runtime = config.standard_runtime_path();
+            let runtime = if config.uses_bundled_fast() {
+                config.runtime_path()
+            } else {
+                config.standard_runtime_path()
+            };
             let proxy = recording_proxy.clone();
             thread::spawn(move || {
                 let result = prerequisite::prepare_mlx_offline(&runtime);
@@ -2293,7 +2365,7 @@ fn run(mut config: Config) -> Result<()> {
                 }
                 next_id += 1;
                 let canceled = Arc::new(AtomicBool::new(false));
-                let store = model::Store::profile_at(&config::data_dir(), config.backend.profile())
+                let store = model::Store::profile_at(&config::data_dir(), config.weight_profile())
                     .expect("selected profile is bundled");
                 let _ = jobs.send(Job::Download(next_id, store, canceled.clone()));
                 state = State::Working {

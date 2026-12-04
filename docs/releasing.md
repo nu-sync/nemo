@@ -18,12 +18,14 @@ The dated performance and verification documents describe specific local runs. T
 
 ## Validate installation from source
 
-Use a fresh checkout of the intended commit and an isolated app/data directory. Verify that the Cargo-installed launcher prepares an app without relying on an existing checkout, Python, Bash, or previously downloaded model weights. Verify a second identical installation reuses the app and that a changed build retains the signing-identity and busy-app guards.
+Use a fresh checkout of the intended commit and an isolated app/data directory. Verify that the Cargo-installed launcher prepares an app without relying on an existing checkout, registered helper or previously downloaded weights. Install uv for the preferred engine. Verify a second identical installation reuses the app and that a changed build retains the signing-identity and busy-app guards.
 
 The source installation path is:
 
 ```sh
 cargo install --locked --git https://github.com/nu-sync/nemo.git nemo-dictate
+nemo install
+nemo backend setup nemo-fast
 nemo
 ```
 

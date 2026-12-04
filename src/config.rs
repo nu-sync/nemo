@@ -14,7 +14,7 @@ use std::{
 pub enum Backend {
     /// The bundled NeMo-Speech.cpp runtime.
     NemoSpeech,
-    /// The preferred MLX-Audio helper and its own locked weight profile.
+    /// The local MLX helper family, including Nemo Fast.
     #[default]
     MlxAudio,
 }
@@ -48,27 +48,34 @@ impl Backend {
 
     pub fn settings_title(self) -> &'static str {
         match self {
-            Self::MlxAudio => "MLX Audio (Preferred)",
-            Self::NemoSpeech => "Built-in engine",
+            Self::MlxAudio => "MLX Audio (Deprecated)",
+            Self::NemoSpeech => "Built-in engine (Deprecated)",
         }
     }
 }
 
 /// The runtime profile selected in Dictation settings. Rust/Metal uses the MLX
-/// Audio backend and its checkpoint with an experimental helper launcher.
+/// Audio backend and its checkpoint. Nemo Fast uses its own checkpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpeechProfile {
     MlxAudio,
     RustMetal,
+    NemoFast,
     NemoSpeech,
 }
 
 impl SpeechProfile {
-    pub const ALL: [Self; 3] = [Self::MlxAudio, Self::RustMetal, Self::NemoSpeech];
+    pub const ALL: [Self; 4] = [
+        Self::NemoFast,
+        Self::MlxAudio,
+        Self::RustMetal,
+        Self::NemoSpeech,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::RustMetal => "rust-metal",
+            Self::NemoFast => "nemo-fast",
             Self::MlxAudio => Backend::MlxAudio.label(),
             Self::NemoSpeech => Backend::NemoSpeech.label(),
         }
@@ -76,7 +83,8 @@ impl SpeechProfile {
 
     pub fn settings_title(self) -> &'static str {
         match self {
-            Self::RustMetal => "Rust/Metal (Experimental)",
+            Self::RustMetal => "Rust/Metal (Deprecated)",
+            Self::NemoFast => "Nemo Fast (Preferred)",
             Self::MlxAudio => Backend::MlxAudio.settings_title(),
             Self::NemoSpeech => Backend::NemoSpeech.settings_title(),
         }
@@ -102,6 +110,14 @@ pub struct Config {
     pub mlx_runtime: Option<PathBuf>,
     #[serde(skip_serializing_if = "is_default")]
     pub rust_metal: bool,
+    /// Fresh installs select Fast. An existing file without this field always
+    /// keeps its previous engine, including when a legacy choice is saved again.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub nemo_fast: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nemo_fast_runtime: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nemo_fast_model: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rust_metal_runtime: Option<PathBuf>,
     /// The registered launcher supports native continuation and tagged scheduled previews.
@@ -158,6 +174,9 @@ impl Default for Config {
             mlx_runtime: None,
             rust_metal: false,
             rust_metal_runtime: None,
+            nemo_fast: false,
+            nemo_fast_runtime: None,
+            nemo_fast_model: None,
             rust_metal_continuation: false,
             mtp_draft_tokens: None,
             idle_unload_seconds: None,
@@ -232,7 +251,16 @@ impl Config {
     }
 
     pub fn recording_previews(&self) -> bool {
-        self.backend == Backend::MlxAudio && self.mtp_draft() > 0
+        self.backend == Backend::MlxAudio && (self.nemo_fast || self.mtp_draft() > 0)
+    }
+
+    // Serde and explicit legacy backend constructors share Config::default().
+    // Only a genuinely new installation opts into a different checkpoint.
+    fn fresh_install() -> Self {
+        Self {
+            nemo_fast: true,
+            ..Self::default()
+        }
     }
 
     pub fn load() -> Result<Self> {
@@ -245,12 +273,15 @@ impl Config {
             toml::from_str(&fs::read_to_string(&file)?)
                 .with_context(|| format!("Invalid configuration: {}", file.display()))?
         } else {
-            let mut defaults = Self::default();
             let data = data_dir();
             if data.join("setup-seen").is_file() || data.join("daemon.log").is_file() {
-                defaults.backend = Backend::NemoSpeech;
+                Self {
+                    backend: Backend::NemoSpeech,
+                    ..Self::default()
+                }
+            } else {
+                Self::fresh_install()
             }
-            defaults
         };
         // Older MLX setup instructions used this sentinel to suppress GGUF downloads.
         if config.model == Path::new("/dev/null") {
@@ -272,6 +303,20 @@ impl Config {
         ensure!(
             (1..=16).contains(&self.encoder_batch_size),
             "encoder_batch_size must be 1–16"
+        );
+        for path in [&self.nemo_fast_runtime, &self.nemo_fast_model]
+            .into_iter()
+            .flatten()
+        {
+            ensure!(path.is_absolute(), "Nemo Fast paths must be absolute");
+        }
+        ensure!(
+            self.nemo_fast_runtime.is_some() == self.nemo_fast_model.is_some(),
+            "Register both a Nemo Fast launcher and a model, or use the bundled pair"
+        );
+        ensure!(
+            !self.nemo_fast || self.backend == Backend::MlxAudio,
+            "Nemo Fast requires the MLX backend"
         );
         if let Some(path) = &self.mlx_runtime {
             ensure!(path.is_absolute(), "mlx_runtime must be an absolute path");
@@ -326,6 +371,7 @@ impl Config {
     pub fn select_backend(&mut self, backend: Backend) {
         self.backend = backend;
         self.rust_metal = false;
+        self.nemo_fast = false;
         if backend == Backend::NemoSpeech {
             self.mtp_draft_tokens = None;
         }
@@ -333,6 +379,7 @@ impl Config {
 
     pub fn speech_profile(&self) -> SpeechProfile {
         match self.backend {
+            Backend::MlxAudio if self.nemo_fast => SpeechProfile::NemoFast,
             Backend::MlxAudio if self.rust_metal => SpeechProfile::RustMetal,
             Backend::MlxAudio => SpeechProfile::MlxAudio,
             Backend::NemoSpeech => SpeechProfile::NemoSpeech,
@@ -347,6 +394,14 @@ impl Config {
         match profile {
             SpeechProfile::MlxAudio => self.select_backend(Backend::MlxAudio),
             SpeechProfile::NemoSpeech => self.select_backend(Backend::NemoSpeech),
+            SpeechProfile::NemoFast => {
+                // Managed weights can be prepared after selection in Setup & Repair.
+                if self.nemo_fast_runtime.is_some() {
+                    self.check_registered_fast()?;
+                }
+                self.backend = Backend::MlxAudio;
+                self.nemo_fast = true;
+            }
             SpeechProfile::RustMetal => {
                 ensure!(
                     self.rust_metal_available(),
@@ -356,6 +411,38 @@ impl Config {
                 self.rust_metal = true;
             }
         }
+        Ok(())
+    }
+
+    pub fn weight_profile(&self) -> &'static str {
+        if self.nemo_fast {
+            "nemo-fast"
+        } else {
+            self.backend.profile()
+        }
+    }
+
+    pub fn uses_bundled_fast(&self) -> bool {
+        self.nemo_fast && self.nemo_fast_runtime.is_none()
+    }
+
+    pub fn check_registered_fast(&self) -> Result<()> {
+        ensure!(
+            self.nemo_fast_runtime.as_deref().is_some_and(|path| {
+                path.is_absolute()
+                    && fs::metadata(path)
+                        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            }),
+            "Register an executable Nemo Fast launcher with an absolute path"
+        );
+        ensure!(
+            self.nemo_fast_model.as_deref().is_some_and(|path| {
+                path.is_absolute()
+                    && path.join("config.json").is_file()
+                    && path.join("nemo_mlx/pipeline.py").is_file()
+            }),
+            "Register an absolute Nemo Fast model directory containing config.json and nemo_mlx/pipeline.py"
+        );
         Ok(())
     }
 
@@ -375,6 +462,12 @@ impl Config {
 
     /// The executable selected for the primary runtime.
     pub fn runtime_path(&self) -> PathBuf {
+        if self.nemo_fast {
+            return self
+                .nemo_fast_runtime
+                .clone()
+                .unwrap_or_else(|| self.runtime.with_file_name("nemo-fast.sh"));
+        }
         if self.speech_profile() == SpeechProfile::RustMetal
             && let Some(launcher) = &self.rust_metal_runtime
         {
@@ -400,6 +493,11 @@ impl Config {
     /// Whether the selected runtime or its standard MLX fallback can be launched.
     /// Backend startup checks the primary separately so failures can be attributed.
     pub fn runtime_available(&self) -> bool {
+        if self.nemo_fast
+            && (self.runtime_path().is_file() || (self.rust_metal && self.rust_metal_available()))
+        {
+            return true;
+        }
         if self.speech_profile() == SpeechProfile::RustMetal && self.rust_metal_available() {
             return true;
         }
@@ -411,12 +509,17 @@ impl Config {
         self.mtp_draft_tokens.unwrap_or(MAX_MTP_DRAFT)
     }
 
-    /// The weights the configured engine loads. The included runtime takes a GGUF
+    /// The managed weights for this backend. The included runtime takes a GGUF
     /// file; the MLX helper takes the directory its pinned profile lives in, which the
     /// updater and `backend setup` provision.
     pub fn model_path(&self) -> PathBuf {
+        if self.nemo_fast
+            && let Some(model) = &self.nemo_fast_model
+        {
+            return model.clone();
+        }
         if self.backend == Backend::MlxAudio
-            && let Ok(store) = crate::model::Store::profile_at(&data_dir(), self.backend.profile())
+            && let Ok(store) = crate::model::Store::profile_at(&data_dir(), self.weight_profile())
         {
             return store.directory;
         }
@@ -437,6 +540,7 @@ impl Config {
         Some(Self {
             backend: Backend::NemoSpeech,
             rust_metal: false,
+            nemo_fast: false,
             mtp_draft_tokens: None,
             runtime: default_runtime(),
             model: crate::model::Store::managed().decoder(),
@@ -445,6 +549,13 @@ impl Config {
     }
 
     pub fn check_assets(&self) -> Result<()> {
+        if self.uses_bundled_fast() {
+            self.managed_model_at(&data_dir())
+                .expect("managed Fast model")
+                .check_code()?;
+        } else if self.nemo_fast {
+            return self.check_registered_fast();
+        }
         if self.speech_profile() == SpeechProfile::RustMetal {
             ensure!(
                 self.rust_metal_available(),
@@ -454,7 +565,7 @@ impl Config {
         ensure!(
             self.runtime_path().is_file(),
             "Inference runtime missing for backend '{}'. Reinstall Nemo or set the runtime path in configuration",
-            self.backend.label()
+            self.speech_profile().label()
         );
         self.check_model_assets()
     }
@@ -464,6 +575,9 @@ impl Config {
     }
 
     fn check_model_assets_at(&self, data: &Path) -> Result<()> {
+        if self.nemo_fast && self.nemo_fast_model.is_some() {
+            return self.check_registered_fast();
+        }
         let Some(store) = self.managed_model_at(data) else {
             return self.check_gguf_assets();
         };
@@ -471,7 +585,7 @@ impl Config {
         ensure!(
             state.is_usable(),
             "Weights for backend '{}' are not ready{}{}. Open Setup & Repair to check the existing files or prepare the selected model",
-            self.backend.label(),
+            self.weight_profile(),
             state
                 .reason()
                 .map(|why| format!(" ({why})"))
@@ -486,7 +600,10 @@ impl Config {
     }
 
     pub fn managed_model_at(&self, data: &Path) -> Option<crate::model::Store> {
-        let store = crate::model::Store::profile_at(data, self.backend.profile())
+        if self.nemo_fast && self.nemo_fast_model.is_some() {
+            return None;
+        }
+        let store = crate::model::Store::profile_at(data, self.weight_profile())
             .expect("every backend has a model profile");
         (self.backend == Backend::MlxAudio || self.model == store.decoder()).then_some(store)
     }
@@ -723,10 +840,14 @@ mod tests {
     }
 
     #[test]
-    fn new_configs_prefer_mlx_and_legacy_configs_keep_the_bundled_runtime() {
-        let config = Config::default();
+    fn new_configs_prefer_fast_and_existing_configs_keep_their_engine() {
+        let config = Config::fresh_install();
         assert_eq!(config.backend, Backend::MlxAudio);
-        assert_eq!(config.speech_profile(), SpeechProfile::MlxAudio);
+        assert_eq!(config.speech_profile(), SpeechProfile::NemoFast);
+        assert_eq!(SpeechProfile::ALL[0], SpeechProfile::NemoFast);
+        assert_eq!(config.runtime_path().file_name().unwrap(), "nemo-fast.sh");
+        let existing: Config = toml::from_str("backend = 'mlx-audio'").unwrap();
+        assert_eq!(existing.speech_profile(), SpeechProfile::MlxAudio);
         assert!(!toml::to_string(&config).unwrap().contains("rust_metal"));
         assert_eq!(Backend::all().next(), Some(Backend::MlxAudio));
         let legacy: Config = toml::from_str("").unwrap();

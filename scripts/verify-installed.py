@@ -251,8 +251,14 @@ def main():
                    for pid, _, _, arguments in rows):
             raise Inconclusive("Installed daemon exited or was replaced during verification")
         if config.get("backend", "nemo-speech") == "mlx-audio":
-            runner = Path(config.get("mlx_runtime", runtime.parent / "mlx-runner.sh")).resolve()
-            helper = runner.parent / "mlx-serve.py"
+            if config.get("nemo_fast"):
+                if config.get("nemo_fast_runtime"):
+                    return [pid for pid, parent, _, arguments in rows
+                            if parent == daemon_pid and "nemo_fast.helper" in arguments]
+                helper = runtime.parent / "nemo-fast.py"
+            else:
+                runner = Path(config.get("mlx_runtime", runtime.parent / "mlx-runner.sh")).resolve()
+                helper = runner.parent / "mlx-serve.py"
             return [pid for pid, parent, _, arguments in rows
                     if parent == daemon_pid and str(helper) in arguments]
         return [pid for pid, parent, _, arguments in rows

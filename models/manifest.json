@@ -99,6 +99,107 @@
           "sha256": "1ff3bfb8a60751cc1f68d756dc05b20910c3d124f38ef8ac5aed59e374aa7f09"
         }
       ]
+    },
+    "nemo-fast": {
+      "repository": "divergentlabs/Nemotron-3.5-Transcribe-30B-A4B-MLX",
+      "revision": "40d4c323933d0a324ed9ab3f2112942903c7c1d5",
+      "files": [
+        {
+          "name": "config.json",
+          "bytes": 95067,
+          "sha256": "d959837c8d477de7832dd89adeb7639bc0b4dfa9b3ffeddf2fb9048782b08c6f"
+        },
+        {
+          "name": "conversion.json",
+          "bytes": 308,
+          "sha256": "ba77e4716ad7b36a0e66eb627b5c19f1efdbdf0dd5f0178589c40c0520bf1289"
+        },
+        {
+          "name": "generation_config.json",
+          "bytes": 56,
+          "sha256": "d48f72c695fa8a239373070371a404a51d778d30018a1768307a2d0209549e43"
+        },
+        {
+          "name": "model-00001-of-00004.safetensors",
+          "bytes": 4562622658,
+          "sha256": "4b632af92e80546993d54836723c338f3d855e23b4995a3360fc9a70ea2a5c30"
+        },
+        {
+          "name": "model-00002-of-00004.safetensors",
+          "bytes": 4470857537,
+          "sha256": "9f203442de4de63b2ecfec40956b11ee88594ae170b0fb949cc45f0b673f6817"
+        },
+        {
+          "name": "model-00003-of-00004.safetensors",
+          "bytes": 4458249044,
+          "sha256": "3b66873a47e0f08e623f57e0e0d2f584058992e7c1511f027323f3ffd8c07a25"
+        },
+        {
+          "name": "model-00004-of-00004.safetensors",
+          "bytes": 1408934992,
+          "sha256": "6deba1eabf956255391ec348a4893cd44af23b244b04fd784aba69f69cd1921d"
+        },
+        {
+          "name": "model.safetensors.index.json",
+          "bytes": 211372,
+          "sha256": "98e168b7d5f1710c33b8fdc7bc4b5e472ee716a2fd2a4c31b0398c8b8826111c"
+        },
+        {
+          "name": "mtp/mtp.safetensors",
+          "bytes": 752327090,
+          "sha256": "801854f9d6627ee3aed27036639872214d94b711de62a943746d0d2a012e1feb"
+        },
+        {
+          "name": "mtp/mtp_quantization.json",
+          "bytes": 911,
+          "sha256": "d8ce4652f0e1ccb27305fc2b12e24e4eca3bc3153565ac458e8efc5f4711c95e"
+        },
+        {
+          "name": "nemo_mlx/__init__.py",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nemo_mlx/draft_vocab_49k.json",
+          "bytes": 344886,
+          "sha256": "ce76cf6cf5e80fefaa7e2a3b8bbf984872ce5abadff998b835102b0c45ef7701"
+        },
+        {
+          "name": "nemo_mlx/pipeline.py",
+          "bytes": 6862,
+          "sha256": "fb50f7499e0008407861bd35a4c83198ec781726712265c4f6dd03586d4978e0"
+        },
+        {
+          "name": "nemo_mlx/qkernels.py",
+          "bytes": 30653,
+          "sha256": "b9261f3dc50b2aa6863df1ade508c7dd608cb83991fd280858a393fdbf00a057"
+        },
+        {
+          "name": "nemo_mlx/spec.py",
+          "bytes": 28514,
+          "sha256": "53416ef1e8d89df599d18c4d37de5d2c0d09e9b89d9e7047f779334ed70f5d46"
+        },
+        {
+          "name": "tokenizer.json",
+          "bytes": 17078144,
+          "sha256": "d071004cb4450d3aa31f87aab979cd09ffc99c4e709e6cf72c324346cd948d0d"
+        },
+        {
+          "name": "tokenizer_config.json",
+          "bytes": 11782,
+          "sha256": "e11d0bb1b107a182a6db567822b605db852edcb01e87368bd8e28c62c2991d15"
+        },
+        {
+          "name": "ending/model-ctc-bf16.safetensors",
+          "bytes": 201897998,
+          "sha256": "fd902c40ab19dcb1a9f0a77a70043a2e5a3cadf682d0aa28ad10d57ce978f42e",
+          "source": {
+            "repository": "nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-NVFP4",
+            "revision": "66c6adc4020179567074d0399cda2a4eeb2bb347",
+            "name": "model-ctc-bf16.safetensors"
+          }
+        }
+      ]
     }
   }
 }

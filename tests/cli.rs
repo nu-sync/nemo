@@ -110,7 +110,7 @@ fn registering_a_rust_metal_launcher_preserves_the_selected_engine_and_preferenc
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            assert!(String::from_utf8_lossy(&output.stdout).contains("Rust/Metal (Experimental)"));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("Rust/Metal (Deprecated)"));
             if continuation {
                 expected
                     .as_table_mut()
@@ -232,6 +232,7 @@ fn fresh_configuration_works_outside_the_checkout() {
     );
     let config: toml::Value = toml::from_str(&String::from_utf8(output.stdout).unwrap()).unwrap();
     assert_eq!(config["backend"].as_str(), Some("mlx-audio"));
+    assert_eq!(config["nemo_fast"].as_bool(), Some(true));
     let model = std::path::PathBuf::from(config["model"].as_str().unwrap());
     assert!(model.starts_with(root.path().join("data/models")));
     assert!(!config["runtime"].as_str().unwrap().contains("vendor"));
@@ -245,7 +246,10 @@ fn fresh_configuration_works_outside_the_checkout() {
     let path = cli(root.path(), &["model", "path"]);
     assert_eq!(
         String::from_utf8(path.stdout).unwrap().trim(),
-        root.path().join("data/models/main").to_str().unwrap()
+        root.path()
+            .join("data/models/40d4c323933d0a324ed9ab3f2112942903c7c1d5")
+            .to_str()
+            .unwrap()
     );
 }
 
@@ -797,4 +801,56 @@ fn explicit_recording_commands_accept_only_the_requested_direction() {
         let output = with_control_reply(wire, response, &args);
         assert_eq!(output.status.success(), ok);
     }
+}
+
+#[test]
+fn registering_nemo_fast_is_opt_in_and_reversible() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    assert!(cli(dir, &["backend", "use", "mlx-audio"]).status.success());
+    let model = dir.join("external model");
+    fs::create_dir(&model).unwrap();
+    let register = [
+        "backend",
+        "register-nemo-fast",
+        "/usr/bin/true",
+        model.to_str().unwrap(),
+    ];
+    assert!(!cli(dir, &register).status.success());
+    fs::write(model.join("config.json"), "{}").unwrap();
+    assert!(!cli(dir, &register).status.success());
+    fs::create_dir(model.join("nemo_mlx")).unwrap();
+    fs::write(model.join("nemo_mlx/pipeline.py"), "").unwrap();
+    assert!(cli(dir, &register).status.success());
+    let read = || -> toml::Value { toml::from_slice(&cli(dir, &["config"]).stdout).unwrap() };
+    let before = read();
+    assert!(before.get("nemo_fast").is_none());
+    assert!(cli(dir, &["backend", "use", "nemo-fast"]).status.success());
+    assert_eq!(read()["nemo_fast"].as_bool(), Some(true));
+    assert!(cli(dir, &["backend", "use", "mlx-audio"]).status.success());
+    assert_eq!(read(), before);
+    assert!(
+        cli(dir, &["backend", "unregister-nemo-fast"])
+            .status
+            .success()
+    );
+    assert!(read().get("nemo_fast_model").is_none());
+    assert!(read().get("nemo_fast_runtime").is_none());
+    assert!(model.join("config.json").exists());
+}
+
+#[test]
+fn managed_fast_can_be_selected_before_setup_and_legacy_choices_survive_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let listing = || String::from_utf8(cli(dir, &["backend", "list"]).stdout).unwrap();
+    assert!(listing().starts_with("* nemo-fast: preferred, bundled"));
+    assert_eq!(listing().matches("deprecated").count(), 3);
+    for name in ["mlx-audio", "nemo-speech", "nemo-fast"] {
+        assert!(cli(dir, &["backend", "use", name]).status.success());
+        assert!(listing().contains(&format!("* {name}:")));
+        assert_eq!(listing().matches("* ").count(), 1);
+    }
+    assert!(!dir.join("data/models").exists());
+    assert!(!cli(dir, &["model", "verify"]).status.success());
 }

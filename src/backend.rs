@@ -1,3 +1,4 @@
+mod stream;
 use crate::config::{self, Config};
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::blocking::{Client, multipart};
@@ -15,6 +16,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+pub(crate) use stream::Stream;
 
 /// How long the MLX helper keeps the GPU at speed after a recording starts, after each
 /// recording preview and after a pause in speech, unless another request arrives first.
@@ -320,7 +322,9 @@ impl Engine for MlxAudio {
             port,
             key,
         );
-        command.args(["--mtp-draft", &self.0.mtp_draft().to_string()]);
+        if !self.0.nemo_fast {
+            command.args(["--mtp-draft", &self.0.mtp_draft().to_string()]);
+        }
         command
     }
 
@@ -330,7 +334,7 @@ impl Engine for MlxAudio {
             "runtime_profile": self.runtime_profile().label(),
             "runtime": self.0.runtime_path(),
             "model": self.0.model_path(),
-            "mtp_draft_tokens": self.0.mtp_draft(),
+            "mtp_draft_tokens": (!self.0.nemo_fast).then(|| self.0.mtp_draft()),
             "rust_metal_continuation": self.0.uses_rust_continuation(),
         })
     }
@@ -370,6 +374,10 @@ impl Backend {
     /// latency to a specific engine.
     pub fn backend(&self) -> crate::config::Backend {
         self.engine.kind()
+    }
+
+    pub fn assets_present(&self) -> bool {
+        self.engine.check_assets().is_ok()
     }
 
     pub fn runtime_profile(&self) -> config::SpeechProfile {
@@ -510,12 +518,14 @@ impl Backend {
                 "Inference runtime exited. See {}",
                 config::data_dir().join("inference.log").display()
             );
-            if let Ok(response) = self
+            if let Ok(mut response) = self
                 .client
                 .get(format!("{base}/health"))
                 .timeout(Duration::from_millis(500))
                 .send()
                 && response.status().is_success()
+                && (self.runtime_profile() != config::SpeechProfile::NemoFast
+                    || response.copy_to(&mut io::sink()).is_ok())
             {
                 self.process.mark_ready(base, canceled)?;
                 return Ok(());
@@ -539,6 +549,10 @@ impl Backend {
         let mut model_load_ms = None;
         let mut reused_model = false;
         let mut request_started = None;
+        let mut nemo_fast_mode = None;
+        let mut preview_work_ms = None;
+        let mut pending_ms = None;
+        let mut updates = None;
         let result = (|| {
             blameless(audio.len() <= 64 * 1024 * 1024, "WAV input exceeds 64 MiB")?;
             let wav = hound::WavReader::new(std::io::Cursor::new(&audio))
@@ -562,12 +576,6 @@ impl Backend {
             }
             blameless(!canceled.load(Ordering::Acquire), "Canceled")?;
             request_started = Some(Instant::now());
-            let part = multipart::Part::bytes(audio)
-                .file_name("recording.wav")
-                .mime_str("audio/wav")?;
-            let form = multipart::Form::new()
-                .part("file", part)
-                .text("response_format", "json");
             let mut request = self
                 .client
                 .post(format!(
@@ -576,27 +584,70 @@ impl Backend {
                         .endpoint()?
                         .context("Inference runtime is not ready")?
                 ))
-                .bearer_auth(&self.key)
-                .multipart(form);
-            if !hint.tokens.is_empty() {
-                request = request.header("X-Nemo-Preview", serde_json::to_string(&hint.tokens)?);
-            }
-            if !hint.alternates.is_empty() {
-                request = request.header(
-                    "X-Nemo-Alternate-Previews",
-                    serde_json::to_string(&hint.alternates)?,
+                .bearer_auth(&self.key);
+            if self.runtime_profile() == config::SpeechProfile::NemoFast {
+                // The helper also accepts standard multipart. Raw WAV avoids parsing
+                // the entire binary recording as an email message after Stop.
+                request = request.header("Content-Type", "audio/wav").body(audio);
+                if let Some(stream) = &hint.stream {
+                    request = request.header("X-Nemo-Session", stream.id);
+                }
+            } else {
+                let part = multipart::Part::bytes(audio)
+                    .file_name("recording.wav")
+                    .mime_str("audio/wav")?;
+                request = request.multipart(
+                    multipart::Form::new()
+                        .part("file", part)
+                        .text("response_format", "json"),
                 );
-            }
-            if let Some(pause) = &hint.pause {
-                request = request.header("X-Nemo-Pause-Preview", pause);
-            }
-            if self.scheduled_preview_tags
-                && let Some(tag) = &hint.scheduled_partial
-            {
-                request = request.header("X-Nemo-Scheduled-Preview", tag);
+                if !hint.tokens.is_empty() {
+                    request =
+                        request.header("X-Nemo-Preview", serde_json::to_string(&hint.tokens)?);
+                }
+                if !hint.alternates.is_empty() {
+                    request = request.header(
+                        "X-Nemo-Alternate-Previews",
+                        serde_json::to_string(&hint.alternates)?,
+                    );
+                }
+                if let Some(pause) = &hint.pause {
+                    request = request.header("X-Nemo-Pause-Preview", pause);
+                }
+                if self.scheduled_preview_tags
+                    && let Some(tag) = &hint.scheduled_partial
+                {
+                    request = request.header("X-Nemo-Scheduled-Preview", tag);
+                }
             }
             let response = request.send().context("Transcription request failed")?;
             let status = response.status();
+            if self.runtime_profile() == config::SpeechProfile::NemoFast {
+                let number = |name: &str| {
+                    response
+                        .headers()
+                        .get(name)?
+                        .to_str()
+                        .ok()?
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                };
+                preview_work_ms = number("X-Nemo-Earlier");
+                pending_ms = number("X-Nemo-Pending");
+                updates = response
+                    .headers()
+                    .get("X-Nemo-Updates")
+                    .and_then(|h| h.to_str().ok()?.parse::<u32>().ok());
+                // Only log fixed protocol values. Never log arbitrary helper output.
+                nemo_fast_mode = Some(
+                    match response.headers().get("X-Nemo-Mode").map(|h| h.as_bytes()) {
+                        Some(b"streamed") => "streamed",
+                        Some(b"whole") => "whole",
+                        _ => "unknown",
+                    },
+                );
+            }
             let body = response.text()?;
             if status.is_server_error() {
                 // An engine that answers 5xx may be broken for good: the bundled runtime's
@@ -634,6 +685,10 @@ impl Backend {
                 "audio_seconds": audio_seconds,
                 "model_load_ms": model_load_ms,
                 "request_ms": request_ms,
+                "nemo_fast_mode": nemo_fast_mode,
+                "preview_work_ms": preview_work_ms,
+                "pending_ms": pending_ms,
+                "preview_updates": updates,
                 "total_ms": started.elapsed().as_secs_f64() * 1000.0,
                 "reused_model": reused_model,
                 "real_time_factor": real_time_factor,

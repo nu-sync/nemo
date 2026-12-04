@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Make [Nemo Fast](docs/nemo-fast.md) the preferred speech engine for new installs. It drafts locally while you speak and checks the complete recording at Stop.
+- Preserve existing selections. MLX Audio, Rust/Metal and the built-in engine remain available as deprecated options. No model is removed.
+
 - Show a native recording and transcription indicator above the Dock.
 - Build, package, install, and check Nemo through a Rust Cargo workspace and `cargo xtask`.
 - Share packaging and guarded installation between local development and Cargo bootstrap.
