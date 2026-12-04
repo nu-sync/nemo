@@ -1,39 +1,70 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="920" height="466" viewBox="0 0 920 466" role="img" aria-labelledby="title desc">
-<title id="title">With staggered previews, all 24 clips finished within 32 ms</title>
-<desc id="desc">5–15 seconds per recording  ·  One replay per clip and schedule. Each step shows the fraction finished by that time. Dashed orange shows the original schedule. Solid teal shows staggered previews. Higher is faster.</desc>
-<rect width="920" height="466" fill="white"/>
-<g font-family="Arial, Helvetica, sans-serif">
-<text x="24" y="35" font-size="26" fill="#172b3e" text-anchor="start" font-weight="700">With staggered previews, all 24 clips finished within 32 ms</text>
-<text x="24" y="62" font-size="18" fill="#485d6c" text-anchor="start" font-weight="400">5–15 seconds per recording  ·  One replay per clip and schedule</text>
-<path d="M78 390.0H890" stroke="#ced8df"/>
-<text x="66" y="396.0" font-size="17" fill="#485d6c" text-anchor="end" font-weight="400">0%</text>
-<path d="M78 330.0H890" stroke="#ced8df"/>
-<text x="66" y="336.0" font-size="17" fill="#485d6c" text-anchor="end" font-weight="400">25%</text>
-<path d="M78 270.0H890" stroke="#ced8df"/>
-<text x="66" y="276.0" font-size="17" fill="#485d6c" text-anchor="end" font-weight="400">50%</text>
-<path d="M78 210.0H890" stroke="#ced8df"/>
-<text x="66" y="216.0" font-size="17" fill="#485d6c" text-anchor="end" font-weight="400">75%</text>
-<path d="M78 150.0H890" stroke="#ced8df"/>
-<text x="66" y="156.0" font-size="17" fill="#485d6c" text-anchor="end" font-weight="400">100%</text>
-<text x="78.0" y="416" font-size="17" fill="#485d6c" text-anchor="middle" font-weight="400">0</text>
-<text x="194.0" y="416" font-size="17" fill="#485d6c" text-anchor="middle" font-weight="400">20</text>
-<text x="310.0" y="416" font-size="17" fill="#485d6c" text-anchor="middle" font-weight="400">40</text>
-<text x="426.0" y="416" font-size="17" fill="#485d6c" text-anchor="middle" font-weight="400">60</text>
-<text x="542.0" y="416" font-size="17" fill="#485d6c" text-anchor="middle" font-weight="400">80</text>
-<text x="658.0" y="416" font-size="17" fill="#485d6c" text-anchor="middle" font-weight="400">100</text>
-<text x="774.0" y="416" font-size="17" fill="#485d6c" text-anchor="middle" font-weight="400">120</text>
-<text x="890.0" y="416" font-size="17" fill="#485d6c" text-anchor="middle" font-weight="400">140</text>
-<text x="484" y="449" font-size="19" fill="#172b3e" text-anchor="middle" font-weight="400">Time from Stop to formatted text (ms)</text>
-<text x="78" y="132" font-size="16" fill="#485d6c" text-anchor="start" font-weight="400">Finished</text>
-<path d="M368.0 140V390" stroke="#485d6c" stroke-width="1.8" stroke-dasharray="5 5"/>
-<text x="368.0" y="132" font-size="17" fill="#172b3e" text-anchor="middle" font-weight="700">50 ms</text>
-<path d="M405 91h42" fill="none" stroke="#006e83" stroke-width="3.5"/>
-<text x="458" y="97" font-size="19" fill="#006e83" text-anchor="start" font-weight="700">After   24/24 by 50 ms</text>
-<path d="M78.0 390 H164.849V380.000 H167.839V370.000 H173.766V360.000 H177.541V350.000 H179.868V340.000 H189.808V330.000 H194.730V320.000 H197.081V310.000 H208.586V300.000 H218.200V290.000 H218.553V280.000 H222.513V270.000 H224.371V260.000 H224.565V250.000 H225.050V240.000 H225.742V230.000 H228.242V220.000 H228.420V210.000 H236.288V200.000 H241.736V190.000 H244.833V180.000 H246.373V170.000 H252.943V160.000 H262.025V150.000 H890.0" fill="none" stroke="#006e83" stroke-width="3.5"/>
-<circle cx="262.025" cy="150" r="5" fill="#006e83"/>
-<path d="M78 91h42" fill="none" stroke="#b44716" stroke-width="3.5" stroke-dasharray="10 5"/>
-<text x="131" y="97" font-size="19" fill="#b44716" text-anchor="start" font-weight="700">Before   20/24 by 50 ms</text>
-<path d="M78.0 390 H174.406V380.000 H174.799V370.000 H175.963V360.000 H176.197V350.000 H180.147V340.000 H200.321V330.000 H200.353V320.000 H204.939V310.000 H207.356V300.000 H207.551V290.000 H211.881V280.000 H213.958V270.000 H216.179V260.000 H225.778V250.000 H226.417V240.000 H237.075V230.000 H238.197V220.000 H239.639V210.000 H241.004V200.000 H282.312V190.000 H512.277V180.000 H580.606V170.000 H713.559V160.000 H782.505V150.000 H890.0" fill="none" stroke="#b44716" stroke-width="3.5" stroke-dasharray="10 5"/>
-<circle cx="782.505" cy="150" r="5" fill="#b44716"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="480" viewBox="0 0 840 480" role="img" aria-labelledby="title desc">
+<title id="title">All 24 finished by 50 ms after the change</title>
+<desc id="desc">Typical recordings · 5–15 s · 24 paired replays. Each step shows the share of replays finished by the given time after Stop. The dashed gray curve is before and the solid blue curve is after. Blue shading marks times by which more replays had finished after the change. By 50 ms, 20 of 24 finished before and 24 of 24 after.</desc>
+<rect width="840" height="480" fill="white"/>
+<g font-family="Avenir Next, Arial, sans-serif">
+<text x="55" y="59" font-size="34" fill="#101828" text-anchor="start" font-weight="600">All 24 finished by 50 ms after the change</text>
+<text x="55" y="91" font-size="20" fill="#566274" text-anchor="start" font-weight="500">Typical recordings · 5–15 s · 24 paired replays</text>
+<text x="48" y="270" fill="#566274" font-size="18" text-anchor="middle" transform="rotate(-90 48 270)">Replays finished</text>
+<path d="M110.0 379.00H782.0" stroke="#e6ebf2"/>
+<text x="99.0" y="384.0" font-size="16" fill="#566274" text-anchor="end" font-weight="500">0%</text>
+<path d="M110.0 325.50H782.0" stroke="#e6ebf2"/>
+<text x="99.0" y="330.5" font-size="16" fill="#566274" text-anchor="end" font-weight="500">25%</text>
+<path d="M110.0 272.00H782.0" stroke="#e6ebf2"/>
+<text x="99.0" y="277.0" font-size="16" fill="#566274" text-anchor="end" font-weight="500">50%</text>
+<path d="M110.0 218.50H782.0" stroke="#e6ebf2"/>
+<text x="99.0" y="223.5" font-size="16" fill="#566274" text-anchor="end" font-weight="500">75%</text>
+<path d="M110.0 165.00H782.0" stroke="#e6ebf2"/>
+<text x="99.0" y="170.0" font-size="16" fill="#566274" text-anchor="end" font-weight="500">100%</text>
+<path d="M110.0 165V379H782.0" fill="none" stroke="#aab6c8"/>
+<text x="110.0" y="409" font-size="16" fill="#566274" text-anchor="middle" font-weight="500">0</text>
+<text x="230.0" y="409" font-size="16" fill="#566274" text-anchor="middle" font-weight="500">25</text>
+<text x="470.0" y="409" font-size="16" fill="#566274" text-anchor="middle" font-weight="500">75</text>
+<text x="590.0" y="409" font-size="16" fill="#566274" text-anchor="middle" font-weight="500">100</text>
+<text x="710.0" y="409" font-size="16" fill="#566274" text-anchor="middle" font-weight="500">125</text>
+<text x="350.0" y="409" font-size="16" fill="#101828" text-anchor="middle" font-weight="700">50</text>
+<text x="782.0" y="445" font-size="18" fill="#566274" text-anchor="end" font-weight="500">Stop to formatted text (ms)</text>
+<path d="M181.875 370.083H184.349V379.000H181.875Z" fill="#e7f0ff"/>
+<path d="M184.349 361.167H189.255V379.000H184.349Z" fill="#e7f0ff"/>
+<path d="M189.255 352.250H189.784V379.000H189.255Z" fill="#e7f0ff"/>
+<path d="M189.784 352.250H190.109V370.083H189.784Z" fill="#e7f0ff"/>
+<path d="M190.109 352.250H191.073V361.167H190.109Z" fill="#e7f0ff"/>
+<path d="M194.304 334.417H194.535V343.333H194.304Z" fill="#e7f0ff"/>
+<path d="M202.530 325.500H206.604V334.417H202.530Z" fill="#e7f0ff"/>
+<path d="M206.604 316.583H208.550V334.417H206.604Z" fill="#e7f0ff"/>
+<path d="M208.550 307.667H211.231V334.417H208.550Z" fill="#e7f0ff"/>
+<path d="M211.231 307.667H211.257V325.500H211.231Z" fill="#e7f0ff"/>
+<path d="M211.257 307.667H215.053V316.583H211.257Z" fill="#e7f0ff"/>
+<path d="M231.295 254.167H231.697V263.083H231.295Z" fill="#e7f0ff"/>
+<path d="M231.697 245.250H232.269V263.083H231.697Z" fill="#e7f0ff"/>
+<path d="M232.269 236.333H232.299V263.083H232.269Z" fill="#e7f0ff"/>
+<path d="M232.299 236.333H232.828V254.167H232.299Z" fill="#e7f0ff"/>
+<path d="M232.828 236.333H234.338V245.250H232.828Z" fill="#e7f0ff"/>
+<path d="M234.338 227.417H234.485V245.250H234.338Z" fill="#e7f0ff"/>
+<path d="M234.485 218.500H240.997V245.250H234.485Z" fill="#e7f0ff"/>
+<path d="M240.997 209.583H241.648V245.250H240.997Z" fill="#e7f0ff"/>
+<path d="M241.648 209.583H242.577V236.333H241.648Z" fill="#e7f0ff"/>
+<path d="M242.577 209.583H243.770V227.417H242.577Z" fill="#e7f0ff"/>
+<path d="M243.770 209.583H244.900V218.500H243.770Z" fill="#e7f0ff"/>
+<path d="M245.506 200.667H248.069V209.583H245.506Z" fill="#e7f0ff"/>
+<path d="M248.069 191.750H249.343V209.583H248.069Z" fill="#e7f0ff"/>
+<path d="M249.343 182.833H254.781V209.583H249.343Z" fill="#e7f0ff"/>
+<path d="M254.781 173.917H262.297V209.583H254.781Z" fill="#e7f0ff"/>
+<path d="M262.297 165.000H279.086V209.583H262.297Z" fill="#e7f0ff"/>
+<path d="M279.086 165.000H469.402V200.667H279.086Z" fill="#e7f0ff"/>
+<path d="M469.402 165.000H525.950V191.750H469.402Z" fill="#e7f0ff"/>
+<path d="M525.950 165.000H635.980V182.833H525.950Z" fill="#e7f0ff"/>
+<path d="M635.980 165.000H693.038V173.917H635.980Z" fill="#e7f0ff"/>
+<path d="M350.0 157V379" fill="none" stroke="#8d9cb1" stroke-width="1.4" stroke-dasharray="2 4"/>
+<path d="M591 120h28" fill="none" stroke="#68788e" stroke-width="2.7" stroke-dasharray="7 4"/>
+<text x="627" y="126" font-size="17" fill="#566274" text-anchor="start" font-weight="500">Before</text>
+<path d="M110.0 379 H189.784V370.083 H190.109V361.167 H191.073V352.250 H191.266V343.333 H194.535V334.417 H211.231V325.500 H211.257V316.583 H215.053V307.667 H217.053V298.750 H217.215V289.833 H220.798V280.917 H222.517V272.000 H224.355V263.083 H232.299V254.167 H232.828V245.250 H241.648V236.333 H242.577V227.417 H243.770V218.500 H244.900V209.583 H279.086V200.667 H469.402V191.750 H525.950V182.833 H635.980V173.917 H693.038V165.000 H782.0" fill="none" stroke="#68788e" stroke-width="2.7" stroke-dasharray="7 4"/>
+<path d="M697 120h28" fill="none" stroke="#175ccf" stroke-width="3.15"/>
+<text x="733" y="126" font-size="17" fill="#566274" text-anchor="start" font-weight="500">After</text>
+<path d="M110.0 379 H181.875V370.083 H184.349V361.167 H189.255V352.250 H192.379V343.333 H194.304V334.417 H202.530V325.500 H206.604V316.583 H208.550V307.667 H218.071V298.750 H226.027V289.833 H226.319V280.917 H229.597V272.000 H231.134V263.083 H231.295V254.167 H231.697V245.250 H232.269V236.333 H234.338V227.417 H234.485V218.500 H240.997V209.583 H245.506V200.667 H248.069V191.750 H249.343V182.833 H254.781V173.917 H262.297V165.000 H782.0" fill="none" stroke="#175ccf" stroke-width="3.15"/>
+<circle cx="350.0" cy="200.667" r="4.8" fill="white" stroke="#68788e" stroke-width="1.7"/>
+<text x="363.0" y="223.66666666666666" font-size="17" fill="#68788e" text-anchor="start" font-weight="700">20 of 24</text>
+<circle cx="350.0" cy="165.000" r="4.8" fill="#175ccf" stroke="#175ccf" stroke-width="1.7"/>
+<text x="363.0" y="155.0" font-size="17" fill="#175ccf" text-anchor="start" font-weight="700">24 of 24</text>
 </g>
 </svg>

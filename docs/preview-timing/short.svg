@@ -1,39 +1,41 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="920" height="466" viewBox="0 0 920 466" role="img" aria-labelledby="title desc">
-<title id="title">Short recordings finished within 50 ms on both schedules</title>
-<desc id="desc">Eight recordings under 5 seconds  ·  One replay per clip and schedule. Each step shows the fraction finished by that time. Dashed orange shows the original schedule. Solid teal shows staggered previews. Higher is faster.</desc>
-<rect width="920" height="466" fill="white"/>
-<g font-family="Arial, Helvetica, sans-serif">
-<text x="24" y="35" font-size="26" fill="#172b3e" text-anchor="start" font-weight="700">Short recordings finished within 50 ms on both schedules</text>
-<text x="24" y="62" font-size="18" fill="#485d6c" text-anchor="start" font-weight="400">Eight recordings under 5 seconds  ·  One replay per clip and schedule</text>
-<path d="M78 390.0H890" stroke="#ced8df"/>
-<text x="66" y="396.0" font-size="17" fill="#485d6c" text-anchor="end" font-weight="400">0%</text>
-<path d="M78 330.0H890" stroke="#ced8df"/>
-<text x="66" y="336.0" font-size="17" fill="#485d6c" text-anchor="end" font-weight="400">25%</text>
-<path d="M78 270.0H890" stroke="#ced8df"/>
-<text x="66" y="276.0" font-size="17" fill="#485d6c" text-anchor="end" font-weight="400">50%</text>
-<path d="M78 210.0H890" stroke="#ced8df"/>
-<text x="66" y="216.0" font-size="17" fill="#485d6c" text-anchor="end" font-weight="400">75%</text>
-<path d="M78 150.0H890" stroke="#ced8df"/>
-<text x="66" y="156.0" font-size="17" fill="#485d6c" text-anchor="end" font-weight="400">100%</text>
-<text x="78.0" y="416" font-size="17" fill="#485d6c" text-anchor="middle" font-weight="400">0</text>
-<text x="194.0" y="416" font-size="17" fill="#485d6c" text-anchor="middle" font-weight="400">20</text>
-<text x="310.0" y="416" font-size="17" fill="#485d6c" text-anchor="middle" font-weight="400">40</text>
-<text x="426.0" y="416" font-size="17" fill="#485d6c" text-anchor="middle" font-weight="400">60</text>
-<text x="542.0" y="416" font-size="17" fill="#485d6c" text-anchor="middle" font-weight="400">80</text>
-<text x="658.0" y="416" font-size="17" fill="#485d6c" text-anchor="middle" font-weight="400">100</text>
-<text x="774.0" y="416" font-size="17" fill="#485d6c" text-anchor="middle" font-weight="400">120</text>
-<text x="890.0" y="416" font-size="17" fill="#485d6c" text-anchor="middle" font-weight="400">140</text>
-<text x="484" y="449" font-size="19" fill="#172b3e" text-anchor="middle" font-weight="400">Time from Stop to formatted text (ms)</text>
-<text x="78" y="132" font-size="16" fill="#485d6c" text-anchor="start" font-weight="400">Finished</text>
-<path d="M368.0 140V390" stroke="#485d6c" stroke-width="1.8" stroke-dasharray="5 5"/>
-<text x="368.0" y="132" font-size="17" fill="#172b3e" text-anchor="middle" font-weight="700">50 ms</text>
-<path d="M405 91h42" fill="none" stroke="#006e83" stroke-width="3.5"/>
-<text x="458" y="97" font-size="19" fill="#006e83" text-anchor="start" font-weight="700">After   8/8 by 50 ms</text>
-<path d="M78.0 390 H170.348V360.000 H171.434V330.000 H184.124V300.000 H187.093V270.000 H190.729V240.000 H218.619V210.000 H219.740V180.000 H240.559V150.000 H890.0" fill="none" stroke="#006e83" stroke-width="3.5"/>
-<circle cx="240.559" cy="150" r="5" fill="#006e83"/>
-<path d="M78 91h42" fill="none" stroke="#b44716" stroke-width="3.5" stroke-dasharray="10 5"/>
-<text x="131" y="97" font-size="19" fill="#b44716" text-anchor="start" font-weight="700">Before   8/8 by 50 ms</text>
-<path d="M78.0 390 H168.873V360.000 H170.180V330.000 H178.505V300.000 H191.182V270.000 H191.289V240.000 H199.967V210.000 H213.034V180.000 H254.228V150.000 H890.0" fill="none" stroke="#b44716" stroke-width="3.5" stroke-dasharray="10 5"/>
-<circle cx="254.228" cy="150" r="5" fill="#b44716"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="480" viewBox="0 0 840 480" role="img" aria-labelledby="title desc">
+<title id="title">All short replays finished by 50 ms</title>
+<desc id="desc">Recordings under 5 s · 8 paired replays. Each step shows the share of replays finished by the given time after Stop. The dashed gray curve is before and the solid blue curve is after. Blue shading marks times by which more replays had finished after the change. By 50 ms, 8 of 8 finished before and 8 of 8 after.</desc>
+<rect width="840" height="480" fill="white"/>
+<g font-family="Avenir Next, Arial, sans-serif">
+<text x="55" y="59" font-size="34" fill="#101828" text-anchor="start" font-weight="600">All short replays finished by 50 ms</text>
+<text x="55" y="91" font-size="20" fill="#566274" text-anchor="start" font-weight="500">Recordings under 5 s · 8 paired replays</text>
+<text x="48" y="270" fill="#566274" font-size="18" text-anchor="middle" transform="rotate(-90 48 270)">Replays finished</text>
+<path d="M110.0 379.00H782.0" stroke="#e6ebf2"/>
+<text x="99.0" y="384.0" font-size="16" fill="#566274" text-anchor="end" font-weight="500">0%</text>
+<path d="M110.0 325.50H782.0" stroke="#e6ebf2"/>
+<text x="99.0" y="330.5" font-size="16" fill="#566274" text-anchor="end" font-weight="500">25%</text>
+<path d="M110.0 272.00H782.0" stroke="#e6ebf2"/>
+<text x="99.0" y="277.0" font-size="16" fill="#566274" text-anchor="end" font-weight="500">50%</text>
+<path d="M110.0 218.50H782.0" stroke="#e6ebf2"/>
+<text x="99.0" y="223.5" font-size="16" fill="#566274" text-anchor="end" font-weight="500">75%</text>
+<path d="M110.0 165.00H782.0" stroke="#e6ebf2"/>
+<text x="99.0" y="170.0" font-size="16" fill="#566274" text-anchor="end" font-weight="500">100%</text>
+<path d="M110.0 165V379H782.0" fill="none" stroke="#aab6c8"/>
+<text x="110.0" y="409" font-size="16" fill="#566274" text-anchor="middle" font-weight="500">0</text>
+<text x="230.0" y="409" font-size="16" fill="#566274" text-anchor="middle" font-weight="500">25</text>
+<text x="470.0" y="409" font-size="16" fill="#566274" text-anchor="middle" font-weight="500">75</text>
+<text x="590.0" y="409" font-size="16" fill="#566274" text-anchor="middle" font-weight="500">100</text>
+<text x="710.0" y="409" font-size="16" fill="#566274" text-anchor="middle" font-weight="500">125</text>
+<text x="350.0" y="409" font-size="16" fill="#101828" text-anchor="middle" font-weight="700">50</text>
+<text x="782.0" y="445" font-size="18" fill="#566274" text-anchor="end" font-weight="500">Stop to formatted text (ms)</text>
+<path d="M200.284 272.000H203.293V298.750H200.284Z" fill="#e7f0ff"/>
+<path d="M203.293 245.250H203.668V298.750H203.293Z" fill="#e7f0ff"/>
+<path d="M203.668 245.250H203.756V272.000H203.668Z" fill="#e7f0ff"/>
+<path d="M244.532 165.000H255.844V191.750H244.532Z" fill="#e7f0ff"/>
+<path d="M350.0 157V379" fill="none" stroke="#8d9cb1" stroke-width="1.4" stroke-dasharray="2 4"/>
+<path d="M591 120h28" fill="none" stroke="#68788e" stroke-width="2.7" stroke-dasharray="7 4"/>
+<text x="627" y="126" font-size="17" fill="#566274" text-anchor="start" font-weight="500">Before</text>
+<path d="M110.0 379 H185.205V352.250 H186.287V325.500 H193.176V298.750 H203.668V272.000 H203.756V245.250 H210.938V218.500 H221.752V191.750 H255.844V165.000 H782.0" fill="none" stroke="#68788e" stroke-width="2.7" stroke-dasharray="7 4"/>
+<path d="M697 120h28" fill="none" stroke="#175ccf" stroke-width="3.15"/>
+<text x="733" y="126" font-size="17" fill="#566274" text-anchor="start" font-weight="500">After</text>
+<path d="M110.0 379 H186.426V352.250 H187.325V325.500 H197.827V298.750 H200.284V272.000 H203.293V245.250 H226.374V218.500 H227.302V191.750 H244.532V165.000 H782.0" fill="none" stroke="#175ccf" stroke-width="3.15"/>
+<circle cx="350.0" cy="165.000" r="4.5" fill="white" stroke="#101828" />
+<text x="363.0" y="190.0" font-size="17" fill="#101828" text-anchor="start" font-weight="500">8 of 8 on both</text>
 </g>
 </svg>

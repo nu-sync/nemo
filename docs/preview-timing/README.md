@@ -24,7 +24,7 @@ Nemotron 3.5 Transcribe 30B-A4B model. The control used the schedule in
 schedule in the bundled helper.
 
 Each empirical cumulative distribution function (eCDF) shows the share
-finished by the time on the horizontal axis. At 50 ms, read up the dashed
+finished by the time on the horizontal axis. At 50 ms, read up the dotted
 vertical line. The clock ends when formatted text is ready. Clipboard,
 paste dispatch and visible insertion take additional time.
 

@@ -3,6 +3,7 @@
 import csv
 import json
 import math
+from bisect import bisect_right
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -11,12 +12,17 @@ INK, MUTED = "#172b3e", "#485d6c"
 BEFORE, AFTER = "#b44716", "#006e83"
 
 
+ECDF_INK, ECDF_MUTED = "#101828", "#566274"
+ECDF_BEFORE, ECDF_AFTER = "#68788e", "#175ccf"
+ECDF_MAX_MS = 140
+
+
 def x(ms):
-    return 78 + ms * 5.8
+    return 110 + ms * 4.8
 
 
 def y(fraction):
-    return 390 - 240 * fraction
+    return 379 - 214 * fraction
 
 
 def steps(times):
@@ -24,49 +30,91 @@ def steps(times):
     path = [f"M{x(0)} {y(0)}"]
     for rank, ms in enumerate(sorted(times), 1):
         path.append(f"H{x(ms):.3f}V{y(rank / len(times)):.3f}")
-    return " ".join(path) + f" H{x(140)}"
+    return " ".join(path) + f" H{x(ECDF_MAX_MS)}"
 
 
 def chart(rows, group, title, subtitle):
     sample = [row for row in rows if row["workload"] == group]
-    svg = ['<svg xmlns="http://www.w3.org/2000/svg" width="920" height="466" viewBox="0 0 920 466" role="img" aria-labelledby="title desc">',
-           f'<title id="title">{title}</title>',
-           f'<desc id="desc">{subtitle}. Each step shows the fraction finished by that time. Dashed orange shows the original schedule. Solid teal shows staggered previews. Higher is faster.</desc>',
-           '<rect width="920" height="466" fill="white"/>',
-           '<g font-family="Arial, Helvetica, sans-serif">']
+    before, after = (
+        sorted(float(row[key]) for row in sample) for key in ("before_ms", "after_ms")
+    )
+    size = len(sample)
+    assert size and all(0 < ms <= ECDF_MAX_MS for ms in before + after)
+    before_count, after_count = (bisect_right(times, LIMIT) for times in (before, after))
 
-    def label(px, py, text, size=17, color=MUTED, anchor="start", weight=400):
+    svg = [
+        '<svg xmlns="http://www.w3.org/2000/svg" width="840" height="480" '
+        'viewBox="0 0 840 480" role="img" aria-labelledby="title desc">',
+        f'<title id="title">{title}</title>',
+        f'<desc id="desc">{subtitle}. Each step shows the share of replays finished by the given time '
+        'after Stop. The dashed gray curve is before and the solid blue curve is after. '
+        'Blue shading marks times by which more replays had finished after the change. '
+        f'By {LIMIT} ms, {before_count} of {size} finished before and {after_count} of {size} after.</desc>',
+        '<rect width="840" height="480" fill="white"/>',
+        '<g font-family="Avenir Next, Arial, sans-serif">',
+    ]
+
+    def label(px, py, text, size=18, color=ECDF_MUTED, anchor="start", weight=500):
         svg.append(f'<text x="{px}" y="{py}" font-size="{size}" fill="{color}" '
                    f'text-anchor="{anchor}" font-weight="{weight}">{text}</text>')
 
-    label(24, 35, title, 26, INK, weight=700)
-    label(24, 62, subtitle, 18)
-    for pct in range(0, 101, 25):
+    label(55, 59, title, 34, ECDF_INK, weight=600)
+    label(55, 91, subtitle, 20)
+    svg.append(f'<text x="48" y="270" fill="{ECDF_MUTED}" font-size="18" text-anchor="middle" '
+               'transform="rotate(-90 48 270)">Replays finished</text>')
+    for pct in (0, 25, 50, 75, 100):
         py = y(pct / 100)
-        svg.append(f'<path d="M78 {py}H890" stroke="#ced8df"/>')
-        label(66, py + 6, f"{pct}%", anchor="end")
-    for ms in range(0, 141, 20):
-        label(x(ms), 416, ms, anchor="middle")
-    label(484, 449, "Time from Stop to formatted text (ms)", 19, INK, "middle")
-    label(78, 132, "Finished", 16)
-    svg.append(f'<path d="M{x(LIMIT)} 140V390" stroke="{MUTED}" stroke-width="1.8" stroke-dasharray="5 5"/>')
-    label(x(LIMIT), 132, "50 ms", 17, INK, "middle", 700)
+        svg.append(f'<path d="M{x(0)} {py:.2f}H{x(ECDF_MAX_MS)}" stroke="#e6ebf2"/>')
+        label(x(0) - 11, py + 5, f"{pct}%", 16, anchor="end")
 
-    for name, color, left, dash in [("After", AFTER, 405, ""), ("Before", BEFORE, 78, "10 5")]:
-        times = [float(row[name.lower() + "_ms"]) for row in sample]
-        assert all(0 < ms <= 140 for ms in times)
-        finished = sum(ms <= LIMIT for ms in times)
-        style = f'fill="none" stroke="{color}" stroke-width="3.5"'
-        if dash:
-            style += f' stroke-dasharray="{dash}"'
-        svg.append(f'<path d="M{left} 91h42" {style}/>')
-        label(left + 53, 97, f"{name}   {finished}/{len(times)} by 50 ms", 19, color, weight=700)
+    svg.append(f'<path d="M{x(0)} {y(1)}V{y(0)}H{x(ECDF_MAX_MS)}" fill="none" stroke="#aab6c8"/>')
+    for ms in (0, 25, 50, 75, 100, 125):
+        if ms == LIMIT:
+            continue
+        label(x(ms), 409, ms, 16, anchor="middle")
+    label(x(LIMIT), 409, LIMIT, 16, ECDF_INK, "middle", 700)
+    label(x(ECDF_MAX_MS), 445, "Stop to formatted text (ms)", anchor="end")
+
+    # Shade only intervals where the new curve has completed more replays.
+    boundaries = sorted(set(before + after))
+    for left, right in zip(boundaries, boundaries[1:]):
+        low = bisect_right(before, left) / size
+        high = bisect_right(after, left) / size
+        if high > low:
+            svg.append(f'<path d="M{x(left):.3f} {y(high):.3f}H{x(right):.3f}'
+                       f'V{y(low):.3f}H{x(left):.3f}Z" fill="#e7f0ff"/>')
+
+    threshold = x(LIMIT)
+    svg.append(f'<path d="M{threshold} {y(1) - 8}V{y(0)}" fill="none" stroke="#8d9cb1" '
+               'stroke-width="1.4" stroke-dasharray="2 4"/>')
+
+    for name, times, color, left, dash in (
+        ("Before", before, ECDF_BEFORE, 591, ' stroke-dasharray="7 4"'),
+        ("After", after, ECDF_AFTER, 697, ""),
+    ):
+        width = 2.7 if dash else 3.15
+        style = f'fill="none" stroke="{color}" stroke-width="{width}"{dash}'
+        svg.append(f'<path d="M{left} 120h28" {style}/>')
+        label(left + 36, 126, name, 17)
         svg.append(f'<path d="{steps(times)}" {style}/>')
-        svg.append(f'<circle cx="{x(max(times)):.3f}" cy="{y(1)}" r="5" fill="{color}"/>')
+
+    if before_count == after_count:
+        py = y(after_count / size)
+        svg.append(f'<circle cx="{threshold}" cy="{py:.3f}" r="4.5" fill="white" stroke="{ECDF_INK}" />')
+        label(threshold + 13, py + 25, f"{after_count} of {size} on both", 17, ECDF_INK)
+    else:
+        for count, color, fill in (
+            (before_count, ECDF_BEFORE, "white"),
+            (after_count, ECDF_AFTER, ECDF_AFTER),
+        ):
+            py = y(count / size)
+            svg.append(f'<circle cx="{threshold}" cy="{py:.3f}" r="4.8" fill="{fill}" '
+                       f'stroke="{color}" stroke-width="1.7"/>')
+            label(threshold + 13, py - 10 if count in (0, size) else py + 23,
+                  f"{count} of {size}", 17, color, weight=700)
 
     svg.extend(["</g>", "</svg>"])
     (HERE / f"{group}.svg").write_text("\n".join(svg) + "\n")
-
 
 
 def latency_by_recording_time(rows):
@@ -221,13 +269,13 @@ if __name__ == "__main__":
     with (HERE / "timings.csv").open(newline="") as source:
         rows = list(csv.DictReader(source))
     latency_by_recording_time(rows)
-    chart(rows, "typical", "With staggered previews, all 24 clips finished within 32 ms",
-          "5–15 seconds per recording  ·  One replay per clip and schedule")
-    chart(rows, "repeat", "The four slow recordings improved in both run orders",
-          "Four clips replayed twice per schedule  ·  Eight measurements per curve")
-    chart(rows, "short", "Short recordings finished within 50 ms on both schedules",
-          "Eight recordings under 5 seconds  ·  One replay per clip and schedule")
-    chart(rows, "long", "One long recording exceeded 50 ms on both schedules",
-          "Six recordings over 15 seconds  ·  One replay per clip and schedule")
+    chart(rows, "typical", "All 24 finished by 50 ms after the change",
+          "Typical recordings · 5–15 s · 24 paired replays")
+    chart(rows, "repeat", "The four slow clips improved on repeat",
+          "Four clips · two paired repeats each")
+    chart(rows, "short", "All short replays finished by 50 ms",
+          "Recordings under 5 s · 8 paired replays")
+    chart(rows, "long", "One long replay missed 50 ms in both runs",
+          "Recordings over 15 s · 6 paired replays")
     with (HERE / "durations.csv").open(newline="") as source:
         durations(list(csv.DictReader(source)))
