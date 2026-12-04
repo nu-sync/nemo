@@ -64,10 +64,16 @@ clip, checks its transcript and both activity states, and writes an MP4 under
 while recording. Choose a fresh output name for each run.
 
 ```sh
-uv run --locked scripts/record-preview.py
+uv run --locked scripts/record-preview.py --contact-sheet
 uv run --locked scripts/record-preview.py example.wav -o artifacts/example.mp4
 uv run --locked scripts/record-preview.py example.flac --reference expected.txt -o artifacts/checked.mp4
 ```
+
+Add `--contact-sheet` to write a PNG beside the movie. The sheet selects native
+panels shown in that movie, labels their video times and includes the final
+transcript. It marks an exact match only when a reference was checked. Both
+files contain readable text. See [demo-nemo-pr](../.agents/skills/demo-nemo-pr/SKILL.md)
+for publishing them as inline GitHub attachments.
 
 The script converts input to 48 kHz mono PCM16, replays it at speaking speed
 through Nemo Fast and records the native panels offscreen. It combines the
