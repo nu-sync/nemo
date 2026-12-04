@@ -55,6 +55,7 @@ idle_unload_seconds = 60
 stay_loaded_while_present = false
 max_recording_seconds = 120
 hide_live_draft = false
+quiet_previews = false
 paste = true
 remove_trailing_period = false
 sound_pack = "handy_marimba"
@@ -63,6 +64,8 @@ model_warmup = false
 inference_threads = 0
 encoder_batch_size = 1
 ```
+
+With bundled Fast, [quiet previews](quiet-previews.md) reduce background work during pauses. This experimental setting is off by default.
 
 Set `hide_live_draft = true` to hide provisional words while keeping the timer and worker status. New installations stop after 120 seconds. With bundled Nemo Fast, set `max_recording_seconds = 1000` to allow up to 999.99 seconds. Other engines stop by 300 seconds. See [live preview](live-preview.md#recording-limits) for how longer recordings are split.
 

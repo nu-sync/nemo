@@ -255,11 +255,13 @@ def main():
     serve.add_argument("--host", choices=["127.0.0.1"], default="127.0.0.1")
     serve.add_argument("--port", type=int, required=True)
     serve.add_argument("--api-key", required=True)
+    serve.add_argument("--quiet-previews", action="store_true")
     args = cli.parse_args()
     stages.addHandler(logging.StreamHandler())
     stages.setLevel(logging.INFO)
     stages.propagate = False
     engine = Engine.from_model_path(args.asr_model)
+    engine.quiet_previews = args.quiet_previews
     try:
         engine.warm()
         with Server((args.host, args.port), args.api_key, engine) as server:

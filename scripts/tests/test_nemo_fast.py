@@ -19,7 +19,7 @@ from nemo_fast import Engine, Transcript
 from nemo_fast.audio import CaptureAudio
 from nemo_fast.ending import first_row, same_ending
 from nemo_fast.helper import CANCEL, CHUNK, FINAL, Handler, Server, Sessions, Stale, waveform
-from nemo_fast.live import LiveEngine, slot
+from nemo_fast.live import LiveEngine, SpeechActivity, slot
 from nemo_fast.rolling import Interrupted, Prepared, Publication, Runtime, extend
 from nemo_fast.scoring import agreement
 
@@ -39,6 +39,29 @@ def form(data):
 
 
 class ReplayReportTest(unittest.TestCase):
+    def test_quiet_report_requires_matched_audio_and_counts_changed_text(self):
+        import runpy
+
+        bench = runpy.run_path(str(Path(__file__).resolve().parents[1] / "benchmark-quiet.py"))
+        self.assertEqual(bench["errors"]("We'll go now.", "we'll go"), (1, 3))
+        self.assertEqual(bench["errors"]("", "unexpected"), (1, 0))
+        self.assertEqual(bench["errors"]("", "Двадцать девять."), (2, 0))
+        a = dict(case="pause", pcm_sha="a", arm="control", text_sha="x", stop_ms=10,
+                 pause=5, pause_ms=300, pause_j=1, errors=0, words=2)
+        b = dict(a, arm="quiet", text_sha="y", pause_ms=100)
+        report = bench["summarize"]([b, a])
+        self.assertEqual(report["changed_transcripts"], ["pause"])
+        self.assertEqual(report["quiet"]["pause_work_ms"], 100)
+        # Even punctuation without a countable word is a false positive.
+        silence = bench["summarize"]([dict(a, words=0, exact=False), dict(b, words=0, errors=2, exact=False)])
+        self.assertTrue(silence["control_no_speech"][0]["unexpected_text"])
+        self.assertEqual(silence["quiet_no_speech"][0]["errors"], 2)
+        self.assertNotIn("quiet", silence)
+        with self.assertRaises(ValueError):
+            bench["summarize"]([a])
+        with self.assertRaises(ValueError):
+            bench["summarize"]([a, dict(b, pcm_sha="b")])
+
     def test_tail_includes_whole_recordings_and_excludes_warmup(self):
         import contextlib
         import runpy
@@ -79,6 +102,9 @@ class Fake:
         self.in_final, self.return_final = Event(), Event()
         self.return_final.set()
 
+    def prepare(self, pcm, rate, previous):
+        return previous
+
     def update(self, pcm, rate, elapsed, previous, stopped):
         self.owners.add(get_ident())
         self.calls.append((len(pcm), rate, elapsed, previous))
@@ -101,6 +127,150 @@ class Fake:
         if not self.return_final.wait(3):
             raise TimeoutError
         return Transcript("hello", (1,), {}, "streamed" if saved else "whole")
+
+
+class QuietPreviewTests(unittest.TestCase):
+    def setUp(self):
+        self.fake = Fake()
+        self.engine = LiveEngine(lambda: self.fake)
+        self.engine.quiet_previews = True
+        self.addCleanup(self.engine.close)
+        self.addCleanup(self.fake.release.set)
+        self.engine.start(16000, show_draft=True)
+        self.speech = struct.pack("<hh", 1200, -1200) * 400
+        self.quiet = bytes(1600)
+
+    def push(self, block, count):
+        for _ in range(count):
+            self.engine.push_audio(block)
+            pending = self.engine._active.pending
+            if pending is not None:
+                pending.result(2)
+
+    def test_detector_handles_irregular_chunks_and_a_fresh_noise_floor(self):
+        audio = self.quiet * 20 + self.speech + self.quiet * 20
+        whole = SpeechActivity(16000)
+        whole.observe(audio)
+        split = SpeechActivity(16000)
+        for end in range(2, len(audio), 894):
+            split.observe(audio[:end])
+        split.observe(audio)
+        self.assertIsNotNone(whole.last_voice)
+        self.assertEqual(split.last_voice, whole.last_voice)
+        self.assertEqual(split.levels, whole.levels)
+        self.assertFalse(split.settled(split.last_voice + 5599))
+        self.assertTrue(split.settled(split.last_voice + 5600))
+
+    def test_silent_input_only_prepares_conversion_and_stop_sees_every_sample(self):
+        self.push(self.quiet, 100)
+        self.assertEqual([c[2] for c in self.fake.calls], [500])
+        self.assertEqual(self.engine.draft(), ("", False))
+        self.engine.finish()
+        self.assertEqual(self.fake.results[0][0], self.quiet * 100)
+
+    def test_quiet_speech_settles_then_resumes_in_the_ten_second_gap(self):
+        soft = struct.pack("<hh", 60, -60) * 400
+        self.push(soft, 18)
+        self.push(self.quiet, 18)
+        draft = self.engine.draft()
+        self.assertTrue(draft[0])
+        self.assertFalse(draft[1])
+        self.push(self.quiet, 174)
+        self.assertEqual(self.engine.draft(), draft)
+        self.push(soft, 1)
+        self.assertGreater(self.fake.calls[-1][2], 10500)
+        self.push(soft, 9)
+        self.assertEqual(self.fake.calls[-1][2], 11000)
+        self.engine.finish()
+        self.assertEqual(self.fake.results[-1][0], soft * 18 + self.quiet * 192 + soft * 10)
+
+    def test_pause_at_ten_seconds_finishes_without_relighting_at_twelve(self):
+        self.push(self.speech, 200)
+        self.assertEqual(self.fake.calls[-1][2], 10000)
+        self.push(self.quiet, 7)
+        self.assertEqual(self.fake.calls[-1][2], 10350)
+        draft = self.engine.draft()
+        self.push(self.quiet, 43)
+        self.assertEqual(self.engine.draft(), draft)
+        self.assertEqual(self.fake.calls[-1][2], 12350)  # hidden refresh
+
+    def test_stationary_noise_settles_and_new_speech_rearms(self):
+        noise = struct.pack("<hh", 100, -100) * 400
+        self.push(noise, 60)
+        before = len(self.fake.calls)
+        draft = self.engine.draft()
+        self.push(noise, 40)
+        # One hidden refresh in two seconds, with the same visible draft.
+        self.assertEqual(len(self.fake.calls), before + 1)
+        self.assertEqual(self.engine.draft(), draft)
+        self.push(self.speech, 1)
+        self.assertGreater(len(self.fake.calls), before + 1)
+        self.assertNotEqual(self.engine.draft(), draft)
+
+    def test_last_unstreamed_word_and_changed_audio_remain_authoritative(self):
+        self.push(self.speech, 22)
+        self.push(self.quiet, 60)
+        complete = self.speech * 22 + self.quiet * 60 + self.speech
+        self.engine.submit_finish(complete, 16000).result(2)
+        self.assertEqual(self.fake.results[-1][0], complete)
+        self.engine.start(16000)
+        self.push(self.speech, 22)
+        self.engine.submit_finish(self.quiet * 22, 16000).result(2)
+        self.assertEqual(self.fake.results[-1][2], None)
+
+    def test_conversion_never_moves_the_boundary_for_checking_missed_words(self):
+        runtime = Runtime.__new__(Runtime)
+        runtime.tr = SimpleNamespace(model=SimpleNamespace(perception=SimpleNamespace(encoder="enc")))
+        runtime.weights = None
+        saved = Publication(SimpleNamespace(frames=16000, sample_rate=16000), None, (1,), stable=True)
+        with patch("nemo_fast.rolling.extend") as convert:
+            for frames in (24000, 32000):
+                convert.return_value = SimpleNamespace(frames=frames, sample_rate=16000)
+                saved = runtime.prepare(b"", 16000, saved)
+        with patch("nemo_fast.rolling.ending.inactive", return_value=False) as inactive:
+            self.assertIsNone(runtime.decision(saved, SimpleNamespace(shape=(1, 25)), ("speech", "pool")))
+        inactive.assert_called_once_with("enc", "pool", 25, 16000, 16000)
+
+    def test_conversion_work_is_invisible_even_when_the_worker_is_busy(self):
+        self.push(self.quiet, 15)
+        self.fake.began.clear()
+        self.fake.release.clear()
+
+        def blocked(pcm, rate, previous):
+            self.fake.began.set()
+            self.fake.release.wait(3)
+            return previous
+
+        with patch.object(self.fake, "prepare", side_effect=blocked):
+            self.engine.push_audio(self.quiet * 5)
+            self.assertTrue(self.fake.began.wait(2))
+            self.assertEqual(self.engine.draft(), ("", False))
+            self.fake.release.set()
+            self.engine._active.pending.result(2)
+
+    def test_stop_interrupts_hidden_refresh_and_isolates_the_next_recording(self):
+        self.push(self.speech, 20)
+        self.push(self.quiet, 49)
+        draft = self.engine.draft()
+        self.fake.began.clear()
+        self.fake.release.clear()
+        self.fake.interrupt = True
+        self.engine.push_audio(self.quiet)
+        self.assertTrue(self.fake.began.wait(2))
+        self.assertEqual(self.engine.draft(), draft)
+        final = self.engine.submit_finish()
+        self.engine.start(16000, show_draft=True)
+        self.fake.release.set()
+        self.assertEqual(final.result(2).text, "hello")
+        self.assertEqual(self.engine.draft(), ("", False))
+        self.assertEqual(self.fake.results[-1][0], self.speech * 20 + self.quiet * 50)
+
+    def test_no_activity_carries_over_after_cancel(self):
+        self.push(self.speech, 22)
+        self.engine.cancel()
+        self.engine.start(16000, show_draft=True)
+        self.push(self.quiet, 30)
+        self.assertEqual(self.engine.draft(), ("", False))
 
 
 class LiveTests(unittest.TestCase):

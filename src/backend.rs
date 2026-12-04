@@ -407,6 +407,8 @@ impl Engine for MlxAudio {
         );
         if !self.0.nemo_fast {
             command.args(["--mtp-draft", &self.0.mtp_draft().to_string()]);
+        } else if self.0.uses_bundled_fast() && self.0.quiet_previews {
+            command.arg("--quiet-previews");
         }
         command
     }
@@ -419,6 +421,7 @@ impl Engine for MlxAudio {
             "model": self.0.model_path(),
             "mtp_draft_tokens": (!self.0.nemo_fast).then(|| self.0.mtp_draft()),
             "rust_metal_continuation": self.0.uses_rust_continuation(),
+            "quiet_previews": self.0.uses_bundled_fast() && self.0.quiet_previews,
         })
     }
 }
@@ -1122,6 +1125,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn only_opted_in_bundled_fast_receives_quiet_previews() {
+        let mut config = Config {
+            backend: config::Backend::MlxAudio,
+            nemo_fast: true,
+            ..Config::default()
+        };
+        let enabled = |config: &Config| {
+            let engine = engine(config);
+            let flag = arguments(&engine.command(1, "k"))
+                .iter()
+                .any(|arg| arg == "--quiet-previews");
+            assert_eq!(engine.identity()["quiet_previews"], flag);
+            flag
+        };
+        assert!(!enabled(&config));
+        config.quiet_previews = true;
+        assert!(enabled(&config));
+        config.nemo_fast_runtime = Some("/custom".into());
+        assert!(!enabled(&config));
+        config.nemo_fast = false;
+        assert!(!enabled(&config));
     }
 
     #[test]

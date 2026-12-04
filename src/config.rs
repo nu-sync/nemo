@@ -146,6 +146,9 @@ pub struct Config {
     /// Keep draft text off screen while sharing a display.
     #[serde(skip_serializing_if = "is_default")]
     pub hide_live_draft: bool,
+    /// Experimental. Pause speculative decoding during quiet stretches in bundled Fast.
+    #[serde(skip_serializing_if = "is_default")]
+    pub quiet_previews: bool,
     #[serde(skip_serializing_if = "is_default")]
     pub keep_recent_recordings: bool,
     #[serde(skip_serializing_if = "is_default")]
@@ -193,6 +196,7 @@ impl Default for Config {
             max_recording_seconds: 120,
             paste: true,
             hide_live_draft: false,
+            quiet_previews: false,
             keep_recent_recordings: false,
             remove_trailing_period: false,
             sound_pack: crate::sounds::SoundPack::default(),

@@ -1,6 +1,6 @@
 """Resident standalone inference. Publications never leave the inference worker."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
 from time import perf_counter
 
@@ -28,6 +28,8 @@ class Publication(Prepared):
     stable: bool = False
     bridge: scoring.Bridge | None = None
     partial: bool = False
+    # Conversion can run ahead of the last decoded word during a pause.
+    decoded_frames: int | None = None
 
 
 def extend(rate, pcm, previous):
@@ -61,6 +63,14 @@ class Runtime:
 
         mx.synchronize(self.tr.gen_stream)
         mx.synchronize()
+
+    def prepare(self, pcm, rate, previous):
+        audio = extend(rate, pcm, previous)
+        if isinstance(previous, Publication):
+            # Stop must still check for speech since the actual prediction.
+            return replace(previous, audio=audio,
+                           decoded_frames=previous.decoded_frames or previous.audio.frames)
+        return Prepared(audio)
 
     def update(self, pcm, rate, elapsed, previous, stopped, *, interrupt_first=True):
         import mlx.core as mx
@@ -112,7 +122,8 @@ class Runtime:
             return None
         speech, pooled = features
         if saved.stable and ending.inactive(self.tr.model.perception.encoder, pooled, rows.shape[1],
-                                             saved.audio.frames, saved.audio.sample_rate):
+                                             saved.decoded_frames or saved.audio.frames,
+                                             saved.audio.sample_rate):
             return "speaker"
         if self.weights is not None:
             try:

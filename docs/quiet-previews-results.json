@@ -1,0 +1,2204 @@
+{
+  "model": "40d4c323933d0a324ed9ab3f2112942903c7c1d5",
+  "runs": {
+    "sparse": {
+      "base": "c35b03e02fafc75d2d498338aec10e6a87a81ebe",
+      "power": "Now drawing from 'Battery Power'",
+      "pairs": [
+        {
+          "case": "tail5",
+          "pause_s": 5.0,
+          "overlap": true,
+          "first": "control",
+          "words": 15,
+          "pcm_sha": "398da869bcfb06547e579d17455bc2e0e6d88cb08d393a88fea42914d8092944",
+          "control": {
+            "stop_ms": 24.39,
+            "pause_ms": 1550.05,
+            "pause_j": 1.2469,
+            "total_j": 2.4492,
+            "push_ms": 7.98,
+            "lag_ms": 5.25,
+            "resume_ms": null,
+            "spinner_samples": 70,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 4.408,
+              "encode": 18.574,
+              "decision_and_decode": 0.597,
+              "pending": 0.168,
+              "earlier": 2912.955,
+              "updates": 36
+            }
+          },
+          "quiet": {
+            "stop_ms": 25.08,
+            "pause_ms": 373.35,
+            "pause_j": 0.3936,
+            "total_j": 1.9166,
+            "push_ms": 14.57,
+            "lag_ms": 5.08,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 7.103,
+              "encode": 16.658,
+              "decision_and_decode": 0.41,
+              "pending": 0.142,
+              "earlier": 1675.282,
+              "updates": 20
+            }
+          }
+        },
+        {
+          "case": "noise",
+          "pause_s": 5.0,
+          "overlap": true,
+          "first": "quiet",
+          "words": 15,
+          "pcm_sha": "85d865b43f1872192e292abd65a61c7d531c090ede8ac6018f3552ea15f3e783",
+          "quiet": {
+            "stop_ms": 26.59,
+            "pause_ms": 345.07,
+            "pause_j": 0.5275,
+            "total_j": 2.017,
+            "push_ms": 11.55,
+            "lag_ms": 5.79,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 2.782,
+              "encode": 22.736,
+              "decision_and_decode": 0.506,
+              "pending": 0.047,
+              "earlier": 1739.042,
+              "updates": 20
+            }
+          },
+          "control": {
+            "stop_ms": 22.69,
+            "pause_ms": 1491.38,
+            "pause_j": 1.5303,
+            "total_j": 3.2791,
+            "push_ms": 6.55,
+            "lag_ms": 6.3,
+            "resume_ms": null,
+            "spinner_samples": 70,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 3.034,
+              "encode": 17.293,
+              "decision_and_decode": 1.319,
+              "pending": 0.104,
+              "earlier": 2787.256,
+              "updates": 36
+            }
+          }
+        },
+        {
+          "case": "late",
+          "pause_s": 5.0,
+          "overlap": true,
+          "first": "control",
+          "words": 17,
+          "pcm_sha": "9105bc1cb29df0d1027060085c39605f17717ab9257b9e536987a0b682939cd6",
+          "control": {
+            "stop_ms": 82.21,
+            "pause_ms": 1451.46,
+            "pause_j": 2.8054,
+            "total_j": 5.6329,
+            "push_ms": 5.29,
+            "lag_ms": 5.26,
+            "resume_ms": null,
+            "spinner_samples": 70,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "c440ee069c3fdd5980d2d594f182991651055ae08e1cd212df7321ca2cfc3f61",
+            "decision": "score",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 4.732,
+              "encode": 23.141,
+              "decision_and_decode": 53.754,
+              "pending": 0.05,
+              "earlier": 2755.065,
+              "updates": 37
+            }
+          },
+          "quiet": {
+            "stop_ms": 71.35,
+            "pause_ms": 353.75,
+            "pause_j": 0.7551,
+            "total_j": 4.0374,
+            "push_ms": 9.17,
+            "lag_ms": 8.23,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "c440ee069c3fdd5980d2d594f182991651055ae08e1cd212df7321ca2cfc3f61",
+            "decision": "score",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 2.477,
+              "encode": 15.508,
+              "decision_and_decode": 52.675,
+              "pending": 0.045,
+              "earlier": 1791.094,
+              "updates": 22
+            }
+          }
+        },
+        {
+          "case": "tail2",
+          "pause_s": 2.0,
+          "overlap": false,
+          "first": "quiet",
+          "words": 15,
+          "pcm_sha": "259249c46d71b4084fa8d9a1c185cabf73b5a9bc3db2c5a5ff7cdbe71463e921",
+          "quiet": {
+            "stop_ms": 27.75,
+            "pause_ms": 165.69,
+            "pause_j": 0.1259,
+            "total_j": 2.1465,
+            "push_ms": 8.62,
+            "lag_ms": 5.27,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 2.549,
+              "encode": 24.201,
+              "decision_and_decode": 0.388,
+              "pending": 0.038,
+              "earlier": 1455.83,
+              "updates": 18
+            }
+          },
+          "control": {
+            "stop_ms": 14.68,
+            "pause_ms": 530.54,
+            "pause_j": 1.0062,
+            "total_j": 3.365,
+            "push_ms": 2.8,
+            "lag_ms": 6.32,
+            "resume_ms": null,
+            "spinner_samples": 10,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 1.415,
+              "encode": 11.594,
+              "decision_and_decode": 1.075,
+              "pending": 0.034,
+              "earlier": 1764.944,
+              "updates": 24
+            }
+          }
+        },
+        {
+          "case": "continuous",
+          "pause_s": 0.0,
+          "overlap": false,
+          "first": "control",
+          "words": 28,
+          "pcm_sha": "ee7ae10e1fa8a5c41ab2167329025c41dd7d140f42a12a33612003a13d18ddf3",
+          "control": {
+            "stop_ms": 15.41,
+            "pause_ms": 0,
+            "pause_j": 0.0,
+            "total_j": 5.5835,
+            "push_ms": 3.88,
+            "lag_ms": 5.05,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "db9f2452b964485b3cf367dd8ad59ac614126a89b55ac5841227e1215a8fe097",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 1.374,
+              "encode": 12.951,
+              "decision_and_decode": 0.337,
+              "pending": 0.045,
+              "earlier": 2960.73,
+              "updates": 36
+            }
+          },
+          "quiet": {
+            "stop_ms": 16.41,
+            "pause_ms": 0,
+            "pause_j": 0.0,
+            "total_j": 3.4495,
+            "push_ms": 14.04,
+            "lag_ms": 5.37,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "db9f2452b964485b3cf367dd8ad59ac614126a89b55ac5841227e1215a8fe097",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 1.569,
+              "encode": 13.112,
+              "decision_and_decode": 1.047,
+              "pending": 0.046,
+              "earlier": 3141.273,
+              "updates": 35
+            }
+          }
+        }
+      ],
+      "source_key": "c35b03e02fafc75d2d498338aec10e6a87a81ebe",
+      "outcome": "completed"
+    },
+    "repeat": {
+      "base": "c35b03e02fafc75d2d498338aec10e6a87a81ebe",
+      "power": "Now drawing from 'Battery Power'",
+      "pairs": [
+        {
+          "case": "tail5",
+          "pause_s": 5.0,
+          "overlap": false,
+          "first": "quiet",
+          "words": 15,
+          "pcm_sha": "398da869bcfb06547e579d17455bc2e0e6d88cb08d393a88fea42914d8092944",
+          "quiet": {
+            "stop_ms": 26.82,
+            "pause_ms": 419.78,
+            "pause_j": 0.3313,
+            "total_j": 1.6467,
+            "push_ms": 15.69,
+            "lag_ms": 5.28,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 6.972,
+              "encode": 18.378,
+              "decision_and_decode": 0.588,
+              "pending": 0.201,
+              "earlier": 1740.22,
+              "updates": 20
+            }
+          },
+          "control": {
+            "stop_ms": 25.43,
+            "pause_ms": 1531.36,
+            "pause_j": 1.2624,
+            "total_j": 2.4897,
+            "push_ms": 7.18,
+            "lag_ms": 5.36,
+            "resume_ms": null,
+            "spinner_samples": 70,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 4.373,
+              "encode": 18.547,
+              "decision_and_decode": 1.353,
+              "pending": 0.179,
+              "earlier": 2864.23,
+              "updates": 36
+            }
+          }
+        },
+        {
+          "case": "noise",
+          "pause_s": 5.0,
+          "overlap": false,
+          "first": "control",
+          "words": 15,
+          "pcm_sha": "85d865b43f1872192e292abd65a61c7d531c090ede8ac6018f3552ea15f3e783",
+          "control": {
+            "stop_ms": 23.98,
+            "pause_ms": 1558.15,
+            "pause_j": 1.2014,
+            "total_j": 2.6677,
+            "push_ms": 7.15,
+            "lag_ms": 5.07,
+            "resume_ms": null,
+            "spinner_samples": 70,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 2.722,
+              "encode": 18.997,
+              "decision_and_decode": 1.38,
+              "pending": 0.116,
+              "earlier": 2865.689,
+              "updates": 36
+            }
+          },
+          "quiet": {
+            "stop_ms": 27.68,
+            "pause_ms": 389.28,
+            "pause_j": 0.3457,
+            "total_j": 1.7402,
+            "push_ms": 15.56,
+            "lag_ms": 5.16,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 2.648,
+              "encode": 23.969,
+              "decision_and_decode": 0.362,
+              "pending": 0.053,
+              "earlier": 1728.847,
+              "updates": 20
+            }
+          }
+        },
+        {
+          "case": "soft-resume",
+          "pause_s": 5.0,
+          "overlap": false,
+          "first": "quiet",
+          "words": 30,
+          "pcm_sha": "4b5ede42d9d805b9e40083fe3101a9b7cd2709a355bf0a964619cdd099f3e72d",
+          "quiet": {
+            "stop_ms": 69.96,
+            "pause_ms": 339.07,
+            "pause_j": 0.6641,
+            "total_j": 4.1917,
+            "push_ms": 17.69,
+            "lag_ms": 5.1,
+            "resume_ms": 2200,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "0d1a68080b8abf88128fc0891bd047bdbcf5d5ecfa085ae9b400ce41b6cc32b0",
+            "decision": "score",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 5.674,
+              "encode": 28.118,
+              "decision_and_decode": 35.264,
+              "pending": 0.233,
+              "earlier": 2754.631,
+              "updates": 31
+            }
+          },
+          "control": {
+            "stop_ms": 73.83,
+            "pause_ms": 1831.63,
+            "pause_j": 2.5831,
+            "total_j": 5.8049,
+            "push_ms": 7.63,
+            "lag_ms": 8.35,
+            "resume_ms": 2200,
+            "spinner_samples": 70,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "0d1a68080b8abf88128fc0891bd047bdbcf5d5ecfa085ae9b400ce41b6cc32b0",
+            "decision": "score",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 2.713,
+              "encode": 33.889,
+              "decision_and_decode": 36.494,
+              "pending": 0.068,
+              "earlier": 3943.18,
+              "updates": 43
+            }
+          }
+        }
+      ],
+      "source_key": "c35b03e02fafc75d2d498338aec10e6a87a81ebe",
+      "outcome": "completed"
+    },
+    "ac1": {
+      "base": "c35b03e02fafc75d2d498338aec10e6a87a81ebe",
+      "power": "Now drawing from 'AC Power'",
+      "pairs": [
+        {
+          "case": "tail0.5",
+          "pause_s": 0.5,
+          "overlap": false,
+          "first": "control",
+          "words": 15,
+          "pcm_sha": "c7492bd24e9d3751d3b8d500232137358e780fda1be4fc0d79fd9f1cdbe4688c",
+          "control": {
+            "stop_ms": 26.21,
+            "pause_ms": 169.27,
+            "pause_j": 0.1235,
+            "total_j": 1.4863,
+            "push_ms": 3.58,
+            "lag_ms": 5.36,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 2.632,
+              "encode": 22.413,
+              "decision_and_decode": 0.496,
+              "pending": 0.103,
+              "earlier": 1505.226,
+              "updates": 18
+            }
+          },
+          "quiet": {
+            "stop_ms": 24.71,
+            "pause_ms": 163.4,
+            "pause_j": 0.1092,
+            "total_j": 1.4428,
+            "push_ms": 7.95,
+            "lag_ms": 5.04,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 4.149,
+              "encode": 18.01,
+              "decision_and_decode": 1.186,
+              "pending": 0.145,
+              "earlier": 1520.115,
+              "updates": 18
+            }
+          }
+        },
+        {
+          "case": "tail2",
+          "pause_s": 2.0,
+          "overlap": false,
+          "first": "quiet",
+          "words": 15,
+          "pcm_sha": "259249c46d71b4084fa8d9a1c185cabf73b5a9bc3db2c5a5ff7cdbe71463e921",
+          "quiet": {
+            "stop_ms": 29.09,
+            "pause_ms": 171.03,
+            "pause_j": 0.1188,
+            "total_j": 1.4396,
+            "push_ms": 11.33,
+            "lag_ms": 5.04,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 3.233,
+              "encode": 24.787,
+              "decision_and_decode": 0.427,
+              "pending": 0.055,
+              "earlier": 1535.957,
+              "updates": 18
+            }
+          },
+          "control": {
+            "stop_ms": 25.42,
+            "pause_ms": 640.65,
+            "pause_j": 0.4726,
+            "total_j": 1.8975,
+            "push_ms": 5.14,
+            "lag_ms": 5.05,
+            "resume_ms": null,
+            "spinner_samples": 10,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 4.358,
+              "encode": 18.51,
+              "decision_and_decode": 1.218,
+              "pending": 0.145,
+              "earlier": 2003.826,
+              "updates": 24
+            }
+          }
+        },
+        {
+          "case": "tail5",
+          "pause_s": 5.0,
+          "overlap": true,
+          "first": "control",
+          "words": 15,
+          "pcm_sha": "398da869bcfb06547e579d17455bc2e0e6d88cb08d393a88fea42914d8092944",
+          "control": {
+            "stop_ms": 17.02,
+            "pause_ms": 1457.44,
+            "pause_j": 2.0043,
+            "total_j": 3.9765,
+            "push_ms": 6.14,
+            "lag_ms": 5.34,
+            "resume_ms": null,
+            "spinner_samples": 70,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 2.316,
+              "encode": 13.644,
+              "decision_and_decode": 0.363,
+              "pending": 0.073,
+              "earlier": 2747.75,
+              "updates": 36
+            }
+          },
+          "quiet": {
+            "stop_ms": 20.89,
+            "pause_ms": 387.43,
+            "pause_j": 0.3541,
+            "total_j": 2.0657,
+            "push_ms": 11.79,
+            "lag_ms": 5.3,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 2.964,
+              "encode": 16.25,
+              "decision_and_decode": 0.955,
+              "pending": 0.05,
+              "earlier": 1658.492,
+              "updates": 20
+            }
+          }
+        },
+        {
+          "case": "tail10",
+          "pause_s": 10.0,
+          "overlap": true,
+          "first": "quiet",
+          "words": 15,
+          "pcm_sha": "2ea52d1af8393c29285e5b0b920d70a4be5bccd064d1e012a69fff6777dc5cf3",
+          "quiet": {
+            "stop_ms": 20.44,
+            "pause_ms": 536.88,
+            "pause_j": 0.9695,
+            "total_j": 2.9888,
+            "push_ms": 16.26,
+            "lag_ms": 5.36,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 2.428,
+              "encode": 16.075,
+              "decision_and_decode": 1.033,
+              "pending": 0.053,
+              "earlier": 1847.427,
+              "updates": 22
+            }
+          },
+          "control": {
+            "stop_ms": 20.82,
+            "pause_ms": 2042.62,
+            "pause_j": 4.1346,
+            "total_j": 6.8464,
+            "push_ms": 6.79,
+            "lag_ms": 6.12,
+            "resume_ms": null,
+            "spinner_samples": 144,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 2.619,
+              "encode": 16.579,
+              "decision_and_decode": 0.843,
+              "pending": 0.052,
+              "earlier": 3278.398,
+              "updates": 43
+            }
+          }
+        },
+        {
+          "case": "tail30",
+          "pause_s": 30.0,
+          "overlap": true,
+          "first": "control",
+          "words": 15,
+          "pcm_sha": "f18a394c23a3a1583650642b1eb8c94798ab924fbee3912c9448ed9178ce07e0",
+          "control": {
+            "stop_ms": 35.83,
+            "pause_ms": 5758.99,
+            "pause_j": 8.8377,
+            "total_j": 11.0196,
+            "push_ms": 20.37,
+            "lag_ms": 5.31,
+            "resume_ms": null,
+            "spinner_samples": 544,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 3.608,
+              "encode": 30.85,
+              "decision_and_decode": 0.602,
+              "pending": 0.131,
+              "earlier": 7067.128,
+              "updates": 83
+            }
+          },
+          "quiet": {
+            "stop_ms": 35.39,
+            "pause_ms": 1632.31,
+            "pause_j": 2.3352,
+            "total_j": 4.181,
+            "push_ms": 47.3,
+            "lag_ms": 5.39,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 4.161,
+              "encode": 29.87,
+              "decision_and_decode": 0.484,
+              "pending": 0.195,
+              "earlier": 2916.462,
+              "updates": 32
+            }
+          }
+        },
+        {
+          "case": "noise",
+          "pause_s": 5.0,
+          "overlap": false,
+          "first": "quiet",
+          "words": 15,
+          "pcm_sha": "85d865b43f1872192e292abd65a61c7d531c090ede8ac6018f3552ea15f3e783",
+          "quiet": {
+            "stop_ms": 32.21,
+            "pause_ms": 406.0,
+            "pause_j": 0.7008,
+            "total_j": 2.7506,
+            "push_ms": 10.5,
+            "lag_ms": 6.38,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 3.002,
+              "encode": 27.705,
+              "decision_and_decode": 0.411,
+              "pending": 0.071,
+              "earlier": 1650.413,
+              "updates": 20
+            }
+          },
+          "control": {
+            "stop_ms": 32.54,
+            "pause_ms": 2056.16,
+            "pause_j": 2.4414,
+            "total_j": 4.7977,
+            "push_ms": 6.12,
+            "lag_ms": 11.8,
+            "resume_ms": null,
+            "spinner_samples": 70,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 2.047,
+              "encode": 28.68,
+              "decision_and_decode": 0.85,
+              "pending": 0.066,
+              "earlier": 3940.068,
+              "updates": 36
+            }
+          }
+        },
+        {
+          "case": "soft",
+          "pause_s": 5.0,
+          "overlap": false,
+          "first": "control",
+          "words": 15,
+          "pcm_sha": "52986e7c14962df092a9ecea6ff62fc46d4c2bf213f82fdd30d1df22743d1fc5",
+          "control": {
+            "stop_ms": 19.29,
+            "pause_ms": 1443.65,
+            "pause_j": 2.7954,
+            "total_j": 5.4263,
+            "push_ms": 4.88,
+            "lag_ms": 6.12,
+            "resume_ms": null,
+            "spinner_samples": 70,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 1.798,
+              "encode": 15.39,
+              "decision_and_decode": 1.013,
+              "pending": 0.058,
+              "earlier": 2796.84,
+              "updates": 36
+            }
+          },
+          "quiet": {
+            "stop_ms": 35.79,
+            "pause_ms": 341.42,
+            "pause_j": 0.6471,
+            "total_j": 3.1868,
+            "push_ms": 9.52,
+            "lag_ms": 7.01,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 3.122,
+              "encode": 31.089,
+              "decision_and_decode": 0.812,
+              "pending": 0.05,
+              "earlier": 2025.823,
+              "updates": 20
+            }
+          }
+        },
+        {
+          "case": "late",
+          "pause_s": 5.0,
+          "overlap": true,
+          "first": "quiet",
+          "words": 17,
+          "pcm_sha": "9105bc1cb29df0d1027060085c39605f17717ab9257b9e536987a0b682939cd6",
+          "quiet": {
+            "stop_ms": 90.03,
+            "pause_ms": 334.41,
+            "pause_j": 0.6307,
+            "total_j": 3.0308,
+            "push_ms": 10.68,
+            "lag_ms": 5.32,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "c440ee069c3fdd5980d2d594f182991651055ae08e1cd212df7321ca2cfc3f61",
+            "decision": "score",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 2.821,
+              "encode": 16.415,
+              "decision_and_decode": 69.948,
+              "pending": 0.057,
+              "earlier": 1742.539,
+              "updates": 22
+            }
+          },
+          "control": {
+            "stop_ms": 81.99,
+            "pause_ms": 1469.44,
+            "pause_j": 2.5781,
+            "total_j": 5.4771,
+            "push_ms": 4.97,
+            "lag_ms": 5.11,
+            "resume_ms": null,
+            "spinner_samples": 70,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "c440ee069c3fdd5980d2d594f182991651055ae08e1cd212df7321ca2cfc3f61",
+            "decision": "score",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 7.865,
+              "encode": 16.459,
+              "decision_and_decode": 56.785,
+              "pending": 0.181,
+              "earlier": 2871.765,
+              "updates": 37
+            }
+          }
+        }
+      ],
+      "source_key": "c35b03e02fafc75d2d498338aec10e6a87a81ebe",
+      "outcome": "failed",
+      "unpaired": {
+        "case": "soft-resume",
+        "arm": "control",
+        "seconds": 15.0,
+        "pause": 5.0,
+        "pause_j": 2.1248,
+        "total_j": 5.7157,
+        "pause_ms": 1623.91,
+        "push_ms": 8.5,
+        "stop_ms": 59.49,
+        "lag_ms": 5.17,
+        "resume_ms": 2200,
+        "spinner_samples": 70,
+        "errors": 0,
+        "words": 30,
+        "exact": true,
+        "text_sha": "0d1a68080b8abf88128fc0891bd047bdbcf5d5ecfa085ae9b400ce41b6cc32b0",
+        "pcm_sha": "4b5ede42d9d805b9e40083fe3101a9b7cd2709a355bf0a964619cdd099f3e72d",
+        "decision": "score",
+        "mode": "streamed"
+      }
+    },
+    "ac2": {
+      "base": "b3d98c111b65bbfa3108ebd2aa4ad1323474ea17",
+      "power": "Now drawing from 'AC Power'",
+      "pairs": [
+        {
+          "case": "tail30",
+          "pause_s": 30.0,
+          "overlap": false,
+          "first": "quiet",
+          "words": 15,
+          "pcm_sha": "f18a394c23a3a1583650642b1eb8c94798ab924fbee3912c9448ed9178ce07e0",
+          "quiet": {
+            "stop_ms": 33.38,
+            "pause_ms": 1778.66,
+            "pause_j": 1.4545,
+            "total_j": 3.1588,
+            "push_ms": 62.55,
+            "lag_ms": 5.33,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 3.396,
+              "encode": 28.433,
+              "decision_and_decode": 0.811,
+              "pending": 0.139,
+              "earlier": 3088.231,
+              "updates": 32
+            }
+          },
+          "control": {
+            "stop_ms": 38.26,
+            "pause_ms": 5897.46,
+            "pause_j": 5.6851,
+            "total_j": 6.9904,
+            "push_ms": 31.35,
+            "lag_ms": 5.1,
+            "resume_ms": null,
+            "spinner_samples": 544,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 5.951,
+              "encode": 30.767,
+              "decision_and_decode": 0.422,
+              "pending": 0.352,
+              "earlier": 7228.346,
+              "updates": 83
+            }
+          }
+        },
+        {
+          "case": "tail10",
+          "pause_s": 10.0,
+          "overlap": false,
+          "first": "control",
+          "words": 15,
+          "pcm_sha": "2ea52d1af8393c29285e5b0b920d70a4be5bccd064d1e012a69fff6777dc5cf3",
+          "control": {
+            "stop_ms": 31.68,
+            "pause_ms": 2280.71,
+            "pause_j": 1.821,
+            "total_j": 3.06,
+            "push_ms": 11.49,
+            "lag_ms": 5.46,
+            "resume_ms": null,
+            "spinner_samples": 144,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 7.016,
+              "encode": 22.289,
+              "decision_and_decode": 1.232,
+              "pending": 0.228,
+              "earlier": 3658.55,
+              "updates": 43
+            }
+          },
+          "quiet": {
+            "stop_ms": 31.66,
+            "pause_ms": 642.46,
+            "pause_j": 0.6163,
+            "total_j": 1.8452,
+            "push_ms": 24.5,
+            "lag_ms": 5.92,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 4.113,
+              "encode": 26.483,
+              "decision_and_decode": 0.326,
+              "pending": 0.091,
+              "earlier": 2052.712,
+              "updates": 22
+            }
+          }
+        },
+        {
+          "case": "tail5",
+          "pause_s": 5.0,
+          "overlap": false,
+          "first": "quiet",
+          "words": 15,
+          "pcm_sha": "398da869bcfb06547e579d17455bc2e0e6d88cb08d393a88fea42914d8092944",
+          "quiet": {
+            "stop_ms": 25.78,
+            "pause_ms": 403.3,
+            "pause_j": 0.3161,
+            "total_j": 1.5627,
+            "push_ms": 16.41,
+            "lag_ms": 5.05,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 6.425,
+              "encode": 17.938,
+              "decision_and_decode": 0.406,
+              "pending": 0.174,
+              "earlier": 1759.06,
+              "updates": 20
+            }
+          },
+          "control": {
+            "stop_ms": 24.54,
+            "pause_ms": 1525.65,
+            "pause_j": 1.3625,
+            "total_j": 2.6237,
+            "push_ms": 7.85,
+            "lag_ms": 5.12,
+            "resume_ms": null,
+            "spinner_samples": 70,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 3.424,
+              "encode": 18.939,
+              "decision_and_decode": 1.241,
+              "pending": 0.147,
+              "earlier": 2885.697,
+              "updates": 36
+            }
+          }
+        },
+        {
+          "case": "tail2.5",
+          "pause_s": 2.5,
+          "overlap": false,
+          "first": "control",
+          "words": 15,
+          "pcm_sha": "dda9ee702d993a02e93608eceb5950348af79f417871d1eb8121d186216038d0",
+          "control": {
+            "stop_ms": 22.96,
+            "pause_ms": 753.08,
+            "pause_j": 0.613,
+            "total_j": 1.8361,
+            "push_ms": 5.99,
+            "lag_ms": 5.17,
+            "resume_ms": null,
+            "spinner_samples": 20,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 3.107,
+              "encode": 17.459,
+              "decision_and_decode": 1.361,
+              "pending": 0.104,
+              "earlier": 2084.287,
+              "updates": 26
+            }
+          },
+          "quiet": {
+            "stop_ms": 13.41,
+            "pause_ms": 262.89,
+            "pause_j": 0.3365,
+            "total_j": 1.5863,
+            "push_ms": 11.7,
+            "lag_ms": 5.49,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 1.623,
+              "encode": 10.86,
+              "decision_and_decode": 0.301,
+              "pending": 0.045,
+              "earlier": 1606.281,
+              "updates": 19
+            }
+          }
+        },
+        {
+          "case": "tail4.55",
+          "pause_s": 4.550000000000001,
+          "overlap": false,
+          "first": "quiet",
+          "words": 15,
+          "pcm_sha": "0218f1c2bda6f49f15d3245e60c1d33d91e3c61d1ef0c1622beccb0f74f1cfe1",
+          "quiet": {
+            "stop_ms": 14.03,
+            "pause_ms": 390.36,
+            "pause_j": 0.4029,
+            "total_j": 1.6769,
+            "push_ms": 15.02,
+            "lag_ms": 5.1,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 0.677,
+              "encode": 11.604,
+              "decision_and_decode": 1.029,
+              "pending": 0.054,
+              "earlier": 1738.894,
+              "updates": 20
+            }
+          },
+          "control": {
+            "stop_ms": 22.24,
+            "pause_ms": 1427.8,
+            "pause_j": 1.1598,
+            "total_j": 2.4681,
+            "push_ms": 7.59,
+            "lag_ms": 5.22,
+            "resume_ms": null,
+            "spinner_samples": 61,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 2.661,
+              "encode": 13.496,
+              "decision_and_decode": 0.305,
+              "pending": 5.131,
+              "earlier": 2789.859,
+              "updates": 35
+            }
+          }
+        },
+        {
+          "case": "leading",
+          "pause_s": 5.0,
+          "overlap": false,
+          "first": "control",
+          "words": 15,
+          "pcm_sha": "303af044f9404ed3c157b78ef2a9279c198b45d39a22fe97d9e35a67e9cfe17a",
+          "control": {
+            "stop_ms": 14.52,
+            "pause_ms": 1362.39,
+            "pause_j": 1.5166,
+            "total_j": 3.6579,
+            "push_ms": 7.01,
+            "lag_ms": 6.52,
+            "resume_ms": 200,
+            "spinner_samples": 70,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 1.517,
+              "encode": 11.351,
+              "decision_and_decode": 1.001,
+              "pending": 0.052,
+              "earlier": 3177.185,
+              "updates": 36
+            }
+          },
+          "quiet": {
+            "stop_ms": 21.16,
+            "pause_ms": 52.71,
+            "pause_j": 0.0338,
+            "total_j": 2.2502,
+            "push_ms": 16.11,
+            "lag_ms": 6.37,
+            "resume_ms": 400,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 2.665,
+              "encode": 16.487,
+              "decision_and_decode": 1.264,
+              "pending": 0.097,
+              "earlier": 1830.988,
+              "updates": 19
+            }
+          }
+        },
+        {
+          "case": "mid-sentence",
+          "pause_s": 5.0,
+          "overlap": false,
+          "first": "quiet",
+          "words": 55,
+          "pcm_sha": "e22340af438a30512f018660431e9fc525897662f59622ea2d0068dc29a39a51",
+          "quiet": {
+            "stop_ms": 28.79,
+            "pause_ms": 374.76,
+            "pause_j": 0.5096,
+            "total_j": 6.8267,
+            "push_ms": 38.07,
+            "lag_ms": 5.82,
+            "resume_ms": 1200,
+            "spinner_samples": 16,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "f4f779931835dcca49d83b09b91461559b5f32f50749a0757d7ac31360287adb",
+            "decision": "words",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 4.372,
+              "encode": 20.157,
+              "decision_and_decode": 3.396,
+              "pending": 0.151,
+              "earlier": 5752.385,
+              "updates": 60
+            }
+          },
+          "control": {
+            "stop_ms": 23.6,
+            "pause_ms": 721.47,
+            "pause_j": 0.7363,
+            "total_j": 6.4152,
+            "push_ms": 19.81,
+            "lag_ms": 5.46,
+            "resume_ms": 1200,
+            "spinner_samples": 61,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "f4f779931835dcca49d83b09b91461559b5f32f50749a0757d7ac31360287adb",
+            "decision": "words",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 3.374,
+              "encode": 16.437,
+              "decision_and_decode": 3.034,
+              "pending": 0.104,
+              "earlier": 6086.301,
+              "updates": 63
+            }
+          }
+        },
+        {
+          "case": "garden",
+          "pause_s": 5.0,
+          "overlap": false,
+          "first": "control",
+          "words": 28,
+          "pcm_sha": "a466e164bf46f6d4e2cd3f8fb0d4809540e5003defc0a1deaa32848ed36c99a9",
+          "control": {
+            "stop_ms": 34.66,
+            "pause_ms": 708.31,
+            "pause_j": 0.7211,
+            "total_j": 3.9068,
+            "push_ms": 10.9,
+            "lag_ms": 6.23,
+            "resume_ms": null,
+            "spinner_samples": 61,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "db9f2452b964485b3cf367dd8ad59ac614126a89b55ac5841227e1215a8fe097",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 4.748,
+              "encode": 28.594,
+              "decision_and_decode": 0.424,
+              "pending": 0.191,
+              "earlier": 3922.352,
+              "updates": 43
+            }
+          },
+          "quiet": {
+            "stop_ms": 36.51,
+            "pause_ms": 377.64,
+            "pause_j": 0.3872,
+            "total_j": 3.5122,
+            "push_ms": 23.46,
+            "lag_ms": 5.96,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "db9f2452b964485b3cf367dd8ad59ac614126a89b55ac5841227e1215a8fe097",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 5.3,
+              "encode": 29.892,
+              "decision_and_decode": 0.377,
+              "pending": 0.192,
+              "earlier": 3699.569,
+              "updates": 38
+            }
+          }
+        },
+        {
+          "case": "project",
+          "pause_s": 5.0,
+          "overlap": false,
+          "first": "quiet",
+          "words": 87,
+          "pcm_sha": "0cafb9aa2023780ff0998857c412c6d54c37d6eeca95ab42a78fafccc4404338",
+          "quiet": {
+            "stop_ms": 36.22,
+            "pause_ms": 280.83,
+            "pause_j": 0.2319,
+            "total_j": 18.5516,
+            "push_ms": 51.23,
+            "lag_ms": 6.04,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": false,
+            "text_sha": "05db42b3aaad37ac55e9c41dcef7d7c1bbb8efc29b24c935978c848b02b31a96",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 5.968,
+              "encode": 28.703,
+              "decision_and_decode": 0.461,
+              "pending": 0.283,
+              "earlier": 10048.325,
+              "updates": 77
+            }
+          },
+          "control": {
+            "stop_ms": 22.3,
+            "pause_ms": 1527.32,
+            "pause_j": 3.8777,
+            "total_j": 18.1221,
+            "push_ms": 26.29,
+            "lag_ms": 6.0,
+            "resume_ms": null,
+            "spinner_samples": 70,
+            "errors": 0,
+            "exact": false,
+            "text_sha": "05db42b3aaad37ac55e9c41dcef7d7c1bbb8efc29b24c935978c848b02b31a96",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 2.937,
+              "encode": 17.408,
+              "decision_and_decode": 1.152,
+              "pending": 0.108,
+              "earlier": 10647.654,
+              "updates": 81
+            }
+          }
+        }
+      ],
+      "source_key": "before_gap_fix",
+      "outcome": "completed"
+    },
+    "ac3": {
+      "base": "b3d98c111b65bbfa3108ebd2aa4ad1323474ea17",
+      "power": "Now drawing from 'AC Power'",
+      "pairs": [],
+      "source_key": "b3d98c111b65bbfa3108ebd2aa4ad1323474ea17",
+      "outcome": "failed"
+    },
+    "ac3b": {
+      "base": "b3d98c111b65bbfa3108ebd2aa4ad1323474ea17",
+      "power": "Now drawing from 'AC Power'",
+      "pairs": [
+        {
+          "case": "silent",
+          "pause_s": 5.0,
+          "overlap": false,
+          "first": "quiet",
+          "words": 0,
+          "pcm_sha": "baf1862a3e57a773bc10ba4920cffaa69d698720cf8c6ae105ae307533ba5a29",
+          "quiet": {
+            "stop_ms": 190.02,
+            "pause_ms": 47.17,
+            "pause_j": 0.0433,
+            "total_j": 0.4534,
+            "push_ms": 7.6,
+            "lag_ms": 5.17,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 4,
+            "exact": false,
+            "text_sha": "c7a0e31b37c4add1ec6776412642f6de5a1648b41809988c7391070c4b5d8971",
+            "decision": "whole",
+            "mode": "whole",
+            "unexpected_text": true,
+            "stages_ms": {
+              "encode": 33.368,
+              "prefill": 73.183,
+              "decode": 77.582,
+              "capture_drain": 3.576,
+              "prepared_to_text": 186.32,
+              "pending": 0.067,
+              "earlier": 47.126,
+              "updates": 0
+            }
+          },
+          "control": {
+            "stop_ms": 21.1,
+            "pause_ms": 1331.68,
+            "pause_j": 1.5321,
+            "total_j": 1.5509,
+            "push_ms": 3.39,
+            "lag_ms": 5.33,
+            "resume_ms": null,
+            "spinner_samples": 70,
+            "errors": 5,
+            "exact": false,
+            "text_sha": "ae9b8fc3ad8146fdea27218d9791d893bba86d3cadeafd9843dbf4568fa96090",
+            "decision": "speaker",
+            "mode": "streamed",
+            "unexpected_text": true,
+            "stages_ms": {
+              "capture_drain": 3.349,
+              "encode": 16.234,
+              "decision_and_decode": 0.604,
+              "pending": 0.119,
+              "earlier": 1331.614,
+              "updates": 16
+            }
+          }
+        }
+      ],
+      "source_key": "b3d98c111b65bbfa3108ebd2aa4ad1323474ea17",
+      "outcome": "failed"
+    },
+    "ac4": {
+      "base": "b3d98c111b65bbfa3108ebd2aa4ad1323474ea17",
+      "power": "Now drawing from 'AC Power'",
+      "pairs": [
+        {
+          "case": "mid-sentence",
+          "pause_s": 5.0,
+          "overlap": false,
+          "first": "control",
+          "words": 55,
+          "pcm_sha": "e22340af438a30512f018660431e9fc525897662f59622ea2d0068dc29a39a51",
+          "control": {
+            "stop_ms": 28.91,
+            "pause_ms": 688.59,
+            "pause_j": 0.7217,
+            "total_j": 7.5274,
+            "push_ms": 18.01,
+            "lag_ms": 5.39,
+            "resume_ms": 1200,
+            "spinner_samples": 61,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "f4f779931835dcca49d83b09b91461559b5f32f50749a0757d7ac31360287adb",
+            "decision": "words",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 4.305,
+              "encode": 19.57,
+              "decision_and_decode": 4.083,
+              "pending": 0.171,
+              "earlier": 6085.215,
+              "updates": 63
+            }
+          },
+          "quiet": {
+            "stop_ms": 30.63,
+            "pause_ms": 477.95,
+            "pause_j": 0.3999,
+            "total_j": 6.555,
+            "push_ms": 39.21,
+            "lag_ms": 19.73,
+            "resume_ms": 1200,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "f4f779931835dcca49d83b09b91461559b5f32f50749a0757d7ac31360287adb",
+            "decision": "words",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 3.174,
+              "encode": 24.512,
+              "decision_and_decode": 2.088,
+              "pending": 0.121,
+              "earlier": 6031.186,
+              "updates": 61
+            }
+          }
+        }
+      ],
+      "source_key": "b3d98c111b65bbfa3108ebd2aa4ad1323474ea17",
+      "outcome": "failed",
+      "unpaired": {
+        "case": "tail30",
+        "arm": "quiet",
+        "seconds": 35.0,
+        "pause": 30.0,
+        "pause_j": 1.6884,
+        "total_j": 3.0702,
+        "pause_ms": 1749.46,
+        "push_ms": 64.62,
+        "stop_ms": 38.93,
+        "lag_ms": 5.58,
+        "resume_ms": null,
+        "spinner_samples": 0,
+        "errors": 0,
+        "words": 15,
+        "exact": true,
+        "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+        "pcm_sha": "f18a394c23a3a1583650642b1eb8c94798ab924fbee3912c9448ed9178ce07e0",
+        "decision": "speaker",
+        "mode": "streamed"
+      }
+    },
+    "ac5": {
+      "base": "b3d98c111b65bbfa3108ebd2aa4ad1323474ea17",
+      "power": "Now drawing from 'AC Power'",
+      "pairs": [
+        {
+          "case": "project",
+          "pause_s": 5.0,
+          "overlap": false,
+          "first": "control",
+          "words": 87,
+          "pcm_sha": "0cafb9aa2023780ff0998857c412c6d54c37d6eeca95ab42a78fafccc4404338",
+          "control": {
+            "stop_ms": 22.31,
+            "pause_ms": 1501.3,
+            "pause_j": 3.595,
+            "total_j": 20.9477,
+            "push_ms": 19.46,
+            "lag_ms": 14.22,
+            "resume_ms": null,
+            "spinner_samples": 70,
+            "errors": 0,
+            "exact": false,
+            "text_sha": "05db42b3aaad37ac55e9c41dcef7d7c1bbb8efc29b24c935978c848b02b31a96",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 3.075,
+              "encode": 17.337,
+              "decision_and_decode": 0.991,
+              "pending": 0.137,
+              "earlier": 10293.526,
+              "updates": 80
+            }
+          },
+          "quiet": {
+            "stop_ms": 39.68,
+            "pause_ms": 260.34,
+            "pause_j": 0.3083,
+            "total_j": 14.3466,
+            "push_ms": 47.94,
+            "lag_ms": 10.8,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": false,
+            "text_sha": "05db42b3aaad37ac55e9c41dcef7d7c1bbb8efc29b24c935978c848b02b31a96",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 4.769,
+              "encode": 33.468,
+              "decision_and_decode": 0.405,
+              "pending": 0.257,
+              "earlier": 9408.441,
+              "updates": 76
+            }
+          }
+        }
+      ],
+      "source_key": "b3d98c111b65bbfa3108ebd2aa4ad1323474ea17",
+      "outcome": "completed"
+    },
+    "ac3c": {
+      "base": "b3d98c111b65bbfa3108ebd2aa4ad1323474ea17",
+      "power": "Now drawing from 'AC Power'",
+      "pairs": [
+        {
+          "case": "room",
+          "pause_s": 5.0,
+          "overlap": false,
+          "first": "control",
+          "words": 0,
+          "pcm_sha": "2c4a8dfb3e09556b78b8558f09ebb3efbd9d182d4da2d22efd63789fa9f28c6a",
+          "control": {
+            "stop_ms": 26.37,
+            "pause_ms": 1446.24,
+            "pause_j": 2.1825,
+            "total_j": 2.2082,
+            "push_ms": 2.84,
+            "lag_ms": 10.03,
+            "resume_ms": null,
+            "spinner_samples": 70,
+            "errors": 0,
+            "exact": false,
+            "text_sha": "31ff145d7ee8623012992331a1a8ce02c8d0af41846a079323a5c70daf17b1f5",
+            "decision": "speaker",
+            "mode": "streamed",
+            "unexpected_text": true,
+            "stages_ms": {
+              "capture_drain": 2.627,
+              "encode": 22.031,
+              "decision_and_decode": 0.918,
+              "pending": 0.106,
+              "earlier": 1446.185,
+              "updates": 16
+            }
+          },
+          "quiet": {
+            "stop_ms": 207.4,
+            "pause_ms": 517.11,
+            "pause_j": 0.6882,
+            "total_j": 0.9956,
+            "push_ms": 7.51,
+            "lag_ms": 10.79,
+            "resume_ms": null,
+            "spinner_samples": 13,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "decision": "whole",
+            "mode": "whole",
+            "unexpected_text": false,
+            "stages_ms": {
+              "encode": 15.918,
+              "prefill": 73.008,
+              "decode": 9.483,
+              "capture_drain": 106.07,
+              "prepared_to_text": 101.076,
+              "pending": 0.16,
+              "earlier": 517.075,
+              "updates": 4
+            }
+          }
+        },
+        {
+          "case": "late",
+          "pause_s": 5.0,
+          "overlap": false,
+          "first": "quiet",
+          "words": 17,
+          "pcm_sha": "9105bc1cb29df0d1027060085c39605f17717ab9257b9e536987a0b682939cd6",
+          "quiet": {
+            "stop_ms": 83.98,
+            "pause_ms": 398.04,
+            "pause_j": 0.3167,
+            "total_j": 1.8418,
+            "push_ms": 18.46,
+            "lag_ms": 10.48,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "c440ee069c3fdd5980d2d594f182991651055ae08e1cd212df7321ca2cfc3f61",
+            "decision": "score",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 6.129,
+              "encode": 20.512,
+              "decision_and_decode": 56.493,
+              "pending": 0.195,
+              "earlier": 1941.879,
+              "updates": 22
+            }
+          },
+          "control": {
+            "stop_ms": 92.21,
+            "pause_ms": 1524.54,
+            "pause_j": 1.2842,
+            "total_j": 2.7954,
+            "push_ms": 8.22,
+            "lag_ms": 14.62,
+            "resume_ms": null,
+            "spinner_samples": 70,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "c440ee069c3fdd5980d2d594f182991651055ae08e1cd212df7321ca2cfc3f61",
+            "decision": "score",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 10.079,
+              "encode": 26.615,
+              "decision_and_decode": 54.642,
+              "pending": 0.219,
+              "earlier": 2978.27,
+              "updates": 37
+            }
+          }
+        },
+        {
+          "case": "soft-resume",
+          "pause_s": 5.0,
+          "overlap": false,
+          "first": "control",
+          "words": 30,
+          "pcm_sha": "4b5ede42d9d805b9e40083fe3101a9b7cd2709a355bf0a964619cdd099f3e72d",
+          "control": {
+            "stop_ms": 71.88,
+            "pause_ms": 1548.72,
+            "pause_j": 1.2673,
+            "total_j": 3.6063,
+            "push_ms": 11.08,
+            "lag_ms": 10.05,
+            "resume_ms": 2200,
+            "spinner_samples": 70,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "0d1a68080b8abf88128fc0891bd047bdbcf5d5ecfa085ae9b400ce41b6cc32b0",
+            "decision": "score",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 6.877,
+              "encode": 29.173,
+              "decision_and_decode": 34.698,
+              "pending": 0.267,
+              "earlier": 3753.391,
+              "updates": 43
+            }
+          },
+          "quiet": {
+            "stop_ms": 65.01,
+            "pause_ms": 392.95,
+            "pause_j": 0.366,
+            "total_j": 2.9741,
+            "push_ms": 23.82,
+            "lag_ms": 14.79,
+            "resume_ms": 2200,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "0d1a68080b8abf88128fc0891bd047bdbcf5d5ecfa085ae9b400ce41b6cc32b0",
+            "decision": "score",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 6.201,
+              "encode": 21.763,
+              "decision_and_decode": 36.001,
+              "pending": 0.247,
+              "earlier": 2959.167,
+              "updates": 31
+            }
+          }
+        },
+        {
+          "case": "continuous",
+          "pause_s": 0.0,
+          "overlap": false,
+          "first": "quiet",
+          "words": 28,
+          "pcm_sha": "ee7ae10e1fa8a5c41ab2167329025c41dd7d140f42a12a33612003a13d18ddf3",
+          "quiet": {
+            "stop_ms": 30.24,
+            "pause_ms": 0,
+            "pause_j": 0.0,
+            "total_j": 2.9668,
+            "push_ms": 14.88,
+            "lag_ms": 10.3,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "db9f2452b964485b3cf367dd8ad59ac614126a89b55ac5841227e1215a8fe097",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 4.299,
+              "encode": 24.697,
+              "decision_and_decode": 0.331,
+              "pending": 0.171,
+              "earlier": 3181.789,
+              "updates": 35
+            }
+          },
+          "control": {
+            "stop_ms": 29.77,
+            "pause_ms": 0,
+            "pause_j": 0.0,
+            "total_j": 2.9981,
+            "push_ms": 6.19,
+            "lag_ms": 11.42,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "db9f2452b964485b3cf367dd8ad59ac614126a89b55ac5841227e1215a8fe097",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 4.305,
+              "encode": 24.178,
+              "decision_and_decode": 0.336,
+              "pending": 0.187,
+              "earlier": 3290.319,
+              "updates": 36
+            }
+          }
+        },
+        {
+          "case": "noise",
+          "pause_s": 5.0,
+          "overlap": false,
+          "first": "control",
+          "words": 15,
+          "pcm_sha": "85d865b43f1872192e292abd65a61c7d531c090ede8ac6018f3552ea15f3e783",
+          "control": {
+            "stop_ms": 24.38,
+            "pause_ms": 1642.99,
+            "pause_j": 1.2969,
+            "total_j": 2.5215,
+            "push_ms": 7.9,
+            "lag_ms": 10.29,
+            "resume_ms": null,
+            "spinner_samples": 70,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 3.741,
+              "encode": 18.32,
+              "decision_and_decode": 1.18,
+              "pending": 0.181,
+              "earlier": 3024.789,
+              "updates": 36
+            }
+          },
+          "quiet": {
+            "stop_ms": 26.29,
+            "pause_ms": 410.39,
+            "pause_j": 0.2879,
+            "total_j": 1.5791,
+            "push_ms": 16.81,
+            "lag_ms": 10.18,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 2.819,
+              "encode": 22.325,
+              "decision_and_decode": 0.528,
+              "pending": 0.066,
+              "earlier": 1775.598,
+              "updates": 20
+            }
+          }
+        },
+        {
+          "case": "tail2",
+          "pause_s": 2.0,
+          "overlap": false,
+          "first": "quiet",
+          "words": 15,
+          "pcm_sha": "259249c46d71b4084fa8d9a1c185cabf73b5a9bc3db2c5a5ff7cdbe71463e921",
+          "quiet": {
+            "stop_ms": 34.82,
+            "pause_ms": 167.26,
+            "pause_j": 0.1133,
+            "total_j": 1.4503,
+            "push_ms": 10.94,
+            "lag_ms": 10.04,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 5.338,
+              "encode": 27.638,
+              "decision_and_decode": 1.061,
+              "pending": 0.08,
+              "earlier": 1500.387,
+              "updates": 18
+            }
+          },
+          "control": {
+            "stop_ms": 26.38,
+            "pause_ms": 658.83,
+            "pause_j": 0.4789,
+            "total_j": 1.6649,
+            "push_ms": 5.36,
+            "lag_ms": 10.57,
+            "resume_ms": null,
+            "spinner_samples": 10,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 4.853,
+              "encode": 19.304,
+              "decision_and_decode": 1.075,
+              "pending": 0.162,
+              "earlier": 2066.124,
+              "updates": 24
+            }
+          }
+        },
+        {
+          "case": "soft",
+          "pause_s": 5.0,
+          "overlap": false,
+          "first": "control",
+          "words": 15,
+          "pcm_sha": "52986e7c14962df092a9ecea6ff62fc46d4c2bf213f82fdd30d1df22743d1fc5",
+          "control": {
+            "stop_ms": 15.73,
+            "pause_ms": 1578.86,
+            "pause_j": 1.175,
+            "total_j": 2.4592,
+            "push_ms": 7.99,
+            "lag_ms": 10.05,
+            "resume_ms": null,
+            "spinner_samples": 70,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 1.627,
+              "encode": 12.334,
+              "decision_and_decode": 1.137,
+              "pending": 0.049,
+              "earlier": 2945.812,
+              "updates": 36
+            }
+          },
+          "quiet": {
+            "stop_ms": 28.6,
+            "pause_ms": 413.59,
+            "pause_j": 0.2798,
+            "total_j": 1.5834,
+            "push_ms": 16.45,
+            "lag_ms": 10.93,
+            "resume_ms": null,
+            "spinner_samples": 0,
+            "errors": 0,
+            "exact": true,
+            "text_sha": "6cc1444b94f90405efb9f3cd84a0fd78a98577299c6a17d85ab306f32015f1ea",
+            "decision": "speaker",
+            "mode": "streamed",
+            "stages_ms": {
+              "capture_drain": 4.001,
+              "encode": 23.524,
+              "decision_and_decode": 0.371,
+              "pending": 0.075,
+              "earlier": 1793.157,
+              "updates": 20
+            }
+          }
+        }
+      ],
+      "source_key": "b3d98c111b65bbfa3108ebd2aa4ad1323474ea17",
+      "outcome": "completed"
+    }
+  },
+  "sources": {
+    "b3d98c111b65bbfa3108ebd2aa4ad1323474ea17": {
+      "scripts/nemo_fast/helper.py": "f33a6bf1e479ad8b7f163bc9daf74fdb226c939984c51ecf12448baa96c34baf",
+      "scripts/nemo_fast/live.py": "95ed512bbde08c1bcfd98c5bbbe795c910dac658840deb32acdfae3398a22234",
+      "scripts/nemo_fast/rolling.py": "d85973a725ba0416ff401195d53690cfe21cbd33c954bd2a55571d7f1d287f09"
+    },
+    "c35b03e02fafc75d2d498338aec10e6a87a81ebe": {
+      "scripts/nemo_fast/helper.py": "f04e19334bdab45fdae154c01c5c65c7a0221cf2ef53b5c80d7ecf66ba4e7f7c",
+      "scripts/nemo_fast/live.py": "e5495fab909c40eab404c418dc374d1146a91aa32ec19a23b4eb9b7c3b6354f9",
+      "scripts/nemo_fast/rolling.py": "d85973a725ba0416ff401195d53690cfe21cbd33c954bd2a55571d7f1d287f09"
+    },
+    "before_gap_fix": {
+      "scripts/nemo_fast/helper.py": "f33a6bf1e479ad8b7f163bc9daf74fdb226c939984c51ecf12448baa96c34baf",
+      "scripts/nemo_fast/live.py": "8a2aeb15612928189095549c0d7f0cd7ea2c6c9b3697b407777fc16dfadaa51a",
+      "scripts/nemo_fast/rolling.py": "d85973a725ba0416ff401195d53690cfe21cbd33c954bd2a55571d7f1d287f09"
+    }
+  },
+  "panels": {
+    "control": {
+      "quiet": false,
+      "exact": true,
+      "seconds": 10.0,
+      "pending_ms": 0.04983297549188137,
+      "stop_to_text_ms": 16.040167,
+      "updates": 36,
+      "work_ms": 2787.1243751142174,
+      "frames": 262,
+      "spinner": [
+        [
+          0.000473,
+          "false"
+        ],
+        [
+          0.507939,
+          "true"
+        ]
+      ]
+    },
+    "app": {
+      "quiet": true,
+      "exact": true,
+      "seconds": 10.0,
+      "pending_ms": 0.051083043217659,
+      "stop_to_text_ms": 21.943542,
+      "updates": 20,
+      "work_ms": 1747.7099152747542,
+      "frames": 259,
+      "spinner": [
+        [
+          0.000474,
+          "false"
+        ],
+        [
+          0.986838,
+          "true"
+        ],
+        [
+          5.979805,
+          "false"
+        ]
+      ]
+    },
+    "new-control": {
+      "quiet": false,
+      "exact": true,
+      "seconds": 10.0,
+      "pending_ms": 0.2811660524457693,
+      "stop_to_text_ms": 24.691625,
+      "updates": 36,
+      "work_ms": 3012.48424698133,
+      "frames": 262,
+      "spinner": [
+        [
+          0.000604,
+          "false"
+        ],
+        [
+          0.514274,
+          "true"
+        ]
+      ]
+    },
+    "new-app": {
+      "quiet": true,
+      "exact": true,
+      "seconds": 10.0,
+      "pending_ms": 0.37350005004554987,
+      "stop_to_text_ms": 31.279208000000004,
+      "updates": 20,
+      "work_ms": 1781.1726657673717,
+      "frames": 256,
+      "spinner": [
+        [
+          0.000673,
+          "false"
+        ],
+        [
+          0.991678,
+          "true"
+        ],
+        [
+          5.969668,
+          "false"
+        ]
+      ]
+    },
+    "interrupt": {
+      "quiet": true,
+      "exact": true,
+      "seconds": 7.3,
+      "pending_ms": 19.682792015373707,
+      "stop_to_text_ms": 40.39125,
+      "updates": 19,
+      "work_ms": 1579.4219991657883,
+      "frames": 189,
+      "spinner": [
+        [
+          0.000668,
+          "false"
+        ],
+        [
+          0.99814,
+          "true"
+        ],
+        [
+          5.975068,
+          "false"
+        ]
+      ],
+      "relative_ms": {
+        "preview_stop_requested": 0.0,
+        "final_queued": 0.098,
+        "preview_stop_observed": 19.206,
+        "preview_exited": 19.595,
+        "final_started": 19.654,
+        "final_finished": 39.315
+      }
+    },
+    "mid-panel": {
+      "quiet": true,
+      "exact": true,
+      "seconds": 25.0,
+      "pending_ms": 0.1693330705165863,
+      "stop_to_text_ms": 27.808208,
+      "updates": 61,
+      "work_ms": 5594.033334753476,
+      "frames": 653,
+      "spinner": [
+        [
+          0.000646,
+          "false"
+        ],
+        [
+          0.995427,
+          "true"
+        ],
+        [
+          11.081749,
+          "false"
+        ],
+        [
+          15.048477,
+          "true"
+        ]
+      ]
+    }
+  },
+  "scoring": "Original ASCII word counts preserved. For zero-reference cases use unexpected_text, derived from the exact empty reference. The updated runner counts Unicode words.",
+  "no_speech_app": {
+    "zero": {
+      "rejected_before_final": true,
+      "unexpected_text": false,
+      "unicode_words": 0,
+      "text_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "room-control": {
+      "rejected_before_final": false,
+      "unexpected_text": true,
+      "unicode_words": 2,
+      "text_sha": "31ff145d7ee8623012992331a1a8ce02c8d0af41846a079323a5c70daf17b1f5"
+    },
+    "room-app": {
+      "rejected_before_final": false,
+      "unexpected_text": true,
+      "unicode_words": 2,
+      "text_sha": "7f86a88a2ddf9024efd380a080bd5df93936edb17cb456659f8b752a7b2bafa0"
+    }
+  }
+}

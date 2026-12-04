@@ -1,5 +1,6 @@
 """One inference owner. Stop queues immediately, then waits behind any running preview."""
 
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import json
@@ -26,6 +27,7 @@ def stage(event, session):
 
 FIRST_PREVIEW_MS = 1000
 WINDOW_SECONDS = 100
+QUIET_REFRESH_SECONDS = 2
 
 
 def quiet_cut(pcm, rate, start_ms, end_ms):
@@ -57,6 +59,39 @@ def slot(ms):
     return ms // 500 * 500
 
 
+class SpeechActivity:
+    """Gate speculative work only. Every sample still reaches Stop."""
+
+    def __init__(self, rate):
+        self.window = max(1, rate // 50)
+        self.scanned = 0
+        self.levels = deque(maxlen=50)
+        self.last_voice = None
+        self.rate = rate
+        self.asleep = False
+
+    def observe(self, pcm):
+        # Fixed 20 ms windows make the result independent of transport chunking.
+        # Sample at about 4 kHz for a cheap level estimate on the audio receiver.
+        samples = memoryview(pcm).cast("h")
+        while self.scanned + self.window <= len(samples):
+            end = self.scanned + self.window
+            block = samples[self.scanned:end:max(1, self.rate // 4000)]
+            power = sum(x * x for x in block) / len(block)
+            self.levels.append(power)
+            # Adapt to steady room noise. Err toward extra previews on loud input.
+            floor = min(self.levels) if len(self.levels) == 50 else 0
+            active = self.last_voice is not None and end - self.last_voice < self.rate // 5
+            threshold = max(16 ** 2, min(750 ** 2, floor * (3 if active else 6)))
+            if power >= threshold:
+                self.last_voice = end
+            self.scanned = end
+
+    def settled(self, previous_end):
+        # Allow a trailing preview with at least 350 ms of right context.
+        return self.last_voice is None or previous_end >= self.last_voice + self.rate * 35 // 100
+
+
 @dataclass
 class Recording:
     rate: int
@@ -73,6 +108,9 @@ class Recording:
     disabled: bool = False
     show_draft: bool = False
     draft: str = ""
+    gate: SpeechActivity | None = None
+    visible_work: bool = False
+    submitted_end: int = 0
     offset: int = 0
     completed: list = field(default_factory=list)
 
@@ -93,6 +131,7 @@ class Recording:
 
 class LiveEngine:
     def __init__(self, load):
+        self.quiet_previews = False
         self._lock = Lock()
         self._active = None
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nemo")
@@ -111,13 +150,14 @@ class LiveEngine:
         with self._lock:
             if self._active is not None:
                 raise RuntimeError("A recording is already active")
-            self._active = Recording(sample_rate, show_draft=show_draft, session=session)
+            gate = SpeechActivity(sample_rate) if self.quiet_previews else None
+            self._active = Recording(sample_rate, show_draft=show_draft, session=session, gate=gate)
 
     def draft(self):
         # Only immutable text crosses the worker boundary. Never wait for inference.
         with self._lock:
             r = self._recording()
-            return r.draft, r.pending is not None and not r.pending.done()
+            return r.draft, r.visible_work and r.pending is not None and not r.pending.done()
 
     def push_audio(self, pcm16_le):
         if len(pcm16_le) % 2:
@@ -125,14 +165,49 @@ class LiveEngine:
         with self._lock:
             r = self._recording()
             r.pcm.extend(pcm16_le)
-            elapsed = slot((len(r.pcm) - r.offset) * 500 // r.rate)
-            if elapsed <= r.last or r.disabled:
+            if r.disabled:
+                return
+            ms = (len(r.pcm) - r.offset) * 500 // r.rate
+            elapsed = slot(ms)
+            maintenance = convert_only = False
+            if r.gate is not None:
+                r.gate.observe(r.pcm)
+                if ms >= WINDOW_SECONDS * 1000:
+                    # Bound long recordings even if an entire window is quiet.
+                    maintenance = r.gate.settled(r.submitted_end)
+                elif r.gate.settled(r.submitted_end):
+                    r.gate.asleep = True
+                    # Refresh the acoustic prefix occasionally after speech. The
+                    # cheaper conversion steps in between also stay off the UI.
+                    refresh = (r.gate.last_voice is not None and
+                               len(r.pcm) // 2 - r.submitted_end >= QUIET_REFRESH_SECONDS * r.rate)
+                    elapsed = ms if refresh else ms // 500 * 500
+                    convert_only = not refresh and elapsed > PREPARE_MS
+                    maintenance = True
+                elif r.gate.asleep and ms >= FIRST_PREVIEW_MS:
+                    # Resume on the next chunk, including the gap between 10 and 12 s.
+                    elapsed = ms
+                elif 10000 < ms < 12000 and r.gate.settled(len(r.pcm) // 2):
+                    # Finish the trailing draft now. Waiting for the 12 s slot
+                    # would restart the spinner well into an otherwise quiet pause.
+                    elapsed = ms
+                elif 10000 < ms < 12000 and r.last > 10000:
+                    # Keep following resumed speech until the regular cadence returns.
+                    elapsed = ms // 500 * 500
+            if elapsed <= r.last:
+                return
+            if r.pending is not None and not r.pending.done():
+                if r.gate is None or not r.gate.asleep:
+                    r.last = elapsed
                 return
             r.last = elapsed
-            if r.pending is not None and not r.pending.done():
-                return
             end = r.offset + (elapsed * r.rate // 1000) * 2
-            r.pending = self._pool.submit(self._update, r, bytes(memoryview(r.pcm)[r.offset:end]), elapsed)
+            r.visible_work = r.gate is None or (elapsed != PREPARE_MS and not maintenance)
+            if not convert_only and elapsed != PREPARE_MS:
+                r.submitted_end = end // 2
+                if r.gate is not None:
+                    r.gate.asleep = maintenance
+            r.pending = self._pool.submit(self._update, r, bytes(memoryview(r.pcm)[r.offset:end]), elapsed, convert_only)
 
     def _recording(self):
         if self._active is None:
@@ -158,13 +233,16 @@ class LiveEngine:
             pcm, saved = pcm[cut:], None
         return joined(parts, self._segment(pcm, rate, saved))
 
-    def _update(self, r, pcm, elapsed):
+    def _update(self, r, pcm, elapsed, convert_only):
         if r.stopped():
             stage("preview_skipped", r.session)
             return
         start = perf_counter()
         stage("preview_started", r.session)
         try:
+            if convert_only:
+                r.saved = self._runtime.prepare(pcm, r.rate, r.saved)
+                return
             # Bound model context even during very long dictation. Keep original
             # PCM for the exact prefix check against the authoritative Stop WAV.
             while len(pcm) >= WINDOW_SECONDS * r.rate * 2:
@@ -182,7 +260,7 @@ class LiveEngine:
             new = self._runtime.update(pcm, r.rate, elapsed, r.saved, r.stopped)
             if new is not None:
                 r.saved = new
-                if r.show_draft and not r.stopped():
+                if r.show_draft and r.visible_work and not r.stopped():
                     try:
                         tail = self._runtime.draft(new)
                         text = " ".join([p.text for p in r.completed] + [tail]).strip()
@@ -203,7 +281,7 @@ class LiveEngine:
             log.warning("Preview disabled for this recording (%s).", type(exc).__name__)
         finally:
             stage("preview_exited", r.session)
-            if elapsed != PREPARE_MS:
+            if elapsed != PREPARE_MS and not convert_only:
                 r.updates += 1
             r.earlier_ms += (perf_counter() - start) * 1000
 
