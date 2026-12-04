@@ -14,10 +14,20 @@ Observe == /\ phase \in {"checking","unknown","repair","accessible"}
            /\ UNCHANGED <<grant, oldRow>>
 Remove == /\ phase = "repair" /\ oldRow /\ oldRow' = FALSE
           /\ UNCHANGED <<phase, grant>>
-Enable == /\ phase = "repair" /\ ~oldRow /\ grant' = TRUE
+Ask == /\ phase = "repair" /\ ~grant /\ phase' = "confirm"
+       /\ UNCHANGED <<grant, oldRow>>
+\* Cancel, failed reset, or access already granted while the dialog was open.
+Dismiss == /\ phase = "confirm" /\ phase' = "checking"
+           /\ UNCHANGED <<grant, oldRow>>
+\* Treat the final trust check and scoped reset as one step.
+Reset == /\ phase = "confirm" /\ ~grant
+         /\ phase' = (IF grant THEN "lostGrant" ELSE "checking")
+         /\ oldRow' = FALSE /\ grant' = FALSE
+Enable == /\ phase \in {"repair", "confirm"} /\ ~oldRow /\ grant' = TRUE
           /\ UNCHANGED <<phase, oldRow>>
 Revoke == /\ grant /\ grant' = FALSE /\ phase' = "checking"
           /\ UNCHANGED oldRow
-Next == Launch \/ Observe \/ Remove \/ Enable \/ Revoke
+Next == Launch \/ Observe \/ Remove \/ Ask \/ Dismiss \/ Reset \/ Enable \/ Revoke
 AccessibleRequiresGrant == phase = "accessible" => grant
+PreserveGrant == phase # "lostGrant"
 ====

@@ -155,7 +155,7 @@ nemo install --allow-permission-reset
 nemo
 ```
 
-Open **Setup & Repair** to check access after restarting. If Accessibility looks enabled in System Settings but Nemo remains untrusted, remove Nemo's entry and add the installed app again.
+Open **Setup & Repair** to check access after restarting. If Accessibility looks enabled but Nemo still needs access, choose **Reset Accessibility…** in **Setup & Repair** and confirm. Drag the running app icon into the Accessibility list and turn it on. Nemo checks automatically. The reset affects only Accessibility for copies sharing this bundle ID. If the old row remains, remove it with **−** and add the app again. If controls are locked, contact your administrator.
 
 ## Troubleshooting
 

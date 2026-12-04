@@ -9,14 +9,21 @@ stateDiagram-v2
     Checking --> Unknown: No matching daemon report
     Unknown --> Checking: Retry
     Checking --> Repair: Required access missing
+    Repair --> Confirm: Reset Accessibility
+    Confirm --> Checking: Cancel, failure, or already granted
+    Confirm --> AddApp: Reset succeeds
+    Repair --> AddApp: Remove old row manually
+    AddApp --> Checking: Drag running app and enable it
     Repair --> Checking: Observe grants
     Checking --> Accessible: Daemon confirms access
     Accessible --> Checking: Next upgrade or permission change
 ```
 
-Use an approved Apple identity across builds. The [migration procedure](../../docs/development.md) preserves the two-way designated requirement check. A certificate on the build Mac can sign updates for a work Mac that has no local signing key. An ad hoc update can still require renewed approval.
+Ad hoc upgrades work without a certificate. A stable signing identity can reduce repeated approvals. The [migration procedure](../../docs/development.md) preserves the two-way designated requirement check. A certificate on the build Mac can sign updates for a work Mac that has no local signing key. An ad hoc update can still require renewed approval.
 
-The [install report](../../src/upgrade.rs) checks the running app's identity, active settings and grants. A permissions problem leaves the installed build in place. Deferred installs arrange a check on launch. In Setup & Repair, if the enabled Accessibility entry no longer works, remove it and add the running app again. Nemo observes grants without resetting them.
+The [install report](../../src/upgrade.rs) checks the running app's identity, active settings and grants. A permissions problem leaves the installed build in place. Deferred installs arrange a check on launch. The installer leaves permissions alone. In Setup & Repair, confirm **Reset Accessibility…** to clear the running bundle’s entry, then drag the app back and enable it. If reset fails, remove the old row manually.
+
+The model allows a grant while confirmation is open. Removing the final trust check in `Reset` lets that grant be lost. The model treats the check and reset as atomic. In macOS another process could change access between those calls. The model assumes a failed reset leaves the row unchanged and cannot establish whether management policy permits a new grant.
 
 On the managed Mac, test two distinct signed builds. Grant access once, verify the shortcut, microphone and paste, upgrade again, and repeat without touching System Settings. A matching code requirement alone cannot establish permission continuity.
 

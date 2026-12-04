@@ -29,6 +29,7 @@ pub enum Action {
     RequestMicrophone,
     MicrophoneSettings,
     AccessibilitySettings,
+    ResetAccessibility,
     RevealApp,
     CopyAppPath,
     InputSettings,
@@ -97,6 +98,11 @@ define_class!(
         #[unsafe(method(chooseUpdate:))]
         fn choose_update(&self, _sender: &NSButton) {
             (self.ivars().on_action)(Action::ChooseUpdate);
+        }
+
+        #[unsafe(method(resetAccessibility:))]
+        fn reset_accessibility(&self, _sender: &NSButton) {
+            (self.ivars().on_action)(Action::ResetAccessibility);
         }
 
         #[unsafe(method(revealApp:))]
@@ -187,6 +193,8 @@ struct AccessibilityHelp {
     hint: Retained<NSTextField>,
     reveal: Retained<NSButton>,
     copy_path: Retained<NSButton>,
+    reset: Retained<NSButton>,
+    reset_result: Cell<Option<bool>>,
     requested: Cell<bool>,
     name: String,
 }
@@ -241,7 +249,19 @@ impl AccessibilityHelp {
         };
         copy_path.setFrame(frame(155.0, 95.0, 106.0, 24.0));
         view.addSubview(&copy_path);
+        let reset = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("Reset Accessibility…"),
+                Some(target),
+                Some(sel!(resetAccessibility:)),
+                mtm,
+            )
+        };
+        reset.setFrame(frame(265.0, 93.0, 209.0, 28.0));
+        view.addSubview(&reset);
         let help = Self {
+            reset,
+            reset_result: Cell::new(None),
             app,
             hint,
             reveal,
@@ -254,6 +274,7 @@ impl AccessibilityHelp {
     }
 
     fn set_visible(&self, visible: bool) {
+        self.reset.setHidden(!visible);
         self.app.setHidden(!visible);
         self.hint.setHidden(!visible);
         self.reveal.setHidden(!visible);
@@ -538,6 +559,30 @@ impl Setup {
             .is_some_and(|help| !help.requested.replace(true))
     }
 
+    pub fn reset_accessibility(&self) -> bool {
+        let Some(help) = &self.accessibility_help else {
+            return false;
+        };
+        let alert = NSAlert::new(MainThreadMarker::new().expect("Setup runs on the main thread"));
+        alert.setMessageText(&NSString::from_str("Reset Accessibility for Nemo?"));
+        alert.setInformativeText(&NSString::from_str(
+            "This removes the Accessibility decision for all copies of Nemo with the same bundle ID. You’ll need to add the running app again. Microphone access and other apps are unaffected."
+        ));
+        alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+        alert.addButtonWithTitle(&NSString::from_str("Reset Accessibility"));
+        if alert.runModal() != NSAlertSecondButtonReturn || Snapshot::current().accessibility {
+            return false;
+        }
+        let id = NSBundle::mainBundle()
+            .bundleIdentifier()
+            .map(|id| id.to_string());
+        let cleared = reset_command(id.as_deref())
+            .is_some_and(|mut command| command.status().is_ok_and(|status| status.success()));
+        help.requested.set(true);
+        help.reset_result.set(Some(cleared));
+        true
+    }
+
     pub fn reveal_running_app(&self) {
         if let Some(help) = &self.accessibility_help {
             NSWorkspace::sharedWorkspace()
@@ -755,6 +800,11 @@ impl Setup {
             self.steps[index].render(detail, complete[index], active == Some(index));
         }
 
+        if permissions.accessibility
+            && let Some(help) = &self.accessibility_help
+        {
+            help.reset_result.set(None);
+        }
         self.repair_panel.setHidden(active.is_none());
         self.unavailable_test.setHidden(active.is_none());
         self.test_panel.setHidden(active.is_some());
@@ -843,7 +893,9 @@ impl Setup {
             showing_accessibility_help = accessibility_step;
             help.set_visible(showing_accessibility_help);
             if accessibility_step {
-                let (message, title) = accessibility_prompt_step(&help.name, requested);
+                let (message, title) =
+                    accessibility_prompt_step(&help.name, requested, help.reset_result.get());
+                help.reset.setEnabled(snapshot.activity == Activity::Idle);
                 guidance = message;
                 action = Some((Action::AccessibilitySettings, title));
             }
@@ -855,6 +907,13 @@ impl Setup {
             .ivars()
             .repair
             .set(action.map(|(action, _)| action));
+        let button_y = if showing_accessibility_help {
+            122.0
+        } else {
+            108.0
+        };
+        self.repair_button
+            .setFrame(frame(265.0, button_y, 209.0, 32.0));
         self.repair_button.setHidden(action.is_none());
         if let Some((action, title)) = action {
             let primary = action != Action::CancelDownload;
@@ -1067,18 +1126,29 @@ fn accessibility_step() -> (&'static str, Option<(Action, &'static str)>) {
     )
 }
 
-fn accessibility_prompt_step(name: &str, requested: bool) -> (String, &'static str) {
+fn reset_command(id: Option<&str>) -> Option<std::process::Command> {
+    let id = id.filter(|id| !id.trim().is_empty())?;
+    let mut command = std::process::Command::new("/usr/bin/tccutil");
+    command.args(["reset", "Accessibility", id]);
+    Some(command)
+}
+
+fn accessibility_prompt_step(
+    name: &str,
+    requested: bool,
+    reset: Option<bool>,
+) -> (String, &'static str) {
     let button = if requested {
         "Open Accessibility Settings"
     } else {
         "Enable Accessibility"
     };
-    (
-        format!(
-            "Turn on {name} in Accessibility. If it already looks enabled, select it and click − to remove it. Drag the app below into the list and turn it on. Nemo checks automatically."
-        ),
-        button,
-    )
+    let message = match reset {
+        Some(true) => "Drag the running app below into Accessibility and turn it on. Nemo checks automatically. If the old entry remains, remove it with − and add the app again.".into(),
+        Some(false) => "Nemo couldn’t reset access. Select the old entry and click −. Drag the app below into Accessibility and turn it on. If settings are locked, contact your administrator.".into(),
+        None => format!("Turn on {name} in Accessibility. Already on? Click Reset Accessibility below or use − to remove the old entry. Drag the app below into the list and turn it on. Nemo checks automatically."),
+    };
+    (message, button)
 }
 
 #[cfg(test)]
@@ -1086,18 +1156,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn accessibility_reset_never_targets_all_apps_or_other_permissions() {
+        for id in [None, Some(""), Some(" ")] {
+            assert!(reset_command(id).is_none());
+        }
+        let command = reset_command(Some("computer.nemo.review")).unwrap();
+        assert_eq!(command.get_program(), "/usr/bin/tccutil");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["reset", "Accessibility", "computer.nemo.review"]
+        );
+    }
+
+    #[test]
     fn accessibility_guidance_advances_from_prompt_to_the_named_bundle() {
-        let (first, button) = accessibility_prompt_step("Nemo Review", false);
+        let (first, button) = accessibility_prompt_step("Nemo Review", false, None);
         assert_eq!(button, "Enable Accessibility");
         assert!(first.contains("Nemo Review"));
-        let (fallback, button) = accessibility_prompt_step("Nemo Review", true);
+        let (fallback, button) = accessibility_prompt_step("Nemo Review", true, None);
         assert_eq!(button, "Open Accessibility Settings");
         assert!(fallback.contains("Turn on Nemo Review"));
         for message in [first, fallback] {
+            assert!(message.contains("Reset Accessibility"));
             assert!(message.contains("− to remove"));
             assert!(message.contains("Drag the app below"));
             assert!(message.contains("checks automatically"));
         }
+    }
+
+    #[test]
+    fn reset_requires_a_new_grant_and_explains_manual_recovery_on_failure() {
+        let (cleared, button) = accessibility_prompt_step("Nemo", true, Some(true));
+        assert_eq!(button, "Open Accessibility Settings");
+        assert!(cleared.contains("turn it on"));
+        let (failed, _) = accessibility_prompt_step("Nemo", true, Some(false));
+        assert!(failed.contains("click −"));
+        assert!(failed.contains("administrator"));
     }
 
     #[test]

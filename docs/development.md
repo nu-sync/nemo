@@ -166,7 +166,7 @@ On the first install, one available Apple Development identity is selected autom
 
 After launch, installation reports the running app’s permissions and readiness, including when the installed payload was already current. Missing grants open Setup & Repair. A failed readiness query leaves the verified installation in place and reports that readiness is unverified. Run `nemo upgrade-status` to check again. Installs that defer launch report unchecked permissions when the app is stopped and request a check on the next launch.
 
-If Accessibility looks enabled but Nemo still needs it, select the old entry in System Settings → Privacy & Security → Accessibility and click −. Drag the running app from Setup & Repair into the list and turn it on. Nemo checks every two seconds. If the controls are locked, contact your administrator.
+If Accessibility looks enabled but Nemo still needs access, choose **Reset Accessibility…** in **Setup & Repair** and confirm. Drag the running app icon into the Accessibility list and turn it on. Nemo checks automatically. The reset affects only Accessibility for copies sharing this bundle ID. If the old row remains, remove it with **−** and add the app again. If controls are locked, contact your administrator.
 
 On managed Macs, prefer successive builds from the same approved signer. After migrating, verify shortcut recording and paste, then install a second changed build without allowing a permission reset. Confirm the same grants and repeat the dictation test. A successful signature check alone cannot confirm these permissions.
 

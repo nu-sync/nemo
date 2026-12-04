@@ -1895,6 +1895,14 @@ fn run(mut config: Config) -> Result<()> {
                             Some("permissions".into())
                         }
                     }
+                    ResetAccessibility => {
+                        let reopen = !updating && matches!(state, State::Idle)
+                            && preferences.is_visible(Pane::Setup)
+                            && !permissions::Snapshot::current().accessibility
+                            && setup.reset_accessibility();
+                        next_permissions_check = Instant::now();
+                        reopen.then(|| "permissions".into())
+                    }
                     RevealApp => {
                         setup.reveal_running_app();
                         None
