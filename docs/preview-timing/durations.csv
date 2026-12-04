@@ -1,0 +1,9 @@
+group,clip,recording,seconds,before_ms,after_ms,before_decision,after_decision,before_updates,after_updates,before_preview_ms,after_preview_ms,raw_match,formatted_match,before_errors,after_errors,reference_words
+b,typical-24-design-review,Design review,14.55,24.929417,25.179750,words,words,43,47,3904.574,4390.176,True,True,0,0,39
+a,extended-01-river-restoration,River restoration,15.4,32.099250,26.258958,words,words,44,48,4322.368,4484.515,True,True,0,0,37
+a,extended-06-field-report,Field report,20.4,30.886250,34.050792,words,words,54,58,5619.816,5929.241,True,True,0,0,51
+b,long-04-library-proposal,Library proposal,21.01,25.958333,25.963167,words,words,56,60,5436.812,5802.798,True,True,0,0,51
+b,extended-17-library-proposal,Library proposal,29.02,100.025250,91.655792,score,score,72,76,7725.82,8020.761,True,True,0,0,77
+a,extended-18-river-restoration,River restoration,29.85,31.743708,28.359667,words,words,73,77,7667.044,7996.44,True,True,0,0,81
+a,recipe-prefix,Recipe,45.1,112.921625,104.304917,score,score,104,108,14088.239,14369.584,True,True,0,0,127
+b,design-review-suffix,Design review,45.52,145.243834,149.381667,score,score,105,109,12084.009,12431.884,True,True,1,1,114

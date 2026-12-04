@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="418" viewBox="0 0 840 418" role="img" aria-labelledby="title desc">
+<title id="title">Every wait changed by less than 10 ms</title>
+<desc id="desc">Eight paired replays, shown in four groups of two near 15, 20, 30 and 45 seconds. Each bar is the new Stop-to-formatted-text time minus the original time. Blue bars below zero are faster and gray bars above zero are slower. The same three clips took over 50 milliseconds on both schedules.</desc>
+<rect width="840" height="418" fill="white"/>
+<g font-family="Avenir Next, Arial, sans-serif">
+<text x="48.00" y="55.00" font-size="34" fill="#101828" font-weight="600" text-anchor="start">Every wait changed by less than 10 ms</text>
+<text x="48.00" y="86.00" font-size="20" fill="#566274" font-weight="500" text-anchor="start">Eight paired replays · Stop to formatted text</text>
+<text x="48.00" y="121.00" font-size="16" fill="#566274" font-weight="500" text-anchor="start">Change (ms)</text>
+<path d="M100 340.00H781" stroke="#e6ebf2" stroke-width="1"/>
+<text x="85.00" y="345.00" font-size="15" fill="#566274" font-weight="500" text-anchor="end">−10</text>
+<path d="M100 291.50H781" stroke="#e6ebf2" stroke-width="1"/>
+<text x="85.00" y="296.50" font-size="15" fill="#566274" font-weight="500" text-anchor="end">−5</text>
+<path d="M100 243.00H781" stroke="#aab6c8" stroke-width="1.35"/>
+<text x="85.00" y="248.00" font-size="15" fill="#566274" font-weight="500" text-anchor="end">0</text>
+<path d="M100 194.50H781" stroke="#e6ebf2" stroke-width="1"/>
+<text x="85.00" y="199.50" font-size="15" fill="#566274" font-weight="500" text-anchor="end">+5</text>
+<path d="M100 146.00H781" stroke="#e6ebf2" stroke-width="1"/>
+<text x="85.00" y="151.00" font-size="15" fill="#566274" font-weight="500" text-anchor="end">+10</text>
+<text x="107.00" y="138.00" font-size="14" fill="#566274" font-weight="500" text-anchor="start">Slower</text>
+<text x="107.00" y="358.00" font-size="14" fill="#175ccf" font-weight="500" text-anchor="start">Faster</text>
+<text x="185.00" y="392.00" font-size="18" fill="#101828" font-weight="600" text-anchor="middle">≈15 s</text>
+<rect x="151.00" y="240.57" width="16" height="2.43" rx="1" fill="#75859a"/>
+<text x="159.00" y="230.57" font-size="15" fill="#566274" font-weight="650" text-anchor="middle">+0.3</text>
+<rect x="203.00" y="243.00" width="16" height="56.65" rx="1" fill="#175ccf"/>
+<text x="211.00" y="319.65" font-size="15" fill="#175ccf" font-weight="650" text-anchor="middle">−5.8</text>
+<path d="M269.50 146.00V340.00" stroke="#e6ebf2"/>
+<text x="354.00" y="392.00" font-size="18" fill="#101828" font-weight="600" text-anchor="middle">≈20 s</text>
+<rect x="320.00" y="212.30" width="16" height="30.70" rx="1" fill="#75859a"/>
+<text x="328.00" y="202.30" font-size="15" fill="#566274" font-weight="650" text-anchor="middle">+3.2</text>
+<circle cx="380.00" cy="243.00" r="3.5" fill="white" stroke="#68788e" stroke-width="1.65"/>
+<text x="380.00" y="232.95" font-size="15" fill="#566274" font-weight="650" text-anchor="middle">≈0</text>
+<path d="M438.50 146.00V340.00" stroke="#e6ebf2"/>
+<text x="523.00" y="392.00" font-size="18" fill="#101828" font-weight="600" text-anchor="middle">≈30 s</text>
+<rect x="489.00" y="243.00" width="16" height="81.18" rx="1" fill="#175ccf"/>
+<text x="497.00" y="344.18" font-size="15" fill="#175ccf" font-weight="650" text-anchor="middle">−8.4</text>
+<rect x="541.00" y="243.00" width="16" height="32.83" rx="1" fill="#175ccf"/>
+<text x="549.00" y="295.83" font-size="15" fill="#175ccf" font-weight="650" text-anchor="middle">−3.4</text>
+<path d="M607.50 146.00V340.00" stroke="#e6ebf2"/>
+<text x="692.00" y="392.00" font-size="18" fill="#101828" font-weight="600" text-anchor="middle">≈45 s</text>
+<rect x="658.00" y="243.00" width="16" height="83.58" rx="1" fill="#175ccf"/>
+<text x="666.00" y="346.58" font-size="15" fill="#175ccf" font-weight="650" text-anchor="middle">−8.6</text>
+<rect x="710.00" y="202.86" width="16" height="40.14" rx="1" fill="#75859a"/>
+<text x="718.00" y="192.86" font-size="15" fill="#566274" font-weight="650" text-anchor="middle">+4.1</text>
+</g>
+</svg>

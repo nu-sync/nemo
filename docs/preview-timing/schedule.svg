@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="367" viewBox="0 0 840 367" role="img" aria-labelledby="title desc">
+  <title id="title">Nemo drafts the transcript while you speak</title>
+  <desc id="desc">A dot is a chance to update the draft transcript during continuous speech. Both schedules fully refresh the draft at 12 seconds. Both offer an update every 250 milliseconds from the first draft at 1 second through 10 seconds, and every 500 milliseconds from 12 seconds onward. The old schedule shows a two-second gap. The new schedule adds four chances at 10.25, 10.75, 11.25 and 11.75 seconds.</desc>
+  <rect width="840" height="367" fill="white"/>
+  <g font-family="Avenir Next, Arial, sans-serif">
+    <text x="46" y="54" fill="#101828" font-size="36" font-weight="600">Nemo drafts the transcript while you speak</text>
+    <text x="46" y="87" fill="#566274" font-size="22">Each dot is a chance to update the draft.</text>
+
+    <!-- Recording time runs from 9 to 13 seconds at 160 units per second. -->
+    <rect x="308" y="143" width="320" height="144" rx="4" fill="#eaf2ff"/>
+    <g fill="#566274" font-size="20" font-weight="500" text-anchor="middle">
+      <text x="228" y="126">Every 250 ms</text>
+      <text x="708" y="126">Every 500 ms</text>
+    </g>
+    <g fill="#566274" font-size="20" font-weight="600">
+      <text x="46" y="192">Before</text>
+      <text x="46" y="262">After</text>
+    </g>
+
+    <path d="M148 186H788 M148 256H788" stroke="#aab6c8" stroke-width="2"/>
+    <path d="M308 186H628" stroke="#eaf2ff" stroke-width="4"/>
+    <path d="M308 186H628" stroke="#68788e" stroke-width="2" stroke-dasharray="5 6"/>
+
+    <g fill="white" stroke="#68788e" stroke-width="2">
+      <circle cx="148" cy="186" r="5"/>
+      <circle cx="188" cy="186" r="5"/>
+      <circle cx="228" cy="186" r="5"/>
+      <circle cx="268" cy="186" r="5"/>
+      <circle cx="308" cy="186" r="5"/>
+      <circle cx="628" cy="186" r="5"/>
+      <circle cx="708" cy="186" r="5"/>
+      <circle cx="788" cy="186" r="5"/>
+      <circle cx="148" cy="256" r="5"/>
+      <circle cx="188" cy="256" r="5"/>
+      <circle cx="228" cy="256" r="5"/>
+      <circle cx="268" cy="256" r="5"/>
+      <circle cx="308" cy="256" r="5"/>
+      <circle cx="628" cy="256" r="5"/>
+      <circle cx="708" cy="256" r="5"/>
+      <circle cx="788" cy="256" r="5"/>
+    </g>
+    <g fill="#175ccf" stroke="white" stroke-width="1.4">
+      <circle cx="348" cy="256" r="7.6"/>
+      <circle cx="428" cy="256" r="7.6"/>
+      <circle cx="508" cy="256" r="7.6"/>
+      <circle cx="588" cy="256" r="7.6"/>
+    </g>
+    <g fill="#566274" font-size="20" font-weight="600" text-anchor="middle">
+      <text x="468" y="171">No updates for 2 seconds</text>
+      <text x="468" y="239" fill="#175ccf">4 new chances to update</text>
+    </g>
+    <g fill="#566274" font-size="20" text-anchor="middle">
+      <text x="148" y="315">9 s</text>
+      <text x="308" y="315">10 s</text>
+      <text x="468" y="315">11 s</text>
+      <text x="628" y="315">12 s</text>
+      <text x="628" y="340" font-size="18">Full refresh</text>
+      <text x="788" y="315">13 s</text>
+    </g>
+  </g>
+</svg>
