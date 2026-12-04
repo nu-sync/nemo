@@ -1,0 +1,15 @@
+#!/bin/bash
+set -eo pipefail
+
+# xtask invokes $CARGO for metadata, Clippy, tests and release builds.
+# On those calls let mbx find real Cargo on PATH to avoid recursion.
+if [[ ${CARGO:-} == "$0" ]]; then
+    unset CARGO
+    exec mbx "$@"
+fi
+
+# Ask Cargo for the executable so custom target directories also work.
+binary=$(mbx build --locked -p xtask --message-format=json-render-diagnostics |
+    jq -er 'select(.reason == "compiler-artifact" and .target.name == "xtask" and .executable) | .executable')
+export CARGO="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+exec "$binary" "$@"
