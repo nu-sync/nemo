@@ -2,7 +2,7 @@
 
 Nemo is a dictation app for Apple Silicon Macs. Tap **right Option** to speak, watch the draft appear, then tap again to paste wherever you’re typing. After the initial model download, everything runs offline on your Mac. No account or API key required.
 
-https://github.com/user-attachments/assets/eb9d5ff6-bb9c-455f-a442-fd7ac8f5c8f8
+https://github.com/user-attachments/assets/1ce9dac8-0c26-440b-b558-af4a4a7a6c25
 
 [MP4](docs/images/live-dictation.mp4) · [View the GIF](docs/images/live-dictation.gif)
 
