@@ -59,6 +59,8 @@ class Engine:
         if not Path(pipeline.__file__).is_relative_to(path):
             raise RuntimeError("Restart the process to use a different Divergent runtime")
         backend = pipeline.Transcriber(model_path=path)
+        from .selection import wired_limit
+        backend.nemo_wired_limit = wired_limit(mx)
         if backend.spec is None or backend.spec.k != 1:
             raise RuntimeError("Expected verified depth-one MTP")
         return backend

@@ -1,9 +1,11 @@
-"""M5 Metal kernels for the pinned affine three-bit expert matrices.
+"""Routed Metal projections for the pinned affine three-bit expert matrices.
 
-One 16 by 16 tile occupies 96 bytes. Each SIMD lane owns two rows of four
-codes. The original weights remain available for ordinary depth-one decoding.
+In the M5 packed layout one 16 by 16 tile occupies 96 bytes. Each SIMD lane
+owns two rows of four codes. The direct reader uses the GPU's coordinates
+and the original weights used by ordinary depth-one decoding.
 """
 from functools import lru_cache
+from typing import NamedTuple
 
 
 _COORDS = """
@@ -38,10 +40,24 @@ _TILES = """
         tiles[ids[i] + j/16] = (j << 5) | min(16u, end-j);
 """
 
-_PROJECT = """
+_OP = """
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 16, false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto a = op.template get_left_input_cooperative_tensor<T,T,float>();
+    auto b = op.template get_right_input_cooperative_tensor<T,T,float>();
+    auto c = op.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(a)>, metal::remove_addrspace_t<decltype(b)>, float>();
+"""
+
+_TILE = """
     const uint tile = tiles[threadgroup_position_in_grid.y];
     if (!tile) return;
     const uint first = tile >> 5, count = tile & 31;
+"""
+
+_PROJECT = _TILE + """
     const uint lane = thread_index_in_simdgroup;
 """ + _COORDS + """
     const uint col = threadgroup_position_in_grid.x * 32;
@@ -51,14 +67,7 @@ _PROJECT = """
         uint r = first + min(cy + 8*j, count-1);
         xr[j] = Gather ? order[r]/Width : r;
     }
-    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        16, 32, 16, false, true, true,
-        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
-    auto a = op.template get_left_input_cooperative_tensor<T,T,float>();
-    auto b = op.template get_right_input_cooperative_tensor<T,T,float>();
-    auto c = op.template get_destination_cooperative_tensor<
-        metal::remove_addrspace_t<decltype(a)>, metal::remove_addrspace_t<decltype(b)>, float>();
+""" + _OP + """
     for (int j = 0; j < 16; ++j) c[j] = 0.f;
     for (uint k = 0; k < K; k += 64) {
         float scale[4], bias[4];
@@ -91,6 +100,85 @@ _PROJECT = """
 """
 
 
+# Probe the same descriptor, types and SIMD width used by the packed kernel.
+# The transposed right operand indexes (k, n), the destination indexes (n, m).
+_LAYOUT = _OP + """
+    const uint lane = thread_index_in_simdgroup;
+""" + _COORDS + """
+    bool ok = a.get_capacity() == 8 && b.get_capacity() == 16 && c.get_capacity() == 16;
+    for (ushort i = 0; ok && i < 16; ++i) {
+        const uint x = cx + i%4, y = cy + 8*((i/4)%2), half_tile = 16*(i/8);
+        if (!b.is_valid_element(i) || !c.is_valid_element(i)) { ok = false; break; }
+        auto bi = b.get_multidimensional_index(i);
+        auto ci = c.get_multidimensional_index(i);
+        ok = bi[0] == x && bi[1] == y+half_tile && ci[0] == x+half_tile && ci[1] == y;
+        if (i < 8) {
+            if (!a.is_valid_element(i)) { ok = false; break; }
+            auto ai = a.get_multidimensional_index(i);
+            ok = ok && ai[0] == x && ai[1] == y;
+        }
+    }
+    matches[lane] = ok;
+"""
+
+_DIRECT = _TILE + _OP + """
+    const uint col = threadgroup_position_in_grid.x * 32;
+    const uint base = ids[first]*N + col;
+    const device ushort* words = reinterpret_cast<const device ushort*>(packed);
+    for (ushort i = 0; i < c.get_capacity(); ++i)
+        if (c.is_valid_element(i)) c[i] = 0.f;
+    for (uint k = 0; k < K; k += 16) {
+        for (ushort i = 0; i < a.get_capacity(); ++i) {
+            if (!a.is_valid_element(i)) continue;
+            auto pos = a.get_multidimensional_index(i);
+            uint r = first + min(uint(pos[1]), count-1);
+            uint row = Gather ? order[r]/Width : r;
+            a[i] = x[row*K + k + pos[0]];
+        }
+        for (ushort i = 0; i < b.get_capacity(); ++i) {
+            if (!b.is_valid_element(i)) continue;
+            auto pos = b.get_multidimensional_index(i);
+            uint row = base + pos[1];
+            uint g = row*(K/64) + k/64;
+            // Each 16-code window occupies three halfwords. Read the first
+            // or last two, including at the very end of the final row.
+            uint skip = pos[0]/8;
+            uint at = row*(K*3/16) + (k/16)*3 + skip;
+            uint bits = uint(words[at]) | (uint(words[at+1]) << 16);
+            uint code = (bits >> (3*pos[0] - 16*skip)) & 7;
+            b[i] = T(float(code)*float(scales[g]) + float(biases[g]));
+        }
+        op.run(a, b, c);
+    }
+    for (ushort i = 0; i < c.get_capacity(); ++i) {
+        if (!c.is_valid_element(i)) continue;
+        auto pos = c.get_multidimensional_index(i);
+        if (uint(pos[1]) < count)
+            out[(first+pos[1])*N + col+pos[0]] = T(c[i]);
+    }
+"""
+
+_HEADER = "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+
+
+def packed_layout_matches():
+    import mlx.core as mx
+
+    probe = mx.fast.metal_kernel(name="nf_layout", input_names=["dummy"], output_names=["matches"],
+                                 source=_LAYOUT, header=_HEADER)
+    matches, = probe(inputs=[mx.zeros((1,))], template=[("T", mx.bfloat16)],
+                     output_shapes=[(32,)], output_dtypes=[mx.uint32],
+                     grid=(32, 1, 1), threadgroup=(32, 1, 1))
+    return bool(mx.all(matches == 1).item())
+
+
+class Kernels(NamedTuple):
+    pack: object
+    tiles: object
+    packed: object
+    direct: object
+
+
 @lru_cache(None)
 def kernels():
     import mlx.core as mx
@@ -99,21 +187,33 @@ def kernels():
         return mx.fast.metal_kernel(name="nf_"+name, input_names=inputs.split(), output_names=[output],
                                     source=source, header=header)
 
-    return (make("pack", "words", "packed", _PACK),
-            make("dynamic_tiles", "ids", "tiles", "const uint M = uint(ids_shape[0]);\n" + _TILES),
-            make("routed_project", "x order ids tiles packed scales biases", "out", _PROJECT,
-                 "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"))
+    inputs = "x order ids tiles packed scales biases"
+    return Kernels(
+        make("pack", "words", "packed", _PACK),
+        make("dynamic_tiles", "ids", "tiles", "const uint M = uint(ids_shape[0]);\n" + _TILES),
+        make("routed_project", inputs, "out", _PROJECT, _HEADER),
+        make("direct_project", inputs, "out", _DIRECT, _HEADER),
+    )
+
+
+def validate(w):
+    import mlx.core as mx
+
+    k = w.scales.shape[-1]*64
+    if (w.bits != 3 or w.group_size != 64 or w.mode != "affine" or "bias" in w
+            or w.weight.ndim != 3 or w.weight.shape[:-1] != w.scales.shape[:-1]
+            or w.scales.shape != w.biases.shape or w.weight.shape[-1]*32 != 3*k
+            or w.weight.shape[1] % 32 or w.weight.dtype != mx.uint32):
+        raise ValueError("Expected the aligned, bias-free three-bit projection")
 
 
 def pack(w):
     import mlx.core as mx
 
+    validate(w)
     k = w.scales.shape[-1]*64
-    if (w.bits != 3 or w.group_size != 64 or w.mode != "affine" or "bias" in w
-            or w.weight.shape[-1]*32 != 3*k or w.weight.shape[1] % 32 or w.weight.dtype != mx.uint32):
-        raise ValueError("Expected the aligned, bias-free three-bit projection")
-    return kernels()[0](inputs=[w.weight], template=[("K", k)], output_shapes=[(w.weight.nbytes,)],
-                        output_dtypes=[mx.uint8], grid=(w.weight.nbytes//3, 1, 1), threadgroup=(128, 1, 1))[0]
+    return kernels().pack(inputs=[w.weight], template=[("K", k)], output_shapes=[(w.weight.nbytes,)],
+                          output_dtypes=[mx.uint8], grid=(w.weight.nbytes//3, 1, 1), threadgroup=(128, 1, 1))[0]
 
 
 def tiles(ids, groups):
@@ -121,16 +221,18 @@ def tiles(ids, groups):
 
     if not 0 < ids.size < 1 << 26:
         raise ValueError("Invalid route count")
-    return kernels()[1](inputs=[ids], output_shapes=[(groups+(ids.size+15)//16,)],
-                        output_dtypes=[mx.uint32], grid=(ids.size, 1, 1), threadgroup=(128, 1, 1), init_value=0)[0]
+    return kernels().tiles(inputs=[ids], output_shapes=[(groups+(ids.size+15)//16,)],
+                           output_dtypes=[mx.uint32], grid=(ids.size, 1, 1), threadgroup=(128, 1, 1), init_value=0)[0]
 
 
 def project(w, packed, x, order, ids, blocks, gather, width):
     n = w.weight.shape[1]
-    return kernels()[2](inputs=[x, order, ids, blocks, packed, w.scales, w.biases],
-                        template=[("T", x.dtype), ("K", x.shape[-1]), ("N", n), ("Gather", gather), ("Width", width)],
-                        output_shapes=[(ids.size, 1, n)], output_dtypes=[x.dtype],
-                        grid=(n, blocks.size, 1), threadgroup=(32, 1, 1))[0]
+    kernel = kernels().direct if packed is None else kernels().packed
+    weights = w.weight if packed is None else packed
+    return kernel(inputs=[x, order, ids, blocks, weights, w.scales, w.biases],
+                  template=[("T", x.dtype), ("K", x.shape[-1]), ("N", n), ("Gather", gather), ("Width", width)],
+                  output_shapes=[(ids.size, 1, n)], output_dtypes=[x.dtype],
+                  grid=(n, blocks.size, 1), threadgroup=(32, 1, 1))[0]
 
 
 def apply(m, weights, x, routes):
@@ -138,6 +240,8 @@ def apply(m, weights, x, routes):
     from mlx_audio.lm.models.switch_layers import _scatter_unsort
 
     width = routes.shape[-1]
+    if x.dtype != mx.bfloat16:
+        raise ValueError("Expected verified BF16 expert inputs")
     if width not in (3, 6) or x.size // x.shape[-1] * width != routes.size:
         raise ValueError("Invalid expert routing")
     flat = routes.flatten()
@@ -171,19 +275,20 @@ def reroute(gate, x, first, keep):
                                gate.routed_scaling_factor, gate.norm_topk_prob)
 
 
-def build(tr):
+def build(tr, info=None):
+    """An unavailable optimization must still allow rolling inference."""
     import mlx.core as mx
+    from . import selection
 
-    bank = {}
-    for block in tr.spec.bb.layers:
-        if block.block_type != "E":
-            continue
-        layer = block.mixer.switch_mlp
-        if layer.fc1.bits == layer.fc2.bits == 3:
-            weights = pack(layer.fc1), pack(layer.fc2)
-            mx.eval(*weights)
-            bank[id(layer)] = weights
-    return bank
+    if info is None:
+        info = {}
+    try:
+        return selection.prepare(tr, info)
+    except Exception as exc:
+        info.update(selected="mlx", packed_bytes=0, error=type(exc).__name__)
+    # Leave the exception scope first so the traceback releases partial arrays.
+    mx.clear_cache()
+    return {}
 
 
 def experts(moe, x, bank, *, narrow, final):
@@ -204,8 +309,8 @@ def experts(moe, x, bank, *, narrow, final):
     if moe.moe_latent_size is not None:
         x = moe.fc1_latent_proj(x)
     layer = moe.switch_mlp
-    packed = bank.get(id(layer))
-    y = apply(layer, packed, x, ids) if packed else layer(x, ids)
+    weights = bank.get(id(layer))
+    y = apply(layer, weights, x, ids) if weights is not None else layer(x, ids)
     y = (y * scores[..., None]).sum(axis=-2).astype(y.dtype)
     if moe.moe_latent_size is not None:
         y = moe.fc2_latent_proj(y)

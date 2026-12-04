@@ -12,6 +12,10 @@ the ending against the complete recording, corrects uncertain text and sends
 one transcript to the focused app. A short request can finish in milliseconds
 when the draft is already right. Cold starts and corrections take longer.
 
+Nemo Fast streams on all supported Macs. It uses native MLX for expert
+layers by default. On M5 Max it can use an additional 11 GB for faster
+scoring when memory and GPU checks pass. [How Fast chooses the implementation](docs/nemo-fast.md#how-fast-selects-expert-projections)
+
 [![Watch Nemo revise a live draft and return the final transcript](docs/images/live-dictation.gif)](docs/images/live-dictation.mp4)
 
 [Watch with sound](docs/images/live-dictation.mp4) · [Record a demo with your own audio](docs/live-preview.md#record-a-demonstration)

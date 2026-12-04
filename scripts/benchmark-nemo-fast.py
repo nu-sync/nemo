@@ -1,4 +1,4 @@
-"""Compare the old and new defaults on five short checks or twenty long recordings."""
+"""Compare packaged speech engines or replay the same recordings across Fast projections."""
 
 import argparse
 import json
@@ -150,8 +150,20 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--long-corpus", type=Path,
                         help="Compare both engines on 20 long clips using the pinned development parquet files")
+    parser.add_argument("--projections", nargs="+", choices=("mlx", "direct", "packed"),
+                        help="Run isolated Fast visits in this order on the frozen Stop workload")
+    parser.add_argument("--retained", type=Path, help="Also replay finalized local WAVs, hashing text")
+    parser.add_argument("--quick", action="store_true", help="Screen one typical and one short clip")
     args = parser.parse_args()
     binary = args.app.resolve() / "Contents/MacOS/nemo"
+    if args.projections:
+        if args.long_corpus:
+            parser.error("--long-corpus compares engines")
+        import fast_projection_replay
+        fast_projection_replay.run(args, binary)
+        return
+    if args.quick or args.retained:
+        parser.error("--quick and --retained require --projections")
     report = dict(binary_sha256=sha256(binary), complete=False)
     with args.output.open("x") as out, tempfile.TemporaryDirectory() as folder:
         try:

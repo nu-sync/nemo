@@ -385,6 +385,15 @@ impl Engine for NemoSpeech {
 /// implements; the bundled runtime's tuning flags mean nothing to it and are not sent.
 struct MlxAudio(Config);
 
+fn fast_environment(command: &mut Command, projection: Option<&str>, wired: Option<&str>) {
+    if let Some(mode @ ("auto" | "mlx" | "direct" | "packed")) = projection {
+        command.env("NEMO_FAST_PROJECTION", mode);
+    }
+    if let Some(bytes) = wired.and_then(|value| value.parse::<u64>().ok()) {
+        command.env("NEMO_MLX_WIRED", bytes.to_string());
+    }
+}
+
 impl Engine for MlxAudio {
     fn kind(&self) -> config::Backend {
         config::Backend::MlxAudio
@@ -407,8 +416,15 @@ impl Engine for MlxAudio {
         );
         if !self.0.nemo_fast {
             command.args(["--mtp-draft", &self.0.mtp_draft().to_string()]);
-        } else if self.0.uses_bundled_fast() && self.0.quiet_previews {
-            command.arg("--quiet-previews");
+        } else if self.0.uses_bundled_fast() {
+            fast_environment(
+                &mut command,
+                std::env::var("NEMO_FAST_PROJECTION").ok().as_deref(),
+                std::env::var("NEMO_MLX_WIRED").ok().as_deref(),
+            );
+            if self.0.quiet_previews {
+                command.arg("--quiet-previews");
+            }
         }
         command
     }
@@ -657,6 +673,7 @@ impl Backend {
         let mut reused_model = false;
         let mut request_started = None;
         let mut nemo_fast_mode = None;
+        let mut nemo_fast_decision = None;
         let mut preview_work_ms = None;
         let mut pending_ms = None;
         let mut updates = None;
@@ -771,6 +788,20 @@ impl Backend {
                     .get("X-Nemo-Updates")
                     .and_then(|h| h.to_str().ok()?.parse::<u32>().ok());
                 // Only log fixed protocol values. Never log arbitrary helper output.
+                nemo_fast_decision = Some(
+                    match response
+                        .headers()
+                        .get("X-Nemo-Decision")
+                        .map(|h| h.as_bytes())
+                    {
+                        Some(b"words") => "words",
+                        Some(b"speaker") => "speaker",
+                        Some(b"score") => "score",
+                        Some(b"whole") => "whole",
+                        Some(b"segmented") => "segmented",
+                        _ => "unknown",
+                    },
+                );
                 nemo_fast_mode = Some(
                     match response.headers().get("X-Nemo-Mode").map(|h| h.as_bytes()) {
                         Some(b"streamed") => "streamed",
@@ -818,6 +849,7 @@ impl Backend {
                 "model_load_ms": model_load_ms,
                 "request_ms": request_ms,
                 "nemo_fast_mode": nemo_fast_mode,
+                "nemo_fast_decision": nemo_fast_decision,
                 "preview_work_ms": preview_work_ms,
                 "pending_ms": pending_ms,
                 "preview_updates": updates,
@@ -1124,6 +1156,22 @@ mod tests {
                     "{kind:?} is missing {expected:?}: {arguments:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn fast_overrides_only_forward_known_modes_and_byte_counts() {
+        let mut command = Command::new("helper");
+        fast_environment(&mut command, Some("unknown"), Some("-1"));
+        assert_eq!(command.get_envs().count(), 0);
+        for mode in ["auto", "mlx", "direct", "packed"] {
+            fast_environment(&mut command, Some(mode), Some("25000000000"));
+            let vars: std::collections::HashMap<_, _> = command
+                .get_envs()
+                .map(|(k, v)| (k.to_str().unwrap(), v.unwrap().to_str().unwrap()))
+                .collect();
+            assert_eq!(vars["NEMO_FAST_PROJECTION"], mode);
+            assert_eq!(vars["NEMO_MLX_WIRED"], "25000000000");
         }
     }
 

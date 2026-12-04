@@ -52,6 +52,7 @@ const RUNTIME_FILES: &[&str] = &[
     "nemo_fast/projection.py",
     "nemo_fast/rolling.py",
     "nemo_fast/scoring.py",
+    "nemo_fast/selection.py",
     "mlx-serve.py",
     "mlx-serve.py.lock",
     "mlx-runner.sh",
