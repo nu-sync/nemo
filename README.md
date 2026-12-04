@@ -67,7 +67,7 @@ Wait for the model download to finish, then:
 
 1. Enable **Nemo** in **System Settings → Privacy & Security → Accessibility**. This enables right Option and automatic paste.
 2. Click where you want the text to go.
-3. Tap **right Option**. Allow **Microphone** access when prompted. Speak when the red recording dot appears at the bottom of the screen.
+3. Tap **right Option**. Allow **Microphone** access when prompted. Speak when the red recording dot appears.
 4. Tap **right Option** again. The indicator changes to **Transcribing**, then disappears when Nemo finishes copying and pasting your words.
 
 Keep the destination app focused until paste finishes. **Cancel** in Nemo’s menu discards the current operation. **Quit** closes Nemo and releases the model.
@@ -78,19 +78,26 @@ Agents can run `nemo start` and `nemo stop` to control recording. Use `nemo stat
 
 The menu bar dot is gray when idle, red when recording, and amber during setup or transcription. Left Option and Option used with another key keep their normal behavior.
 
-The recording bar appears above the Dock on the display containing your pointer. The timer shows elapsed seconds. **Updating** stays visible across short gaps between draft updates. After 600 ms without pending work, the bar returns to **Listening** or **Live draft**, depending on the layout. The red dot stays on while the microphone records.
+The recording bar appears on the display containing your pointer. By default, it sits above the Dock. The timer shows elapsed seconds. **Updating** stays visible across short gaps between draft updates. After 600 ms without pending work, the bar returns to **Listening** or **Live draft**, depending on the layout. The red dot stays on while the microphone records.
 
-Drafts grow upward without taking keyboard focus. If you share your screen, other people can read them. To hide the words, set `hide_live_draft = true` in [configuration](docs/development.md#configure) and reopen Nemo.
+Drafts grow toward the center of the screen without taking keyboard focus. If you share your screen, other people can read them. To hide the words, set `hide_live_draft = true` in [configuration](docs/development.md#configure) and reopen Nemo.
 
 ## Recording themes
 
-Open **Settings… → Themes** to try all 20 presets. **Midnight** is the default.
+Open **Settings… → Themes** to change the recording bar. The preview shows your changes at the selected size.
+
+- **Bar size** scales the whole bar, including text and controls. [Compare Small, Medium and Large](docs/images/recording-sizes.png). Medium is the default. Large keeps the original size.
+- **Draft text size** adjusts just the words. Try a larger font in a smaller bar.
+- **Position** places the bar at the bottom (default) or top of the screen. Stop and Cancel stay in place as the draft grows.
+- **Opacity** lets the screen show through the whole bar. Drag the slider from 25% to 100% (default).
+
+Choose from 20 presets, starting with **Midnight**. Switching or resetting a preset keeps your bar size, position and opacity.
 **Play sample** shows how words arrive and wrap without opening the microphone.
 Mix a palette with another layout, change the font and corners, or choose a voice meter and Stop button. Changes save immediately. **Reset to preset** restores the selected design.
 
 New and revised words fade in while the controls stay in place. Turn off **Fade in new words** for immediate updates. Nemo also respects **Reduce Motion** in macOS.
 
-<img src="docs/images/recording-themes.png" alt="Nemo’s Themes pane with the Midnight preview and customization menus" width="520">
+<img src="docs/images/recording-themes.png" alt="Nemo’s Themes pane with the Midnight preview, size, position and opacity controls" width="520">
 
 ## Settings
 

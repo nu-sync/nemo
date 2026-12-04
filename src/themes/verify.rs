@@ -92,6 +92,34 @@ pub(crate) fn verify(
         );
         Ok(theme)
     };
+    ensure!(
+        pane.position.selectedSegment() == index(Position::ALL, Position::Bottom)
+            && pane.bar_size.selectedSegment() == index(BarSize::ALL, BarSize::Medium)
+            && pane.opacity.minValue() == 25.
+            && pane.opacity.maxValue() == 100.
+            && pane.opacity.doubleValue() == 100.,
+        "Wrong recording appearance defaults"
+    );
+    for size in [BarSize::Large, BarSize::Medium, BarSize::Small] {
+        pane.bar_size.setSelectedSegment(index(BarSize::ALL, size));
+        unsafe {
+            pane.bar_size
+                .sendAction_to(pane.bar_size.action(), pane.bar_size.target().as_deref());
+        }
+        let theme = apply(&mut pane)?;
+        let sample = pane.sample.view();
+        ensure!(
+            theme.bar_size == size
+                && sample.frame().size.width == CONTENT * size.scale()
+                && sample.frame().origin.x + sample.frame().size.width / 2. == WIDTH / 2.,
+            "Bar size did not round-trip or center the preview"
+        );
+        snapshot(sample, &output.join(format!("bar-{}.png", size.title())))?;
+        snapshot(
+            &content,
+            &output.join(format!("themes-{}.png", size.title())),
+        )?;
+    }
     for (i, preset) in Preset::ALL.iter().enumerate() {
         ensure!(choose(&mut pane, 0, i)?.preset == *preset, "Wrong preset");
         snapshot(
@@ -103,6 +131,43 @@ pub(crate) fn verify(
         for i in 0..pane.menus[field].numberOfItems() {
             choose(&mut pane, field, i as usize)?;
         }
+    }
+    pane.position
+        .setSelectedSegment(index(Position::ALL, Position::Top));
+    unsafe {
+        pane.position
+            .sendAction_to(pane.position.action(), pane.position.target().as_deref());
+    }
+    ensure!(
+        apply(&mut pane)?.position == Position::Top,
+        "Top did not save"
+    );
+    let update_opacity = |pane: &Themes, percent: f64| {
+        pane.opacity.setDoubleValue(percent);
+        unsafe {
+            pane.opacity
+                .sendAction_to(pane.opacity.action(), pane.opacity.target().as_deref());
+        }
+    };
+    // Exercise continuous slider actions without sending system mouse events.
+    pane.opacity.ivars().set(true);
+    update_opacity(&pane, 63.2);
+    ensure!(
+        pane.sample.view().alphaValue() == 0.63
+            && pane.target.ivars().percent.stringValue().to_string() == "63%"
+            && receive.try_recv().is_err(),
+        "Dragging should preview the rounded percentage without saving"
+    );
+    pane.opacity.ivars().set(false);
+    for percent in [25, 100, 65] {
+        update_opacity(&pane, f64::from(percent));
+        let theme = apply(&mut pane)?;
+        ensure!(
+            theme.opacity_percent == percent
+                && pane.sample.view().alphaValue() == theme.alpha()
+                && pane.target.ivars().percent.stringValue().to_string() == format!("{percent}%"),
+            "Opacity did not round-trip through the slider and preview"
+        );
     }
     unsafe {
         pane.fade.performClick(None);
@@ -117,8 +182,66 @@ pub(crate) fn verify(
     }
     let reset = apply(&mut pane)?;
     ensure!(
-        reset.style() == Preset::Snow.style() && reset.instant_text,
-        "Reset lost motion preference or left overrides"
+        reset.style() == Preset::Snow.style()
+            && reset.instant_text
+            && reset.bar_size == BarSize::Small
+            && reset.position == Position::Top
+            && reset.opacity_percent == 65,
+        "Reset lost recording preferences or left overrides"
     );
+    let midnight = choose(&mut pane, 0, 0)?;
+    ensure!(
+        midnight.position == Position::Top
+            && midnight.opacity_percent == 65
+            && midnight.bar_size == BarSize::Small,
+        "Changing presets lost recording preferences"
+    );
+    snapshot(&content, &output.join("themes-top.png"))?;
+    pane.show(Theme::default(), true);
+    ensure!(
+        pane.opacity.doubleValue() == 100.
+            && pane.bar_size.selectedSegment() == index(BarSize::ALL, BarSize::Medium)
+            && pane.sample.view().alphaValue() == 1.
+            && pane.position.selectedSegment() == index(Position::ALL, Position::Bottom),
+        "Failed save did not restore the recording appearance"
+    );
+    // Render all three native samples at the same scale for the documentation.
+    window.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua }).as_deref());
+    let mtm = page.mtm();
+    let comparison = NSView::initWithFrame(NSView::alloc(mtm), frame(0., 0., WIDTH, 518.));
+    page.addSubview(&comparison);
+    background(&comparison, mtm);
+    let mut y = comparison.bounds().size.height - 20.;
+    for &bar_size in BarSize::ALL {
+        let mut sample = Sample::new(&comparison, || {});
+        sample.show(
+            Theme {
+                bar_size,
+                ..Default::default()
+            },
+            false,
+        );
+        let mut rect = sample.view().frame();
+        label(
+            &comparison,
+            mtm,
+            bar_size.title(),
+            frame(GUTTER, y - 21., 78., 21.),
+            15.,
+            Font::Heading,
+        );
+        label(
+            &comparison,
+            mtm,
+            &format!("{} pt wide", rect.size.width),
+            frame(GUTTER + 84., y - 21., 160., 20.),
+            13.,
+            Font::Body,
+        );
+        rect.origin.y = y - 28. - rect.size.height;
+        sample.view().setFrame(rect);
+        y = rect.origin.y - 24.;
+    }
+    snapshot(&comparison, &output.join("recording-sizes.png"))?;
     Ok(())
 }

@@ -1,7 +1,10 @@
 use crate::{indicator::Sample, theme::*, window_style::*};
-use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, rc::Retained, sel};
-use objc2_app_kit::{NSAccessibility, NSButton, NSColor, NSPopUpButton, NSTextField, NSView};
-use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
+use objc2::{DefinedClass, MainThreadOnly, Message, define_class, msg_send, rc::Retained, sel};
+use objc2_app_kit::{
+    NSAccessibility, NSButton, NSColor, NSEvent, NSPopUpButton, NSSegmentDistribution,
+    NSSegmentSwitchTracking, NSSegmentedControl, NSSlider, NSTextField, NSView,
+};
+use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString};
 use std::{cell::Cell, rc::Rc, time::Instant};
 
 pub const HEIGHT: f64 = 560.;
@@ -56,13 +59,7 @@ fn menus() -> Vec<Menu> {
             Preset::ALL,
             name,
             |t| t.preset,
-            |t, preset| {
-                *t = Theme {
-                    preset,
-                    instant_text: t.instant_text,
-                    ..Default::default()
-                }
-            },
+            |t, preset| *t = t.with_preset(preset),
         ),
         menu(
             "Colors",
@@ -100,7 +97,7 @@ fn menus() -> Vec<Menu> {
             |t, v| t.font = override_if_changed(v, t.preset.style().font),
         ),
         menu(
-            "Text size",
+            "Draft text size",
             Size::ALL,
             |v| v.title().into(),
             |t| t.style().size,
@@ -126,8 +123,37 @@ fn menus() -> Vec<Menu> {
 struct Actions {
     menus: Vec<Menu>,
     theme: Cell<Theme>,
+    preview: Retained<NSView>,
+    percent: Retained<NSTextField>,
     send: Rc<dyn Fn(Change)>,
 }
+
+impl Actions {
+    fn preview_opacity(&self, theme: Theme) {
+        self.preview.setAlphaValue(theme.alpha());
+        self.percent
+            .setStringValue(&NSString::from_str(&format!("{}%", theme.opacity_percent)));
+    }
+}
+
+// AppKit tracks drags in its own event loop. Preview every step there, then
+// save once on release. Keyboard and accessibility edits save immediately.
+define_class!(
+    #[unsafe(super(NSSlider))]
+    #[thread_kind=MainThreadOnly]
+    #[ivars=Cell<bool>]
+    struct OpacitySlider;
+    unsafe impl NSObjectProtocol for OpacitySlider {}
+    impl OpacitySlider {
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            self.ivars().set(true);
+            unsafe { let _: () = msg_send![super(self), mouseDown: event]; }
+            self.ivars().set(false);
+            unsafe { self.sendAction_to(self.action(), self.target().as_deref()); }
+        }
+    }
+);
 
 define_class!(
     #[unsafe(super(NSObject))]
@@ -136,6 +162,28 @@ define_class!(
     struct Target;
     unsafe impl NSObjectProtocol for Target {}
     impl Target {
+        #[unsafe(method(barSize:))]
+        fn bar_size(&self, sender: &NSSegmentedControl) {
+            if let Some(&bar_size) = BarSize::ALL.get(sender.selectedSegment() as usize) {
+                (self.ivars().send)(Change::Save(Theme { bar_size, ..self.ivars().theme.get() }));
+            }
+        }
+        #[unsafe(method(position:))]
+        fn position(&self, sender: &NSSegmentedControl) {
+            if let Some(&position) = Position::ALL.get(sender.selectedSegment() as usize) {
+                (self.ivars().send)(Change::Save(Theme { position, ..self.ivars().theme.get() }));
+            }
+        }
+        #[unsafe(method(opacity:))]
+        fn opacity(&self, sender: &OpacitySlider) {
+            let actions = self.ivars();
+            let current = actions.theme.get();
+            let theme = Theme { opacity_percent: sender.doubleValue().round() as u8, ..current };
+            actions.preview_opacity(theme);
+            if !sender.ivars().get() && theme != current {
+                (actions.send)(Change::Save(theme));
+            }
+        }
         #[unsafe(method(choose:))]
         fn choose(&self, sender: &NSPopUpButton) {
             let actions = self.ivars();
@@ -152,7 +200,7 @@ define_class!(
         #[unsafe(method(reset:))]
         fn reset(&self, _sender: &NSButton) {
             let theme = self.ivars().theme.get();
-            (self.ivars().send)(Change::Save(Theme {preset: theme.preset, instant_text: theme.instant_text, ..Default::default()}));
+            (self.ivars().send)(Change::Save(theme.with_preset(theme.preset)));
         }
         #[unsafe(method(play:))]
         fn play(&self, _sender: &NSButton) {
@@ -167,6 +215,9 @@ fn override_if_changed<T: PartialEq>(choice: T, base: T) -> Option<T> {
 
 pub struct Themes {
     target: Retained<Target>,
+    bar_size: Retained<NSSegmentedControl>,
+    position: Retained<NSSegmentedControl>,
+    opacity: Retained<OpacitySlider>,
     menus: Vec<Retained<NSPopUpButton>>,
     reset: Retained<NSButton>,
     fade: Retained<NSButton>,
@@ -178,14 +229,88 @@ impl Themes {
     pub fn new(view: &NSView, theme: Theme, send: impl Fn(Change) + 'static) -> Self {
         let mtm = view.mtm();
         let send: Rc<dyn Fn(Change)> = Rc::new(send);
+        page_heading(view, "Recording appearance");
+        let stop = send.clone();
+        let sample = Sample::new(view, move || stop(Change::Sample(false)));
+        let percent = label(view, mtm, "", frame(451., 290., 42., 20.), 13., Font::Body);
         let target = Target::alloc(mtm).set_ivars(Actions {
             menus: menus(),
             theme: Cell::new(theme),
-            send: send.clone(),
+            preview: sample.view().retain(),
+            percent,
+            send,
         });
         let target: Retained<Target> = unsafe { msg_send![super(target), init] };
-        page_heading(view, "Recording appearance");
-        let sample = Sample::new(view, move || send(Change::Sample(false)));
+        label(
+            view,
+            mtm,
+            "Position",
+            frame(GUTTER, 290., 56., 20.),
+            13.,
+            Font::Body,
+        );
+        let segments = |name: &str, titles: Vec<_>, action, bounds| {
+            let control = unsafe {
+                NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
+                    &NSArray::from_retained_slice(&titles),
+                    NSSegmentSwitchTracking::SelectOne,
+                    Some(&target),
+                    Some(action),
+                    mtm,
+                )
+            };
+            control.setFrame(bounds);
+            control.setSegmentDistribution(NSSegmentDistribution::FillEqually);
+            control.setAccessibilityLabel(Some(&NSString::from_str(name)));
+            view.addSubview(&control);
+            control
+        };
+        let position = segments(
+            "Recording position",
+            Position::ALL
+                .iter()
+                .map(|p| NSString::from_str(p.title()))
+                .collect(),
+            sel!(position:),
+            frame(91., 285., 144., 30.),
+        );
+        label(
+            view,
+            mtm,
+            "Bar size",
+            frame(ROW_TEXT_X, 257., 132., 20.),
+            13.,
+            Font::Body,
+        );
+        let bar_size = segments(
+            "Recording bar size",
+            BarSize::ALL
+                .iter()
+                .map(|s| NSString::from_str(s.title()))
+                .collect(),
+            sel!(barSize:),
+            frame(208., 252., WIDTH - GUTTER - 208., 30.),
+        );
+        label(
+            view,
+            mtm,
+            "Opacity",
+            frame(258., 290., 55., 20.),
+            13.,
+            Font::Body,
+        );
+        let slider = OpacitySlider::alloc(mtm).set_ivars(Cell::new(false));
+        let opacity: Retained<OpacitySlider> =
+            unsafe { msg_send![super(slider), initWithFrame: frame(318., 287., 125., 26.)] };
+        opacity.setMinValue(f64::from(Theme::MIN_OPACITY));
+        opacity.setMaxValue(100.);
+        opacity.setContinuous(true);
+        opacity.setAccessibilityLabel(Some(&NSString::from_str("Recording opacity, percent")));
+        unsafe {
+            opacity.setTarget(Some(&target));
+            opacity.setAction(Some(sel!(opacity:)));
+        }
+        view.addSubview(&opacity);
         let play = unsafe {
             NSButton::buttonWithTitle_target_action(
                 &NSString::from_str("Play sample"),
@@ -194,16 +319,16 @@ impl Themes {
                 mtm,
             )
         };
-        play.setFrame(frame(WIDTH - GUTTER - 118., 285., 118., 30.));
+        play.setFrame(frame(WIDTH - GUTTER - 118., 510., 118., 30.));
         view.addSubview(&play);
-        let status = row_detail(view, frame(GUTTER, 290., CONTENT - 120., 18.), "");
+        let status = row_detail(view, frame(PANEL_TEXT_X, 495., CONTENT - 52., 18.), "");
         let mut menus = vec![];
         for (i, menu) in target.ivars().menus.iter().enumerate() {
             let title = menu.title;
             let y = if i == 0 {
                 469.
             } else {
-                252. - 28. * (i - 1) as f64
+                223. - 26. * (i - 1) as f64
             };
             if menus.is_empty() {
                 row_heading(view, y - 12., title, Topic::Theme, 126.);
@@ -264,6 +389,9 @@ impl Themes {
         view.addSubview(&fade);
         let mut pane = Self {
             target,
+            bar_size,
+            position,
+            opacity,
             menus,
             reset,
             fade,
@@ -276,6 +404,13 @@ impl Themes {
 
     pub fn show(&mut self, theme: Theme, failed: bool) {
         self.target.ivars().theme.set(theme);
+        self.bar_size
+            .setSelectedSegment(index(BarSize::ALL, theme.bar_size));
+        self.position
+            .setSelectedSegment(index(Position::ALL, theme.position));
+        self.opacity
+            .setDoubleValue(f64::from(theme.opacity_percent));
+        self.target.ivars().preview_opacity(theme);
         let s = theme.style();
         for (picker, menu) in self.menus.iter().zip(&self.target.ivars().menus) {
             picker.selectItemAtIndex((menu.selected)(theme));
@@ -289,7 +424,7 @@ impl Themes {
             )
         } else if s != theme.preset.style() {
             (
-                "Customized. Choosing a theme replaces these changes.",
+                "Choosing a theme resets the custom styles below.",
                 NSColor::secondaryLabelColor(),
             )
         } else {

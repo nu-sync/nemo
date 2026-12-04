@@ -23,15 +23,55 @@ choices!(Preset {
 });
 choices!(Layout { Heading => "Draft above text", Column => "Draft beside text", Inline => "Inline draft label", Plain => "Text only" });
 choices!(Order { Timer => "Timer first", Meter => "Meter first", Status => "Status first" });
+choices!(Position { Bottom => "Bottom", Top => "Top" });
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BarSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl BarSize {
+    pub const ALL: &'static [Self] = &[Self::Small, Self::Medium, Self::Large];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Small => "Small",
+            Self::Medium => "Medium",
+            Self::Large => "Large",
+        }
+    }
+
+    pub fn scale(self) -> f64 {
+        match self {
+            Self::Small => 0.75,
+            Self::Medium => 0.875,
+            Self::Large => 1.,
+        }
+    }
+
+    fn is_medium(&self) -> bool {
+        *self == Self::Medium
+    }
+}
 choices!(Shape { Soft => "Rounded", Round => "Extra rounded", Square => "Subtle corners" });
 choices!(Typeface { System => "System", Georgia => "Georgia", Menlo => "Menlo", Avenir => "Avenir Next" });
 choices!(Size { Small => "Small", Regular => "Standard", Large => "Large" });
 choices!(Meter { Cloud => "Cloud · smooth", Porcelain => "Porcelain · rising bars", Paper => "Paper · centered bars", Graphite => "Graphite · steps" });
 choices!(Button { Circle => "Circle", Tile => "Square", Label => "Labeled", SolidCircle => "Filled circle", SolidTile => "Filled square", SolidLabel => "Filled label" });
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Theme {
+    #[serde(skip_serializing_if = "BarSize::is_medium")]
+    pub bar_size: BarSize,
+    #[serde(skip_serializing_if = "is_bottom")]
+    pub position: Position,
+    #[serde(skip_serializing_if = "is_opaque")]
+    pub opacity_percent: u8,
     pub preset: Preset,
     pub colors: Option<Preset>,
     pub layout: Option<Layout>,
@@ -42,6 +82,36 @@ pub struct Theme {
     pub meter: Option<Meter>,
     pub stop: Option<Button>,
     pub instant_text: bool,
+}
+
+// Older builds reject unknown theme keys. Keep their files readable while
+// the recording bar still uses the default size, position and opacity.
+fn is_bottom(position: &Position) -> bool {
+    *position == Position::Bottom
+}
+
+fn is_opaque(percent: &u8) -> bool {
+    *percent == 100
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        Self {
+            bar_size: BarSize::default(),
+            position: Position::Bottom,
+            opacity_percent: 100,
+            preset: Preset::default(),
+            colors: None,
+            layout: None,
+            order: None,
+            shape: None,
+            font: None,
+            size: None,
+            meter: None,
+            stop: None,
+            instant_text: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +127,23 @@ pub struct Style {
 }
 
 impl Theme {
+    pub const MIN_OPACITY: u8 = 25;
+
+    pub fn alpha(self) -> f64 {
+        f64::from(self.opacity_percent) / 100.
+    }
+
+    pub fn with_preset(self, preset: Preset) -> Self {
+        Self {
+            preset,
+            bar_size: self.bar_size,
+            position: self.position,
+            opacity_percent: self.opacity_percent,
+            instant_text: self.instant_text,
+            ..Self::default()
+        }
+    }
+
     pub fn style(self) -> Style {
         let base = self.preset.style();
         Style {
