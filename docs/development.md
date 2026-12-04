@@ -123,7 +123,7 @@ Use `nemo transcribe --replay-captured-wav --json <file.wav>` for a finalized Ne
 
 ## Build and verify
 
-Requires Apple Silicon, macOS 26+, Rust, Homebrew, and Xcode Command Line Tools. The preferred [Nemo Fast](nemo-fast.md) download is about **15.9 GB**. Allow additional space for dependencies and builds. Its packed expert matrices use about 11 GB of memory on top of the model and working buffers. The older built-in model downloads about 21.35 GB. This is currently macOS-only.
+Requires Apple Silicon, macOS 26+, Rust, Homebrew, and Xcode Command Line Tools. The preferred [Nemo Fast](nemo-fast.md) download is about **15.9 GB**. Allow additional space for dependencies and builds. Fast can stream with the original weights. Its optional [packed expert matrices](nemo-fast.md#how-fast-selects-expert-projections) use about 11 GB of additional memory. The older built-in model downloads about 21.35 GB. This is currently macOS-only.
 
 ```sh
 cargo xtask check          # formatting, Clippy, workspace tests; no microphone or model

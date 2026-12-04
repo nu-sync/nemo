@@ -93,9 +93,145 @@ still miss an earlier mistake. Check names, numbers and late words.
 
 The helper stays resident under the existing idle policy. The first request
 can include model loading. Use `preload_model = true` to start loading when
-Nemo opens. The packed expert matrices cost about 11 GB in addition to the
-model and working buffers. The target machine was an M5 Max with 128 GB.
-Battery impact and behavior on smaller machines need further measurement.
+Nemo opens.
+
+## How Fast selects expert projections
+
+Fast can score a draft using MLX's native expert layers on every supported
+Mac. This preserves rolling previews, three- and six-expert routing, prefix
+reuse and ending checks. A matching ending can skip the final score entirely.
+
+Keep **Nemo Fast** selected on an M4 Pro. Native MLX here is a computation
+inside Fast. The separate MLX Audio entry in Settings selects the older engine.
+
+```mermaid
+flowchart TD
+    A[Audio arrives] --> B[Update the draft using cached speech and text]
+    B --> C{How should Fast score expert layers?}
+    C -->|M5 Max with passing checks| D[Packed Metal]
+    C -->|Other Macs or failed checks| E[Native MLX]
+    D --> F[Save the latest completed draft]
+    E --> F
+    F -->|More audio| B
+    F -->|Stop| G{Does the ending match?}
+    G -->|Yes| I[Return text]
+    G -->|No| H[Score and correct using the same expert implementation]
+    H --> I
+```
+
+The [rolling runtime](../scripts/nemo_fast/rolling.py) owns the draft and
+decides when to reuse it. Only the two expert matrix multiplications change
+inside [expert scoring](../scripts/nemo_fast/projection.py). An empty
+weight bank keeps streaming active and delegates those multiplications to
+MLX. The runtime reserves `None` for unavailable streaming. Preserve this
+distinction when adding accelerators or handling failures.
+
+On the qualified M5 Max, Fast also considers a packed Metal kernel. It reads
+a second copy of the same three-bit weights arranged by GPU lane. The pinned
+model needs 11.02 GB for this copy. Ordinary decoding uses the original rows.
+Metal assigns cooperative tensor elements to lanes according to the operation
+and GPU. A kernel can compile successfully and still read the wrong elements.
+[Apple's cooperative tensor layout](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf#page=104)
+
+Before packing, Fast checks all three tensor layouts and tests both projection
+directions against independently expanded weights. It requires normal macOS
+memory pressure and enough estimated headroom for the actual bank plus 4 GiB.
+The estimate adds free pages to the smaller of inactive and file-backed pages.
+This is a startup snapshot. If a check fails, Fast uses native MLX. A failed
+custom warmup or later score also retries with native MLX.
+
+Look for `fast_projection` in the helper's `inference.log`. It records the GPU,
+selected implementation, memory decision, parity result and reason. On an
+M4 Pro with automatic selection, expect `selected` to be `mlx` and
+`packed_bytes` to be zero. For an individual dictation, `nemo_fast_mode`
+in `daemon.log` records whether Fast streamed or processed the whole recording.
+`nemo_fast_decision` records how it finished. A very short recording can
+finish before the first draft is ready.
+
+The bundled launcher accepts these optional process environment settings at load.
+
+| Setting | Behavior |
+| --- | --- |
+| `NEMO_FAST_PROJECTION=auto` | Default. Consider packing on the qualified M5 Max and use native MLX elsewhere. |
+| `NEMO_FAST_PROJECTION=mlx` | Use the original weights through MLX. |
+| `NEMO_FAST_PROJECTION=direct` | Test the Metal reader that derives coordinates from each tensor and reads original weights. Requires numerical parity. |
+| `NEMO_FAST_PROJECTION=packed` | Request the packed implementation on any GPU. All layout, parity and memory checks apply. |
+| `NEMO_MLX_WIRED` | Optional byte ceiling for MLX residency after model initialization. Zero or unset uses the GPU recommendation. Larger values are clamped to it. |
+
+The wired limit bounds how much allocated memory MLX can keep resident.
+The extra weight allocation depends on projection selection. The pinned
+Transcriber sets the recommended limit during its own initialization.
+[MLX wired memory](https://ml-explore.github.io/mlx/build/html/python/_autosummary/mlx.core.set_wired_limit.html)
+
+### What the extra 11 GB bought on the M5 Max
+
+On December 4, 2026, four packaged visits completed on a 128 GB M5 Max
+on AC power. Each row times Stop through formatted text on the same 24
+public recordings of 5–15 seconds. Memory, load and sampled process energy
+cover the larger visit with 38 public and ten retained clips plus a warmup.
+
+| Visit | p50 ms | p95 ms | p99 ms | Peak GB | Load s | Replay J | Exact raw and formatted vs packed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Packed | 20.1 | 103.0 | 112.8 | 29.14 | 3.44 | 229 | 48/48 |
+| Direct | 27.7 | 120.2 | 160.6 | 18.11 | 4.59 | 189 | 47/48 |
+| Native MLX | 32.9 | 128.2 | 151.5 | 18.02 | 3.33 | 184 | 46/48 |
+| Native MLX repeat | 25.7 | 131.1 | 147.7 | 18.18 | 3.33 | 163 | 46/48 |
+
+All 192 scored requests streamed, including all 96 native MLX requests.
+Every visit accepted 20 of the 24 typical previews at Stop. The same four
+clips needed scoring and produced the slowest results. Each waited under
+1 ms for earlier work. Across the typical clips, median preview work was
+2.80 s packed, 4.55 s direct and 3.29 s across the two native visits.
+
+All 38 public transcripts matched exactly in every visit, with five errors
+in 962 reference words (0.52%). One retained transcript differed from
+packed on both lower-memory paths while preserving the normalized words.
+Native MLX also changed words on a second retained clip. Its two visits
+matched each other on all 48 recordings. The retained clips lack reference
+transcripts. Different preview schedules can change the final proposal.
+
+**Qualification stopped early.** Direct added 17.2 ms at p95 versus packed
+(paired recording bootstrap 95% interval +9.7 to +47.7 ms). The first
+native visit added 25.2 ms (+11.4 to +38.6 ms). These intervals reflect
+clip sampling within one visit order. Some replay overlapped ordinary
+dictation, the native median moved 7.2 ms between repeats, and p99 is the
+maximum of just 24 requests. The reverse direct and packed visits and the
+production-shape kernel comparison remain outstanding.
+
+Keep the established packed preference on the qualified M5 Max when the
+checks pass. Native MLX supplies the lower-memory compatibility path.
+Direct reads remain experimental. These measurements cover the first
+packaged implementation. Later edits added retry for a custom score that
+fails after warmup and stricter input validation.
+
+### Reproduce the projection comparison
+
+Use a packaged candidate and the prepared model store. Each visit runs a
+fresh helper, warms it, and replays the same 24 typical, eight short and six
+long clips at recording speed. Add `--retained DIRECTORY` for finalized
+local WAVs. The report hashes raw and formatted text and computes word
+errors on the public clips with references. A failed override invalidates
+the visit. The two adjacent MLX visits measure repeatability.
+
+```sh
+models="${NEMO_DATA_DIR:-$HOME/Library/Application Support/Nemo}/models"
+uv run --no-project scripts/frontier_budget.py checkpoint --reason qualification --seconds 4200 -- \
+  uv run --no-project scripts/benchmark-nemo-fast.py dist/Nemo.app "$models" projections.json \
+  --projections packed direct mlx mlx direct packed
+
+uv sync --offline --locked --script scripts/nemo-fast.py
+py=$(uv python find --offline --script scripts/nemo-fast.py)
+uv run --no-project scripts/frontier_budget.py checkpoint --reason qualification --seconds 180 -- \
+  "$py" -B scripts/benchmark-fast-projections.py \
+  "$models/40d4c323933d0a324ed9ab3f2112942903c7c1d5" kernels.json
+```
+
+The second command captures real routes from frozen speech and compares
+both projections across all 23 layers before timing. Its process holds the
+packed comparator throughout. Use the separate packaged visits for memory
+and energy comparisons. Energy covers sampled helper activity from readiness
+through replay, including the warmup. The paired intervals resample recordings
+together across visits.
 
 ## Managed files and privacy
 

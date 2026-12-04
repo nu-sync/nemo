@@ -1,12 +1,13 @@
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler
-from io import BytesIO
+from io import BytesIO, StringIO
 import json
+import os
 from threading import Event, Thread, get_ident
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import wave
 
 import importlib.util
@@ -15,7 +16,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from nemo_fast import Engine, Transcript
+from nemo_fast import Engine, Transcript, projection, selection
 from nemo_fast.audio import CaptureAudio
 from nemo_fast.ending import first_row, same_ending
 from nemo_fast.helper import CANCEL, CHUNK, FINAL, Handler, Server, Sessions, Stale, waveform
@@ -38,7 +39,209 @@ def form(data):
             b'Content-Type: audio/wav\r\n\r\n' + data + b'\r\n--test--\r\n')
 
 
+class ProjectionSelectionTests(unittest.TestCase):
+    def setUp(self):
+        self.mx = Mock()
+        self.device = dict(device_name="Apple M5 Max", architecture="applegpu_g17s",
+                           memory_size=48 << 30, max_recommended_working_set_size=38 << 30)
+        self.mx.device_info.return_value = self.device
+        self.enterContext(patch.dict(sys.modules, {"mlx": SimpleNamespace(core=self.mx), "mlx.core": self.mx}))
+        self.enterContext(patch.dict(os.environ, NEMO_FAST_PROJECTION="auto", NEMO_MLX_WIRED="0"))
+        matrix = SimpleNamespace(weight=SimpleNamespace(nbytes=1 << 30),
+                                 scales=SimpleNamespace(dtype=self.mx.bfloat16),
+                                 biases=SimpleNamespace(dtype=self.mx.bfloat16))
+        layers = [SimpleNamespace(block_type="E", mixer=SimpleNamespace(
+            switch_mlp=SimpleNamespace(fc1=matrix, fc2=matrix))) for _ in range(2)]
+        self.tr = SimpleNamespace(spec=SimpleNamespace(bb=SimpleNamespace(layers=layers)))
+        self.enterContext(patch.object(projection, "validate"))
+        self.pack = self.enterContext(patch.object(projection, "pack"))
+        self.layout = self.enterContext(patch.object(projection, "packed_layout_matches", return_value=True))
+        self.memory = self.enterContext(patch.object(selection, "memory_available", return_value=8 << 30))
+        self.verify = self.enterContext(patch.object(selection, "verify_math"))
+        self.info = {}
+
+    def test_48_gib_can_pack_when_the_bank_and_reserve_fit(self):
+        self.assertEqual(len(projection.build(self.tr, self.info)), 2)
+        self.assertEqual(self.info["packed_bytes"], 4 << 30)
+        self.verify.assert_called_once_with("packed")
+        self.assertEqual(self.pack.call_count, 4)
+
+    def test_unqualified_gpu_uses_native_streaming_without_compilation(self):
+        self.device.update(device_name="Apple M4 Pro", architecture="applegpu_g16s")
+        self.tr.gen_stream = object()
+        self.tr.audio_token = 1
+        self.tr.prompt_ids = lambda: [1]
+        self.tr.tok = Mock()
+        self.tr.tok.decode.return_value = "Ready."
+        self.tr.model = Mock()
+        self.tr.transcribe = Mock(side_effect=AssertionError("Unexpected whole recording"))
+        with patch("nemo_fast.rolling.ending.load_weights", return_value=None), \
+                patch("nemo_fast.rolling.scoring.instructions"):
+            runtime = Runtime(self.tr, None)
+        self.assertEqual(runtime.projection_info["selected"], "mlx")
+        self.memory.assert_not_called()
+        self.layout.assert_not_called()
+        self.verify.assert_not_called()
+        self.pack.assert_not_called()
+
+        # A second matching preview can finish through the ordinary speaker check.
+        audio = Mock(frames=48000, sample_rate=48000)
+        previous = Publication(audio, "prefix", (7,))
+        rows = SimpleNamespace(shape=(1, 12))
+        with patch("nemo_fast.rolling.extend", return_value=audio), \
+                patch("nemo_fast.rolling.acoustic.encode", return_value=(rows, ("speech", "pooled"))), \
+                patch("nemo_fast.rolling.scoring.score", return_value=((7,), "next", None)) as score, \
+                patch("nemo_fast.rolling.ending.inactive", return_value=True):
+            saved = runtime.update(b"", 48000, 1250, previous, lambda: False)
+            self.assertIsInstance(saved, Publication)
+            self.assertEqual(score.call_args.args[1], {})
+            result = runtime.finish(b"", 48000, saved)
+        self.assertEqual((result.mode, result.decision, result.text), ("streamed", "speaker", "Ready."))
+        score.assert_called_once()
+        self.tr.transcribe.assert_not_called()
+
+    def test_forcing_packed_cannot_override_layout_or_memory_checks(self):
+        os.environ["NEMO_FAST_PROJECTION"] = "packed"
+        self.memory.return_value -= 1
+        self.assertEqual(projection.build(self.tr, self.info), {})
+        self.layout.assert_not_called()
+        self.memory.side_effect = OSError()
+        self.assertEqual(projection.build(self.tr, self.info), {})
+        self.memory.side_effect = None
+        self.memory.return_value += 1
+        self.layout.return_value = False
+        self.assertEqual(projection.build(self.tr, self.info), {})
+        self.assertEqual(self.info["reason"], "incompatible_layout")
+        self.verify.assert_not_called()
+        self.pack.assert_not_called()
+
+    def test_compilation_and_parity_failures_prevent_packing(self):
+        for failure in (RuntimeError("compile"), ValueError("wrong math")):
+            self.verify.side_effect = failure
+            self.assertEqual(projection.build(self.tr, self.info), {})
+            self.assertEqual(self.info["parity"], "failed")
+        self.pack.assert_not_called()
+
+    def test_partial_allocation_is_discarded(self):
+        self.pack.side_effect = [object(), object(), MemoryError()]
+        self.assertEqual(projection.build(self.tr, self.info), {})
+        self.assertEqual(self.info["selected"], "mlx")
+        self.assertEqual(self.info["packed_bytes"], 0)
+        self.mx.clear_cache.assert_called_once()
+
+    def test_direct_checks_math_without_allocating_a_bank(self):
+        os.environ["NEMO_FAST_PROJECTION"] = "direct"
+        bank = projection.build(self.tr, self.info)
+        self.assertEqual(list(bank.values()), [(None, None)] * 2)
+        self.verify.assert_called_once_with("direct")
+        self.assertEqual(self.info["packed_bytes"], 0)
+        self.memory.assert_not_called()
+        self.pack.assert_not_called()
+
+    def test_wired_override_only_lowers_the_limit_set_by_transcriber(self):
+        for value in ("", "0", "-1", "invalid", str(64 << 30)):
+            os.environ["NEMO_MLX_WIRED"] = value
+            self.assertEqual(selection.wired_limit(self.mx), 38 << 30)
+        self.mx.set_wired_limit.assert_not_called()
+        os.environ["NEMO_MLX_WIRED"] = str(18 << 30)
+        self.assertEqual(selection.wired_limit(self.mx), 18 << 30)
+        self.mx.set_wired_limit.assert_called_once_with(18 << 30)
+
+    def test_late_custom_failure_retries_same_score_and_cancellation_never_retries(self):
+        runtime = Runtime.__new__(Runtime)
+        runtime.tr = self.tr
+        runtime.bank = {1: object()}
+        runtime.projection_info = {}
+        with patch("nemo_fast.scoring.score", side_effect=Interrupted) as score:
+            with self.assertRaises(Interrupted):
+                runtime._score("rows", final=True)
+            score.assert_called_once()
+            self.assertTrue(runtime.bank)
+        with patch("nemo_fast.scoring.score", side_effect=[RuntimeError(), "ok"]) as score, \
+                patch("sys.stderr", StringIO()):
+            self.assertEqual(runtime._score("rows", final=True), "ok")
+            score.assert_called_with(self.tr, {}, "rows", final=True)
+            self.assertEqual(runtime.bank, {})
+
+    def test_failed_custom_warmup_retries_native_before_whole(self):
+        for second, expected in ((None, {}), (RuntimeError(), None)):
+            runtime = Runtime.__new__(Runtime)
+            runtime.bank = {1: object()}
+            runtime.projection_info = {}
+            runtime.finish = Mock()
+            runtime._warm_updates = Mock(side_effect=[RuntimeError(), second])
+            with patch("sys.stderr", StringIO()):
+                runtime.warm()
+            self.assertEqual(runtime.bank, expected)
+            self.assertEqual(runtime._warm_updates.call_count, 2)
+
+
+@unittest.skipUnless(importlib.util.find_spec("mlx_audio"), "requires the locked uv environment")
+class ProjectionGpuTests(unittest.TestCase):
+    def test_direct_and_compatible_packed_projections_match_independent_math(self):
+        import mlx.core as mx
+
+        selection.verify_math("direct")
+        compatible = projection.packed_layout_matches()
+        if mx.device_info()["device_name"] == "Apple M5 Max":
+            self.assertTrue(compatible)
+        if compatible:
+            selection.verify_math("packed")
+
+    def test_corrupted_nonfinite_and_finite_outputs_fail_parity(self):
+        import mlx.core as mx
+
+        original = projection.project
+        for value in (float("nan"), 1.0):
+            with patch.object(projection, "project", side_effect=lambda *a: original(*a) + value):
+                with self.assertRaisesRegex(ValueError, "parity"):
+                    selection.verify_math("direct")
+
+    def test_empty_bank_uses_native_three_and_six_route_experts(self):
+        import mlx.core as mx
+        from mlx_audio.lm.models.nemotron_h import MoEGate
+
+        config = SimpleNamespace(num_experts_per_tok=6, norm_topk_prob=True, n_routed_experts=8,
+                                 routed_scaling_factor=1.0, n_group=1, topk_group=1,
+                                 hidden_size=8, n_shared_experts=None)
+        gate = MoEGate(config)
+        gate.weight = mx.eye(8)
+        x = mx.arange(40, dtype=mx.float32).reshape(1, 5, 8) / 40
+        def native(values, ids):
+            return mx.broadcast_to(values[..., None, :], (*ids.shape, 8))
+        layer = Mock(side_effect=native)
+        moe = SimpleNamespace(gate=gate, switch_mlp=layer, moe_latent_size=None, config=config)
+        for narrow, final, width in ((True, False, 3), (False, False, 6), (False, True, 6)):
+            y = projection.experts(moe, x, {}, narrow=narrow, final=final)
+            self.assertEqual(layer.call_args.args[1].shape, (1, 5, width))
+            self.assertTrue(mx.allclose(x, y).item())
+
+
+class MemoryPressureTests(unittest.TestCase):
+    def test_pressure_and_headroom(self):
+        stats = ("Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+                 "Pages free: 20.\nPages inactive: 12.\nFile-backed pages: 5.\n")
+        with patch.object(selection.subprocess, "check_output", side_effect=["2", "1", stats]):
+            self.assertEqual(selection.memory_available(), 0)
+            self.assertEqual(selection.memory_available(), 25 * 16384)
+
+
 class ReplayReportTest(unittest.TestCase):
+    def test_paired_intervals_preserve_recording_identity_across_reverse_visits(self):
+        from fast_projection_replay import paired
+
+        def visit(offset):
+            return {"rows": [dict(suite="typical", ms=i + offset, audio_sha256=str(i))
+                             for i in range(3)]}
+
+        result = paired([visit(0), visit(10)], [visit(2), visit(12)])
+        for p in ("p50", "p95", "p99"):
+            self.assertEqual(result[p], dict(delta_ms=2, ci95_ms=[2, 2]))
+        changed = visit(2)
+        changed["rows"].reverse()
+        with self.assertRaises(ValueError):
+            paired([visit(0)], [changed])
+
     def test_quiet_report_requires_matched_audio_and_counts_changed_text(self):
         import runpy
 
@@ -65,7 +268,6 @@ class ReplayReportTest(unittest.TestCase):
     def test_tail_includes_whole_recordings_and_excludes_warmup(self):
         import contextlib
         import runpy
-        from io import StringIO
 
         import copy
         bench = runpy.run_path(str(Path(__file__).resolve().parents[1] / "benchmark-nemo-fast.py"))

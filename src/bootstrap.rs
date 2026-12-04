@@ -68,6 +68,10 @@ const PAYLOAD: &[(&str, &[u8])] = &[
         include_bytes!("../scripts/nemo_fast/scoring.py"),
     ),
     (
+        "scripts/nemo_fast/selection.py",
+        include_bytes!("../scripts/nemo_fast/selection.py"),
+    ),
+    (
         "scripts/entitlements.plist",
         include_bytes!("../scripts/entitlements.plist"),
     ),

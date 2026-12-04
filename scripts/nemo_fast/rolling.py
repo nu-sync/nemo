@@ -1,7 +1,10 @@
 """Resident standalone inference. Publications never leave the inference worker."""
 
 from dataclasses import dataclass, replace
+import json
 import logging
+import os
+import sys
 from time import perf_counter
 
 from . import Transcript, acoustic, ending, projection, scoring
@@ -46,6 +49,8 @@ def extend(rate, pcm, previous):
 class Runtime:
     def __init__(self, tr, timestamp_head):
         self.tr = tr
+        self.projection_info = dict(event="fast_projection", helper_pid=os.getpid(),
+                                    wired_limit=getattr(tr, "nemo_wired_limit", None))
         self.weights = None
         try:
             self.weights = ending.load_weights(timestamp_head)
@@ -53,7 +58,7 @@ class Runtime:
             log.warning("Timestamp head unavailable (%s). Using speaker checks.", type(exc).__name__)
         try:
             self.instructions = scoring.instructions(tr)
-            self.bank = projection.build(tr)
+            self.bank = projection.build(tr, self.projection_info)
         except Exception as exc:
             self.bank = None
             log.warning("Streaming unavailable (%s). Using complete recordings.", type(exc).__name__)
@@ -63,6 +68,28 @@ class Runtime:
 
         mx.synchronize(self.tr.gen_stream)
         mx.synchronize()
+
+    def _use_native(self, reason, exc):
+        self.bank = {}
+        self.projection_info.update(selected="mlx", reason=reason, error=type(exc).__name__,
+                                    packed_bytes=0)
+
+    def _score(self, *args, **kwargs):
+        # MLX specializes lazily. A shape first seen after warmup can still
+        # fail. Each score forks the published state, so retry from that state.
+        try:
+            return scoring.score(self.tr, self.bank, *args, **kwargs)
+        except Interrupted:
+            raise
+        except Exception as exc:
+            if not self.bank:
+                raise
+            self._use_native("custom_score_failed", exc)
+        import mlx.core as mx
+
+        mx.clear_cache()
+        print(json.dumps(self.projection_info), file=sys.stderr, flush=True)
+        return scoring.score(self.tr, self.bank, *args, **kwargs)
 
     def prepare(self, pcm, rate, previous):
         audio = extend(rate, pcm, previous)
@@ -102,8 +129,8 @@ class Runtime:
             rows, _ = acoustic.encode(tr, waveform, prefix, final=False, check=check)
             ids = tr.prompt_ids()
             template = len(ids) - ids.index(tr.audio_token) - 1 if elapsed < 12000 else 0
-            offer, fixed, bridge = scoring.score(tr, self.bank, rows, prefix, previous.offer,
-                                                  final=False, check=check, template=template)
+            offer, fixed, bridge = self._score(rows, prefix, previous.offer, final=False,
+                                               check=check, template=template)
             if 0 < len(offer) < 512:
                 return Publication(audio, fixed, offer, offer == previous.offer, bridge)
             return None
@@ -155,12 +182,10 @@ class Runtime:
                     # earlier rows. Otherwise the complete rows are already here.
                     if features is not None and features[0].shape[1] < rows.shape[1]:
                         rows = self.tr.encode(waveform)
-                    ids, _, _ = scoring.score(self.tr, self.bank, rows,
-                                              self.instructions, saved.offer, final=True, strict=True)
+                    ids, _, _ = self._score(rows, self.instructions, saved.offer, final=True, strict=True)
                 else:
                     bridge = saved.bridge.ending(len(saved.offer)) if saved.bridge else None
-                    ids, _, _ = scoring.score(self.tr, self.bank, rows, saved.prefix, saved.offer,
-                                              final=True, bridge=bridge)
+                    ids, _, _ = self._score(rows, saved.prefix, saved.offer, final=True, bridge=bridge)
                 text = self.tr.tok.decode(ids, skip_special_tokens=False).strip()
                 self.sync()
                 if text and 0 < len(ids) < 512:
@@ -192,14 +217,21 @@ class Runtime:
         import mlx.core as mx
 
         self.finish(bytes(3 * 48000 * 2), 48000, None)
-        if self.bank is not None:
+        while self.bank is not None:
             try:
                 self._warm_updates()
+                break
             except Exception as exc:
-                self.sync()
-                self.bank = None
-                log.warning("Streaming warm-up failed (%s). Using complete recordings.", type(exc).__name__)
+                if self.bank:
+                    self._use_native("custom_warmup_failed", exc)
+                else:
+                    self.bank = None
+                    self.projection_info.update(error=type(exc).__name__)
+            mx.clear_cache()
+        if self.bank is None:
+            self.projection_info.update(selected="whole", reason="streaming_unavailable")
         mx.clear_cache()
+        print(json.dumps(self.projection_info), file=sys.stderr, flush=True)
 
     def _warm_updates(self):
         import numpy as np
