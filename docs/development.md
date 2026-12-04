@@ -99,7 +99,7 @@ New installations select [Nemo Fast](nemo-fast.md) with `backend = "mlx-audio"` 
 ./target/release/nemo transcribe recording.wav --paste
 ```
 
-`transcribe` starts its own temporary model process and shuts it down on completion. Use the daemon for repeated dictation so recordings can reuse a loaded model. A normal exit, Control-C, or SIGTERM releases the child process. By default the daemon discards the audio after use. The clipboard retains the latest transcript.
+`transcribe` starts its own temporary model process and shuts it down on completion. Use the daemon for repeated dictation so recordings can reuse a loaded model. A normal exit, Control-C, or SIGTERM releases the child process. For ordinary file transcription, Fast mixes multichannel WAVs down to mono and converts integer or float samples to PCM16. The supported sample rate range is 8–192 kHz. By default the daemon discards the audio after use. The clipboard retains the latest transcript.
 
 To keep personal examples for replay, turn on **Keep recent recordings** in Nemo Settings. This takes effect immediately for new dictations and persists across restarts as `keep_recent_recordings = true` in `config.toml`. Choose **Show in Finder** while the setting is on to open the private folder, `$TMPDIR/nemo-replay-<uid>`, where `<uid>` is your numeric user ID. After successful delivery, Nemo saves the exact WAV bytes submitted to inference as `<dictation-id>.wav`. Match the ID to the timing in `daemon.log`. Nemo keeps the ten newest saved dictations, including examples selected individually. Turning the setting off stops automatic saving immediately, including a dictation still in progress. Previously saved files remain available until you delete them, newer saves replace them, or macOS clears its temporary folder.
 
@@ -109,11 +109,11 @@ Use `nemo transcribe --replay-captured-wav --json <file.wav>` for a finalized Ne
 
 `transcribe --replay-recording` feeds a saved 48 kHz mono PCM16 WAV at recording speed without using the microphone or clipboard. With `--json`, each result includes the raw `text`, the `formatted` transcript, the number of `preview_tokens` offered at Stop, and `stop_to_text_ms` through formatting. The matching `recording_replay` event on stderr counts speech-triggered wake submissions. Multiple files share the same helper. The initial model load occurs before each file's replay clock starts if a load is needed.
 
-**Prepare Model** in Setup & Repair resumes an interrupted download for the active backend. The CLI commands `model path`, `model download`, and `model verify` use the configured engine. `backend setup mlx-audio` also prepares the helper dependencies. Only files with the pinned size and SHA-256 become usable weights. Downloads and migrations share an exclusive lock; canceling retains resumable data. `model verify` checks every pinned digest for managed weights and checks file availability for custom GGUF paths.
+**Prepare Model** in Setup & Repair resumes an interrupted download for the active backend. The CLI commands `model path`, `model download`, and `model verify` use the configured engine. Run `backend setup nemo-fast` or `backend setup mlx-audio` to prepare the corresponding helper dependencies and weights. Only files with the pinned size and SHA-256 become usable weights. Downloads and migrations share an exclusive lock; canceling retains resumable data. `model verify` checks every pinned digest for managed weights and checks file availability for custom GGUF paths.
 
 ## Build and verify
 
-Requires Apple Silicon, macOS 26+, Rust, Homebrew, and Xcode Command Line Tools. The two model files total **21.35 GB**. The loaded model used about **20 GB of memory** in the M5 Max measurements; leave additional room for build outputs and other applications. This is currently macOS-only.
+Requires Apple Silicon, macOS 26+, Rust, Homebrew, and Xcode Command Line Tools. The preferred [Nemo Fast](nemo-fast.md) download is about **15.9 GB**. Allow additional space for dependencies and builds. Its packed expert matrices use about 11 GB of memory on top of the model and working buffers. The older built-in model downloads about 21.35 GB. This is currently macOS-only.
 
 ```sh
 cargo xtask check          # formatting, Clippy, workspace tests; no microphone or model

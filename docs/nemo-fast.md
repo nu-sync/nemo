@@ -75,8 +75,8 @@ Battery impact and behavior on smaller machines need further measurement.
 
 The [manifest](../models/manifest.json) pins a Divergent conversion of
 Nemotron 3.5 Transcribe 30B-A4B and NVIDIA's timestamp head. The two sources
-have separate revisions. Setup checks each size and SHA-256. On cold launch
-Nemo also checks the checkpoint Python sources before import. The timestamp
+have separate revisions. Setup checks each size and SHA-256. Setup, readiness checks and cold launch
+verify the checkpoint Python sources, including same-size changes. The timestamp
 head lives under `ending/` so MLX cannot load it as a main model shard.
 
 The [launcher](../scripts/nemo-fast.sh) uses the locked Python 3.12
@@ -165,6 +165,13 @@ attempt had fallen back to MLX Audio because the loader treated the timestamp
 head as a main shard. We excluded that attempt, separated the files and
 verified which engine served each request.
 
+The [review build](nemo-fast-rechecked.json) repeated the five-case check
+on battery after the upgrade, WAV and checkpoint repair fixes. Median
+wait was 96.0 ms for MLX Audio and 36.1 ms for Fast. Sample p95 and p99
+were 188.6 and 171.5 ms respectively. Again the slow Fast case was the
+one-second whole recording. The four streamed requests took 21.3–42.2 ms.
+All five transcripts matched exactly and both engines made zero word errors.
+
 A separate development study compared two Python schedules on 48 public
 LibriSpeech utterances. Moving the first draft from three seconds to one
 and tightening short corrections reduced modeled median wait from 141.9
@@ -177,3 +184,88 @@ The tradeoff was higher macOS process energy on AC power. Totals rose from
 9.4 to 25.6 J on the short group and 44.5 to 63.9 J on the longer group.
 Unplugged battery life, live paste tails and recognition on harder speech
 remain open. Keep the deprecated engines available during this transition.
+
+## Why the short check and long p95 differ
+
+The five-request check above intentionally includes an immediate one-second
+release. Replay stops before a draft can finish on that input. With five
+measurements, nearest-rank p95 selects rank 5. The 163.1 ms value describes
+that one whole-recording request. The four streamed results ranged from
+15.1 to 51.2 ms. Keep the slow request in the suite because it tests a
+real boundary. Report the two modes separately too.
+
+The earlier **102.69 ms** figure came from an older Python schedule on AC
+power. It measured modeled remaining engine work on 96 long development
+recordings. On the full 256-recording panel, that policy made 161 errors
+in 11,373 words (1.416%) against 150 (1.319%) for periodic updates. On the
+harder split the increase was 0.212 percentage points, slightly above the
+study's 0.20 point allowance. Faster endings can trade accuracy for time.
+
+### Paced long recordings
+
+We fixed the first 20 long cases from that panel in their original order
+before measuring. Ten come from each LibriSpeech development split. Each
+combines consecutive utterances from one chapter, lasts 22–36 seconds and
+runs once per engine. The [case list](nemo-fast-long-cases.json) includes
+utterance IDs, resampled PCM hashes and the historical modeled timings.
+The earlier sample p95 for these 20 happens to be 102.69 ms too.
+
+Fast ran first, then the previous MLX Audio default, on an M5 Max
+with 128 GB. The Mac reported battery power at the start and end of each
+pass. Each engine warmed up on the same five-second synthetic recording.
+The [per-request results](nemo-fast-long-replay.json) measure paced Stop
+through formatted text. Each row below covers 20 requests per engine.
+
+| Metric | MLX Audio | Nemo Fast |
+| --- | ---: | ---: |
+| Sample p50 | 323.3 ms | 53.6 ms |
+| Sample p95 | 736.3 ms | 119.3 ms |
+| Sample p99 and maximum | 769.9 ms | 174.3 ms |
+| Word errors, Nemo scorer | 1.64% | 2.21% |
+| Word errors, historical scorer | 20/1,596 (1.25%) | 28/1,596 (1.75%) |
+
+Fast finished sooner on 20/20 requests. All 20 streamed. The two engines
+matched exactly on 5/20 raw and 5/20 formatted transcripts.
+Nearest rank selects the tenth, nineteenth and twentieth observations for
+p50, p95 and p99. The slowest Fast release took 174.3 ms, including 7.4 ms
+waiting for earlier work. The timing sample is small and the laptop was in
+ordinary use. This run preceded a change to setup and cold-load checks.
+The streaming and scoring code stayed the same.
+
+The report uses Nemo's ordinary word scorer. For comparison with historical
+work, we also used the [Open ASR English normalizer](https://github.com/huggingface/open_asr_leaderboard/tree/d1e99b25524814332d6868a5645e568670834cfb)
+and kaldialign 0.12.0 with compound merging. The [normalized counts](nemo-fast-long-normalized.json)
+show eight errors per engine on clean speech. On harder speech, Fast made
+20 errors against 12 for MLX Audio. One final word was substituted. Only
+13 of 20 normalized transcripts matched across engines. The combined
+increase of 0.50 percentage points exceeds the earlier study’s 0.20 point
+tolerance. No settings were tuned on these results.
+
+The older schedule on this subset made 22/1,596 (1.38%). Fast matched 17 of its 20 normalized transcripts.
+The six extra errors were substitutions on three recordings. The earlier
+study simulated arrival and used a different schedule. Nemo replay also
+converts input through the recorder's sample format. These measurements
+cannot isolate the cause of the difference or establish a population p95.
+
+### Reproduce the long check
+
+Use the app and both prepared profiles from the commands above. The optional
+dependencies below only reconstruct public fixtures. The benchmark verifies
+the audio hashes and leaves transcripts out of the long report. Allow about
+20 minutes for two passes. The five-case check remains the quick integration
+test. [LibriSpeech](https://www.openslr.org/12) by Panayotov et al. is
+available under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+```sh
+data="$NEMO_DATA_DIR/librispeech"
+mkdir -p "$data"
+rev=71cacbfb7e2354c4226d01e70d77d5fca3d04ba1
+for split in clean other; do
+  curl -fLsS "https://huggingface.co/datasets/openslr/librispeech_asr/resolve/$rev/$split/validation/0000.parquet" \
+    -o "$data/dev-$split.parquet" || exit 1
+done
+uv run --no-project scripts/frontier_budget.py checkpoint --reason qualification --seconds 1380 -- \
+  uv run --no-project --python 3.12 --with numpy==2.5.5 --with miniaudio==1.73 \
+  --with scipy==1.18.1 --with pyarrow==21.0.0 python -B scripts/benchmark-nemo-fast.py \
+  "$NEMO_APP_PATH" "$NEMO_DATA_DIR/models" "$NEMO_DATA_DIR/long.json" --long-corpus "$data"
+```

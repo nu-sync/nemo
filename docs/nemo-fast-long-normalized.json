@@ -1,0 +1,105 @@
+{
+  "method": {
+    "scorer_revision": "d1e99b25524814332d6868a5645e568670834cfb",
+    "kaldialign": "0.12.0",
+    "merge_compounds": true
+  },
+  "historical": {
+    "all": {
+      "reference_words": 1596,
+      "insertions": 2,
+      "deletions": 4,
+      "substitutions": 16,
+      "errors": 22,
+      "n": 20,
+      "wer_percent": 1.3784461152882206,
+      "last_word_misses": 1
+    },
+    "dev-clean": {
+      "reference_words": 787,
+      "insertions": 0,
+      "deletions": 1,
+      "substitutions": 5,
+      "errors": 6,
+      "n": 10,
+      "wer_percent": 0.7623888182973316,
+      "last_word_misses": 0
+    },
+    "dev-other": {
+      "reference_words": 809,
+      "insertions": 2,
+      "deletions": 3,
+      "substitutions": 11,
+      "errors": 16,
+      "n": 10,
+      "wer_percent": 1.9777503090234858,
+      "last_word_misses": 1
+    }
+  },
+  "nemo-fast": {
+    "all": {
+      "reference_words": 1596,
+      "insertions": 2,
+      "deletions": 4,
+      "substitutions": 22,
+      "errors": 28,
+      "n": 20,
+      "wer_percent": 1.7543859649122806,
+      "last_word_misses": 1
+    },
+    "dev-clean": {
+      "reference_words": 787,
+      "insertions": 0,
+      "deletions": 1,
+      "substitutions": 7,
+      "errors": 8,
+      "n": 10,
+      "wer_percent": 1.0165184243964422,
+      "last_word_misses": 0
+    },
+    "dev-other": {
+      "reference_words": 809,
+      "insertions": 2,
+      "deletions": 3,
+      "substitutions": 15,
+      "errors": 20,
+      "n": 10,
+      "wer_percent": 2.4721878862793574,
+      "last_word_misses": 1
+    }
+  },
+  "mlx-audio": {
+    "all": {
+      "reference_words": 1596,
+      "insertions": 2,
+      "deletions": 2,
+      "substitutions": 16,
+      "errors": 20,
+      "n": 20,
+      "wer_percent": 1.2531328320802004,
+      "last_word_misses": 0
+    },
+    "dev-clean": {
+      "reference_words": 787,
+      "insertions": 0,
+      "deletions": 1,
+      "substitutions": 7,
+      "errors": 8,
+      "n": 10,
+      "wer_percent": 1.0165184243964422,
+      "last_word_misses": 0
+    },
+    "dev-other": {
+      "reference_words": 809,
+      "insertions": 2,
+      "deletions": 1,
+      "substitutions": 9,
+      "errors": 12,
+      "n": 10,
+      "wer_percent": 1.4833127317676142,
+      "last_word_misses": 0
+    }
+  },
+  "matches_vs_historical": 17,
+  "matches_vs_mlx-audio": 13
+}

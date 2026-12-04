@@ -38,6 +38,38 @@ def form(data):
             b'Content-Type: audio/wav\r\n\r\n' + data + b'\r\n--test--\r\n')
 
 
+class ReplayReportTest(unittest.TestCase):
+    def test_tail_includes_whole_recordings_and_excludes_warmup(self):
+        import contextlib
+        import runpy
+        from io import StringIO
+
+        import copy
+        bench = runpy.run_path(str(Path(__file__).resolve().parents[1] / "benchmark-nemo-fast.py"))
+        score = bench["score"]
+        cases = [(Path(f"{i}.wav"), "yes") for i in range(6)]
+        replies = "\n".join(json.dumps(dict(file=f"{i}.wav", text="Yes.", formatted="Yes", stop_to_text_ms=ms))
+                            for i, ms in enumerate((500, 163, 16, 15, 25, 51)))
+        events = "\n".join(json.dumps(dict(event="transcription", runtime_profile="nemo-fast",
+                                           success=True, reused_model=True, nemo_fast_mode=mode))
+                           for mode in ["whole", "whole", *(["streamed"] * 4)])
+        events += '\n{"mode":"checkpoint","outcome":"completed","exit_code":0}'
+        with contextlib.redirect_stdout(StringIO()) as output:
+            report = score("nemo-fast", cases, replies, events)
+        self.assertIn("both equal the maximum", output.getvalue())
+        self.assertEqual(report["stop_to_text_ms"]["p95"], 163)
+        self.assertEqual(report["by_mode_ms"]["whole"]["n"], 1)
+        self.assertEqual(report["by_mode_ms"]["streamed"]["max"], 51)
+        paired = {"nemo-fast": report, "mlx-audio": copy.deepcopy(report)}
+        bench["compare"](paired)
+        bench["omit_text"](paired)
+        self.assertEqual(paired["matches"], {"text": 5, "formatted": 5})
+        self.assertNotIn("text", report["warmup"])
+        self.assertTrue(all("formatted" not in row for row in report["rows"]))
+        with self.assertRaisesRegex(ValueError, "fallback"):
+            score("nemo-fast", cases, replies, events + '\n{"event":"backend_demoted"}')
+
+
 class Fake:
     def __init__(self):
         self.began, self.release = Event(), Event()

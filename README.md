@@ -12,9 +12,12 @@ the ending against the complete recording, corrects uncertain text and sends
 one transcript to the focused app. A short request can finish in milliseconds
 when the draft is already right. Cold starts and corrections take longer.
 
-This spends more compute during speech and can change words. The largest
-observed benefit was on short requests. See [how streaming works, measurements
-and limitations](docs/nemo-fast.md).
+Fast spends more compute during speech and can change words. In a
+[20-recording comparison](docs/nemo-fast.md#paced-long-recordings), p95
+from Stop to formatted text fell from 736 to 119 ms. Normalized word errors
+rose from 20 to 28 in 1,596 words, all of the increase on harder speech.
+A one-second recording can finish before the first draft and take longer.
+See [how streaming works and what we measured](docs/nemo-fast.md).
 
 ## Engines
 
