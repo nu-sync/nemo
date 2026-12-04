@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="542" viewBox="0 0 1000 542" role="img" aria-labelledby="title desc">
+<title id="title">Time from Stop to formatted text by recording length</title>
+<desc id="desc">Each row compares the same audio. Orange circles show the original schedule and teal diamonds show staggered previews. Further left is faster. The change is the new time minus the original time.</desc>
+<rect width="100%" height="100%" fill="white"/>
+<g font-family="Arial, Helvetica, sans-serif">
+<text x="24" y="37" font-size="28" fill="#172b3e" text-anchor="start" font-weight="700">The same three clips needed scoring on both schedules</text>
+<text x="24" y="67" font-size="19" fill="#485d6c" text-anchor="start" font-weight="400">Two clips near each duration  ·  One replay per clip and schedule  ·  Lower is faster</text>
+<text x="24" y="108" font-size="18" fill="#172b3e" text-anchor="start" font-weight="700">Audio</text>
+<text x="110" y="108" font-size="18" fill="#172b3e" text-anchor="start" font-weight="700">Recording</text>
+<text x="273" y="108" font-size="18" fill="#172b3e" text-anchor="start" font-weight="700">At Stop</text>
+<text x="516" y="108" font-size="18" fill="#172b3e" text-anchor="middle" font-weight="700">Stop to formatted text (ms)</text>
+<text x="777" y="108" font-size="18" fill="#b44716" text-anchor="end" font-weight="700">Before</text>
+<text x="877" y="108" font-size="18" fill="#006e83" text-anchor="end" font-weight="700">After</text>
+<text x="974" y="108" font-size="18" fill="#172b3e" text-anchor="end" font-weight="700">Change</text>
+<circle cx="700" cy="101" r="6" fill="#b44716"/>
+<path d="M811 93l8 8 -8 8 -8 -8z" fill="#006e83"/>
+<path d="M24 127H976" stroke="#ced8df"/>
+<path d="M24 211H976" stroke="#ced8df"/>
+<path d="M24 295H976" stroke="#ced8df"/>
+<path d="M24 379H976" stroke="#ced8df"/>
+<path d="M24 463H976" stroke="#ced8df"/>
+<path d="M378.0 127V463" stroke="#e2e8ec"/>
+<text x="378.0" y="488" font-size="16" fill="#485d6c" text-anchor="middle" font-weight="400">0</text>
+<path d="M424.17 127V463" stroke="#e2e8ec"/>
+<text x="424.17" y="488" font-size="16" fill="#485d6c" text-anchor="middle" font-weight="400">25</text>
+<path d="M470.33 127V463" stroke="#485d6c" stroke-dasharray="5 4"/>
+<text x="470.33" y="488" font-size="16" fill="#485d6c" text-anchor="middle" font-weight="700">50</text>
+<path d="M516.5 127V463" stroke="#e2e8ec"/>
+<text x="516.5" y="488" font-size="16" fill="#485d6c" text-anchor="middle" font-weight="400">75</text>
+<path d="M562.67 127V463" stroke="#e2e8ec"/>
+<text x="562.67" y="488" font-size="16" fill="#485d6c" text-anchor="middle" font-weight="400">100</text>
+<path d="M608.83 127V463" stroke="#e2e8ec"/>
+<text x="608.83" y="488" font-size="16" fill="#485d6c" text-anchor="middle" font-weight="400">125</text>
+<path d="M655.0 127V463" stroke="#e2e8ec"/>
+<text x="655.0" y="488" font-size="16" fill="#485d6c" text-anchor="middle" font-weight="400">150</text>
+<text x="24" y="154" font-size="18" fill="#172b3e" text-anchor="start" font-weight="700">14.55 s</text>
+<text x="110" y="154" font-size="18" fill="#172b3e" text-anchor="start" font-weight="400">Design review</text>
+<text x="273" y="154" font-size="18" fill="#172b3e" text-anchor="start" font-weight="400">Accept</text>
+<path d="M424.04 142L424.5 154" stroke="#83939d" stroke-width="2"/>
+<circle cx="424.04" cy="142" r="6" fill="#b44716"/>
+<path d="M424.5 146l8 8 -8 8 -8 -8z" fill="#006e83"/>
+<text x="777" y="154" font-size="18" fill="#b44716" text-anchor="end" font-weight="400">24.93</text>
+<text x="877" y="154" font-size="18" fill="#006e83" text-anchor="end" font-weight="400">25.18</text>
+<text x="974" y="154" font-size="18" fill="#172b3e" text-anchor="end" font-weight="400">+0.25</text>
+<text x="24" y="196" font-size="18" fill="#172b3e" text-anchor="start" font-weight="700">15.40 s</text>
+<text x="110" y="196" font-size="18" fill="#172b3e" text-anchor="start" font-weight="400">River restoration</text>
+<text x="273" y="196" font-size="18" fill="#172b3e" text-anchor="start" font-weight="400">Accept</text>
+<path d="M437.28 184L426.49 196" stroke="#83939d" stroke-width="2"/>
+<circle cx="437.28" cy="184" r="6" fill="#b44716"/>
+<path d="M426.49 188l8 8 -8 8 -8 -8z" fill="#006e83"/>
+<text x="777" y="196" font-size="18" fill="#b44716" text-anchor="end" font-weight="400">32.10</text>
+<text x="877" y="196" font-size="18" fill="#006e83" text-anchor="end" font-weight="400">26.26</text>
+<text x="974" y="196" font-size="18" fill="#172b3e" text-anchor="end" font-weight="400">−5.84</text>
+<text x="24" y="238" font-size="18" fill="#172b3e" text-anchor="start" font-weight="700">20.40 s</text>
+<text x="110" y="238" font-size="18" fill="#172b3e" text-anchor="start" font-weight="400">Field report</text>
+<text x="273" y="238" font-size="18" fill="#172b3e" text-anchor="start" font-weight="400">Accept</text>
+<path d="M435.04 226L440.88 238" stroke="#83939d" stroke-width="2"/>
+<circle cx="435.04" cy="226" r="6" fill="#b44716"/>
+<path d="M440.88 230l8 8 -8 8 -8 -8z" fill="#006e83"/>
+<text x="777" y="238" font-size="18" fill="#b44716" text-anchor="end" font-weight="400">30.89</text>
+<text x="877" y="238" font-size="18" fill="#006e83" text-anchor="end" font-weight="400">34.05</text>
+<text x="974" y="238" font-size="18" fill="#172b3e" text-anchor="end" font-weight="400">+3.16</text>
+<text x="24" y="280" font-size="18" fill="#172b3e" text-anchor="start" font-weight="700">21.01 s</text>
+<text x="110" y="280" font-size="18" fill="#172b3e" text-anchor="start" font-weight="400">Library proposal</text>
+<text x="273" y="280" font-size="18" fill="#172b3e" text-anchor="start" font-weight="400">Accept</text>
+<path d="M425.94 268L425.95 280" stroke="#83939d" stroke-width="2"/>
+<circle cx="425.94" cy="268" r="6" fill="#b44716"/>
+<path d="M425.95 272l8 8 -8 8 -8 -8z" fill="#006e83"/>
+<text x="777" y="280" font-size="18" fill="#b44716" text-anchor="end" font-weight="400">25.96</text>
+<text x="877" y="280" font-size="18" fill="#006e83" text-anchor="end" font-weight="400">25.96</text>
+<text x="974" y="280" font-size="18" fill="#172b3e" text-anchor="end" font-weight="400">≈0</text>
+<text x="24" y="322" font-size="18" fill="#172b3e" text-anchor="start" font-weight="700">29.02 s</text>
+<text x="110" y="322" font-size="18" fill="#172b3e" text-anchor="start" font-weight="400">Library proposal</text>
+<text x="273" y="322" font-size="18" fill="#172b3e" text-anchor="start" font-weight="400">Score</text>
+<path d="M562.71 310L547.26 322" stroke="#83939d" stroke-width="2"/>
+<circle cx="562.71" cy="310" r="6" fill="#b44716"/>
+<path d="M547.26 314l8 8 -8 8 -8 -8z" fill="#006e83"/>
+<text x="777" y="322" font-size="18" fill="#b44716" text-anchor="end" font-weight="400">100.03</text>
+<text x="877" y="322" font-size="18" fill="#006e83" text-anchor="end" font-weight="400">91.66</text>
+<text x="974" y="322" font-size="18" fill="#172b3e" text-anchor="end" font-weight="400">−8.37</text>
+<text x="24" y="364" font-size="18" fill="#172b3e" text-anchor="start" font-weight="700">29.85 s</text>
+<text x="110" y="364" font-size="18" fill="#172b3e" text-anchor="start" font-weight="400">River restoration</text>
+<text x="273" y="364" font-size="18" fill="#172b3e" text-anchor="start" font-weight="400">Accept</text>
+<path d="M436.62 352L430.37 364" stroke="#83939d" stroke-width="2"/>
+<circle cx="436.62" cy="352" r="6" fill="#b44716"/>
+<path d="M430.37 356l8 8 -8 8 -8 -8z" fill="#006e83"/>
+<text x="777" y="364" font-size="18" fill="#b44716" text-anchor="end" font-weight="400">31.74</text>
+<text x="877" y="364" font-size="18" fill="#006e83" text-anchor="end" font-weight="400">28.36</text>
+<text x="974" y="364" font-size="18" fill="#172b3e" text-anchor="end" font-weight="400">−3.38</text>
+<text x="24" y="406" font-size="18" fill="#172b3e" text-anchor="start" font-weight="700">45.10 s</text>
+<text x="110" y="406" font-size="18" fill="#172b3e" text-anchor="start" font-weight="400">Recipe</text>
+<text x="273" y="406" font-size="18" fill="#172b3e" text-anchor="start" font-weight="400">Score</text>
+<path d="M586.53 394L570.62 406" stroke="#83939d" stroke-width="2"/>
+<circle cx="586.53" cy="394" r="6" fill="#b44716"/>
+<path d="M570.62 398l8 8 -8 8 -8 -8z" fill="#006e83"/>
+<text x="777" y="406" font-size="18" fill="#b44716" text-anchor="end" font-weight="400">112.92</text>
+<text x="877" y="406" font-size="18" fill="#006e83" text-anchor="end" font-weight="400">104.30</text>
+<text x="974" y="406" font-size="18" fill="#172b3e" text-anchor="end" font-weight="400">−8.62</text>
+<text x="24" y="448" font-size="18" fill="#172b3e" text-anchor="start" font-weight="700">45.52 s</text>
+<text x="110" y="448" font-size="18" fill="#172b3e" text-anchor="start" font-weight="400">Design review</text>
+<text x="273" y="448" font-size="18" fill="#172b3e" text-anchor="start" font-weight="400">Score</text>
+<path d="M646.22 436L653.86 448" stroke="#83939d" stroke-width="2"/>
+<circle cx="646.22" cy="436" r="6" fill="#b44716"/>
+<path d="M653.86 440l8 8 -8 8 -8 -8z" fill="#006e83"/>
+<text x="777" y="448" font-size="18" fill="#b44716" text-anchor="end" font-weight="400">145.24</text>
+<text x="877" y="448" font-size="18" fill="#006e83" text-anchor="end" font-weight="400">149.38</text>
+<text x="974" y="448" font-size="18" fill="#172b3e" text-anchor="end" font-weight="400">+4.14</text>
+<text x="24" y="525" font-size="17" fill="#485d6c" text-anchor="start" font-weight="400">All times and changes are in milliseconds. The dashed line marks 50 ms. Changes use unrounded times.</text>
+</g>
+</svg>

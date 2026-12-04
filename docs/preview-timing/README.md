@@ -81,12 +81,44 @@ opposite order (82.62 ms before, 81.96 ms after).
 
 ![Six long recordings on each schedule. Five finished by 50 ms.](long.svg)
 
+## What changes at 15, 20, 30 and 45 seconds?
+
+**The same five of eight clips finished within 50 ms on both schedules.**
+After 12 seconds, both schedules offer a preview every 500 ms during
+continuous speech. The four extra previews occur once, between 10
+and 12 seconds. By Stop, both schedules made the same decision on each clip.
+
+![Before and after on eight clips. Both schedules accepted five drafts within 35 ms. One 29-second clip and both 45-second clips needed scoring and took 92 to 149 ms.](durations.svg)
+
+- **Around 15 and 20 seconds**, all four drafts passed the final-word check.
+  Every wait was under 35 ms.
+- **Around 30 seconds**, the ending mattered. On the new schedule the
+  29.85-second river clip took 28.36 ms because Nemo accepted the draft.
+  The slightly shorter library clip needed scoring and took 91.66 ms.
+  Both followed the same paths before the change.
+- **Around 45 seconds**, both clips needed scoring. The recipe got 8.62 ms
+  faster and the design review got 4.14 ms slower. Both stayed above 50 ms.
+
+We replayed two public clips near each duration, once per schedule on the
+same M5 Max. Set A ran before then after. Set B used different clips and
+reversed the order. These individual timings cannot establish a change
+in p95 or p99 at any of these lengths.
+
+**Accuracy and cost.** Raw and formatted text matched in all eight pairs.
+Both schedules made one word error in 577 reference words (0.17%). Each
+clip received four extra preview updates. Total preview work rose from
+60.85 to 63.43 seconds across the eight clips. Sampled helper energy rose
+from 82.70 to 89.73 J (+8.5%) across the two visits per schedule, including
+the same warmups and short anchors. Peak footprint was about 29.4 GB on
+both schedules. All eight clips streamed on both schedules.
+
 ## Reproduce the figures and replay
 
 [Paired timings](timings.csv) contain the public clip IDs, timings and ending
 decisions. The first three workloads use one observation per clip per arm.
 For the repeat workload, visit 1 ran the new schedule first and visit 2 ran
-the original first. From the repository root, regenerate the latency chart and four eCDFs with
+the original first. Run this command from the repository root to regenerate
+the two latency charts and four eCDFs.
 
 ```sh
 uv run --no-project docs/preview-timing/plot.py
@@ -124,3 +156,38 @@ only the first measured short-01 per arm. The remaining batches in
 requests streamed. We discarded visits interrupted by live dictation or
 failed startup and reran them. The command above uses fewer warmups,
 so its energy total covers a different interval.
+
+### Replay the duration comparison
+
+Use the same two bundles and model store as above. Run each visit separately
+so the idle guard can discard a visit if you dictate. Use a fresh output name
+when retrying. Only count visits that exit successfully.
+
+```sh
+lengths() {
+  uv run --no-project "$guard" checkpoint --reason qualification --seconds 180 -- \
+    uv run --no-project scripts/benchmark-nemo-fast-lengths.py "$1" "$models" "$2" "$3"
+}
+lengths "$BEFORE" a a-before.json
+lengths "$AFTER"  a a-after.json
+lengths "$AFTER"  b b-after.json
+lengths "$BEFORE" b b-before.json
+```
+
+Each visit starts a fresh helper. Exclude the warmup and the repeated short
+anchor. Pair the four remaining `rows` in each set by `audio_sha256`. Compare
+`ms`, `decision`, the `text` and `formatted` hashes, and `errors` against the
+reference. The [per-clip results](durations.csv) include both timings,
+preview counts and time spent on previews during recording.
+
+Six inputs come from the [standard](../../benchmarks/speech/stop-workload.json)
+and [extended](../../benchmarks/speech/long-stop-workload.json) workloads.
+The two longer excerpts use the same public synthetic speech and existing
+pause boundaries. The recipe runs from the start through the end of
+`long-02-recipe`. The design review runs from the start of
+`typical-13-design-review` to the end of its source. Their references come
+from the corresponding portions of the synthesis scripts. The replay
+checks the captured audio hash for every clip.
+
+Two clips also appear in the original workload and some excerpts share
+source audio. Keep these visits separate from the original distributions.

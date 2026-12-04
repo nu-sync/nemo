@@ -152,6 +152,71 @@ def latency_by_recording_time(rows):
     (HERE / "latency-by-recording-time.svg").write_text("\n".join(svg) + "\n")
 
 
+def durations(rows):
+    """Show each pair directly. Two clips per duration cannot estimate a tail."""
+    from xml.sax.saxutils import escape
+
+    rows = sorted(rows, key=lambda r: float(r["seconds"]))
+    limit = max(75, 25 * math.ceil(max(float(r[k]) for r in rows for k in ("before_ms", "after_ms")) / 25))
+    height = 206 + 42 * len(rows)
+    svg = [f'<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="{height}" '
+           f'viewBox="0 0 1000 {height}" role="img" aria-labelledby="title desc">',
+           '<title id="title">Time from Stop to formatted text by recording length</title>',
+           '<desc id="desc">Each row compares the same audio. Orange circles show the original '
+           'schedule and teal diamonds show staggered previews. Further left is faster. '
+           'The change is the new time minus the original time.</desc>',
+           '<rect width="100%" height="100%" fill="white"/>',
+           '<g font-family="Arial, Helvetica, sans-serif">']
+
+    def label(px, py, value, size=18, color=INK, anchor="start", weight=400):
+        svg.append(f'<text x="{px}" y="{py}" font-size="{size}" fill="{color}" '
+                   f'text-anchor="{anchor}" font-weight="{weight}">{escape(str(value))}</text>')
+
+    def pos(ms):
+        return round(378 + ms * 277 / limit, 2)
+
+    def marker(px, py, before):
+        if before:
+            svg.append(f'<circle cx="{px}" cy="{py}" r="6" fill="{BEFORE}"/>')
+        else:
+            svg.append(f'<path d="M{px} {py-8}l8 8 -8 8 -8 -8z" fill="{AFTER}"/>')
+
+    label(24, 37, "The same three clips needed scoring on both schedules", 28, weight=700)
+    label(24, 67, "Two clips near each duration  ·  One replay per clip and schedule  ·  Lower is faster", 19, MUTED)
+    label(24, 108, "Audio", weight=700)
+    label(110, 108, "Recording", weight=700)
+    label(273, 108, "At Stop", weight=700)
+    label(516, 108, "Stop to formatted text (ms)", anchor="middle", weight=700)
+    for px, title, color in [(777, "Before", BEFORE), (877, "After", AFTER), (974, "Change", INK)]:
+        label(px, 108, title, color=color, anchor="end", weight=700)
+    marker(700, 101, True)
+    marker(811, 101, False)
+    bottom = 127 + 42 * len(rows)
+    for i in range(0, len(rows) + 1, 2):
+        svg.append(f'<path d="M24 {127 + 42*i}H976" stroke="#ced8df"/>')
+    for ms in range(0, limit + 1, 25 if limit <= 200 else 50):
+        style = f'stroke="{MUTED}" stroke-dasharray="5 4"' if ms == LIMIT else 'stroke="#e2e8ec"'
+        svg.append(f'<path d="M{pos(ms)} 127V{bottom}" {style}/>')
+        label(pos(ms), bottom + 25, ms, 16, MUTED, "middle", 700 if ms == LIMIT else 400)
+    for i, row in enumerate(rows):
+        py = 148 + i * 42
+        old, new = float(row["before_ms"]), float(row["after_ms"])
+        label(24, py + 6, f'{float(row["seconds"]):.2f} s', weight=700)
+        label(110, py + 6, row["recording"])
+        assert row["before_decision"] == row["after_decision"] in ("words", "score")
+        label(273, py + 6, "Score" if row["before_decision"] == "score" else "Accept")
+        svg.append(f'<path d="M{pos(old)} {py-6}L{pos(new)} {py+6}" stroke="#83939d" stroke-width="2"/>')
+        marker(pos(old), py - 6, True)
+        marker(pos(new), py + 6, False)
+        label(777, py + 6, f"{old:.2f}", color=BEFORE, anchor="end")
+        label(877, py + 6, f"{new:.2f}", color=AFTER, anchor="end")
+        change = "≈0" if abs(new - old) < 0.005 else f"{new-old:+.2f}".replace("-", "−")
+        label(974, py + 6, change, anchor="end")
+    label(24, height - 17, "All times and changes are in milliseconds. The dashed line marks 50 ms. Changes use unrounded times.", 17, MUTED)
+    svg.extend(["</g>", "</svg>"])
+    (HERE / "durations.svg").write_text("\n".join(svg) + "\n")
+
+
 if __name__ == "__main__":
     with (HERE / "timings.csv").open(newline="") as source:
         rows = list(csv.DictReader(source))
@@ -164,3 +229,5 @@ if __name__ == "__main__":
           "Eight recordings under 5 seconds  ·  One replay per clip and schedule")
     chart(rows, "long", "One long recording exceeded 50 ms on both schedules",
           "Six recordings over 15 seconds  ·  One replay per clip and schedule")
+    with (HERE / "durations.csv").open(newline="") as source:
+        durations(list(csv.DictReader(source)))
