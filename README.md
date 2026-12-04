@@ -129,6 +129,8 @@ See [advanced configuration](docs/development.md#configure) for shortcuts, recor
 
 ## Update
 
+See the [upgrade guide](docs/upgrading.md) for a short walkthrough, including how to restore Accessibility and check that Nemo Fast is ready.
+
 From a clean checkout on `main`, run:
 
 ```sh

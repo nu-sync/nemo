@@ -23,7 +23,15 @@ Ad hoc upgrades work without a certificate. A stable signing identity can reduce
 
 The [install report](../../src/upgrade.rs) checks the running app's identity, active settings and grants. A permissions problem leaves the installed build in place. Deferred installs arrange a check on launch. The installer leaves permissions alone. In Setup & Repair, confirm **Reset Accessibility…** to clear the running bundle’s entry, then drag the app back and enable it. If reset fails, remove the old row manually.
 
+macOS refuses `tccutil` inside the dictation sandbox. Setup asks Launch Services to open the same app in a separate, short-lived repair mode. Launch Services strips arguments from sandboxed callers. An empty directory in the user’s temporary folder signals the request for this executable. The new instance consumes it once, within 30 seconds. The request can only open a confirmation dialog. That process runs outside the dictation sandbox, shows the confirmation, checks its own Accessibility trust, and can reset only its own bundle ID. It exits without loading a model or starting a daemon. The original daemon keeps its network restrictions and checks for the new grant.
+
 The model allows a grant while confirmation is open. Removing the final trust check in `Reset` lets that grant be lost. The model treats the check and reset as atomic. In macOS another process could change access between those calls. The model assumes a failed reset leaves the row unchanged and cannot establish whether management policy permits a new grant.
+
+### Local ad hoc upgrade check
+
+On December 4, 2026, two ad hoc builds shared a disposable bundle ID and isolated data directory. The first daemon reported paste allowed. After replacement, System Settings still showed the switch on while the new daemon reported paste blocked. After microphone approval, **Reset Accessibility…** cleared the old row. Dragging the running app back and enabling it restored all three setup checks in the same daemon. Two short recordings reported successful delivery. Visible insertion in another app was unchecked.
+
+To repeat, use a separate bundle ID, app path, data directory and shortcut. Check the running daemon with `upgrade-status` at each step. Run the reset from the actual Setup button. Running `tccutil` directly misses the sandbox restriction, and launching a second copy with command-line arguments from Terminal misses Launch Services stripping those arguments.
 
 On the managed Mac, test two distinct signed builds. Grant access once, verify the shortcut, microphone and paste, upgrade again, and repeat without touching System Settings. A matching code requirement alone cannot establish permission continuity.
 

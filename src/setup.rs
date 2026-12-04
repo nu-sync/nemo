@@ -194,7 +194,6 @@ struct AccessibilityHelp {
     reveal: Retained<NSButton>,
     copy_path: Retained<NSButton>,
     reset: Retained<NSButton>,
-    reset_result: Cell<Option<bool>>,
     requested: Cell<bool>,
     name: String,
 }
@@ -261,7 +260,6 @@ impl AccessibilityHelp {
         view.addSubview(&reset);
         let help = Self {
             reset,
-            reset_result: Cell::new(None),
             app,
             hint,
             reveal,
@@ -559,28 +557,15 @@ impl Setup {
             .is_some_and(|help| !help.requested.replace(true))
     }
 
-    pub fn reset_accessibility(&self) -> bool {
+    pub fn reset_accessibility(&self) {
         let Some(help) = &self.accessibility_help else {
-            return false;
+            return;
         };
-        let alert = NSAlert::new(MainThreadMarker::new().expect("Setup runs on the main thread"));
-        alert.setMessageText(&NSString::from_str("Reset Accessibility for Nemo?"));
-        alert.setInformativeText(&NSString::from_str(
-            "This removes the Accessibility decision for all copies of Nemo with the same bundle ID. You’ll need to add the running app again. Microphone access and other apps are unaffected."
-        ));
-        alert.addButtonWithTitle(&NSString::from_str("Cancel"));
-        alert.addButtonWithTitle(&NSString::from_str("Reset Accessibility"));
-        if alert.runModal() != NSAlertSecondButtonReturn || Snapshot::current().accessibility {
-            return false;
-        }
-        let id = NSBundle::mainBundle()
-            .bundleIdentifier()
-            .map(|id| id.to_string());
-        let cleared = reset_command(id.as_deref())
-            .is_some_and(|mut command| command.status().is_ok_and(|status| status.success()));
+        let launched = launch_repair().is_ok();
         help.requested.set(true);
-        help.reset_result.set(Some(cleared));
-        true
+        if !launched {
+            reset_failure(self.view.mtm(), "Couldn’t open the confirmation window.");
+        }
     }
 
     pub fn reveal_running_app(&self) {
@@ -800,11 +785,6 @@ impl Setup {
             self.steps[index].render(detail, complete[index], active == Some(index));
         }
 
-        if permissions.accessibility
-            && let Some(help) = &self.accessibility_help
-        {
-            help.reset_result.set(None);
-        }
         self.repair_panel.setHidden(active.is_none());
         self.unavailable_test.setHidden(active.is_none());
         self.test_panel.setHidden(active.is_some());
@@ -893,8 +873,7 @@ impl Setup {
             showing_accessibility_help = accessibility_step;
             help.set_visible(showing_accessibility_help);
             if accessibility_step {
-                let (message, title) =
-                    accessibility_prompt_step(&help.name, requested, help.reset_result.get());
+                let (message, title) = accessibility_prompt_step(&help.name, requested);
                 help.reset.setEnabled(snapshot.activity == Activity::Idle);
                 guidance = message;
                 action = Some((Action::AccessibilitySettings, title));
@@ -1126,6 +1105,109 @@ fn accessibility_step() -> (&'static str, Option<(Action, &'static str)>) {
     )
 }
 
+// tccutil refuses sandboxed callers. Launch Services can start a fresh
+// instance but strips arguments supplied by the sandboxed daemon. An empty,
+// short-lived directory requests only a confirmation dialog. It carries no
+// command, target, or consent. Scope it to this user's exact executable.
+fn repair_request() -> Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let exe = std::env::current_exe()?.metadata()?;
+    Ok(
+        PathBuf::from(objc2_foundation::NSTemporaryDirectory().to_string()).join(format!(
+            "nemo-repair-{}-{}",
+            exe.dev(),
+            exe.ino()
+        )),
+    )
+}
+
+fn consume_request(path: &std::path::Path) -> bool {
+    let age = path
+        .metadata()
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok());
+    std::fs::remove_dir(path).is_ok() && age.is_some_and(|age| age.as_secs() < 30)
+}
+
+pub fn take_repair_request() -> bool {
+    repair_request().is_ok_and(|path| consume_request(&path))
+}
+
+fn launch_repair() -> Result<()> {
+    let path = NSBundle::mainBundle()
+        .bundleURL()
+        .path()
+        .ok_or_else(|| anyhow::anyhow!("Missing app path"))?;
+    let request = repair_request()?;
+    if request.exists() {
+        let age = request.metadata()?.modified()?.elapsed()?;
+        if age.as_secs() < 30 {
+            return Ok(());
+        }
+        std::fs::remove_dir(&request)?;
+    }
+    std::fs::create_dir(&request)?;
+    let result = std::process::Command::new("/usr/bin/open")
+        .arg("-n")
+        .arg(path.to_string())
+        .status();
+    if !result.is_ok_and(|status| status.success()) {
+        let _ = std::fs::remove_dir(request);
+        anyhow::bail!("Could not launch Accessibility repair");
+    }
+    Ok(())
+}
+
+fn reset_failure(mtm: MainThreadMarker, reason: &str) {
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str("Accessibility was not reset"));
+    alert.setInformativeText(&NSString::from_str(&format!("{reason}\n\nSelect the old entry and click −. Drag the running app from Setup & Repair into Accessibility and turn it on. If settings are locked, contact your administrator.")));
+    alert.runModal();
+}
+
+// This entry point accepts no target, command, or confirmation flag. It never
+// starts dictation, reads configuration, or opens the daemon control socket.
+pub fn confirm_accessibility_reset() -> Result<()> {
+    anyhow::ensure!(
+        crate::bootstrap::bundled(),
+        "Open repair from the installed app"
+    );
+    let mtm = MainThreadMarker::new().expect("Repair runs on the main thread");
+    let app = NSApplication::sharedApplication(mtm);
+    app.finishLaunching();
+    app.activate();
+    let id = NSBundle::mainBundle()
+        .bundleIdentifier()
+        .map(|id| id.to_string());
+    let Some(mut command) = reset_command(id.as_deref()) else {
+        reset_failure(mtm, "The app has no bundle identifier.");
+        return Ok(());
+    };
+    let name = NSRunningApplication::currentApplication()
+        .localizedName()
+        .map_or_else(|| "Nemo".into(), |name| name.to_string());
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(&format!(
+        "Reset Accessibility for {name}?"
+    )));
+    alert.setInformativeText(&NSString::from_str("This clears Accessibility for copies with the same bundle ID. Microphone access is unchanged. When Settings opens, drag the app from Setup & Repair into the list and turn it on."));
+    alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+    alert.addButtonWithTitle(&NSString::from_str("Reset Accessibility"));
+    if alert.runModal() != NSAlertSecondButtonReturn || crate::output::trusted() {
+        return Ok(());
+    }
+    match command.output() {
+        Ok(out) if out.status.success() => (),
+        Ok(out) => reset_failure(mtm, String::from_utf8_lossy(&out.stderr).trim()),
+        Err(error) => reset_failure(mtm, &error.to_string()),
+    }
+    std::process::Command::new("/usr/bin/open")
+        .arg(crate::readiness::ACCESSIBILITY_URL)
+        .status()?;
+    Ok(())
+}
+
 fn reset_command(id: Option<&str>) -> Option<std::process::Command> {
     let id = id.filter(|id| !id.trim().is_empty())?;
     let mut command = std::process::Command::new("/usr/bin/tccutil");
@@ -1133,27 +1215,37 @@ fn reset_command(id: Option<&str>) -> Option<std::process::Command> {
     Some(command)
 }
 
-fn accessibility_prompt_step(
-    name: &str,
-    requested: bool,
-    reset: Option<bool>,
-) -> (String, &'static str) {
+fn accessibility_prompt_step(name: &str, requested: bool) -> (String, &'static str) {
     let button = if requested {
         "Open Accessibility Settings"
     } else {
         "Enable Accessibility"
     };
-    let message = match reset {
-        Some(true) => "Drag the running app below into Accessibility and turn it on. Nemo checks automatically. If the old entry remains, remove it with − and add the app again.".into(),
-        Some(false) => "Nemo couldn’t reset access. Select the old entry and click −. Drag the app below into Accessibility and turn it on. If settings are locked, contact your administrator.".into(),
-        None => format!("Turn on {name} in Accessibility. Already on? Click Reset Accessibility below or use − to remove the old entry. Drag the app below into the list and turn it on. Nemo checks automatically."),
-    };
+    let message = format!(
+        "Turn on {name} in Accessibility. Already on? Click Reset Accessibility below or use − to remove the old entry. Drag the app below into the list and turn it on. Nemo checks automatically."
+    );
     (message, button)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repair_requests_are_single_use_and_expire() {
+        let root = tempfile::tempdir().unwrap();
+        let request = root.path().join("request");
+        assert!(!consume_request(&request));
+        std::fs::create_dir(&request).unwrap();
+        assert!(consume_request(&request));
+        assert!(!consume_request(&request));
+        std::fs::create_dir(&request).unwrap();
+        std::fs::File::open(&request)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        assert!(!consume_request(&request));
+    }
 
     #[test]
     fn accessibility_reset_never_targets_all_apps_or_other_permissions() {
@@ -1170,10 +1262,10 @@ mod tests {
 
     #[test]
     fn accessibility_guidance_advances_from_prompt_to_the_named_bundle() {
-        let (first, button) = accessibility_prompt_step("Nemo Review", false, None);
+        let (first, button) = accessibility_prompt_step("Nemo Review", false);
         assert_eq!(button, "Enable Accessibility");
         assert!(first.contains("Nemo Review"));
-        let (fallback, button) = accessibility_prompt_step("Nemo Review", true, None);
+        let (fallback, button) = accessibility_prompt_step("Nemo Review", true);
         assert_eq!(button, "Open Accessibility Settings");
         assert!(fallback.contains("Turn on Nemo Review"));
         for message in [first, fallback] {
@@ -1182,16 +1274,6 @@ mod tests {
             assert!(message.contains("Drag the app below"));
             assert!(message.contains("checks automatically"));
         }
-    }
-
-    #[test]
-    fn reset_requires_a_new_grant_and_explains_manual_recovery_on_failure() {
-        let (cleared, button) = accessibility_prompt_step("Nemo", true, Some(true));
-        assert_eq!(button, "Open Accessibility Settings");
-        assert!(cleared.contains("turn it on"));
-        let (failed, _) = accessibility_prompt_step("Nemo", true, Some(false));
-        assert!(failed.contains("click −"));
-        assert!(failed.contains("administrator"));
     }
 
     #[test]

@@ -547,6 +547,7 @@ fn execute() -> Result<()> {
                 confirm_launch,
             );
         }
+        None if setup::take_repair_request() => return setup::confirm_accessibility_reset(),
         None => Command::Run,
         Some(command) => command,
     };
@@ -1896,12 +1897,11 @@ fn run(mut config: Config) -> Result<()> {
                         }
                     }
                     ResetAccessibility => {
-                        let reopen = !updating && matches!(state, State::Idle)
-                            && preferences.is_visible(Pane::Setup)
-                            && !permissions::Snapshot::current().accessibility
-                            && setup.reset_accessibility();
-                        next_permissions_check = Instant::now();
-                        reopen.then(|| "permissions".into())
+                        if !updating && matches!(state, State::Idle)
+                            && preferences.is_visible(Pane::Setup) && !output::trusted() {
+                            setup.reset_accessibility();
+                        }
+                        None
                     }
                     RevealApp => {
                         setup.reveal_running_app();
