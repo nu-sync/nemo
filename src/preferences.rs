@@ -1,5 +1,5 @@
 use crate::window_style::{GUTTER, WIDTH, background, frame};
-use crate::{settings, setup};
+use crate::{settings, setup, themes};
 use anyhow::Result;
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
@@ -21,15 +21,17 @@ use tao::{
 pub enum Pane {
     Settings,
     Setup,
+    Themes,
 }
 
 impl Pane {
-    const ALL: [Self; 2] = [Self::Settings, Self::Setup];
+    const ALL: [Self; 3] = [Self::Settings, Self::Setup, Self::Themes];
 
     fn title(self) -> &'static str {
         match self {
             Self::Settings => "Settings",
             Self::Setup => "Setup & Repair",
+            Self::Themes => "Themes",
         }
     }
 
@@ -37,6 +39,7 @@ impl Pane {
         match self {
             Self::Settings => settings::HEIGHT,
             Self::Setup => setup::HEIGHT,
+            Self::Themes => themes::HEIGHT,
         }
     }
 }
@@ -61,7 +64,7 @@ define_class!(
 
 pub struct Preferences {
     pub window: Window,
-    panes: [Retained<NSView>; 2],
+    panes: [Retained<NSView>; 3],
     selected: Cell<Pane>,
     navigation: Retained<NSSegmentedControl>,
     _target: Retained<Navigation>,
@@ -101,7 +104,7 @@ impl Preferences {
         let titles = Pane::ALL.map(|pane| NSString::from_str(pane.title()));
         let navigation = unsafe {
             NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
-                &NSArray::from_slice(&[&*titles[0], &*titles[1]]),
+                &NSArray::from_slice(&titles.each_ref().map(|t| &**t)),
                 NSSegmentSwitchTracking::SelectOne,
                 Some(&target),
                 Some(sel!(selectPane:)),
@@ -150,7 +153,7 @@ impl Preferences {
         self.window.is_visible() && !self.window.is_minimized() && self.selected() == pane
     }
 
-    pub fn show(&self, pane: Pane) {
+    pub(crate) fn select(&self, pane: Pane) {
         let previous = self.selected.replace(pane);
         if previous != pane {
             let previous_view = &self.panes[previous as usize];
@@ -161,6 +164,10 @@ impl Preferences {
             self.panes[pane as usize].setHidden(false);
             self.navigation.setSelectedSegment(pane as isize);
         }
+    }
+
+    pub fn show(&self, pane: Pane) {
+        self.select(pane);
         if self.window.is_minimized() {
             self.window.set_minimized(false);
         }

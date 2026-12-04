@@ -33,6 +33,7 @@ pub fn demo(config: Config, wav: Option<PathBuf>, frames: Option<PathBuf>) -> Re
         Action::Stop => done.store(true, Ordering::Release),
         Action::Cancel => abort.store(true, Ordering::Release),
     });
+    ui.set_theme(config.theme);
     ui.offscreen = frames.is_some();
     let (tx, rx) = mpsc::channel();
     let replaying = wav.is_some();
@@ -124,7 +125,7 @@ pub fn demo(config: Config, wav: Option<PathBuf>, frames: Option<PathBuf>) -> Re
         .as_ref()
         .map(|dir| std::fs::File::create(dir.join("frames.tsv")))
         .transpose()?;
-    let mut caption = String::from("-");
+
     let mut render = Ok(());
     events.run_return(|event, _, flow| {
         if matches!(event, Event::LoopDestroyed) {
@@ -136,25 +137,13 @@ pub fn demo(config: Config, wav: Option<PathBuf>, frames: Option<PathBuf>) -> Re
                 Update::Audio(rms, state) => {
                     ui.set_phase(Phase::Recording);
                     if replaying && !ui.offscreen {
-                        ui.stop.setHidden(true);
+                        ui.overlay.stop.setHidden(true);
                     }
                     level = level.max(rms);
-                    let changed = state.0 != ui.caption.current;
+                    let changed = state.0 != ui.overlay.draft.current;
                     ui.recording(ui.started, state);
-                    if changed
-                        && let Some(dir) = &frames
-                        && render.is_ok()
-                    {
-                        if ui.caption.current.is_empty() {
-                            caption = "-".into();
-                        } else {
-                            count += 1;
-                            caption = format!("draft-{count:04}.png");
-                            render = snapshot(
-                                &ui.caption.panel.contentView().unwrap(),
-                                &dir.join(&caption),
-                            );
-                        }
+                    if changed {
+                        count += 1;
                     }
                 }
             }
@@ -167,10 +156,15 @@ pub fn demo(config: Config, wav: Option<PathBuf>, frames: Option<PathBuf>) -> Re
         {
             use std::io::Write;
             let time = ui.started.elapsed().as_secs_f64();
-            let busy = ui.view.ivars().borrow().busy;
-            let meter = format!("meter-{frame:06}.png");
-            render = ui.snapshot(&dir.join(&meter)).and_then(|_| {
-                writeln!(log, "{time:.6}\t{meter}\t{caption}\t{busy}")?;
+            let busy = ui.overlay.view.ivars().borrow().busy;
+            let caption = if ui.overlay.draft.current.is_empty() {
+                0
+            } else {
+                count
+            };
+            let image = format!("overlay-{frame:06}.png");
+            render = ui.snapshot(&dir.join(&image)).and_then(|_| {
+                writeln!(log, "{time:.6}\t{image}\t{caption}\t{busy}")?;
                 Ok(())
             });
             frame += 1;
@@ -190,14 +184,15 @@ pub fn demo(config: Config, wav: Option<PathBuf>, frames: Option<PathBuf>) -> Re
         if let Some(dir) = frames {
             // Only explicit WAV exports retain frames. The ending card shows
             // the authoritative result without synthesizing a paste.
-            ui.caption
-                .tag
-                .setStringValue(&objc2_foundation::NSString::from_str("Final"));
-            ui.caption.update(text.as_str().into(), &ui.panel, false);
-            snapshot(
-                &ui.caption.panel.contentView().unwrap(),
-                &dir.join("final.png"),
-            )?;
+            let mut style = ui.overlay.theme.style();
+            style.layout = crate::theme::Layout::Heading;
+            let draft = &mut ui.overlay.draft;
+            draft.configure(style);
+            draft.tag.setStringValue(&NSString::from_str("Final"));
+            draft.update(text.as_str().into(), Instant::now(), false);
+            let height = draft.layout(WIDTH, 0., 100_000.);
+            ui.panel.setContentSize(NSSize::new(WIDTH, height));
+            ui.snapshot(&dir.join("final.png"))?;
         }
         println!("{text}");
     }

@@ -295,7 +295,7 @@ fn updating_a_shortcut_preserves_existing_model_and_preferences() {
     let root = tempfile::tempdir().unwrap();
     fs::create_dir(root.path().join("data")).unwrap();
     let config_path = root.path().join("data/config.toml");
-    fs::write(&config_path, "hotkey = 'Control+Shift+Space'\nmodel = '/custom/model.gguf'\nruntime = '/custom/nemo-speech'\nidle_unload_seconds = 17\nmax_recording_seconds = 42\npaste = false\nremove_trailing_period = true\nsound_pack = 'macos_recording'\n").unwrap();
+    fs::write(&config_path, "hotkey = 'Control+Shift+Space'\nmodel = '/custom/model.gguf'\nruntime = '/custom/nemo-speech'\nidle_unload_seconds = 17\nmax_recording_seconds = 42\npaste = false\nremove_trailing_period = true\nsound_pack = 'macos_recording'\n[theme]\npreset = 'quiet'\nfont = 'menlo'\n").unwrap();
     let output = cli(root.path(), &["config", "--hotkey", "RightOption"]);
     assert!(output.status.success());
     let config: toml::Value = toml::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
@@ -305,6 +305,8 @@ fn updating_a_shortcut_preserves_existing_model_and_preferences() {
     assert_eq!(config["paste"].as_bool(), Some(false));
     assert_eq!(config["remove_trailing_period"].as_bool(), Some(true));
     assert_eq!(config["sound_pack"].as_str(), Some("macos_recording"));
+    assert_eq!(config["theme"]["preset"].as_str(), Some("quiet"));
+    assert_eq!(config["theme"]["font"].as_str(), Some("menlo"));
     for optional in [
         "preload_model",
         "model_warmup",

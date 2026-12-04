@@ -25,6 +25,8 @@ mod sounds;
 mod startup;
 mod storage;
 mod telemetry;
+mod theme;
+mod themes;
 mod upgrade;
 mod window_style;
 
@@ -250,6 +252,7 @@ enum Event {
     Control(String, mpsc::Sender<String>),
     SaveNextRecording(std::os::unix::net::UnixStream, Instant),
     SettingsChanged(settings::Change),
+    ThemeChanged(themes::Change),
     SetupAction(setup::Action),
     UpdateFinished(Result<Option<PathBuf>>),
     RuntimePrepared(Result<()>),
@@ -1491,6 +1494,7 @@ fn run(mut config: Config) -> Result<()> {
         let action = match pane {
             Pane::Settings => "settings",
             Pane::Setup => "setup",
+            Pane::Themes => "themes",
         };
         let _ = proxy.send_event(Event::Action(action.into()));
     })?;
@@ -1500,6 +1504,14 @@ fn run(mut config: Config) -> Result<()> {
         &config,
         move |change| {
             let _ = proxy.send_event(Event::SettingsChanged(change));
+        },
+    );
+    let proxy = event_loop.create_proxy();
+    let mut themes = themes::Themes::new(
+        &preferences.content(Pane::Themes),
+        config.theme,
+        move |change| {
+            let _ = proxy.send_event(Event::ThemeChanged(change));
         },
     );
     let proxy = event_loop.create_proxy();
@@ -1595,7 +1607,8 @@ fn run(mut config: Config) -> Result<()> {
     let indicator_process = process.clone();
     let indicator_engine = engine_status.clone();
     let mut previous_label = None;
-    let mut animate_indicator = move |state: &State| {
+    let mut animate_indicator = move |state: &State, theme: theme::Theme| {
+        indicator.set_theme(theme);
         let phase = state.indicator_phase();
         indicator.set_phase(phase);
         let label = (phase == indicator::Phase::Transcribing).then(|| {
@@ -2093,6 +2106,24 @@ fn run(mut config: Config) -> Result<()> {
                 settings.refresh_startup();
                 None
             }
+            TaoEvent::UserEvent(Event::ThemeChanged(change)) => {
+                match change {
+                    themes::Change::Sample(play) => themes.play(play),
+                    themes::Change::Save(theme) => {
+                        let result = Config::update(|saved| {
+                            saved.theme = theme;
+                            Ok(())
+                        });
+                        if let Err(error) = &result {
+                            eprintln!("Cannot save recording theme: {error:#}");
+                        } else {
+                            config.theme = theme;
+                        }
+                        themes.show(config.theme, result.is_err());
+                    }
+                }
+                None
+            }
             TaoEvent::UserEvent(Event::SettingsChanged(settings::Change::SoundPack(pack))) => {
                 match Config::update(|saved| {
                     saved.sound_pack = pack;
@@ -2387,7 +2418,8 @@ fn run(mut config: Config) -> Result<()> {
                 .min(*started + config.recording_limit()),
             _ => next_permissions_check,
         };
-        let frame = animate_indicator(&state);
+        let deadline = themes.deadline(preferences.is_visible(Pane::Themes), deadline);
+        let frame = animate_indicator(&state, config.theme);
         *flow = ControlFlow::WaitUntil(frame.map_or(deadline, |frame| frame.min(deadline)));
         let Some(action) = action else {
             return;
@@ -2407,10 +2439,11 @@ fn run(mut config: Config) -> Result<()> {
                 process.shutdown();
                 *flow = ControlFlow::Exit;
             }
-            "preferences" | "settings" | "setup" => {
+            "preferences" | "settings" | "setup" | "themes" => {
                 let pane = match action.as_str() {
                     "settings" => Pane::Settings,
                     "setup" => Pane::Setup,
+                    "themes" => Pane::Themes,
                     _ => preferences.selected(),
                 };
                 match pane {
@@ -2421,6 +2454,7 @@ fn run(mut config: Config) -> Result<()> {
                         }
                     }
                     Pane::Setup => next_permissions_check = Instant::now(),
+                    Pane::Themes => {}
                 }
                 preferences.show(pane);
             }
@@ -2604,13 +2638,14 @@ fn run(mut config: Config) -> Result<()> {
             &State::Idle
         } else {
             &state
-        });
+        }, config.theme);
         if !matches!(*flow, ControlFlow::Exit) {
             let deadline = match &state {
                 State::Recording { started, .. } => next_permissions_check
                     .min(*started + config.recording_limit()),
                 _ => next_permissions_check,
             };
+            let deadline = themes.deadline(preferences.is_visible(Pane::Themes), deadline);
             *flow = ControlFlow::WaitUntil(frame.map_or(deadline, |frame| frame.min(deadline)));
         }
     });

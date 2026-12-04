@@ -78,9 +78,19 @@ Agents can run `nemo start` and `nemo stop` to control recording. Use `nemo stat
 
 The menu bar dot is gray when idle, red when recording, and amber during setup or transcription. Left Option and Option used with another key keep their normal behavior.
 
-The recording bar appears above the Dock on the display containing your pointer. The timer shows elapsed seconds. **Updating** stays visible across short gaps between draft updates. After 600 ms without pending work, the bar returns to **Listening**. The red dot stays on while the microphone records.
+The recording bar appears above the Dock on the display containing your pointer. The timer shows elapsed seconds. **Updating** stays visible across short gaps between draft updates. After 600 ms without pending work, the bar returns to **Listening** or **Live draft**, depending on the layout. The red dot stays on while the microphone records.
 
 Drafts grow upward without taking keyboard focus. If you share your screen, other people can read them. To hide the words, set `hide_live_draft = true` in [configuration](docs/development.md#configure) and reopen Nemo.
+
+## Recording themes
+
+Open **Settings… → Themes** to try all 20 presets. **Midnight** is the default.
+**Play sample** shows how words arrive and wrap without opening the microphone.
+Mix a palette with another layout, change the font and corners, or choose a voice meter and Stop button. Changes save immediately. **Reset to preset** restores the selected design.
+
+New and revised words fade in while the controls stay in place. Turn off **Fade in new words** for immediate updates. Nemo also respects **Reduce Motion** in macOS.
+
+<img src="docs/images/recording-themes.png" alt="Nemo’s Themes pane with the Midnight preview and customization menus" width="520">
 
 ## Settings
 
