@@ -49,6 +49,8 @@ Run commands from the repository root. Use Rust, Homebrew, and Xcode Command Lin
 
 Run all Python scripting through **uv**: use `uv run --no-project` for standard-library scripts and `uv run --no-project python -m unittest` for Python tests. Use `uv run --locked` for scripts with inline dependencies and adjacent lockfiles. Do not install global Python packages or introduce a root Python project for these optional helpers.
 
+For local Rust work, use [use-mbx](.agents/skills/use-mbx/SKILL.md) when Mr. Boxington is available. Replace the leading `cargo` with `mbx` for builds, tests and Clippy. For `cargo xtask …`, use `.agents/skills/use-mbx/scripts/xtask …` so nested Cargo commands share the cache too. Keep a separate target per worktree. Fall back to the standard commands below when the tools are unavailable. Hosted CI uses plain Cargo.
+
 - `cargo build --release --locked`: build `target/release/nemo`.
 - `cargo run --locked -- run`: start the development daemon directly.
 - `cargo xtask check`: run formatting, Clippy with warnings denied, workspace tests, and benchmark deadline contract tests. No model or microphone permissions required.
