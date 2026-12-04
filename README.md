@@ -78,7 +78,7 @@ Agents can run `nemo start` and `nemo stop` to control recording. Use `nemo stat
 
 The menu bar dot is gray when idle, red when recording, and amber during setup or transcription. Left Option and Option used with another key keep their normal behavior.
 
-The recording bar appears above the Dock on the display containing your pointer. The timer shows elapsed seconds. **Updating** means Nemo Fast is working on a draft. **Idle** means the draft worker is between updates. The red dot stays on while the microphone records.
+The recording bar appears above the Dock on the display containing your pointer. The timer shows elapsed seconds. **Updating** stays visible across short gaps between draft updates. After 600 ms without pending work, the bar returns to **Listening**. The red dot stays on while the microphone records.
 
 Drafts grow upward without taking keyboard focus. If you share your screen, other people can read them. To hide the words, set `hide_live_draft = true` in [configuration](docs/development.md#configure) and reopen Nemo.
 

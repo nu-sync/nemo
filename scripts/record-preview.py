@@ -117,6 +117,7 @@ def main():
             raise RuntimeError("Incomplete replay or empty final transcript")
         drafts = {r[2] for r in rows} - {"-"}
         busy = sum(r[3] == "true" for r in rows)
+        changes = sum(a[3] != b[3] for a, b in zip(rows, rows[1:]))
         if args.audio.resolve() == SAMPLE and (len(drafts) < 2 or not 0 < busy < len(rows)):
             raise RuntimeError("Sample did not exercise draft updates and both activity states")
         movie = folder / "demo.mp4"
@@ -128,7 +129,8 @@ def main():
             raise RuntimeError("Missing stream or unexpected video duration")
         movie.chmod(0o600)
         output.hardlink_to(movie)
-        print(f"{output}  |  {len(drafts)} drafts, {busy} updating frames, {len(rows)-busy} idle frames")
+        print(f"{output}  |  {len(drafts)} drafts, {busy} updating frames, "
+              f"{len(rows)-busy} listening frames, activity changes: {changes}")
         if reference:
             print("Final text matched the reference.")
 

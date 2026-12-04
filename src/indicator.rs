@@ -35,6 +35,35 @@ fn elapsed_label(elapsed: Duration) -> String {
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 const WAVE_BARS: usize = 32;
 
+// Keep the spinner continuous across the worker's usual 250–500 ms cadence.
+// Only the display waits. Stop, Cancel and new draft text bypass this delay.
+const SETTLE_TIME: Duration = Duration::from_millis(600);
+
+enum DraftActivity {
+    Listening,
+    Updating,
+    Settling(Instant),
+}
+
+impl DraftActivity {
+    fn observe(&mut self, pending: bool, now: Instant) {
+        if pending {
+            *self = Self::Updating;
+        } else if matches!(self, Self::Updating) {
+            // Repeated idle acknowledgements must not restart the countdown.
+            *self = Self::Settling(now + SETTLE_TIME);
+        }
+    }
+
+    fn updating(&self, now: Instant) -> bool {
+        match self {
+            Self::Listening => false,
+            Self::Updating => true,
+            Self::Settling(until) => now < *until,
+        }
+    }
+}
+
 struct Frame {
     phase: Phase,
     levels: [f32; WAVE_BARS],
@@ -399,6 +428,7 @@ pub struct Indicator {
     label: Retained<NSTextField>,
     timer: Retained<NSTextField>,
     activity: Retained<NSTextField>,
+    draft_activity: DraftActivity,
     stop: Retained<IndicatorButton>,
     cancel: Retained<IndicatorButton>,
     phase: Phase,
@@ -437,7 +467,7 @@ impl Indicator {
         timer.setAccessibilityLabel(Some(&NSString::from_str("Recording duration in seconds")));
         timer.setHidden(true);
         view.addSubview(&timer);
-        let activity = NSTextField::labelWithString(&NSString::from_str("Idle"), mtm);
+        let activity = NSTextField::labelWithString(&NSString::from_str("Listening"), mtm);
         activity.setFrame(NSRect::new(
             NSPoint::new(TIMER_WIDTH + 179., 13.),
             NSSize::new(62., 18.),
@@ -475,6 +505,7 @@ impl Indicator {
             label,
             timer,
             activity,
+            draft_activity: DraftActivity::Listening,
             stop,
             cancel,
             phase: Phase::Hidden,
@@ -494,6 +525,7 @@ impl Indicator {
         self.label.setHidden(phase != Phase::Transcribing);
         self.timer.setHidden(phase != Phase::Recording);
         self.activity.setHidden(phase != Phase::Recording);
+        self.draft_activity = DraftActivity::Listening;
         self.set_busy(false);
         if phase == Phase::Recording {
             self.timer
@@ -540,7 +572,7 @@ impl Indicator {
             )
         } else {
             (
-                "Idle",
+                "Listening",
                 NSColor::colorWithSRGBRed_green_blue_alpha(0.72, 0.75, 0.80, 1.),
             )
         };
@@ -551,10 +583,15 @@ impl Indicator {
 
     pub fn recording(&mut self, started: Instant, (draft, busy): (std::sync::Arc<str>, bool)) {
         self.started = started;
-        if self.view.ivars().borrow().busy != busy {
-            self.set_busy(busy);
-        }
+        self.draft_activity.observe(busy, Instant::now());
         self.set_draft(draft);
+    }
+
+    fn refresh_activity(&self, now: Instant) {
+        let updating = self.draft_activity.updating(now);
+        if self.view.ivars().borrow().busy != updating {
+            self.set_busy(updating);
+        }
     }
 
     pub fn set_draft(&mut self, text: std::sync::Arc<str>) {
@@ -572,6 +609,7 @@ impl Indicator {
             // Use the same monotonic clock as auto-stop. Dropped frames never accumulate drift.
             let elapsed = now.saturating_duration_since(self.started);
             if self.phase == Phase::Recording {
+                self.refresh_activity(now);
                 self.timer
                     .setStringValue(&NSString::from_str(&elapsed_label(elapsed)));
             }
@@ -753,12 +791,20 @@ pub fn preview(output: Option<&Path>) -> Result<()> {
                     indicator.timer.setStringValue(&NSString::from_str("0.00s"));
                 }
                 let fixed = indicator.panel.frame();
+                ensure!(indicator.activity.stringValue().to_string() == "Listening", "Recording inherited a stale spinner");
                 indicator.recording(indicator.started, ("Unchanged words".into(), true));
+                indicator.refresh_activity(Instant::now());
                 ensure!(indicator.activity.stringValue().to_string() == "Updating", "Missing busy indication");
                 if let Some(output) = output { indicator.snapshot(&output.join("updating.png"))?; }
                 indicator.recording(indicator.started, ("Unchanged words".into(), false));
-                ensure!(indicator.activity.stringValue().to_string() == "Idle" && indicator.panel.frame() == fixed,
+                let gap = Instant::now();
+                indicator.refresh_activity(gap);
+                ensure!(indicator.activity.stringValue().to_string() == "Updating" && indicator.view.ivars().borrow().busy,
+                    "The spinner blinked between draft updates");
+                indicator.refresh_activity(gap + SETTLE_TIME);
+                ensure!(indicator.activity.stringValue().to_string() == "Listening" && indicator.panel.frame() == fixed,
                     "Settling moved the recording bar or left it busy");
+                if let Some(output) = output { indicator.snapshot(&output.join("listening.png"))?; }
                 let origin = indicator.panel.frame().origin;
                 indicator.set_draft("Meet me on Tuesday".into());
                 indicator.set_draft("Meet me on Thursday afternoon.".into());
@@ -902,6 +948,39 @@ mod tests {
             assert_eq!(elapsed_label(Duration::from_millis(ms)), expected);
         }
         assert_eq!(elapsed_label(Duration::MAX), "999.99s");
+    }
+
+    #[test]
+    fn draft_indicator_waits_for_a_continuous_gap_even_if_acknowledgements_stop() {
+        let mut activity = DraftActivity::Listening;
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        activity.observe(false, start);
+        assert!(!activity.updating(start));
+        activity.observe(true, at(10));
+        assert!(activity.updating(at(10)));
+        assert!(activity.updating(at(2000))); // A long job stays visible.
+        activity.observe(false, at(2000));
+        activity.observe(false, at(2400));
+        assert!(activity.updating(at(2599)));
+        assert!(!activity.updating(at(2600)));
+    }
+
+    #[test]
+    fn successive_draft_jobs_keep_one_continuous_spinner() {
+        let mut activity = DraftActivity::Listening;
+        let start = Instant::now();
+        for ms in [0, 250, 500, 1000, 1500, 2000] {
+            let now = start + Duration::from_millis(ms);
+            if ms > 0 {
+                assert!(activity.updating(now));
+            }
+            activity.observe(true, now);
+            assert!(activity.updating(now));
+            activity.observe(false, now + Duration::from_millis(75));
+            assert!(activity.updating(now + Duration::from_millis(225)));
+        }
+        assert!(!activity.updating(start + Duration::from_millis(2675)));
     }
 
     #[test]
