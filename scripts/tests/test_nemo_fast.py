@@ -378,7 +378,7 @@ class QuietPreviewTests(unittest.TestCase):
         self.assertTrue(draft[0])
         self.assertFalse(draft[1])
         self.push(self.quiet, 174)
-        self.assertEqual(self.engine.draft(), draft)
+        self.assertFalse(self.engine.draft()[1])
         self.push(soft, 1)
         self.assertGreater(self.fake.calls[-1][2], 10500)
         self.push(soft, 9)
@@ -398,23 +398,59 @@ class QuietPreviewTests(unittest.TestCase):
         self.assertEqual(self.fake.calls[-1][2], 10000)
         self.push(self.quiet, 7)
         self.assertEqual(self.fake.calls[-1][2], 10350)
-        draft = self.engine.draft()
         self.push(self.quiet, 43)
-        self.assertEqual(self.engine.draft(), draft)
-        self.assertEqual(self.fake.calls[-1][2], 12350)  # hidden refresh
+        self.assertEqual(self.fake.calls[-1][2], 12350)  # quiet refresh
+        self.assertEqual(self.engine.draft(), ("tentative 12350", False))
 
     def test_stationary_noise_settles_and_new_speech_rearms(self):
         noise = struct.pack("<hh", 100, -100) * 400
         self.push(noise, 60)
         before = len(self.fake.calls)
-        draft = self.engine.draft()
         self.push(noise, 40)
-        # One hidden refresh in two seconds, with the same visible draft.
+        # One quiet refresh in two seconds, without any visible activity.
         self.assertEqual(len(self.fake.calls), before + 1)
-        self.assertEqual(self.engine.draft(), draft)
+        draft = self.engine.draft()
+        self.assertFalse(draft[1])
         self.push(self.speech, 1)
         self.assertGreater(len(self.fake.calls), before + 1)
         self.assertNotEqual(self.engine.draft(), draft)
+
+    def test_quiet_refresh_publishes_a_soft_ending_before_stop(self):
+        soft = struct.pack("<hh", 8, -8) * 400
+        initial = "First phrase"
+        revised = "First phrase and a soft ending"
+
+        def decode(pcm, rate, elapsed, previous, stopped):
+            return revised if soft in pcm else initial
+
+        with (
+            patch.object(self.fake, "update", side_effect=decode),
+            patch.object(self.fake, "draft", side_effect=lambda text: text),
+        ):
+            self.push(self.speech, 22)
+            self.push(self.quiet, 20)
+            self.assertEqual(self.engine.draft(), (initial, False))
+            voice = self.engine._active.gate.last_voice
+            self.push(soft, 8)
+            self.assertEqual(self.engine._active.gate.last_voice, voice)
+            self.assertEqual(self.engine.draft(), (initial, False))
+            self.push(self.quiet, 30)
+            self.assertEqual(self.engine.draft(), (revised, False))
+
+        self.engine.finish()
+        self.assertEqual(self.fake.results[-1],
+                         (self.speech * 22 + self.quiet * 20 + soft * 8 + self.quiet * 30,
+                          16000, revised))
+
+    def test_quiet_refresh_skips_draft_rendering_when_text_is_not_requested(self):
+        self.engine.cancel()
+        self.engine.start(16000)
+        with patch.object(self.fake, "draft", wraps=self.fake.draft) as render:
+            self.push(self.speech, 20)
+            self.push(self.quiet, 50)
+            self.assertEqual(self.fake.calls[-1][2], 3500)
+            self.assertEqual(self.engine.draft(), ("", False))
+            render.assert_not_called()
 
     def test_last_unstreamed_word_and_changed_audio_remain_authoritative(self):
         self.push(self.speech, 22)
@@ -457,7 +493,7 @@ class QuietPreviewTests(unittest.TestCase):
             self.fake.release.set()
             self.engine._active.pending.result(2)
 
-    def test_stop_interrupts_hidden_refresh_and_isolates_the_next_recording(self):
+    def test_stop_interrupts_quiet_refresh_and_isolates_the_next_recording(self):
         self.push(self.speech, 20)
         self.push(self.quiet, 49)
         draft = self.engine.draft()
