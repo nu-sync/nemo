@@ -179,8 +179,8 @@ class LiveEngine:
                     maintenance = r.gate.settled(r.submitted_end)
                 elif r.gate.settled(r.submitted_end):
                     r.gate.asleep = True
-                    # Refresh the acoustic prefix occasionally after speech. The
-                    # cheaper conversion steps in between also stay off the UI.
+                    # Refresh the acoustic prefix occasionally after speech.
+                    # Neither this nor conversion should show busy activity.
                     refresh = (r.gate.last_voice is not None and
                                len(r.pcm) // 2 - r.submitted_end >= QUIET_REFRESH_SECONDS * r.rate)
                     elapsed = ms if refresh else ms // 500 * 500
@@ -258,7 +258,8 @@ class LiveEngine:
             new = self._runtime.update(pcm, r.rate, elapsed, r.saved, r.stopped)
             if new is not None:
                 r.saved = new
-                if r.show_draft and r.visible_work and not r.stopped():
+                # A quiet refresh can revise the words while the UI says Listening.
+                if r.show_draft and elapsed != PREPARE_MS and not r.stopped():
                     try:
                         tail = self._runtime.draft(new)
                         text = " ".join([p.text for p in r.completed] + [tail]).strip()

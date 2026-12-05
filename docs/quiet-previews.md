@@ -21,17 +21,19 @@ to the original schedule. Custom helpers and other engines are unaffected.
    uncertain loud input. This cheap estimate can miss soft speech or react
    to nearby sounds. It only controls speculative work.
 2. After speech, allow a draft with at least 350 ms of trailing context.
-   Keep that draft on screen during the pause. A new burst of speech can
+   Keep showing the latest draft during the pause. A new burst of speech can
    wake the worker on the next chunk after the initial one-second minimum.
    There is only one worker and no queue of stale previews.
 3. During quiet stretches, advance sample conversion every half second.
    After detected speech, refresh the model state roughly every two seconds
-   so Stop has less catching up to do. Neither task changes the displayed
-   draft or lights the spinner. The existing model residency policy is unchanged.
+   so Stop has less catching up to do. A refresh can revise the displayed draft
+   while the pill says Listening.
 4. [Finalization](../scripts/nemo_fast/rolling.py) still uses the normal Fast
    ending checks. The last decoded sample position stays separate from the
    conversion position, so conversion alone cannot mark later words as checked.
    Changing when predictions are made can still change the final answer.
+
+![In the synthetic regression test, the draft now shows the soft ending after a quiet refresh and before Stop.](images/quiet-refresh-draft.svg)
 
 ## Evidence from December 4, 2026
 

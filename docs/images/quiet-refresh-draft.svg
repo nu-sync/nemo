@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="352" viewBox="0 0 840 352" role="img" aria-labelledby="title desc">
+  <title id="title">A quiet refresh can show the ending before Stop</title>
+  <desc id="desc">A schematic of the synthetic soft-ending regression test. The speech detector misses a soft ending, then the quiet refresh decodes it in both versions. Before the fix, the visible draft still reads “First phrase.” After the fix, it reads “First phrase and a soft ending” while the panel says Listening. Stop finalizes the recording. The timeline illustrates event order and has no measured scale.</desc>
+  <rect width="840" height="352" fill="#fff"/>
+  <g font-family="Avenir Next, Arial, sans-serif">
+    <text x="42" y="56" fill="#101828" font-size="34" font-weight="600">A quiet refresh can show the ending before Stop</text>
+    <text x="42" y="89" fill="#566274" font-size="20">The refresh already decoded the words. The fix lets the panel show them.</text>
+
+    <g fill="#566274" font-size="17">
+      <text x="178" y="137">Soft ending captured</text>
+      <text x="378" y="137">Quiet refresh decodes it</text>
+      <text x="739" y="137" text-anchor="end">Stop</text>
+    </g>
+
+    <path d="M170 154H739m-7-5 7 5-7 5" fill="none" stroke="#aab6c8" stroke-width="1.6"/>
+    <rect x="370" y="230" width="369" height="67" rx="6" fill="#eaf2ff"/>
+    <path d="M170 154V297M370 154V297M739 154V297" fill="none" stroke="#c9d3e1" stroke-width="1.2" stroke-dasharray="3 5"/>
+    <g fill="#fff" stroke="#8190a5" stroke-width="1.6">
+      <circle cx="170" cy="154" r="4"/>
+      <circle cx="370" cy="154" r="4"/>
+    </g>
+
+    <g font-size="18" font-weight="600">
+      <text x="42" y="202" fill="#566274">Draft before</text>
+      <text x="42" y="257" fill="#1554b3">Draft after</text>
+    </g>
+    <g font-size="19">
+      <text x="188" y="202" fill="#566274">First phrase</text>
+      <text x="388" y="202" fill="#566274">First phrase</text>
+      <text x="188" y="257" fill="#566274">First phrase</text>
+      <text x="388" y="257" fill="#101828">First phrase<tspan dx="5" fill="#1554b3" font-weight="600">and a soft ending</tspan></text>
+    </g>
+    <text x="388" y="281" fill="#1554b3" font-size="16">Visible while the panel says Listening</text>
+    <text x="42" y="329" fill="#566274" font-size="15">Synthetic regression test with a simulated decoder · event order only</text>
+  </g>
+</svg>
