@@ -17,13 +17,13 @@ stages = logging.getLogger(__name__ + ".stages")
 clock_start = perf_counter()
 
 
-def stage(event, session):
+def stage(event, session, **fields):
     # StreamHandler flushes every line. A killed helper cannot report timings
     # in response headers, so record each boundary as it happens.
     if stages.isEnabledFor(logging.INFO):
         stages.info(json.dumps(dict(event=event, session=session, helper_pid=os.getpid(),
                                     unix_ms=time_ns() // 1_000_000,
-                                    monotonic_ms=(perf_counter() - clock_start) * 1000)))
+                                    monotonic_ms=(perf_counter() - clock_start) * 1000, **fields)))
 
 FIRST_PREVIEW_MS = 1000
 WINDOW_SECONDS = 100

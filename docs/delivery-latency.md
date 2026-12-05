@@ -13,11 +13,13 @@ IDs that completion events match against the active state. The cancellation toke
 follows the session through opening, preparation, finalization, inference, and delivery. The existing model worker still owns the inference process.
 
 On Stop, the UI enters Transcribing immediately and transfers the recording to a
-background finalizer. The stop cue plays only after that finalizer returns and successful audio is
-queued for inference, so it cannot enter the recording or delay inference dispatch. That thread closes the microphone and encodes WAV without
+background finalizer. That thread closes the microphone and encodes WAV without
 waiting behind model loading. Its result returns to the event loop, which queues
-inference only if the request is still active. A successful transcript starts a
-background delivery task; the UI remains Transcribing until delivery completes.
+inference only if the request is still active. The event loop then queues the
+Stop cue. A dedicated sound worker owns the audio objects and accepts cues
+in request order, including Settings auditions. It skips pending Start and
+Stop requests from canceled dictations. A successful transcript starts a
+background delivery task. The UI remains Transcribing until delivery completes.
 Canceled or stale results cannot schedule another stage. Delivery checks cancellation
 before touching the clipboard and again before posting paste events. Cancellation
 after clipboard writing has begun cannot restore the previous clipboard, and posted
@@ -39,8 +41,34 @@ content-free JSON events cover these boundaries:
 | `audio_finalized` | `finalization_ms` | Stop handling to WAV completion. The microphone closes after the recording is sent |
 | `audio_finalized` | `trailing_quiet_ms` | End of the last sound in the recording to the end of the recording |
 | `inference_started` | `stop_to_inference_ms` | Stop handling to model worker beginning the transcription job |
+| `delivery` | `delivery_target` | `frontmost_app`, `clipboard` or the Setup test `field` |
+| `delivery` | `stop_to_worker_return_ms`, `stop_to_worker_publish_ms` | Stop to the worker receiving its final result from the backend, then about to post it to the event loop |
+| `delivery` | `stop_to_callback_entry_ms`, `stop_to_transcript_accept_ms` | Stop to the Finished callback entering and then accepting the transcript after its preliminary work |
+| `delivery` | `stop_to_cue_request_ms`, `stop_to_cue_request_return_ms` | Stop to the main thread submitting the cue to its worker and returning from submission |
+| `delivery` | `stop_to_cue_callback_exit_ms` | Stop to the end of the audio-finalization callback after rendering |
+| `delivery` | `stop_to_cue_start_ms`, `stop_to_cue_return_ms` | Earlier instrumentation builds measured the synchronous main-thread call |
+| `delivery` | `stop_to_delivery_start_ms`, `stop_to_formatted_text_ms` | Stop to the delivery closure starting and to the final text being ready |
 | `delivery` | `delivery_ms` | Background delivery call, including clipboard writing and paste dispatch |
 | `delivery` | `stop_to_dispatch_ms` | Stop handling to delivery call completion |
+
+The delivery timestamps use the same monotonic Stop origin. The report's
+`worker_to_publish_ms` covers the worker's existing completion log and
+`publish_to_callback_ms` covers posting the result through callback entry.
+`callback_to_accept_ms` covers work inside the Finished callback before
+transcript acceptance. `delivery_start_ms` runs from acceptance to the
+delivery closure starting. These four intervals make up `handoff_ms`.
+`stop_cue_enqueue_ms` measures submission on the event loop. The sound may
+begin later on the worker. For earlier instrumentation builds that called
+sound synchronously, `handoff_cue_overlap_ms` measures the part of the
+worker-return-to-callback interval when that call was active. Overlap alone
+cannot establish why the callback started late.
+
+Run `uv run --no-project scripts/telemetry-report.py --comparison --by build`.
+`automatic_paste` shows successful frontmost-app dispatch and formatted-text
+distributions separately for 5–15 second recordings. Use `--rows` to
+inspect the timing boundaries and Fast finishing route per dictation. Older
+logs lack these boundaries and structured targets. Visible insertion
+requires observation.
 
 Every event also carries `ts` (UTC, RFC 3339), `version`, `build` (the first 12
 characters of the daemon executable's SHA-256, which tells development builds apart)

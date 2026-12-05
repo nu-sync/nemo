@@ -41,7 +41,8 @@ pub enum Action {
     StopTest,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DeliveryTarget {
     Clipboard,
     Field,
@@ -1378,6 +1379,9 @@ mod tests {
     #[test]
     fn a_test_dictation_never_pastes_into_another_app_after_focus_changes() {
         use DeliveryTarget::*;
+        assert_eq!(serde_json::json!(FrontmostApp), "frontmost_app");
+        assert_eq!(serde_json::json!(Field), "field");
+        assert_eq!(serde_json::json!(Clipboard), "clipboard");
         assert_eq!(DeliveryTarget::for_recording(true, true, false), Clipboard);
         assert_eq!(DeliveryTarget::for_recording(true, true, true), Field);
         assert_eq!(

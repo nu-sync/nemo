@@ -1,6 +1,9 @@
 """Select and verify optional expert projections once on the inference worker."""
 
+from hashlib import sha256
+from math import prod
 import os
+from pathlib import Path
 import re
 import subprocess
 
@@ -35,6 +38,41 @@ def memory_available():
     return (int(pages["Pages free"]) + reclaimable) * int(page_size[1])
 
 
+# The pinned NumPy draw order is recorded in generate_nemo_fast_projection_fixture.py.
+_VERIFIER_FIXTURE = Path(__file__).with_name("projection-verifier.bin")
+_VERIFIER_FIXTURE_SHA256 = "1b82c745e12771e6a21c58cbc35b0ef0e9235d1fd79d5fdc41a288c4c0abea4c"
+
+
+def _verification_draws():
+    data = _VERIFIER_FIXTURE.read_bytes()
+    if sha256(data).hexdigest() != _VERIFIER_FIXTURE_SHA256:
+        raise ValueError("Invalid projection verifier fixture")
+
+    import numpy as np
+
+    offset = 0
+
+    def take(shape, dtype):
+        nonlocal offset
+        count = prod(shape)
+        # Codes retain uint8. The other draws fit in signed bytes on disk
+        # and are restored to the original int64 before verifier arithmetic.
+        stored = np.uint8 if dtype == np.uint8 else np.int8
+        values = np.frombuffer(data, dtype=stored, count=count, offset=offset)
+        offset += count
+        return values.reshape(shape).astype(dtype)
+
+    yield take((8, 64, 128), np.uint8)
+    yield take((8, 64, 2), np.int64)
+    yield take((8, 64, 2), np.int64)
+    for width in (3, 6):
+        yield take((41, width), np.int64)
+        yield take((41, 128), np.int64)
+        yield take((41 * width, 128), np.int64)
+    if offset != len(data):
+        raise ValueError("Invalid projection verifier fixture size")
+
+
 def verify_math(mode):
     """Compare the real kernels to independent, exactly representable BF16 fixtures."""
     import mlx.core as mx
@@ -45,13 +83,13 @@ def verify_math(mode):
         group_size = 64
         mode = "affine"
 
-    rng = np.random.default_rng(2718)
-    experts, k, n = 8, 128, 64
-    codes = rng.integers(0, 8, (experts, n, k), dtype=np.uint8)
+    draws = iter(tuple(_verification_draws()))
+    experts, n = 8, 64
+    codes = next(draws)
     bits = ((codes[..., None] >> np.arange(3)) & 1).reshape(experts, n, -1)
     words = np.packbits(bits, axis=-1, bitorder="little").view(np.uint32)
-    scales = rng.integers(1, 5, (experts, n, 2)).astype(np.float32) / 8
-    biases = -rng.integers(1, 8, scales.shape).astype(np.float32) / 4
+    scales = next(draws).astype(np.float32) / 8
+    biases = -next(draws).astype(np.float32) / 4
     reference = codes * scales.repeat(64, axis=-1) + biases.repeat(64, axis=-1)
     w = Matrix()
     w.weight = mx.array(words)
@@ -59,13 +97,12 @@ def verify_math(mode):
     w.biases = mx.array(biases, mx.bfloat16)
     packed = projection.pack(w) if mode == "packed" else None
     for width in (3, 6):
-        routes = np.array([rng.choice(experts, width, replace=False) for _ in range(41)])
+        routes = next(draws)
         order = np.argsort(routes.ravel()).astype(np.uint32)
         ids = routes.ravel()[order].astype(np.uint32)
         blocks = projection.tiles(mx.array(ids), experts)
         for gather in (True, False):
-            rows = len(routes) if gather else len(ids)
-            x = rng.integers(-3, 4, (rows, k)).astype(np.float32) / 4
+            x = next(draws).astype(np.float32) / 4
             source = x[order // width] if gather else x
             expected = mx.array(np.einsum("rk,rnk->rn", source, reference[ids]), mx.bfloat16)
             actual = projection.project(w, packed, mx.array(x, mx.bfloat16), mx.array(order),

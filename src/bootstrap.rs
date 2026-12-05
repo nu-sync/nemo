@@ -44,6 +44,10 @@ const PAYLOAD: &[(&str, &[u8])] = &[
         include_bytes!("../scripts/nemo_fast/audio.py"),
     ),
     (
+        "scripts/nemo-capture-fir.c",
+        include_bytes!("../scripts/nemo-capture-fir.c"),
+    ),
+    (
         "scripts/nemo_fast/ending.py",
         include_bytes!("../scripts/nemo_fast/ending.py"),
     ),
@@ -58,6 +62,10 @@ const PAYLOAD: &[(&str, &[u8])] = &[
     (
         "scripts/nemo_fast/projection.py",
         include_bytes!("../scripts/nemo_fast/projection.py"),
+    ),
+    (
+        "scripts/nemo_fast/projection-verifier.bin",
+        include_bytes!("../scripts/nemo_fast/projection-verifier.bin"),
     ),
     (
         "scripts/nemo_fast/rolling.py",

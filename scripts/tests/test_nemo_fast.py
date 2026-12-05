@@ -16,8 +16,9 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from nemo_fast import Engine, Transcript, projection, selection
-from nemo_fast.audio import CaptureAudio
+from nemo_fast import Engine, Transcript, audio, projection, selection
+from nemo_fast.audio import (CaptureAudio, _capture_witness, _native_capture, _native_capture_44100,
+                             _resample_capture, _resample_capture_44100, normalize)
 from nemo_fast.ending import first_row, same_ending
 from nemo_fast.helper import CANCEL, CHUNK, FINAL, Handler, Server, Sessions, Stale, waveform
 from nemo_fast.live import LiveEngine, SpeechActivity, slot
@@ -176,6 +177,29 @@ class ProjectionSelectionTests(unittest.TestCase):
             self.assertEqual(runtime._warm_updates.call_count, 2)
 
 
+class ProjectionFixtureTests(unittest.TestCase):
+    def test_missing_or_changed_bytes_fail_closed(self):
+        for fixture, failure in ((Mock(side_effect=FileNotFoundError), FileNotFoundError),
+                                 (Mock(return_value=b"invalid"), ValueError)):
+            with patch.object(selection, "_VERIFIER_FIXTURE", SimpleNamespace(read_bytes=fixture)):
+                with self.assertRaises(failure):
+                    tuple(selection._verification_draws())
+
+    @unittest.skipUnless(importlib.util.find_spec("numpy"), "requires the locked NumPy")
+    def test_frozen_inputs_match_every_pinned_draw(self):
+        import numpy as np
+
+        if np.__version__ != "2.5.5":
+            self.skipTest("requires the locked NumPy 2.5.5")
+        from generate_nemo_fast_projection_fixture import seeded_draws
+
+        for actual, expected in zip(selection._verification_draws(), seeded_draws(), strict=True):
+            self.assertEqual(actual.dtype, expected.dtype)
+            self.assertEqual(actual.shape, expected.shape)
+            self.assertEqual(actual.strides, expected.strides)
+            self.assertEqual(actual.tobytes(), expected.tobytes())
+
+
 @unittest.skipUnless(importlib.util.find_spec("mlx_audio"), "requires the locked uv environment")
 class ProjectionGpuTests(unittest.TestCase):
     def test_direct_and_compatible_packed_projections_match_independent_math(self):
@@ -215,6 +239,39 @@ class ProjectionGpuTests(unittest.TestCase):
             y = projection.experts(moe, x, {}, narrow=narrow, final=final)
             self.assertEqual(layer.call_args.args[1].shape, (1, 5, width))
             self.assertTrue(mx.allclose(x, y).item())
+
+
+class GeneralCaptureWitnessTests(unittest.TestCase):
+    def test_coefficient_estimate_admits_16025_and_rejects_large_coprime_ratio(self):
+        limit = audio._GENERAL_COEFFICIENT_LIMIT
+        self.assertLessEqual(audio._general_coefficient_bytes(640, 641), limit)
+        self.assertGreater(audio._general_coefficient_bytes(16000, 8001), limit)
+        self.assertLess(4 * limit, audio._GENERAL_COEFFICIENT_RESERVE)
+
+    def test_coefficient_estimate_covers_maximum_aligned_phase_layout(self):
+        for up, down in ((1, 2), (640, 641), (16000, 8001)):
+            taps = audio._general_tap_count(up, down)
+            maximum = taps + 2 * down
+            reordered = (maximum + up - 1) // up * up
+            self.assertEqual(audio._general_coefficient_bytes(up, down), 8 * (taps + reordered))
+
+    def test_work_estimate_covers_192khz_typical_stop_and_bounds_long_input(self):
+        self.assertLess(audio._general_work_bytes(192000 * 15, 1, 12), audio._GENERAL_WORK_LIMIT)
+        self.assertGreater(audio._general_work_bytes(192000 * 30, 1, 12), audio._GENERAL_WORK_LIMIT)
+
+    def test_each_event_and_rate_is_reported_once_with_a_process_bound(self):
+        native = "capture_resample_general_native_v1"
+        fallback = "capture_resample_general_scipy_fallback"
+        with patch.object(audio, "_GENERAL_WITNESSES", set()), patch("nemo_fast.live.stage") as stage:
+            for rate in (32000, 96000, 32000):
+                audio._general_witness(native, rate)
+            audio._general_witness(fallback, 32000, method="already-loaded")
+            self.assertEqual([call.kwargs["capture_rate"] for call in stage.call_args_list],
+                             [32000, 96000, 32000])
+            for rate in range(10000, 10100):
+                audio._general_witness(native, rate)
+            self.assertEqual(len(audio._GENERAL_WITNESSES), 16)
+            self.assertEqual(stage.call_count, 16)
 
 
 class MemoryPressureTests(unittest.TestCase):
@@ -882,6 +939,135 @@ class LiveTests(unittest.TestCase):
             self.assertIsInstance(Engine.from_model_path("/model", conversion="oneshot"), Engine)
             with self.assertRaises(ValueError):
                 Engine.from_model_path("/model", mode="rolling", conversion="oneshot")
+
+
+@unittest.skipUnless(importlib.util.find_spec("mlx_audio"), "requires the locked uv environment")
+class NativeCaptureFallbackTests(unittest.TestCase):
+    def setUp(self):
+        _native_capture.cache_clear()
+        self.addCleanup(_native_capture.cache_clear)
+        _capture_witness.cache_clear()
+        self.addCleanup(_capture_witness.cache_clear)
+
+    def test_unavailable_library_and_allocation_failure_keep_capture_exact(self):
+        import numpy as np
+        from mlx_audio.resample import resample_audio_array
+
+        values = np.random.default_rng(63).integers(-32768, 32768, 1600, dtype="<i2")
+        pcm = values.tobytes()
+        expected = resample_audio_array(normalize(pcm), 48000, 16000).view("uint32")
+        short = resample_audio_array(normalize(pcm[:1000]), 48000, 16000).view("uint32")
+        for name, error, library in (
+            ("missing", OSError("library not found"), None),
+            ("unloadable", OSError("bad Mach-O"), None),
+            ("missing symbol", None, SimpleNamespace(nemo_fir_probe=Mock())),
+            ("allocation failure", None, SimpleNamespace(nemo_fir_v1=Mock(return_value=2))),
+        ):
+            with (self.subTest(name=name),
+                  patch("ctypes.CDLL", side_effect=error, return_value=library) as load,
+                  patch("nemo_fast.live.stage") as stage):
+                _native_capture.cache_clear()
+                _capture_witness.cache_clear()
+                whole = CaptureAudio(48000, streaming=False)
+                whole.push(pcm)
+                np.testing.assert_array_equal(whole.finish().view("uint32"), expected)
+                stream = CaptureAudio(48000, streaming=True)
+                stream.push(pcm[:1000])
+                np.testing.assert_array_equal(stream.fork().finish().view("uint32"), short)
+                stream.push(pcm[1000:])
+                np.testing.assert_array_equal(stream.finish().view("uint32"), expected)
+                load.assert_called_once()
+                suffix = "allocation" if name == "allocation failure" else "load"
+                stage.assert_called_once_with(f"capture_resample_48khz_scipy_{suffix}_fallback", None)
+                self.assertEqual(Path(load.call_args.args[0]),
+                                 Path(__file__).resolve().parents[1] / "libnemo-capture-fir.dylib")
+
+    def test_native_success_can_finish_without_the_scipy_fallback(self):
+        import numpy as np
+
+        def native(_samples, _frames, _taps, _tap_count, _out64, output, _capacity):
+            output.fill(0.5)
+            return 0
+
+        library = SimpleNamespace(nemo_fir_v1=Mock(side_effect=native))
+        with (patch("ctypes.CDLL", return_value=library),
+              patch.dict(sys.modules, {"scipy.signal": None}),
+              patch("nemo_fast.live.stage") as stage):
+            for _ in range(2):
+                audio = CaptureAudio(48000, streaming=False)
+                audio.push(b"\0\0" * 193)
+                np.testing.assert_array_equal(audio.finish(), np.full(65, 0.5, dtype=np.float32))
+            stage.assert_called_once_with("capture_resample_48khz_native_v1", None)
+
+    def test_invalid_segments_and_native_status_remain_errors(self):
+        import numpy as np
+
+        with patch("ctypes.CDLL") as load:
+            for invalid in (np.empty(0, dtype=np.float32), np.zeros((1, 4), dtype=np.float32),
+                            np.zeros(4, dtype=np.float64)):
+                with self.assertRaisesRegex(ValueError, "nonempty mono float32"):
+                    _resample_capture(invalid)
+            with self.assertRaisesRegex(ValueError, "whole samples"):
+                CaptureAudio(48000, streaming=True).push(b"x")
+            load.assert_not_called()
+
+        kernel = Mock(return_value=1)
+        with patch("ctypes.CDLL", return_value=SimpleNamespace(nemo_fir_v1=kernel)):
+            with self.assertRaisesRegex(RuntimeError, r"Native capture FIR failed \(1\)"):
+                _resample_capture(np.zeros(193, dtype=np.float32))
+
+
+@unittest.skipUnless(importlib.util.find_spec("mlx_audio"), "requires the locked uv environment")
+class Capture44100Tests(unittest.TestCase):
+    def setUp(self):
+        for cached in (_native_capture_44100, _capture_witness):
+            cached.cache_clear()
+            self.addCleanup(cached.cache_clear)
+
+    def test_native_44100_keeps_whole_boundary_and_distinct_witness(self):
+        import numpy as np
+
+        def native(inputs, frames, out64, output, capacity):
+            self.assertEqual((inputs.size, frames, out64, capacity), (441, 441, None, 160))
+            output.fill(0.5)
+            return 0
+
+        library = SimpleNamespace(nemo_fir_44100_v1=Mock(side_effect=native))
+        with (patch("ctypes.CDLL", return_value=library),
+              patch.dict(sys.modules, {"mlx_audio.resample": None}),
+              patch("nemo_fast.live.stage") as stage):
+            for mode in (False, True):
+                audio = CaptureAudio(44100, streaming=mode)
+                self.assertFalse(audio.streaming)
+                audio.push(b"\0\0" * 160)
+                audio.push(b"\0\0" * 281)
+                np.testing.assert_array_equal(audio.fork().finish(), np.full(160, 0.5, dtype=np.float32))
+            stage.assert_called_once_with("capture_resample_44100hz_native_v1", None)
+
+    def test_44100_fallbacks_match_legacy_and_have_distinct_witnesses(self):
+        import numpy as np
+        from mlx_audio.resample import resample_audio_array
+
+        capture = np.random.default_rng(63).integers(-32768, 32768, 883, dtype="<i2")
+        samples = normalize(capture.tobytes())
+        expected = resample_audio_array(samples, 44100, 16000).view("uint32")
+        for status, library in (("load", SimpleNamespace()),
+                                ("allocation", SimpleNamespace(nemo_fir_44100_v1=Mock(return_value=2)))):
+            with (self.subTest(status=status), patch("ctypes.CDLL", return_value=library),
+                  patch("nemo_fast.live.stage") as stage):
+                _native_capture_44100.cache_clear()
+                _capture_witness.cache_clear()
+                for _ in range(2):
+                    output = _resample_capture_44100(samples)
+                    np.testing.assert_array_equal(output.view("uint32"), expected)
+                stage.assert_called_once_with(f"capture_resample_44100hz_scipy_{status}_fallback", None)
+
+    def test_unexpected_native_44100_error_remains_visible(self):
+        import numpy as np
+
+        with patch("ctypes.CDLL", return_value=SimpleNamespace(nemo_fir_44100_v1=Mock(return_value=1))):
+            with self.assertRaisesRegex(RuntimeError, "Native 44.1 kHz capture FIR failed"):
+                _resample_capture_44100(np.zeros(441, dtype=np.float32))
 
 
 @unittest.skipUnless(importlib.util.find_spec("mlx_audio"), "requires the locked uv environment")

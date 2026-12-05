@@ -135,6 +135,8 @@ pub fn bundle_inputs(root: &Path, native: &Path) -> Result<String> {
     ] {
         files.insert(name.to_owned(), root.join(name));
     }
+    let capture_source = format!("scripts/{}", crate::CAPTURE_FIR_SOURCE);
+    files.insert(capture_source.clone(), root.join(capture_source));
     for name in MLX_SHADER_NOTICES {
         let path = format!("{MLX_SHADER_ASSETS}/{name}");
         files.insert(path.clone(), root.join(path));
@@ -249,6 +251,29 @@ pub fn build(options: &Options) -> Result<PathBuf> {
         };
         fs::set_permissions(&destination, fs::Permissions::from_mode(mode))?;
     }
+    #[cfg(target_arch = "aarch64")]
+    crate::run(
+        Command::new("/usr/bin/xcrun")
+            .args([
+                "clang",
+                "-arch",
+                "arm64",
+                "-mmacosx-version-min=26.0",
+                "-std=c11",
+                "-O3",
+                "-ffp-contract=off",
+                "-fno-fast-math",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-dynamiclib",
+                "-install_name",
+                "@rpath/libnemo-capture-fir.dylib",
+            ])
+            .arg(options.root.join("scripts").join(crate::CAPTURE_FIR_SOURCE))
+            .arg("-o")
+            .arg(runtime.join("libnemo-capture-fir.dylib")),
+    )?;
     fs::create_dir_all(contents.join("MacOS"))?;
     let binary = contents.join("MacOS/nemo");
     fs::copy(&options.binary, &binary)?;
@@ -443,6 +468,12 @@ mod tests {
         let shader_notices = root.path().join(MLX_SHADER_ASSETS);
         fs::create_dir_all(&shader_notices).unwrap();
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let capture_source = root.path().join("scripts").join(crate::CAPTURE_FIR_SOURCE);
+        fs::copy(
+            repo.join("scripts").join(crate::CAPTURE_FIR_SOURCE),
+            &capture_source,
+        )
+        .unwrap();
         for name in MLX_SHADER_NOTICES {
             fs::copy(
                 repo.join(MLX_SHADER_ASSETS).join(name),
@@ -489,6 +520,19 @@ mod tests {
                 fs::read(shader_notices.join(name)).unwrap()
             );
         }
+        let capture_bytes = fs::read(&capture_source).unwrap();
+        let mut changed_capture = capture_bytes.clone();
+        changed_capture.extend_from_slice(b"\n/* package test edit */");
+        fs::write(&capture_source, changed_capture).unwrap();
+        assert_ne!(
+            receipt["runtime_sha256"],
+            crate::runtime_sha256(root.path()).unwrap()
+        );
+        assert_ne!(
+            receipt["bundle_inputs"],
+            bundle_inputs(root.path(), &native).unwrap()
+        );
+        fs::write(&capture_source, capture_bytes).unwrap();
         let notice = shader_notices.join("LICENSE-PYTORCH-METAL");
         let original_notice = fs::read(&notice).unwrap();
         fs::write(&notice, b"changed notice").unwrap();
@@ -506,6 +550,15 @@ mod tests {
         assert_eq!(receipt["version"], "9.8.7");
         crate::install::verify(&output).unwrap();
         let runtime = output.join("Contents/Resources/runtime");
+        #[cfg(target_arch = "aarch64")]
+        {
+            let library = runtime.join("libnemo-capture-fir.dylib");
+            assert!(signer_matches(&library, "-").unwrap());
+            let exports =
+                crate::run(Command::new("/usr/bin/nm").args(["-gU"]).arg(library)).unwrap();
+            assert!(exports.lines().any(|line| line.ends_with(" _nemo_fir_v1")));
+        }
+        assert!(!runtime.join(crate::CAPTURE_FIR_SOURCE).exists());
         assert_eq!(
             fs::read(runtime.join("nemo_mlx_audio.py")).unwrap(),
             b"# Acoustic bindings".as_slice()
