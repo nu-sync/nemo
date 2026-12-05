@@ -33,6 +33,8 @@ to the original schedule. Custom helpers and other engines are unaffected.
    conversion position, so conversion alone cannot mark later words as checked.
    Changing when predictions are made can still change the final answer.
 
+![In the synthetic regression test, the draft now shows the soft ending after a quiet refresh and before Stop.](images/quiet-refresh-draft.svg)
+
 ## Evidence from December 4, 2026
 
 The [paired measurements and panel observations](quiet-previews-results.json)
