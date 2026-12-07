@@ -235,6 +235,37 @@
           }
         }
       ]
+    },
+    "cohere-transcribe-2": {
+      "repository": "CohereLabs/cohere-transcribe-2.0",
+      "revision": "48365bd792a8542f8a833ee468c261106a9dc80d",
+      "files": [
+        {
+          "name": "config.json",
+          "bytes": 1938,
+          "sha256": "ef82fbeab78cb16d616784ca68a0b718c1fefde75bb22de1703fb7a9fa006a68"
+        },
+        {
+          "name": "processor_config.json",
+          "bytes": 1187,
+          "sha256": "c6b8badb39b4621af0348edf9c2fca088ff178d8b6e664933c5023ced493b773"
+        },
+        {
+          "name": "generation_config.json",
+          "bytes": 250,
+          "sha256": "66f1c7bee7c16a0ec29b660a9c178693aa3aebc527b5b49491eae5485f947bf4"
+        },
+        {
+          "name": "tokenizer.json",
+          "bytes": 1816684,
+          "sha256": "e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5"
+        },
+        {
+          "name": "model.safetensors",
+          "bytes": 4294823566,
+          "sha256": "fa297096a0ca09110b7d21c89a8987ed5e8bfbd377809221dd45f0da11319e30"
+        }
+      ]
     }
   }
 }

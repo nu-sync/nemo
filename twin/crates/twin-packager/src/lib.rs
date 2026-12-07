@@ -22,6 +22,8 @@ pub const ENGINE_FILES: &[&str] = &[
     "twin-engine.py.lock",
     "twin_engine/__init__.py",
     "twin_engine/acoustic.py",
+    "twin_engine/cohere_scheduler.py",
+    "twin_engine/cohere_v2.py",
     "twin_engine/ctc.py",
     "twin_engine/kernels.py",
     "twin_engine/protocol.py",
@@ -171,6 +173,7 @@ pub fn bundle_inputs(repo_root: &Path) -> Result<String> {
     for name in [
         "LICENSE",
         "assets/sounds/Handy-MIT.txt",
+        "models/Cohere-Transcribe-2-Apache-2.0.txt",
         "models/manifest.json",
         "scripts/entitlements.plist",
     ] {
@@ -444,6 +447,10 @@ pub fn build_bundle(options: &PackageOptions) -> Result<PathBuf> {
     for (source_rel, dest_name) in [
         ("LICENSE", "Nemo-MIT.txt"),
         ("assets/sounds/Handy-MIT.txt", "Handy-MIT.txt"),
+        (
+            "models/Cohere-Transcribe-2-Apache-2.0.txt",
+            "Cohere-Transcribe-2-Apache-2.0.txt",
+        ),
     ] {
         let source = options.repo_root.join(source_rel);
         fs::copy(&source, licenses_dir.join(dest_name))
@@ -599,6 +606,10 @@ mod tests {
             for (rel, bytes) in [
                 ("LICENSE", &b"MIT License\n"[..]),
                 ("assets/sounds/Handy-MIT.txt", b"Handy MIT License\n"),
+                (
+                    "models/Cohere-Transcribe-2-Apache-2.0.txt",
+                    b"Apache License 2.0\n",
+                ),
                 ("models/manifest.json", b"{\"model\":\"nemotron-3.5\"}\n"),
                 ("scripts/entitlements.plist", TEST_ENTITLEMENTS),
             ] {
@@ -743,6 +754,11 @@ mod tests {
         let licenses_dir = output.join("Contents/Resources/licenses");
         assert!(licenses_dir.join("Nemo-MIT.txt").is_file());
         assert!(licenses_dir.join("Handy-MIT.txt").is_file());
+        assert!(
+            licenses_dir
+                .join("Cohere-Transcribe-2-Apache-2.0.txt")
+                .is_file()
+        );
         assert!(licenses_dir.join("Model-OpenMDW-1.1.txt").is_file());
         assert!(
             output
@@ -856,7 +872,12 @@ mod tests {
             0
         );
 
-        // Optional Model-OpenMDW-1.1.txt omitted cleanly when absent from source
+        // Required licenses are bundled; optional Model-OpenMDW-1.1.txt omitted cleanly when absent
+        assert!(
+            output
+                .join("Contents/Resources/licenses/Cohere-Transcribe-2-Apache-2.0.txt")
+                .is_file()
+        );
         assert!(
             !output
                 .join("Contents/Resources/licenses/Model-OpenMDW-1.1.txt")
@@ -1019,11 +1040,18 @@ mod tests {
     #[test]
     fn engine_files_list_matches_repository_twin_engine_directory() {
         let twin_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let repo_root = twin_root.join("..");
         if twin_root.join("engine").is_dir() {
             assert!(
                 twin_root.join(SANDBOX_PROFILE).is_file(),
                 "missing {}",
                 twin_root.join(SANDBOX_PROFILE).display()
+            );
+            assert!(
+                repo_root
+                    .join("models/Cohere-Transcribe-2-Apache-2.0.txt")
+                    .is_file(),
+                "missing bundled Apache-2.0 license for Cohere Transcribe 2"
             );
             for &name in ENGINE_FILES {
                 let path = twin_root.join("engine").join(name);

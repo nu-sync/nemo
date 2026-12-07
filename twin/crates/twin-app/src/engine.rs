@@ -16,8 +16,8 @@ use std::{
 };
 use tempfile::TempDir;
 use twin_protocol::{
-    Crc32, FLAG_WANT_DRAFT, FinalMetrics, Op, decode_draft_event, decode_final_text,
-    encode_audio_chunk, encode_stop_tail, read_frame, write_frame,
+    Crc32, FLAG_CLEAN_MODE, FLAG_WANT_DRAFT, FinalMetrics, Op, decode_draft_event,
+    decode_final_text, encode_audio_chunk, encode_stop_tail, read_frame, write_frame,
 };
 
 pub struct EngineConfig {
@@ -121,12 +121,19 @@ impl Engine {
         sample_offset: u64,
         samples_16k: &[f32],
         want_draft: bool,
+        clean_mode: bool,
     ) -> Result<()> {
         if samples_16k.is_empty() {
             return Ok(());
         }
         let payload = encode_audio_chunk(sample_offset, samples_16k);
-        let flags = if want_draft { FLAG_WANT_DRAFT } else { 0 };
+        let mut flags = 0u8;
+        if want_draft {
+            flags |= FLAG_WANT_DRAFT;
+        }
+        if clean_mode {
+            flags |= FLAG_CLEAN_MODE;
+        }
         write_frame(&mut self.stream, Op::Audio16k, flags, session_id, &payload)?;
         self.stream.flush()?;
         Ok(())
@@ -139,11 +146,13 @@ impl Engine {
         crc32: u32,
         tail_16k: &[f32],
         full_16k: &[f32],
+        clean_mode: bool,
     ) -> Result<EngineReply> {
+        let flags = if clean_mode { FLAG_CLEAN_MODE } else { 0 };
         let payload = encode_stop_tail(total_samples, crc32, tail_16k);
         {
             let mut writer = BufWriter::new(&mut self.stream);
-            write_frame(&mut writer, Op::StopTail, 0, session_id, &payload)?;
+            write_frame(&mut writer, Op::StopTail, flags, session_id, &payload)?;
             writer.flush()?;
         }
 
@@ -165,7 +174,7 @@ impl Engine {
                     write_frame(
                         &mut self.stream,
                         Op::FullAudio,
-                        0,
+                        flags,
                         session_id,
                         &full_payload,
                     )?;
@@ -190,11 +199,17 @@ impl Engine {
         }
     }
 
-    pub fn transcribe_whole(&mut self, session_id: u32, full_16k: &[f32]) -> Result<EngineReply> {
+    pub fn transcribe_whole(
+        &mut self,
+        session_id: u32,
+        full_16k: &[f32],
+        clean_mode: bool,
+    ) -> Result<EngineReply> {
+        let flags = if clean_mode { FLAG_CLEAN_MODE } else { 0 };
         let mut crc = Crc32::new();
         crc.update_f32(full_16k);
         let payload = encode_stop_tail(full_16k.len() as u64, crc.finalize(), full_16k);
-        write_frame(&mut self.stream, Op::FullAudio, 0, session_id, &payload)?;
+        write_frame(&mut self.stream, Op::FullAudio, flags, session_id, &payload)?;
         self.stream.flush()?;
 
         loop {
@@ -267,15 +282,68 @@ pub fn check_model_dir(dir: &Path) -> Result<()> {
         "model directory does not exist: {}",
         dir.display()
     );
+    let config_path = dir.join("config.json");
     ensure!(
-        dir.join("config.json").is_file(),
+        config_path.is_file(),
         "missing config.json in {}",
         dir.display()
     );
-    ensure!(
-        dir.join("nemo_mlx/pipeline.py").is_file(),
-        "missing nemo_mlx/pipeline.py in {}",
-        dir.display()
-    );
+    let is_cohere = fs::read_to_string(&config_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| {
+            v.get("model_type")
+                .and_then(|m| m.as_str())
+                .map(str::to_owned)
+        })
+        .is_some_and(|model_type| model_type == "cohere_asr_v2");
+    if is_cohere {
+        for required in [
+            "model.safetensors",
+            "tokenizer.json",
+            "processor_config.json",
+        ] {
+            ensure!(
+                dir.join(required).is_file(),
+                "missing {required} in {}",
+                dir.display()
+            );
+        }
+    } else {
+        ensure!(
+            dir.join("nemo_mlx/pipeline.py").is_file(),
+            "missing nemo_mlx/pipeline.py in {}",
+            dir.display()
+        );
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_model_dir_validates_both_nemotron_and_cohere_v2() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nemo = tmp.path().join("nemo");
+        fs::create_dir_all(nemo.join("nemo_mlx")).unwrap();
+        fs::write(nemo.join("config.json"), b"{}").unwrap();
+        assert!(check_model_dir(&nemo).is_err());
+        fs::write(nemo.join("nemo_mlx/pipeline.py"), b"# ok").unwrap();
+        assert!(check_model_dir(&nemo).is_ok());
+
+        let cohere = tmp.path().join("cohere");
+        fs::create_dir_all(&cohere).unwrap();
+        fs::write(
+            cohere.join("config.json"),
+            br#"{"model_type":"cohere_asr_v2"}"#,
+        )
+        .unwrap();
+        assert!(check_model_dir(&cohere).is_err());
+        fs::write(cohere.join("model.safetensors"), b"weights").unwrap();
+        fs::write(cohere.join("tokenizer.json"), b"{}").unwrap();
+        fs::write(cohere.join("processor_config.json"), b"{}").unwrap();
+        assert!(check_model_dir(&cohere).is_ok());
+    }
 }

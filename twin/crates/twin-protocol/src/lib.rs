@@ -3,7 +3,7 @@
 //! Frame layout (16-byte little-endian header + `payload_len` bytes):
 //!   [0..4]   magic       = b"NTM2"
 //!   [4]      op          = Op discriminant
-//!   [5]      flags       = bitflags (bit 0 = WANT_DRAFT)
+//!   [5]      flags       = bitflags (bit 0 = WANT_DRAFT, bit 1 = CLEAN_MODE)
 //!   [6..8]   reserved    = 0
 //!   [8..12]  session_id  = u32 monotonic recording session id
 //!   [12..16] payload_len = u32 byte count following header
@@ -17,6 +17,7 @@ pub const HEADER_LEN: usize = 16;
 pub const MAX_PAYLOAD_LEN: usize = 64 * 1024 * 1024; // 64 MiB safety cap (1,000 s @ 16 kHz f32)
 
 pub const FLAG_WANT_DRAFT: u8 = 1 << 0;
+pub const FLAG_CLEAN_MODE: u8 = 1 << 1;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -379,5 +380,38 @@ mod tests {
         assert_eq!(decoded_text, text);
         assert_eq!(decoded_metrics, metrics);
         assert_eq!(decoded_metrics.decision(), Decision::CtcSpan);
+    }
+
+    #[test]
+    fn clean_mode_flag_roundtrips_across_audio_stop_and_full_frames() {
+        assert_eq!(FLAG_WANT_DRAFT, 1);
+        assert_eq!(FLAG_CLEAN_MODE, 2);
+
+        let samples = [0.25_f32, -0.5_f32];
+        let mut crc = Crc32::new();
+        crc.update_f32(&samples);
+        let digest = crc.finalize();
+
+        let audio_payload = encode_audio_chunk(0, &samples);
+        let stop_payload = encode_stop_tail(samples.len() as u64, digest, &samples);
+
+        for (op, flags, payload) in [
+            (
+                Op::Audio16k,
+                FLAG_WANT_DRAFT | FLAG_CLEAN_MODE,
+                audio_payload.as_slice(),
+            ),
+            (Op::StopTail, FLAG_CLEAN_MODE, stop_payload.as_slice()),
+            (Op::FullAudio, FLAG_CLEAN_MODE, stop_payload.as_slice()),
+        ] {
+            let mut wire = Vec::new();
+            write_frame(&mut wire, op, flags, 7, payload).unwrap();
+            let frame = read_frame(&mut Cursor::new(wire)).unwrap();
+            assert_eq!(frame.op, op);
+            assert_eq!(frame.flags, flags);
+            assert_ne!(frame.flags & FLAG_CLEAN_MODE, 0);
+            assert_eq!(frame.session_id, 7);
+            assert_eq!(frame.payload, payload);
+        }
     }
 }

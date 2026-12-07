@@ -8,7 +8,7 @@
 //! error / helper crash), the helper is explicitly killed and reaped (`retire()`)
 //! BEFORE returning to the caller.
 
-use crate::model_store::ModelStore;
+use crate::model_store::{self, ModelStore, PROFILE_NAME};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -124,20 +124,26 @@ impl Downloader {
         Ok(())
     }
 
-    /// Run a download cycle over the helper protocol.
+    /// Run a download cycle for the default `nemo-fast` profile over the helper protocol.
+    pub fn download(&mut self, canceled: &AtomicBool) -> Result<()> {
+        self.download_profile(PROFILE_NAME, canceled)
+    }
+
+    /// Run a download cycle for a pinned manifest profile over the helper protocol.
     ///
     /// - On `Ok(None)` (publication succeeded): MUST retire (`kill` + `wait`) BEFORE
     ///   checking `canceled`, upholding `Offline.tla` helper-retirement guarantees.
     /// - On protocol/EOF/malformed error: retires helper before returning `Err`.
     /// - On ordinary transfer error or clean cancel (`Ok(Some(msg))`): keeps helper
     ///   in `Ready` state so the caller can retry.
-    pub fn download(&mut self, canceled: &AtomicBool) -> Result<()> {
+    pub fn download_profile(&mut self, profile: &str, canceled: &AtomicBool) -> Result<()> {
         ensure!(
             self.state == HelperState::Ready,
             "Download helper stopped; reopen Nemo Twin to retry"
         );
         ensure!(!canceled.load(Ordering::Acquire), "Canceled");
-        match self.request(canceled) {
+        model_store::manifest_for_profile(profile)?;
+        match self.request(profile, canceled) {
             Ok(Some(error)) => {
                 self.state = HelperState::Ready;
                 bail!("{error}")
@@ -154,8 +160,12 @@ impl Downloader {
         }
     }
 
-    fn request(&mut self, canceled: &AtomicBool) -> Result<Option<String>> {
-        self.input.write_all(b"download\n")?;
+    fn request(&mut self, profile: &str, canceled: &AtomicBool) -> Result<Option<String>> {
+        if profile == PROFILE_NAME {
+            self.input.write_all(b"download\n")?;
+        } else {
+            writeln!(self.input, "download {profile}")?;
+        }
         self.input.flush()?;
         let mut response = Vec::new();
         self.state = HelperState::AwaitingStart;
@@ -224,18 +234,33 @@ pub fn worker(parent_pid: u32, data_dir: &Path) -> Result<()> {
     println!("ready");
     std::io::stdout().flush()?;
     for line in BufReader::new(std::io::stdin()).lines() {
-        ensure!(line? == "download", "Invalid model download command");
+        let line = line?;
+        let profile = parse_download_command(&line)?;
         canceled.store(false, Ordering::Release);
         println!("started");
         std::io::stdout().flush()?;
-        let error = ModelStore::at_data_dir(data_dir)
-            .download(&canceled)
+        let error = ModelStore::for_profile(data_dir, profile)
+            .and_then(|store| store.download(&canceled))
             .err()
             .map(|error| format!("{error:#}"));
         println!("{}", serde_json::to_string(&error)?);
         std::io::stdout().flush()?;
     }
     Ok(())
+}
+
+fn parse_download_command(line: &str) -> Result<&str> {
+    if line == "download" {
+        return Ok(PROFILE_NAME);
+    }
+    if let Some(profile) = line.strip_prefix("download ")
+        && !profile.is_empty()
+        && !profile.contains(char::is_whitespace)
+    {
+        model_store::manifest_for_profile(profile)?;
+        return Ok(profile);
+    }
+    bail!("Invalid model download command")
 }
 
 #[cfg(test)]
@@ -346,5 +371,20 @@ mod tests {
         let error = downloader.download(&AtomicBool::new(false)).unwrap_err();
         assert!(downloader.retired(), "{error:#}");
         assert!(downloader.child.try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    fn download_command_parser_accepts_default_and_cohere_profiles() {
+        assert_eq!(parse_download_command("download").unwrap(), "nemo-fast");
+        assert_eq!(
+            parse_download_command("download nemo-fast").unwrap(),
+            "nemo-fast"
+        );
+        assert_eq!(
+            parse_download_command("download cohere-transcribe-2").unwrap(),
+            "cohere-transcribe-2"
+        );
+        assert!(parse_download_command("download unknown-profile").is_err());
+        assert!(parse_download_command("other").is_err());
     }
 }

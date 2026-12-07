@@ -4,7 +4,7 @@
 //! Zero idle CPU wakeups: the accept thread sleeps in `poll(2)` on the non-blocking
 //! `UnixListener` plus a POSIX self-pipe awakened only on `Drop`.
 
-use crate::state::Activity;
+use crate::{settings::SpeechModel, state::Activity};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -65,6 +65,8 @@ pub enum ControlCommand {
     Setup,
     Menu,
     Quit,
+    SetModel(SpeechModel),
+    SetClean(bool),
     UpgradeStatus { deferred: bool },
     Unknown(String),
 }
@@ -95,6 +97,15 @@ impl ControlCommand {
             (Some("setup"), None, None) => Self::Setup,
             (Some("menu"), None, None) => Self::Menu,
             (Some("quit"), None, None) => Self::Quit,
+            (Some("set-model"), Some(profile), None) => match SpeechModel::parse_profile(profile) {
+                Ok(model) => Self::SetModel(model),
+                Err(_) => Self::Unknown(trimmed.to_owned()),
+            },
+            (Some("set-clean"), Some(flag), None) => match flag {
+                "on" | "true" | "1" => Self::SetClean(true),
+                "off" | "false" | "0" => Self::SetClean(false),
+                _ => Self::Unknown(trimmed.to_owned()),
+            },
             (Some("upgrade-status"), None, None) => Self::UpgradeStatus { deferred: false },
             (Some("upgrade-status"), Some("--deferred"), None) => {
                 Self::UpgradeStatus { deferred: true }
@@ -446,6 +457,22 @@ mod tests {
         assert_eq!(ControlCommand::parse("setup"), ControlCommand::Setup);
         assert_eq!(ControlCommand::parse("menu"), ControlCommand::Menu);
         assert_eq!(ControlCommand::parse("quit"), ControlCommand::Quit);
+        assert_eq!(
+            ControlCommand::parse("set-model cohere-transcribe-2"),
+            ControlCommand::SetModel(SpeechModel::CohereTranscribe2)
+        );
+        assert_eq!(
+            ControlCommand::parse("set-model nemo-fast"),
+            ControlCommand::SetModel(SpeechModel::NemoFast)
+        );
+        assert_eq!(
+            ControlCommand::parse("set-clean on"),
+            ControlCommand::SetClean(true)
+        );
+        assert_eq!(
+            ControlCommand::parse("set-clean off"),
+            ControlCommand::SetClean(false)
+        );
         assert_eq!(
             ControlCommand::parse("upgrade-status"),
             ControlCommand::UpgradeStatus { deferred: false }

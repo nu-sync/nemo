@@ -36,8 +36,8 @@ use std::{
 };
 use tempfile::TempDir;
 use twin_protocol::{
-    FLAG_WANT_DRAFT, FinalMetrics, Op, decode_draft_event, decode_final_text, encode_audio_chunk,
-    encode_stop_tail, read_frame, write_frame,
+    FLAG_CLEAN_MODE, FLAG_WANT_DRAFT, FinalMetrics, Op, decode_draft_event, decode_final_text,
+    encode_audio_chunk, encode_stop_tail, read_frame, write_frame,
 };
 
 const READY_TIMEOUT: Duration = Duration::from_secs(120);
@@ -87,6 +87,8 @@ pub struct EngineWorkerConfig {
     pub idle_unload: Duration,
     pub remove_trailing_period: bool,
     pub paste_enabled: bool,
+    pub clean_transcript: bool,
+    pub speech_profile: String,
 }
 
 #[derive(Debug)]
@@ -125,9 +127,13 @@ pub enum EngineCmd {
     SetPasteEnabled(bool),
     /// Update trailing period formatting at runtime.
     SetRemoveTrailingPeriod(bool),
+    /// Update Clean Mode (`FLAG_CLEAN_MODE`) at runtime with zero engine restart.
+    SetCleanTranscript(bool),
+    /// Update telemetry speech profile label after model selection changes.
+    SetSpeechProfile(String),
     /// Update idle auto-unload timeout at runtime.
     SetIdleUnload(Duration),
-    /// Update model directory after Setup & Repair prepares weights.
+    /// Update model directory after Setup & Repair prepares weights or user switches model.
     SetModelDir(PathBuf),
     /// Explicitly unload engine and confirm reap.
     Unload,
@@ -748,6 +754,12 @@ fn run_engine_worker(
     let mut idle_unload = cfg.idle_unload;
     let mut remove_trailing_period = cfg.remove_trailing_period;
     let mut paste_enabled = cfg.paste_enabled;
+    let mut clean_transcript = cfg.clean_transcript;
+    let mut speech_profile = if cfg.speech_profile.is_empty() {
+        "nemo-twin-fast".to_owned()
+    } else {
+        cfg.speech_profile.clone()
+    };
     let mut sup = EngineSupervisor::new(
         cfg,
         active_helpers,
@@ -877,7 +889,13 @@ fn run_engine_worker(
 
                 if let Some(live) = sup.live.as_mut() {
                     let payload = encode_audio_chunk(sample_offset, &samples);
-                    let flags = if want_draft { FLAG_WANT_DRAFT } else { 0 };
+                    let mut flags = 0u8;
+                    if want_draft {
+                        flags |= FLAG_WANT_DRAFT;
+                    }
+                    if clean_transcript {
+                        flags |= FLAG_CLEAN_MODE;
+                    }
                     let write_res =
                         write_frame(&mut live.stream, Op::Audio16k, flags, session_id, &payload)
                             .and_then(|()| live.stream.flush().context("flush Audio16k frame"));
@@ -964,6 +982,7 @@ fn run_engine_worker(
                     &tail,
                     &full_16k,
                     freshly_spawned,
+                    clean_transcript,
                     &canceled,
                 );
 
@@ -1025,7 +1044,8 @@ fn run_engine_worker(
                                     "delivery",
                                     serde_json::json!({
                                         "dictation": session_id,
-                                        "speech_profile": "nemo-twin-fast",
+                                        "speech_profile": speech_profile,
+                                        "clean_transcript": clean_transcript,
                                         "success": delivered_ok,
                                         "reused_model": !freshly_spawned,
                                         "outcome": outcome.as_str(),
@@ -1052,7 +1072,8 @@ fn run_engine_worker(
                                     "dictation",
                                     serde_json::json!({
                                         "dictation": session_id,
-                                        "speech_profile": "nemo-twin-fast",
+                                        "speech_profile": speech_profile,
+                                        "clean_transcript": clean_transcript,
                                         "outcome": if delivered_ok {
                                             "delivered"
                                         } else if outcome == DeliveryOutcome::Empty {
@@ -1137,12 +1158,27 @@ fn run_engine_worker(
             EngineCmd::SetRemoveTrailingPeriod(remove) => {
                 remove_trailing_period = remove;
             }
+            EngineCmd::SetCleanTranscript(enabled) => {
+                clean_transcript = enabled;
+            }
+            EngineCmd::SetSpeechProfile(profile) => {
+                speech_profile = profile;
+            }
             EngineCmd::SetIdleUnload(timeout) => {
                 idle_unload = timeout;
             }
             EngineCmd::SetModelDir(model_dir) => {
                 if sup.cfg.model_dir != model_dir {
-                    sup.unload_graceful();
+                    if sup.unload_graceful() {
+                        telemetry.emit(
+                            None,
+                            "model_unload",
+                            serde_json::json!({"reason": "model_change"}),
+                        );
+                        on_event(EngineEvent::Unloaded {
+                            reason: "model_change",
+                        });
+                    }
                     sup.cfg.model_dir = model_dir;
                 }
             }
@@ -1178,6 +1214,7 @@ fn execute_stop_tail(
     tail: &[f32],
     full_16k: &[f32],
     send_full_directly: bool,
+    clean_transcript: bool,
     canceled: &AtomicBool,
 ) -> Result<StopTailResult> {
     if canceled.load(Ordering::Acquire) {
@@ -1187,16 +1224,17 @@ fn execute_stop_tail(
         .live
         .as_mut()
         .ok_or_else(|| anyhow!("engine not running during StopTail"))?;
+    let flags = if clean_transcript { FLAG_CLEAN_MODE } else { 0 };
 
     if send_full_directly {
         let payload = encode_stop_tail(full_16k.len() as u64, crc32, full_16k);
         let mut writer = BufWriter::new(&mut live.stream);
-        write_frame(&mut writer, Op::FullAudio, 0, session_id, &payload)?;
+        write_frame(&mut writer, Op::FullAudio, flags, session_id, &payload)?;
         writer.flush()?;
     } else {
         let payload = encode_stop_tail(total_samples, crc32, tail);
         let mut writer = BufWriter::new(&mut live.stream);
-        write_frame(&mut writer, Op::StopTail, 0, session_id, &payload)?;
+        write_frame(&mut writer, Op::StopTail, flags, session_id, &payload)?;
         writer.flush()?;
     }
 
@@ -1222,7 +1260,7 @@ fn execute_stop_tail(
                         write_frame(
                             &mut live.stream,
                             Op::FullAudio,
-                            0,
+                            flags,
                             session_id,
                             &full_payload,
                         )?;
@@ -1262,6 +1300,8 @@ mod tests {
             idle_unload: Duration::from_secs(300),
             remove_trailing_period: true,
             paste_enabled: true,
+            clean_transcript: false,
+            speech_profile: "nemo-twin-fast".into(),
         };
         let cmd = build_engine_command(&cfg, std::path::Path::new("/tmp/engine.sock"));
         assert_eq!(cmd.get_program(), "/usr/bin/sandbox-exec");

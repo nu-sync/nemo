@@ -12,6 +12,7 @@ METRICS = struct.Struct("<7fIIBB2xII")
 MAX_PAYLOAD_LEN = 64 * 1024 * 1024
 
 FLAG_WANT_DRAFT = 1 << 0
+FLAG_CLEAN_MODE = 1 << 1
 
 
 class Op(IntEnum):

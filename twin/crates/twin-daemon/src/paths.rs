@@ -8,6 +8,7 @@
 //!   `Nemo.app` / executable `nemo` or requested with `--official`), writable state lives
 //!   in `~/Library/Application Support/Nemo` (or `NEMO_DATA_DIR`).
 
+use crate::model_store::{self, PROFILE_NAME};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     env, fs,
@@ -152,12 +153,21 @@ pub fn default_model_dir() -> Result<PathBuf> {
     )
 }
 
-/// Resolve the model directory for a given `data_dir` without failing when unprovisioned:
+/// Resolve the model directory for `nemo-fast` without failing when unprovisioned:
 /// 1. Explicit CLI override or `NEMO_TWIN_MODEL_DIR`
-/// 2. Managed `<data_dir>/models/<DEFAULT_MODEL_REV>` if present
-/// 3. Shared read-only `~/Library/Application Support/Nemo/models/<DEFAULT_MODEL_REV>` if present
-/// 4. Managed `<data_dir>/models/<DEFAULT_MODEL_REV>` (target for Setup & Repair download)
+/// 2. Managed `<data_dir>/models/<revision>` if present
+/// 3. Shared read-only `~/Library/Application Support/Nemo/models/<revision>` if present
+/// 4. Managed `<data_dir>/models/<revision>` (target for Setup & Repair download)
 pub fn resolve_model_dir(data_dir: &Path, explicit_override: Option<PathBuf>) -> PathBuf {
+    resolve_model_dir_for_profile(data_dir, PROFILE_NAME, explicit_override)
+}
+
+/// Resolve the model directory for a named manifest profile without failing when unprovisioned.
+pub fn resolve_model_dir_for_profile(
+    data_dir: &Path,
+    profile: &str,
+    explicit_override: Option<PathBuf>,
+) -> PathBuf {
     if let Some(path) = explicit_override {
         return path;
     }
@@ -166,14 +176,17 @@ pub fn resolve_model_dir(data_dir: &Path, explicit_override: Option<PathBuf>) ->
     {
         return PathBuf::from(explicit);
     }
-    let managed = data_dir.join("models").join(DEFAULT_MODEL_REV);
+    let revision = model_store::manifest_for_profile(profile)
+        .map(|m| m.revision.as_str())
+        .unwrap_or(DEFAULT_MODEL_REV);
+    let managed = data_dir.join("models").join(revision);
     if managed.is_dir() {
         return managed;
     }
     if let Ok(home) = env::var("HOME") {
         let shared = PathBuf::from(home)
             .join("Library/Application Support/Nemo/models")
-            .join(DEFAULT_MODEL_REV);
+            .join(revision);
         if shared.is_dir() {
             return shared;
         }
@@ -181,23 +194,48 @@ pub fn resolve_model_dir(data_dir: &Path, explicit_override: Option<PathBuf>) ->
     managed
 }
 
-/// Validate that the model directory contains required entry files.
+/// Validate that the model directory contains required entry files for either
+/// Nemotron (`nemo_mlx/pipeline.py`) or Cohere Transcribe 2 (`cohere_asr_v2`).
 pub fn check_model_dir(dir: &Path) -> Result<()> {
     ensure!(
         dir.is_dir(),
         "model directory does not exist: {}",
         dir.display()
     );
+    let config_path = dir.join("config.json");
     ensure!(
-        dir.join("config.json").is_file(),
+        config_path.is_file(),
         "missing config.json in {}",
         dir.display()
     );
-    ensure!(
-        dir.join("nemo_mlx/pipeline.py").is_file(),
-        "missing nemo_mlx/pipeline.py in {}",
-        dir.display()
-    );
+    let is_cohere = fs::read_to_string(&config_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| {
+            v.get("model_type")
+                .and_then(|m| m.as_str())
+                .map(str::to_owned)
+        })
+        .is_some_and(|model_type| model_type == "cohere_asr_v2");
+    if is_cohere {
+        for required in [
+            "model.safetensors",
+            "tokenizer.json",
+            "processor_config.json",
+        ] {
+            ensure!(
+                dir.join(required).is_file(),
+                "missing {required} in {}",
+                dir.display()
+            );
+        }
+    } else {
+        ensure!(
+            dir.join("nemo_mlx/pipeline.py").is_file(),
+            "missing nemo_mlx/pipeline.py in {}",
+            dir.display()
+        );
+    }
     Ok(())
 }
 
@@ -295,5 +333,32 @@ mod tests {
         fs::create_dir_all(tmp.path().join("nemo_mlx")).unwrap();
         fs::write(tmp.path().join("nemo_mlx/pipeline.py"), b"# ok").unwrap();
         assert!(check_model_dir(tmp.path()).is_ok());
+    }
+
+    #[test]
+    fn check_model_dir_accepts_cohere_asr_v2_and_rejects_incomplete_cohere() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(
+            tmp.path().join("config.json"),
+            br#"{"model_type":"cohere_asr_v2"}"#,
+        )
+        .unwrap();
+        assert!(check_model_dir(tmp.path()).is_err());
+        fs::write(tmp.path().join("model.safetensors"), b"weights").unwrap();
+        fs::write(tmp.path().join("tokenizer.json"), b"{}").unwrap();
+        assert!(check_model_dir(tmp.path()).is_err());
+        fs::write(tmp.path().join("processor_config.json"), b"{}").unwrap();
+        assert!(check_model_dir(tmp.path()).is_ok());
+    }
+
+    #[test]
+    fn resolve_model_dir_for_profile_uses_pinned_revision_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cohere = resolve_model_dir_for_profile(tmp.path(), "cohere-transcribe-2", None);
+        assert!(
+            cohere.ends_with("models/48365bd792a8542f8a833ee468c261106a9dc80d"),
+            "unexpected path: {}",
+            cohere.display()
+        );
     }
 }

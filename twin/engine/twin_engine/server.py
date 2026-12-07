@@ -1,6 +1,7 @@
 """Persistent `0600` Unix domain socket server with zero-poll readiness pipe."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import signal
@@ -9,6 +10,7 @@ import sys
 import threading
 
 from .protocol import (
+    FLAG_CLEAN_MODE,
     FLAG_WANT_DRAFT,
     Op,
     decode_audio_chunk,
@@ -21,12 +23,34 @@ from .protocol import (
 from .scheduler import TwinRuntime
 
 
-def serve(model_dir: Path, sock_path: Path) -> None:
+def detect_model_type(model_dir: Path) -> str:
+    """Read `model_type` from `<model_dir>/config.json`, or return empty string."""
+    cfg_path = model_dir / "config.json"
+    if not cfg_path.is_file():
+        return ""
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    model_type = data.get("model_type")
+    return model_type if isinstance(model_type, str) else ""
+
+
+def create_runtime(model_dir: Path):
+    """Auto-dispatch runtime from `<model_dir>/config.json` `model_type`."""
+    if detect_model_type(model_dir) == "cohere_asr_v2":
+        from .cohere_scheduler import CohereTwinRuntime
+
+        return CohereTwinRuntime(model_dir)
     use_fusions = os.environ.get("NEMO_TWIN_FUSIONS", "1") != "0"
     mtp_env = os.environ.get("NEMO_TWIN_MTP_K", "").strip()
     mtp_k = int(mtp_env) if mtp_env.isdigit() else None
+    return TwinRuntime(model_dir, use_fusions=use_fusions, mtp_k=mtp_k)
 
-    runtime = TwinRuntime(model_dir, use_fusions=use_fusions, mtp_k=mtp_k)
+
+def serve(model_dir: Path, sock_path: Path) -> None:
+    runtime = create_runtime(model_dir)
+    supports_clean_mode = bool(getattr(runtime, "supports_clean_mode", False))
     runtime.warm()
 
     if sock_path.exists():
@@ -77,19 +101,35 @@ def serve(model_dir: Path, sock_path: Path) -> None:
                     if frame is None:
                         break
                     op, flags, sid, payload = frame
+                    clean_mode = bool(flags & FLAG_CLEAN_MODE)
                     try:
                         if op == Op.AUDIO_16K:
                             offset, f32_view = decode_audio_chunk(payload)
-                            runtime.push_audio(
-                                sid,
-                                offset,
-                                f32_view,
-                                bool(flags & FLAG_WANT_DRAFT),
-                                push_draft,
-                            )
+                            if supports_clean_mode:
+                                runtime.push_audio(
+                                    sid,
+                                    offset,
+                                    f32_view,
+                                    bool(flags & FLAG_WANT_DRAFT),
+                                    push_draft,
+                                    clean_mode=clean_mode,
+                                )
+                            else:
+                                runtime.push_audio(
+                                    sid,
+                                    offset,
+                                    f32_view,
+                                    bool(flags & FLAG_WANT_DRAFT),
+                                    push_draft,
+                                )
                         elif op == Op.STOP_TAIL:
                             total, crc, tail = decode_stop_tail(payload)
-                            text, metrics = runtime.finish_tail(sid, total, crc, tail)
+                            if supports_clean_mode:
+                                text, metrics = runtime.finish_tail(
+                                    sid, total, crc, tail, clean_mode=clean_mode
+                                )
+                            else:
+                                text, metrics = runtime.finish_tail(sid, total, crc, tail)
                             with send_lock:
                                 if text is None or metrics is None:
                                     write_frame(conn, Op.NEED_FULL, 0, sid)
@@ -97,7 +137,12 @@ def serve(model_dir: Path, sock_path: Path) -> None:
                                     write_frame(conn, Op.FINAL_TEXT, 0, sid, encode_final_text(text, metrics))
                         elif op == Op.FULL_AUDIO:
                             total, crc, full = decode_stop_tail(payload)
-                            text, metrics = runtime.finish_full(sid, total, crc, full)
+                            if supports_clean_mode:
+                                text, metrics = runtime.finish_full(
+                                    sid, total, crc, full, clean_mode=clean_mode
+                                )
+                            else:
+                                text, metrics = runtime.finish_full(sid, total, crc, full)
                             with send_lock:
                                 write_frame(conn, Op.FINAL_TEXT, 0, sid, encode_final_text(text, metrics))
                         elif op == Op.CANCEL:

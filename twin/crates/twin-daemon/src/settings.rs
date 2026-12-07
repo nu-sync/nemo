@@ -2,7 +2,7 @@
 //! and lenient v1 `config.toml` fallback.
 
 use crate::audio_devices::Microphone;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
@@ -13,6 +13,58 @@ use std::{
 };
 
 static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SpeechModel {
+    #[default]
+    #[serde(rename = "nemo_fast")]
+    NemoFast,
+    #[serde(rename = "cohere_transcribe_2")]
+    CohereTranscribe2,
+}
+
+impl SpeechModel {
+    pub const ALL: [Self; 2] = [Self::NemoFast, Self::CohereTranscribe2];
+
+    pub const fn profile_name(self) -> &'static str {
+        match self {
+            Self::NemoFast => "nemo-fast",
+            Self::CohereTranscribe2 => "cohere-transcribe-2",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NemoFast => "Nemotron 3.5 Transcribe 30B",
+            Self::CohereTranscribe2 => "Cohere Transcribe 2 (2B)",
+        }
+    }
+
+    pub const fn status_label(self) -> &'static str {
+        match self {
+            Self::NemoFast => "Nemotron 3.5 Transcribe 30B-A4B (4-bit cf036bb)",
+            Self::CohereTranscribe2 => "Cohere Transcribe 2 (2B 48365bd)",
+        }
+    }
+
+    pub const fn telemetry_profile(self) -> &'static str {
+        match self {
+            Self::NemoFast => "nemo-twin-fast",
+            Self::CohereTranscribe2 => "cohere-transcribe-2",
+        }
+    }
+
+    /// Parse a CLI or manifest profile name (`nemo-fast` / `nemo_fast` / `cohere-transcribe-2` / `cohere_transcribe_2`).
+    pub fn parse_profile(value: &str) -> Result<Self> {
+        match value.trim() {
+            "nemo-fast" | "nemo_fast" => Ok(Self::NemoFast),
+            "cohere-transcribe-2" | "cohere_transcribe_2" => Ok(Self::CohereTranscribe2),
+            other => bail!(
+                "Unknown speech model profile '{other}'. Expected 'nemo-fast' or 'cohere-transcribe-2'"
+            ),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,6 +100,8 @@ impl SoundPack {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub speech_model: SpeechModel,
+    pub clean_transcript: bool,
     pub microphone: Option<Microphone>,
     pub paste: bool,
     pub remove_trailing_period: bool,
@@ -61,6 +115,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            speech_model: SpeechModel::NemoFast,
+            clean_transcript: false,
             microphone: None,
             paste: true,
             remove_trailing_period: true,
@@ -76,6 +132,8 @@ impl Default for Settings {
 /// Lenient projection of v1 `config.toml` keys; unknown v1 keys are ignored.
 #[derive(Debug, Default, Deserialize)]
 struct LegacyConfigToml {
+    speech_model: Option<SpeechModel>,
+    clean_transcript: Option<bool>,
     microphone: Option<Microphone>,
     paste: Option<bool>,
     remove_trailing_period: Option<bool>,
@@ -90,6 +148,9 @@ struct LegacyConfigToml {
 
 #[derive(Serialize)]
 struct ConfigTomlSummary<'a> {
+    speech_model: SpeechModel,
+    model_profile: &'static str,
+    clean_transcript: bool,
     model_dir: String,
     engine_cmd: String,
     paste: bool,
@@ -141,6 +202,12 @@ impl Settings {
 
     fn from_legacy(legacy: LegacyConfigToml) -> Self {
         let mut settings = Self::default();
+        if let Some(speech_model) = legacy.speech_model {
+            settings.speech_model = speech_model;
+        }
+        if let Some(clean_transcript) = legacy.clean_transcript {
+            settings.clean_transcript = clean_transcript;
+        }
         if let Some(microphone) = legacy.microphone {
             settings.microphone = Some(microphone);
         }
@@ -216,6 +283,9 @@ impl Settings {
     /// Render a clean TOML summary for the `config` CLI subcommand.
     pub fn to_config_toml(&self, model_dir: &Path, engine_cmd: &Path) -> String {
         let summary = ConfigTomlSummary {
+            speech_model: self.speech_model,
+            model_profile: self.speech_model.profile_name(),
+            clean_transcript: self.clean_transcript,
             model_dir: model_dir.to_string_lossy().into_owned(),
             engine_cmd: engine_cmd.to_string_lossy().into_owned(),
             paste: self.paste,
@@ -238,6 +308,8 @@ mod tests {
     #[test]
     fn default_values_match_spec() {
         let settings = Settings::default();
+        assert_eq!(settings.speech_model, SpeechModel::NemoFast);
+        assert!(!settings.clean_transcript);
         assert_eq!(settings.microphone, None);
         assert!(settings.paste);
         assert!(settings.remove_trailing_period);
@@ -246,6 +318,49 @@ mod tests {
         assert!(!settings.preload_model);
         assert_eq!(settings.sound_pack, SoundPack::HandyMarimba);
         assert!(!settings.keep_recent_recordings);
+    }
+
+    #[test]
+    fn speech_model_serde_profiles_and_parsing() {
+        assert_eq!(SpeechModel::ALL.len(), 2);
+        for (model, expected_json, expected_profile, expected_label) in [
+            (
+                SpeechModel::NemoFast,
+                "\"nemo_fast\"",
+                "nemo-fast",
+                "Nemotron 3.5 Transcribe 30B",
+            ),
+            (
+                SpeechModel::CohereTranscribe2,
+                "\"cohere_transcribe_2\"",
+                "cohere-transcribe-2",
+                "Cohere Transcribe 2 (2B)",
+            ),
+        ] {
+            assert!(SpeechModel::ALL.contains(&model));
+            assert_eq!(model.profile_name(), expected_profile);
+            assert_eq!(model.label(), expected_label);
+            let encoded = serde_json::to_string(&model).unwrap();
+            assert_eq!(encoded, expected_json);
+            let decoded: SpeechModel = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, model);
+            assert_eq!(SpeechModel::parse_profile(expected_profile).unwrap(), model);
+        }
+        assert_eq!(
+            SpeechModel::parse_profile("nemo_fast").unwrap(),
+            SpeechModel::NemoFast
+        );
+        assert_eq!(
+            SpeechModel::parse_profile("cohere_transcribe_2").unwrap(),
+            SpeechModel::CohereTranscribe2
+        );
+        assert!(SpeechModel::parse_profile("unknown-model").is_err());
+
+        // Legacy settings.json without new fields must default to NemoFast + clean_transcript=false.
+        let legacy: Settings = serde_json::from_str(r#"{"paste": false}"#).unwrap();
+        assert_eq!(legacy.speech_model, SpeechModel::NemoFast);
+        assert!(!legacy.clean_transcript);
+        assert!(!legacy.paste);
     }
 
     #[test]
@@ -286,6 +401,8 @@ mod tests {
     fn atomic_save_sets_0600_and_roundtrips_json() {
         let dir = tempfile::tempdir().unwrap();
         let settings = Settings {
+            speech_model: SpeechModel::CohereTranscribe2,
+            clean_transcript: true,
             microphone: Some(Microphone {
                 id: "coreaudio:BuiltInMicrophoneDevice".into(),
                 name: "MacBook Pro Microphone".into(),
@@ -347,6 +464,8 @@ opacity_percent = 90
         assert_eq!(
             loaded,
             Settings {
+                speech_model: SpeechModel::NemoFast,
+                clean_transcript: false,
                 microphone: Some(Microphone {
                     id: "coreaudio:USB-Mic".into(),
                     name: "Studio USB Mic".into(),
@@ -386,6 +505,8 @@ opacity_percent = 90
     #[test]
     fn to_config_toml_emits_parseable_summary() {
         let settings = Settings {
+            speech_model: SpeechModel::CohereTranscribe2,
+            clean_transcript: true,
             microphone: Some(Microphone {
                 id: "coreaudio:mic-1".into(),
                 name: "Desk Mic".into(),
@@ -395,13 +516,19 @@ opacity_percent = 90
             ..Settings::default()
         };
         let rendered = settings.to_config_toml(
-            Path::new("/Users/test/models/cf036bb"),
+            Path::new("/Users/test/models/48365bd"),
             Path::new("/Users/test/twin/engine/run-engine.sh"),
         );
         let parsed: toml::Value = toml::from_str(&rendered).expect("valid TOML output");
+        assert_eq!(parsed["speech_model"].as_str(), Some("cohere_transcribe_2"));
+        assert_eq!(
+            parsed["model_profile"].as_str(),
+            Some("cohere-transcribe-2")
+        );
+        assert_eq!(parsed["clean_transcript"].as_bool(), Some(true));
         assert_eq!(
             parsed["model_dir"].as_str(),
-            Some("/Users/test/models/cf036bb")
+            Some("/Users/test/models/48365bd")
         );
         assert_eq!(
             parsed["engine_cmd"].as_str(),
