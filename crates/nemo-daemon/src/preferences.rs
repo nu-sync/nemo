@@ -94,6 +94,7 @@ pub enum RepairAction {
     RequestMicrophone,
     OpenMicrophoneSettings,
     OpenAccessibilitySettings,
+    ResetAndOpenAccessibility,
     RelaunchApp,
     DownloadModel,
     CancelDownload,
@@ -105,6 +106,7 @@ impl RepairAction {
             Self::RequestMicrophone => PreferencesAction::RequestMicrophone,
             Self::OpenMicrophoneSettings => PreferencesAction::OpenMicrophoneSettings,
             Self::OpenAccessibilitySettings => PreferencesAction::OpenAccessibilitySettings,
+            Self::ResetAndOpenAccessibility => PreferencesAction::ResetAccessibility,
             Self::RelaunchApp => PreferencesAction::RelaunchApp,
             Self::DownloadModel => PreferencesAction::DownloadModel,
             Self::CancelDownload => PreferencesAction::CancelDownload,
@@ -116,7 +118,8 @@ impl RepairAction {
             Self::RequestMicrophone => "Continue",
             Self::OpenMicrophoneSettings => "Open Microphone Settings",
             Self::OpenAccessibilitySettings => "Open Accessibility Settings",
-            Self::RelaunchApp => "Relaunch Nemo",
+            Self::ResetAndOpenAccessibility => "Reset & Open Accessibility…",
+            Self::RelaunchApp => "Finish & Relaunch Nemo",
             Self::DownloadModel => "Prepare Model",
             Self::CancelDownload => "Cancel Download",
         }
@@ -136,6 +139,7 @@ pub struct SetupSnapshot {
     pub accessibility_trusted: bool,
     pub post_events_allowed: bool,
     pub can_relaunch: bool,
+    pub adhoc_signed: bool,
     pub accessibility_status_text: String,
     pub model_ready: bool,
     pub model_downloading: bool,
@@ -179,7 +183,11 @@ impl SetupSnapshot {
             });
         }
         if !self.accessibility_trusted {
-            return Some(RepairAction::OpenAccessibilitySettings);
+            return Some(if self.adhoc_signed && self.can_relaunch {
+                RepairAction::ResetAndOpenAccessibility
+            } else {
+                RepairAction::OpenAccessibilitySettings
+            });
         }
         if !self.post_events_allowed && self.can_relaunch {
             return Some(RepairAction::RelaunchApp);
@@ -820,6 +828,7 @@ struct SetupViews {
     repair_guidance: Retained<NSTextField>,
     download_progress: Retained<NSProgressIndicator>,
     repair_button: Retained<NSButton>,
+    reset_button: Retained<NSButton>,
     app_path_label: Retained<NSTextField>,
     test_guidance: Retained<NSTextField>,
     start_fill: Retained<NSBox>,
@@ -899,7 +908,7 @@ impl SetupViews {
             view,
             mtm,
             "",
-            frame(GUTTER + 18.0, 318.0 + SETUP_Y_SHIFT, CONTENT - 36.0, 36.0),
+            frame(GUTTER + 18.0, 310.0 + SETUP_Y_SHIFT, CONTENT - 36.0, 44.0),
             12.0,
             Font::Body,
         );
@@ -908,14 +917,14 @@ impl SetupViews {
         let download_progress = progress_bar(
             view,
             mtm,
-            frame(GUTTER + 18.0, 302.0 + SETUP_Y_SHIFT, CONTENT - 36.0, 12.0),
+            frame(GUTTER + 18.0, 304.0 + SETUP_Y_SHIFT, CONTENT - 36.0, 12.0),
             "Model download progress",
         );
         download_progress.setHidden(true);
 
         let app_path_label = row_detail(
             view,
-            frame(GUTTER + 18.0, 274.0 + SETUP_Y_SHIFT, 214.0, 22.0),
+            frame(GUTTER + 18.0, 274.0 + SETUP_Y_SHIFT, 196.0, 22.0),
             "",
         );
 
@@ -928,9 +937,9 @@ impl SetupViews {
             )
         };
         repair_button.setFrame(frame(
-            WIDTH - GUTTER - 18.0 - 200.0,
+            WIDTH - GUTTER - 18.0 - 220.0,
             270.0 + SETUP_Y_SHIFT,
-            200.0,
+            220.0,
             30.0,
         ));
         view.addSubview(&repair_button);
@@ -943,7 +952,7 @@ impl SetupViews {
                 mtm,
             )
         };
-        reveal_btn.setFrame(frame(46.0, 236.0 + SETUP_Y_SHIFT, 118.0, 26.0));
+        reveal_btn.setFrame(frame(46.0, 236.0 + SETUP_Y_SHIFT, 100.0, 26.0));
         view.addSubview(&reveal_btn);
 
         let copy_path_btn = unsafe {
@@ -954,19 +963,19 @@ impl SetupViews {
                 mtm,
             )
         };
-        copy_path_btn.setFrame(frame(172.0, 236.0 + SETUP_Y_SHIFT, 126.0, 26.0));
+        copy_path_btn.setFrame(frame(154.0, 236.0 + SETUP_Y_SHIFT, 114.0, 26.0));
         view.addSubview(&copy_path_btn);
 
-        let reset_btn = unsafe {
+        let reset_button = unsafe {
             NSButton::buttonWithTitle_target_action(
-                &NSString::from_str("Reset Accessibility…"),
+                &NSString::from_str("Reset & Open Accessibility…"),
                 Some(target),
                 Some(sel!(resetAccessibility:)),
                 mtm,
             )
         };
-        reset_btn.setFrame(frame(306.0, 236.0 + SETUP_Y_SHIFT, 168.0, 26.0));
-        view.addSubview(&reset_btn);
+        reset_button.setFrame(frame(276.0, 236.0 + SETUP_Y_SHIFT, 198.0, 26.0));
+        view.addSubview(&reset_button);
 
         // Optional Dictation Test inset card
         card(
@@ -1052,6 +1061,7 @@ impl SetupViews {
             repair_guidance,
             download_progress,
             repair_button,
+            reset_button,
             app_path_label,
             test_guidance,
             start_fill,
@@ -1113,6 +1123,11 @@ impl SetupViews {
                 "Enable Nemo under Privacy & Security -> Accessibility for Right Option and Auto-Paste."
                     .to_owned(),
             ),
+            Some(RepairAction::ResetAndOpenAccessibility) => (
+                "Refresh Accessibility for this build",
+                "This ad-hoc build may have a stale toggle from an older build. Click Reset & Open to clear stale entries, register this build, and flip the toggle ON."
+                    .to_owned(),
+            ),
             Some(RepairAction::RelaunchApp) => (
                 "Relaunch to finish Accessibility setup",
                 "Accessibility is enabled and Right Option works now. macOS requires a quick relaunch to activate auto-paste."
@@ -1161,6 +1176,8 @@ impl SetupViews {
         }
 
         self.repair_button.setHidden(next_repair.is_none());
+        self.reset_button
+            .setHidden(next_repair == Some(RepairAction::ResetAndOpenAccessibility));
         if let Some(repair) = next_repair {
             let primary = repair.is_primary();
             self.repair_button
@@ -1473,6 +1490,7 @@ pub fn render_preferences_preview_suite<T>(
         accessibility_trusted: true,
         post_events_allowed: true,
         can_relaunch: true,
+        adhoc_signed: false,
         accessibility_status_text: "Authorized (Right Option hotkey & auto-paste enabled)".into(),
         model_ready: true,
         model_downloading: false,
@@ -1490,7 +1508,16 @@ pub fn render_preferences_preview_suite<T>(
         ..setup_snap.clone()
     };
 
-    let mut outputs = Vec::with_capacity(3);
+    let adhoc_ax_snap = SetupSnapshot {
+        accessibility_trusted: false,
+        post_events_allowed: false,
+        adhoc_signed: true,
+        accessibility_status_text:
+            "Needs refresh — ad-hoc build may have a stale Accessibility toggle".into(),
+        ..setup_snap.clone()
+    };
+
+    let mut outputs = Vec::with_capacity(4);
 
     prefs.select(Pane::Settings);
     prefs.apply_settings(&settings_snap);
@@ -1509,6 +1536,11 @@ pub fn render_preferences_preview_suite<T>(
     prefs.snapshot_png(&relaunch_path)?;
     outputs.push(relaunch_path);
 
+    prefs.apply_setup(&adhoc_ax_snap);
+    let adhoc_path = output_dir.join("setup-adhoc-accessibility.png");
+    prefs.snapshot_png(&adhoc_path)?;
+    outputs.push(adhoc_path);
+
     Ok(outputs)
 }
 
@@ -1524,6 +1556,7 @@ mod tests {
             accessibility_trusted: true,
             post_events_allowed: true,
             can_relaunch: true,
+            adhoc_signed: false,
             accessibility_status_text: "Right Option · Automatic paste".into(),
             model_ready: true,
             model_downloading: false,
@@ -1570,6 +1603,7 @@ mod tests {
             accessibility_trusted: false,
             post_events_allowed: false,
             can_relaunch: true,
+            adhoc_signed: false,
             accessibility_status_text: "Accessibility needed".into(),
             model_ready: false,
             model_downloading: false,
@@ -1606,12 +1640,33 @@ mod tests {
             Some(RepairAction::OpenAccessibilitySettings)
         );
 
+        // Ad-hoc signed bundled builds promote the 1-click Reset & Open Accessibility action.
+        snap.adhoc_signed = true;
+        assert_eq!(
+            snap.next_repair_action(),
+            Some(RepairAction::ResetAndOpenAccessibility)
+        );
+        assert_eq!(
+            RepairAction::ResetAndOpenAccessibility.to_preferences_action(),
+            PreferencesAction::ResetAccessibility
+        );
+        assert_eq!(
+            RepairAction::ResetAndOpenAccessibility.button_title(),
+            "Reset & Open Accessibility…"
+        );
+        assert!(RepairAction::ResetAndOpenAccessibility.is_primary());
+        snap.adhoc_signed = false;
+
         // Accessibility flipped live while macOS WindowServer PostEvent cache is still false -> RelaunchApp.
         snap.accessibility_trusted = true;
         assert_eq!(snap.ready_count(), 1);
         assert!(!snap.shortcut_and_paste_ready());
         assert_eq!(snap.active_step_index(), Some(1));
         assert_eq!(snap.next_repair_action(), Some(RepairAction::RelaunchApp));
+        assert_eq!(
+            RepairAction::RelaunchApp.button_title(),
+            "Finish & Relaunch Nemo"
+        );
         assert_eq!(
             RepairAction::RelaunchApp.to_preferences_action(),
             PreferencesAction::RelaunchApp

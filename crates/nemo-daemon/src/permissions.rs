@@ -4,7 +4,7 @@
 
 use anyhow::{Context, Result, ensure};
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSAlert, NSAlertSecondButtonReturn, NSApplication, NSWorkspace};
+use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSApplication, NSWorkspace};
 use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFRetained, CFString};
 use objc2_foundation::{NSArray, NSString, NSURL};
@@ -531,6 +531,23 @@ fn show_reset_failure_alert(mtm: MainThreadMarker, reason: &str) {
     alert.runModal();
 }
 
+/// Execute the atomic unsandboxed Accessibility repair sequence:
+/// 1. Clear stale TCC rows scoped to `bundle_id` (`tccutil reset Accessibility <bundle_id>`).
+/// 2. Trigger `AXIsProcessTrustedWithOptions(kAXTrustedCheckOptionPrompt=true)` from this exact
+///    executable so System Settings auto-populates a fresh Nemo row bound to the current build.
+/// 3. Open System Settings -> Privacy & Security -> Accessibility.
+fn execute_atomic_accessibility_repair(
+    bundle_id: &str,
+    reset: impl FnOnce(&str) -> Result<()>,
+    prompt: impl FnOnce(),
+    open_settings: impl FnOnce(),
+) -> Result<()> {
+    reset(bundle_id)?;
+    prompt();
+    open_settings();
+    Ok(())
+}
+
 /// Standalone unsandboxed confirmation dialog invoked via LaunchServices before
 /// the daemon binds sockets, opens audio, or enters Seatbelt confinement.
 pub fn confirm_accessibility_reset(bundle_id: &str, app_name: &str) -> Result<()> {
@@ -546,23 +563,30 @@ pub fn confirm_accessibility_reset(bundle_id: &str, app_name: &str) -> Result<()
 
     let alert = NSAlert::new(mtm);
     alert.setMessageText(&NSString::from_str(&format!(
-        "Reset Accessibility for {app_name}?"
+        "Reset & Open Accessibility for {app_name}?"
     )));
-    alert.setInformativeText(&NSString::from_str(
-        "This clears Accessibility for copies with the same bundle ID. Microphone access is unchanged. When Settings opens, drag the app from Setup & Repair into the list and turn it on.",
-    ));
+    alert.setInformativeText(&NSString::from_str(&format!(
+        "This clears stale Accessibility entries from older builds, registers this build of {app_name}, and opens System Settings so you can flip the toggle ON. Microphone access is unchanged."
+    )));
+    alert.addButtonWithTitle(&NSString::from_str("Reset & Open Accessibility"));
     alert.addButtonWithTitle(&NSString::from_str("Cancel"));
-    alert.addButtonWithTitle(&NSString::from_str("Reset Accessibility"));
-    if alert.runModal() != NSAlertSecondButtonReturn || crate::delivery::is_accessibility_trusted()
-    {
+    if alert.runModal() != NSAlertFirstButtonReturn || crate::delivery::is_accessibility_trusted() {
         return Ok(());
     }
-    if let Err(err) = reset_accessibility_for_bundle(bundle_id) {
+    let open_settings = || {
+        let _ = Command::new("/usr/bin/open")
+            .arg(ACCESSIBILITY_SETTINGS_URL)
+            .status();
+    };
+    if let Err(err) = execute_atomic_accessibility_repair(
+        bundle_id,
+        reset_accessibility_for_bundle,
+        request_accessibility,
+        open_settings,
+    ) {
         show_reset_failure_alert(mtm, &format!("{err:#}"));
+        open_settings();
     }
-    let _ = Command::new("/usr/bin/open")
-        .arg(ACCESSIBILITY_SETTINGS_URL)
-        .status();
     Ok(())
 }
 
@@ -713,6 +737,33 @@ mod tests {
             cmd.get_args().collect::<Vec<_>>(),
             ["reset", "Accessibility", "computer.nemo.dictate"]
         );
+
+        let steps = std::cell::RefCell::new(Vec::new());
+        execute_atomic_accessibility_repair(
+            "computer.nemo.dictate",
+            |id| {
+                steps.borrow_mut().push(format!("reset:{id}"));
+                Ok(())
+            },
+            || steps.borrow_mut().push("prompt".into()),
+            || steps.borrow_mut().push("open".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            *steps.borrow(),
+            vec!["reset:computer.nemo.dictate", "prompt", "open"]
+        );
+
+        let err_steps = std::cell::RefCell::new(Vec::new());
+        let err = execute_atomic_accessibility_repair(
+            "computer.nemo.dictate",
+            |_| anyhow::bail!("tccutil denied"),
+            || err_steps.borrow_mut().push("prompt"),
+            || err_steps.borrow_mut().push("open"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("tccutil denied"));
+        assert!(err_steps.borrow().is_empty());
     }
 
     #[test]

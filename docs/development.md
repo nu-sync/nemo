@@ -6,13 +6,13 @@ For installation and everyday dictation, start with the [README](../README.md). 
 
 `cargo xtask setup` syncs the locked Python 3.12 + MLX speech runtime with `uv`, downloads and verifies the pinned 4.3 GB Cohere Transcribe 2 (2B) model into `~/Library/Application Support/Nemo/models/<pinned revision>/`, and packages, installs, and opens `~/Applications/Nemo.app`. `cargo xtask install` syncs the runtime and builds/installs `Nemo.app` without downloading the model first; **Setup & Repair** offers a resumable download when weights are missing.
 
-A signed receipt (`Contents/Resources/install-receipt.json`) records the executable, bundled engine, and metadata hashes. Re-running `cargo xtask install` verifies and reuses an up-to-date app. Updates keep the installer’s busy-app refusal, signing-identity check, backup, and rollback behavior.
+A signed receipt (`Contents/Resources/install-receipt.json`) records the executable, bundled engine, metadata hashes, and `signing_mode` (`"certificate"` or `"adhoc"`). Re-running `cargo xtask install` verifies and reuses an up-to-date app. Updates keep the installer’s busy-app refusal, signing-identity check, backup, and rollback behavior.
 
 | Environment variable | Purpose |
 | --- | --- |
 | `NEMO_DATA_DIR` | Absolute directory for settings, models, logs, and sockets. |
 | `NEMO_APP_PATH` | Absolute destination ending in `.app`; defaults to `~/Applications/Nemo.app`. |
-| `NEMO_SIGN_IDENTITY` | Explicit signing identity for packaging. Overrides automatic selection. New installs prefer an available Apple Development identity. Updates reuse the installed authority. |
+| `NEMO_SIGN_IDENTITY` | Explicit signing identity for packaging. Overrides automatic selection. New installs prefer an unambiguous `Apple Development` identity, then a local `"Nemo Local Signing"` certificate (`cargo xtask setup-signing`). Updates reuse the installed authority. |
 
 For an isolated install test, set **both** `NEMO_DATA_DIR` and `NEMO_APP_PATH`. Changing only the data directory still uses the normal app destination.
 
@@ -107,6 +107,7 @@ cargo xtask package        # create signed dist/Nemo.app
 cargo xtask install        # build, package, safely install ~/Applications/Nemo.app, confirm running build
 cargo xtask upgrade        # fast-forward clean main, sync locked engine env, and safely install
 cargo xtask setup          # prepare locked engine env, download pinned Cohere 2B model, and install app
+cargo xtask setup-signing  # create & trust a local "Nemo Local Signing" code-signing cert (no Apple Dev account needed)
 cargo xtask download-model # resume pinned Cohere 2B model download and verify SHA-256 digests
 cargo xtask release-check  # inspect release inputs without publishing
 cargo xtask privacy-check --gitleaks /path/to/gitleaks # optional source/history review
@@ -136,11 +137,13 @@ For routine source upgrades, run `cargo xtask upgrade` on a clean `main` branch.
 
 Rerun the same upgrade after an interruption. A matching verified app and requested signer reuse the existing installation, including its running process and backup history. Two upgrades targeting the same checkout or app cannot run together. Replacement of an existing app uses an atomic filesystem exchange and keeps the prior bundle in the backups folder. If the installer itself is killed during launch confirmation, the next run checks the installed build again. The retained previous app is available for manual recovery if that build cannot start.
 
-On the first install, one available Apple Development identity is selected automatically. To choose among multiple certificates, set `NEMO_SIGN_IDENTITY` to the desired certificate fingerprint from `security find-identity -v -p codesigning`. Upgrades reuse the exact signing certificate when its private key is available. If you renew the certificate, set the new fingerprint explicitly. The installer still compares designated requirements in both directions. Without an identity, ad hoc builds work, but a changed executable may need new microphone and Accessibility grants. To transition an existing installation to a chosen identity, run `NEMO_SIGN_IDENTITY=<fingerprint> cargo xtask upgrade --allow-permission-reset` once. Subsequent upgrades can reuse that identity.
+On the first install, Nemo automatically selects an unambiguous `Apple Development` identity if available, or else a local `"Nemo Local Signing"` certificate created with `cargo xtask setup-signing` (10-year RSA-2048 self-signed Code Signing certificate in `~/Library/Keychains/login.keychain-db`, signed offline with `--timestamp=none --options runtime`, requiring no Apple Developer account). Run `cargo xtask setup-signing --help` for `--name` and `--force` options; re-running without `--force` is idempotent whenever a stable signing identity already exists. To choose among multiple certificates, set `NEMO_SIGN_IDENTITY` to the desired certificate fingerprint from `security find-identity -v -p codesigning`. Upgrades reuse the exact signing certificate when its private key is available. If you renew the certificate, set the new fingerprint explicitly. The installer still compares designated requirements in both directions. Without an identity, ad hoc builds work (`signing_mode: "adhoc"` in `install-receipt.json`), but a changed executable may need new Microphone and Accessibility grants. To transition an existing ad hoc installation to a stable certificate, run `cargo xtask setup-signing` followed by `cargo xtask upgrade --allow-permission-reset` (or `NEMO_SIGN_IDENTITY=<fingerprint> cargo xtask upgrade --allow-permission-reset`) once. Subsequent upgrades reuse that identity automatically.
+
+When an upgrade to a standard `~/Applications` or `/Applications` destination replaces an existing bundle with `--allow-permission-reset` and the signing identity actually changed (`same_identity == false`), the installer automatically clears stale Accessibility entries via `/usr/bin/tccutil reset Accessibility computer.nemo.dictate` right after swapping the bundle and before launching the new app (best-effort; never rolls back a verified install, and never runs on fresh installs, same-identity upgrades, or isolated temporary test destinations).
 
 After launch, installation reports the running app’s permissions and readiness, including when the installed payload was already current. Missing grants open Setup & Repair. A failed readiness query leaves the verified installation in place and reports that readiness is unverified. Run `~/Applications/Nemo.app/Contents/MacOS/nemo upgrade-status` (or `readiness`) to check again. Installs that defer launch report unchecked permissions when the app is stopped and request a check on the next launch.
 
-If Accessibility looks enabled but Nemo still needs access, choose **Reset Accessibility…** in **Setup & Repair** and confirm. Drag the running app icon into the Accessibility list and turn it on. Nemo checks automatically. The reset affects only Accessibility for copies sharing this bundle ID. If the old row remains, remove it with **−** and add the app again. If controls are locked, contact your administrator.
+If Accessibility looks enabled but Nemo still needs access (or when running an ad hoc build), choose **Reset & Open Accessibility…** (or **Reset Accessibility…**) in **Setup & Repair** and confirm. Nemo atomically runs `tccutil reset Accessibility computer.nemo.dictate`, calls `AXIsProcessTrustedWithOptions(kAXTrustedCheckOptionPrompt=true)` to register the current build in the Accessibility list, and opens **Privacy & Security → Accessibility** so you only need to flip the toggle ON. When Accessibility flips from off to on while **Setup & Repair** is open and Nemo is idle, Nemo automatically relaunches itself once to activate auto-paste (`CGPreflightPostEventAccess`) and reopens **Setup & Repair** (otherwise click **Finish & Relaunch Nemo**). The reset affects only Accessibility for copies sharing this bundle ID. If the old row remains, remove it with **−** and add the app again. If controls are locked, contact your administrator.
 
 On managed Macs, prefer successive builds from the same approved signer. After migrating, verify shortcut recording and paste, then install a second changed build without allowing a permission reset. Confirm the same grants and repeat the dictation test. A successful signature check alone cannot confirm these permissions.
 
@@ -184,7 +187,7 @@ Run `~/Applications/Nemo.app/Contents/MacOS/nemo readiness` (or `status --json`)
 | Observation | Readiness transition |
 | --- | --- |
 | Accessibility absent for Right Option | Accessibility blocker; settings action available |
-| Accessibility granted while running, `post_events` cached false | Right Option registers live via `com.apple.accessibility.api`; **Relaunch Nemo** offered to activate auto-paste |
+| Accessibility granted while running, `post_events` cached false | Right Option registers live via `com.apple.accessibility.api`; auto-relaunches once to activate auto-paste when **Setup & Repair** is open and idle (otherwise **Finish & Relaunch Nemo** offered) |
 | Shortcut registered and all dependencies available | Ready when idle |
 | Permission revoked or dependency lost | Corresponding blocker returns |
 | Recording/transcription begins | Activity changes; existing blockers remain visible |

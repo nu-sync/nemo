@@ -1,4 +1,5 @@
 mod privacy;
+mod signing;
 mod upgrade;
 
 use anyhow::{Context, Result, ensure};
@@ -51,6 +52,15 @@ enum Task {
         allow_permission_reset: bool,
         #[arg(long)]
         no_launch: bool,
+    },
+    /// Create and trust a local self-signed Code Signing certificate in the login keychain (no Apple Developer account required).
+    SetupSigning {
+        /// Certificate common name to create in the login keychain.
+        #[arg(long, default_value = nemo_build::package::LOCAL_SIGNING_IDENTITY_NAME)]
+        name: String,
+        /// Create a new certificate even if an Apple Development or local signing identity already exists.
+        #[arg(long)]
+        force: bool,
     },
     /// Download or resume the pinned Cohere Transcribe 2 (2B) model files.
     DownloadModel,
@@ -110,6 +120,7 @@ fn execute() -> Result<()> {
             allow_permission_reset,
             no_launch,
         } => {
+            signing::print_setup_signing_tip_if_needed();
             sync_engine_env(&root)?;
             let binary = timed("Build", || build_daemon(&root))?;
             run(Command::new(&binary).args(["model", "download"]))?;
@@ -120,6 +131,7 @@ fn execute() -> Result<()> {
                 !no_launch,
             )
         }
+        Task::SetupSigning { name, force } => signing::run_setup_signing(&name, force),
         Task::DownloadModel => {
             let binary = timed("Build", || build_daemon(&root))?;
             run(Command::new(binary).args(["model", "download"]))
@@ -551,6 +563,19 @@ mod tests {
         assert!(Cli::try_parse_from(["xtask", "setup", "--legacy"]).is_err());
         assert!(Cli::try_parse_from(["xtask", "build", "--legacy"]).is_err());
         assert!(Cli::try_parse_from(["xtask", "runtime"]).is_err());
+
+        let signing = Cli::try_parse_from(["xtask", "setup-signing"]).unwrap();
+        assert!(matches!(
+            signing.command,
+            Task::SetupSigning { ref name, force: false } if name == nemo_build::package::LOCAL_SIGNING_IDENTITY_NAME
+        ));
+        let signing_forced =
+            Cli::try_parse_from(["xtask", "setup-signing", "--name", "Custom Cert", "--force"])
+                .unwrap();
+        assert!(matches!(
+            signing_forced.command,
+            Task::SetupSigning { ref name, force: true } if name == "Custom Cert"
+        ));
     }
 
     #[test]

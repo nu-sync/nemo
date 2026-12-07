@@ -1,6 +1,11 @@
 //! Self-contained macOS `.app` bundle packager for Nemo (`Nemo.app`).
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
+pub use nemo_build::package::{
+    LOCAL_SIGNING_IDENTITY_NAME, adhoc_migration_hint, available_identities,
+    first_install_identity, is_apple_issued_identity, is_apple_issued_identity_name,
+    signer_matches, signing_identity,
+};
 use plist::{Dictionary, Value};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -47,6 +52,25 @@ pub struct PackageOptions {
     pub sign_identity: Option<String>,
 }
 
+/// Code-signing mode recorded in `Contents/Resources/install-receipt.json` so the
+/// Seatbelt-confined daemon can detect ad-hoc signing via a plain file read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SigningMode {
+    Adhoc,
+    Certificate,
+}
+
+impl SigningMode {
+    pub fn from_identity(identity: &str) -> Self {
+        if identity == "-" {
+            Self::Adhoc
+        } else {
+            Self::Certificate
+        }
+    }
+}
+
 /// Integrity metadata written to `Contents/Resources/install-receipt.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallReceipt {
@@ -55,6 +79,7 @@ pub struct InstallReceipt {
     pub bundle_inputs: String,
     pub version: String,
     pub bundle_id: String,
+    pub signing_mode: SigningMode,
 }
 
 fn run(command: &mut Command) -> Result<String> {
@@ -131,138 +156,38 @@ pub fn bundle_inputs(repo_root: &Path) -> Result<String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
-fn available_identities() -> Result<String> {
-    run(Command::new("/usr/bin/security").args(["find-identity", "-v", "-p", "codesigning"]))
-}
-
-fn identities(list: &str) -> impl Iterator<Item = (&str, &str)> {
-    list.lines().filter_map(|line| {
-        let hash = line.split_whitespace().nth(1)?;
-        let (_, name) = line.split_once('"')?;
-        let (name, _) = name.rsplit_once('"')?;
-        (hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some((hash, name))
-    })
-}
-
-/// Select an unambiguous `Apple Development:` code signing identity from
-/// `security find-identity -v -p codesigning` output, or `Ok(None)` for ad-hoc signing.
-pub fn first_install_identity(list: &str) -> Result<Option<String>> {
-    let mut candidates =
-        identities(list).filter(|(_, name)| name.starts_with("Apple Development:"));
-    let Some((hash, name)) = candidates.next() else {
-        eprintln!(
-            "Using ad hoc signing. Changed builds may need new microphone and Accessibility grants."
-        );
-        return Ok(None);
-    };
-    ensure!(
-        candidates.next().is_none(),
-        "Multiple Apple Development identities. Choose one with NEMO_SIGN_IDENTITY or select ad hoc signing with NEMO_SIGN_IDENTITY=-."
-    );
-    eprintln!("Signing bundle with {name}");
-    Ok(Some(hash.to_owned()))
-}
-
-fn adhoc_migration_hint(list: &str) -> String {
-    let mut candidates =
-        identities(list).filter(|(_, name)| name.starts_with("Apple Development:"));
-    match (candidates.next(), candidates.next()) {
-        (Some((hash, name)), None) => format!(
-            "Installed app uses ad hoc signing. Changed builds may need permission approval again.\nFound stable certificate: {name} ({hash}).\nTo avoid future permission resets, migrate once with:\n  NEMO_SIGN_IDENTITY={hash} cargo xtask upgrade --allow-permission-reset"
-        ),
-        (Some(_), Some(_)) => "Installed app uses ad hoc signing. Changed builds may need permission approval again.\nMultiple Apple Development certificates are available; run `security find-identity -v -p codesigning` and migrate once with:\n  NEMO_SIGN_IDENTITY=<fingerprint> cargo xtask upgrade --allow-permission-reset".into(),
-        (None, _) => "Installed app uses ad hoc signing. Changed builds may need permission approval again.\nTo avoid future permission resets, create a free Apple Development signing certificate in Xcode, then migrate once with:\n  NEMO_SIGN_IDENTITY=<fingerprint> cargo xtask upgrade --allow-permission-reset".into(),
-    }
-}
-
-/// Detect the code signing identity that matches an existing installed app bundle,
-/// or fall back to [`first_install_identity`] when no installed app exists yet.
-pub fn signing_identity(existing_app: &Path) -> Result<Option<String>> {
-    if !existing_app.try_exists()? {
-        return first_install_identity(&available_identities()?);
-    }
-    let details = Command::new("/usr/bin/codesign")
-        .args(["-dv", "--verbose=4"])
-        .arg(existing_app)
-        .output()
-        .context("Cannot execute /usr/bin/codesign")?;
-    ensure!(
-        details.status.success(),
-        "Cannot inspect installed signing identity for {}",
-        existing_app.display()
-    );
-    let details = String::from_utf8_lossy(&details.stderr);
-    let Some(authority) = details
-        .lines()
-        .find_map(|line| line.strip_prefix("Authority="))
-    else {
-        let available = available_identities().unwrap_or_default();
-        eprintln!("{}", adhoc_migration_hint(&available));
-        return Ok(None);
-    };
-    for (hash, name) in identities(&available_identities()?) {
-        // Renewed certificates can share a display name. Reuse the actual leaf.
-        if name == authority && signer_matches(existing_app, hash)? {
-            return Ok(Some(hash.to_owned()));
-        }
-    }
-    bail!(
-        "The installed app's signing certificate is unavailable. Set NEMO_SIGN_IDENTITY to a usable identity"
-    )
-}
-
-/// Check whether `app` is signed with the requested identity (`"-"`, 40-hex leaf fingerprint,
-/// or unambiguous display name substring).
-pub fn signer_matches(app: &Path, requested: &str) -> Result<bool> {
-    if requested == "-" {
-        let result = Command::new("/usr/bin/codesign")
-            .args(["-dv", "--verbose=4"])
-            .arg(app)
-            .output()
-            .context("Cannot execute /usr/bin/codesign")?;
-        return Ok(result.status.success()
-            && String::from_utf8_lossy(&result.stderr)
-                .lines()
-                .any(|line| line == "Signature=adhoc"));
-    }
-    let list;
-    let hash = if requested.len() == 40 && requested.bytes().all(|b| b.is_ascii_hexdigit()) {
-        requested
-    } else {
-        list = available_identities()?;
-        let mut matches = identities(&list).filter(|(_, name)| name.contains(requested));
-        let Some((hash, _)) = matches.next() else {
-            return Ok(false);
-        };
-        ensure!(
-            matches.next().is_none(),
-            "Ambiguous signing identity. Set NEMO_SIGN_IDENTITY to the certificate fingerprint."
-        );
-        hash
-    };
-    Ok(Command::new("/usr/bin/codesign")
-        .args([
-            "--verify",
-            "-R",
-            &format!("=certificate leaf = H\"{hash}\""),
-        ])
-        .arg(app)
-        .output()
-        .context("Cannot execute /usr/bin/codesign")?
-        .status
-        .success())
-}
-
-fn sign(path: &Path, identity: &str, entitlements: Option<&Path>) -> Result<()> {
+fn build_codesign_command(
+    path: &Path,
+    identity: &str,
+    apple_issued: bool,
+    entitlements: Option<&Path>,
+    keychain: Option<&Path>,
+) -> Command {
     let mut command = Command::new("/usr/bin/codesign");
+    if let Some(kc) = keychain {
+        command.arg("--keychain").arg(kc);
+    }
     command.args(["--force", "--sign", identity]);
     if identity != "-" {
-        command.args(["--timestamp", "--options", "runtime"]);
+        if apple_issued {
+            command.args(["--timestamp", "--options", "runtime"]);
+        } else {
+            // Local self-signed certs sign 100% offline with hardened runtime enabled
+            // and never contact Apple's TSA.
+            command.args(["--timestamp=none", "--options", "runtime"]);
+        }
     }
     if let Some(entitlements) = entitlements {
         command.arg("--entitlements").arg(entitlements);
     }
-    run(command.arg(path))?;
+    command.arg(path);
+    command
+}
+
+fn sign(path: &Path, identity: &str, entitlements: Option<&Path>) -> Result<()> {
+    let apple_issued = is_apple_issued_identity(identity);
+    let mut command = build_codesign_command(path, identity, apple_issued, entitlements, None);
+    run(&mut command)?;
     Ok(())
 }
 
@@ -339,6 +264,7 @@ pub fn build_bundle(options: &PackageOptions) -> Result<PathBuf> {
     );
 
     let identity = resolve_sign_identity(options)?;
+    let signing_mode = SigningMode::from_identity(&identity);
     let parent = output.parent().context("Output has no parent directory")?;
     fs::create_dir_all(parent)?;
 
@@ -437,6 +363,7 @@ pub fn build_bundle(options: &PackageOptions) -> Result<PathBuf> {
         bundle_inputs: inputs_hash,
         version: options.version.clone(),
         bundle_id: BUNDLE_ID.to_owned(),
+        signing_mode,
     };
     fs::write(
         resources_dir.join("install-receipt.json"),
@@ -689,7 +616,6 @@ mod tests {
         assert_ne!(runner_mode & 0o111, 0);
         assert_eq!(runner_mode & 0o777, 0o755);
 
-        // Bundled licenses include Apache-2.0 for Cohere Transcribe 2 and omit legacy OpenMDW
         let licenses_dir = output.join("Contents/Resources/licenses");
         assert!(licenses_dir.join("Nemo-MIT.txt").is_file());
         assert!(licenses_dir.join("Handy-MIT.txt").is_file());
@@ -714,6 +640,7 @@ mod tests {
         assert_eq!(receipt.bundle_inputs, expected_inputs_sha);
         assert_eq!(receipt.version, "2.0.0");
         assert_eq!(receipt.bundle_id, "computer.nemo.dictate");
+        assert_eq!(receipt.signing_mode, SigningMode::Adhoc);
 
         // Editing an engine file changes engine_sha256
         let scheduler = fx.repo_root.join("engine/nemo_engine/cohere_scheduler.py");
@@ -750,16 +677,218 @@ mod tests {
     }
 
     #[test]
-    fn first_install_selects_only_an_unambiguous_development_identity() {
+    fn codesign_command_uses_offline_timestamp_none_for_local_certs() {
+        let app = Path::new("/tmp/Nemo.app");
+        let ent = Path::new("/tmp/entitlements.plist");
+
+        let apple = build_codesign_command(app, "Apple Development: Dev", true, Some(ent), None);
+        let apple_args: Vec<_> = apple
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(apple_args.contains(&"--timestamp".into()));
+        assert!(apple_args.contains(&"--options".into()));
+        assert!(apple_args.contains(&"runtime".into()));
+
+        let local =
+            build_codesign_command(app, LOCAL_SIGNING_IDENTITY_NAME, false, Some(ent), None);
+        let local_args: Vec<_> = local
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(local_args.contains(&"--timestamp=none".into()));
+        assert!(!local_args.contains(&"--timestamp".into()));
+        assert!(local_args.contains(&"--options".into()));
+        assert!(local_args.contains(&"runtime".into()));
+
+        let adhoc = build_codesign_command(app, "-", false, Some(ent), None);
+        let adhoc_args: Vec<_> = adhoc
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!adhoc_args.contains(&"--timestamp".into()));
+        assert!(!adhoc_args.contains(&"--timestamp=none".into()));
+        assert!(!adhoc_args.contains(&"--options".into()));
+    }
+
+    #[test]
+    fn isolated_self_signed_cert_preserves_stable_identity_across_rebuilds() {
+        let fx = Fixture::new();
+        let home = fx._tmp.path().join("isolated-home");
+        let kc_dir = home.join("Library/Keychains");
+        let prefs_dir = home.join("Library/Preferences");
+        fs::create_dir_all(&kc_dir).unwrap();
+        fs::create_dir_all(&prefs_dir).unwrap();
+
+        let conf = fx._tmp.path().join("cert.cnf");
+        fs::write(
+            &conf,
+            "[req]\ndistinguished_name = dn\nx509_extensions = codesign\nprompt = no\n\
+             [dn]\nCN = Nemo Local Signing Test\n\
+             [codesign]\nkeyUsage = critical, digitalSignature\n\
+             extendedKeyUsage = critical, codeSigning\n\
+             basicConstraints = critical, CA:false\n\
+             subjectKeyIdentifier = hash\n",
+        )
+        .unwrap();
+
+        let key = fx._tmp.path().join("key.pem");
+        let cert = fx._tmp.path().join("cert.pem");
+        let p12 = fx._tmp.path().join("cert.p12");
+        let keychain = kc_dir.join("test.keychain-db");
+        let pass = "isolated-test-pass";
+
+        run(Command::new("/usr/bin/openssl")
+            .args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout"])
+            .arg(&key)
+            .arg("-out")
+            .arg(&cert)
+            .args(["-days", "3650", "-config"])
+            .arg(&conf)
+            .arg("-sha256"))
+        .unwrap();
+
+        run(Command::new("/usr/bin/openssl")
+            .args(["pkcs12", "-export", "-out"])
+            .arg(&p12)
+            .arg("-inkey")
+            .arg(&key)
+            .arg("-in")
+            .arg(&cert)
+            .args(["-passout", &format!("pass:{pass}")]))
+        .unwrap();
+
+        let fp_out = run(Command::new("/usr/bin/openssl")
+            .args(["x509", "-in"])
+            .arg(&cert)
+            .args(["-noout", "-fingerprint", "-sha1"]))
+        .unwrap();
+        let hash: String = fp_out
+            .split_once('=')
+            .unwrap()
+            .1
+            .trim()
+            .replace(':', "")
+            .to_ascii_uppercase();
+        assert_eq!(hash.len(), 40);
+
+        run(Command::new("/usr/bin/security")
+            .env("HOME", &home)
+            .args(["create-keychain", "-p", pass])
+            .arg(&keychain))
+        .unwrap();
+        run(Command::new("/usr/bin/security")
+            .env("HOME", &home)
+            .args(["unlock-keychain", "-p", pass])
+            .arg(&keychain))
+        .unwrap();
+        run(Command::new("/usr/bin/security")
+            .env("HOME", &home)
+            .arg("import")
+            .arg(&p12)
+            .arg("-k")
+            .arg(&keychain)
+            .args(["-f", "pkcs12", "-P", pass, "-T", "/usr/bin/codesign"]))
+        .unwrap();
+        run(Command::new("/usr/bin/security")
+            .env("HOME", &home)
+            .args([
+                "set-key-partition-list",
+                "-S",
+                "apple-tool:,apple:,codesign:",
+                "-s",
+                "-k",
+                pass,
+            ])
+            .arg(&keychain))
+        .unwrap();
+        run(Command::new("/usr/bin/security")
+            .env("HOME", &home)
+            .args(["list-keychains", "-d", "user", "-s"])
+            .arg(&keychain))
+        .unwrap();
+
+        let make_app = |name: &str, bin_src: &str, version: &str| {
+            let app = fx.out(name);
+            fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+            fs::copy(bin_src, app.join("Contents/MacOS/nemo")).unwrap();
+            let mut info = Dictionary::new();
+            for (k, v) in [
+                ("CFBundleIdentifier", BUNDLE_ID),
+                ("CFBundleExecutable", EXECUTABLE_NAME),
+                ("CFBundleVersion", version),
+            ] {
+                info.insert(k.into(), Value::String(v.into()));
+            }
+            Value::Dictionary(info)
+                .to_file_xml(app.join("Contents/Info.plist"))
+                .unwrap();
+            let entitlements = fx.repo_root.join("scripts/entitlements.plist");
+            let mut cmd =
+                build_codesign_command(&app, &hash, false, Some(&entitlements), Some(&keychain));
+            cmd.env("HOME", &home);
+            run(&mut cmd).unwrap();
+            app
+        };
+
+        let app_v1 = make_app("Nemo-v1.app", "/usr/bin/true", "0.2.0");
+        let app_v2 = make_app("Nemo-v2.app", "/usr/bin/false", "0.3.0");
+
+        run(Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(&app_v1))
+        .unwrap();
+        run(Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(&app_v2))
+        .unwrap();
+
+        let dr = Command::new("/usr/bin/codesign")
+            .args(["-d", "-r-"])
+            .arg(&app_v1)
+            .output()
+            .unwrap();
+        let dr_text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&dr.stdout),
+            String::from_utf8_lossy(&dr.stderr)
+        );
+        let expected_leaf = format!(
+            "identifier \"{BUNDLE_ID}\" and certificate leaf = H\"{}\"",
+            hash.to_ascii_lowercase()
+        );
+        assert!(
+            dr_text.contains(&expected_leaf),
+            "expected leaf-pinned designated requirement ({expected_leaf}), got: {dr_text}"
+        );
+        assert!(
+            !dr_text.contains("cdhash"),
+            "self-signed cert must not fall back to cdhash: {dr_text}"
+        );
+        assert!(
+            nemo_build::install::same_identity(&app_v1, &app_v2).unwrap(),
+            "two different builds signed by the same local cert must satisfy same_identity == true"
+        );
+        assert_eq!(SigningMode::from_identity(&hash), SigningMode::Certificate);
+    }
+
+    #[test]
+    fn first_install_selects_only_an_unambiguous_development_or_local_identity() {
         let hash = "1".repeat(40);
+        let local_hash = "2".repeat(40);
         let dev = format!("1) {hash} \"Apple Development: Local\"");
-        let distribution = format!("2) {hash} \"Developer ID Application: Local\"");
+        let local = format!("2) {local_hash} \"{LOCAL_SIGNING_IDENTITY_NAME}\"");
+        let distribution = format!("3) {hash} \"Developer ID Application: Local\"");
 
         assert!(first_install_identity("").unwrap().is_none());
         assert!(first_install_identity(&distribution).unwrap().is_none());
         assert_eq!(
-            first_install_identity(&format!("{dev}\n{distribution}")).unwrap(),
+            first_install_identity(&format!("{dev}\n{local}\n{distribution}")).unwrap(),
             Some(hash)
+        );
+        assert_eq!(
+            first_install_identity(&format!("{local}\n{distribution}")).unwrap(),
+            Some(local_hash)
         );
         assert!(first_install_identity(&format!("{dev}\n{dev}")).is_err());
     }
@@ -768,7 +897,6 @@ mod tests {
     fn safety_checks_reject_invalid_extension_symlinks_and_live_app() {
         let fx = Fixture::new();
 
-        // Non-.app output rejected
         let err = build_bundle(&PackageOptions {
             repo_root: fx.repo_root.clone(),
             binary: fx.binary.clone(),
@@ -779,7 +907,6 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains(".app"));
 
-        // Symlink output rejected
         let out_dir = fx._tmp.path().join("sym");
         fs::create_dir_all(&out_dir).unwrap();
         let target = out_dir.join("real.app");
@@ -796,7 +923,6 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("symlink"));
 
-        // Live ~/Applications/Nemo.app rejected
         let fake_home = fx._tmp.path().join("home");
         fs::create_dir_all(fake_home.join("Applications")).unwrap();
         assert!(
@@ -884,17 +1010,22 @@ mod tests {
     }
 
     #[test]
-    fn adhoc_migration_hint_suggests_detected_development_certificate() {
+    fn adhoc_migration_hint_suggests_detected_development_or_local_certificate() {
         let hash = "a".repeat(40);
         let dev = format!("1) {hash} \"Apple Development: Local\"");
+        let local = format!("1) {hash} \"{LOCAL_SIGNING_IDENTITY_NAME}\"");
         let single = adhoc_migration_hint(&dev);
         assert!(single.contains(&format!("NEMO_SIGN_IDENTITY={hash}")));
         assert!(single.contains("Apple Development: Local"));
+
+        let single_local = adhoc_migration_hint(&local);
+        assert!(single_local.contains(&format!("NEMO_SIGN_IDENTITY={hash}")));
+        assert!(single_local.contains(LOCAL_SIGNING_IDENTITY_NAME));
 
         let multi = adhoc_migration_hint(&format!("{dev}\n{dev}"));
         assert!(multi.contains("security find-identity"));
 
         let none = adhoc_migration_hint("");
-        assert!(none.contains("NEMO_SIGN_IDENTITY=<fingerprint>"));
+        assert!(none.contains("cargo xtask setup-signing"));
     }
 }

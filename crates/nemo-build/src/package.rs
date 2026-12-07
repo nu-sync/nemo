@@ -1,11 +1,15 @@
 use anyhow::{Result, ensure};
 use std::{path::Path, process::Command};
 
-fn available_identities() -> Result<String> {
+/// Default common name for a local self-signed Code Signing certificate created by
+/// `cargo xtask setup-signing` (no Apple Developer account required).
+pub const LOCAL_SIGNING_IDENTITY_NAME: &str = "Nemo Local Signing";
+
+pub fn available_identities() -> Result<String> {
     crate::run(Command::new("/usr/bin/security").args(["find-identity", "-v", "-p", "codesigning"]))
 }
 
-fn identities(list: &str) -> impl Iterator<Item = (&str, &str)> {
+pub fn identities(list: &str) -> impl Iterator<Item = (&str, &str)> {
     list.lines().filter_map(|line| {
         let hash = line.split_whitespace().nth(1)?;
         let (_, name) = line.split_once('"')?;
@@ -14,32 +18,102 @@ fn identities(list: &str) -> impl Iterator<Item = (&str, &str)> {
     })
 }
 
-fn first_install_identity(list: &str) -> Result<Option<String>> {
-    let mut candidates =
-        identities(list).filter(|(_, name)| name.starts_with("Apple Development:"));
-    let Some((hash, name)) = candidates.next() else {
-        eprintln!(
-            "Using ad hoc signing. Changed builds may need new microphone and Accessibility grants."
-        );
-        return Ok(None);
-    };
-    ensure!(
-        candidates.next().is_none(),
-        "Multiple Apple Development identities. Choose one with NEMO_SIGN_IDENTITY or select ad hoc signing with NEMO_SIGN_IDENTITY=-."
-    );
-    eprintln!("Signing Nemo with {name}");
-    Ok(Some(hash.to_owned()))
+/// True when `name` is an Apple-issued signing certificate that should request a
+/// secure timestamp from Apple's TSA (`--timestamp`). Local self-signed certs use
+/// `--timestamp=none` so packaging works 100% offline.
+pub fn is_apple_issued_identity_name(name: &str) -> bool {
+    name.starts_with("Apple Development:")
+        || name.starts_with("Apple Distribution:")
+        || name.starts_with("Developer ID Application:")
 }
 
-fn adhoc_migration_hint(list: &str) -> String {
-    let mut candidates =
-        identities(list).filter(|(_, name)| name.starts_with("Apple Development:"));
-    match (candidates.next(), candidates.next()) {
+/// Determine whether a signing identity specifier (`-`, 40-hex SHA-1 fingerprint,
+/// or certificate name) refers to an Apple-issued signing certificate.
+pub fn is_apple_issued_identity(identity: &str) -> bool {
+    if identity == "-" {
+        return false;
+    }
+    if is_apple_issued_identity_name(identity) {
+        return true;
+    }
+    if let Ok(list) = available_identities() {
+        if identity.len() == 40 && identity.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return identities(&list)
+                .find(|(hash, _)| hash.eq_ignore_ascii_case(identity))
+                .is_some_and(|(_, name)| is_apple_issued_identity_name(name));
+        }
+        return identities(&list)
+            .find(|(_, name)| name.contains(identity))
+            .is_some_and(|(_, name)| is_apple_issued_identity_name(name));
+    }
+    false
+}
+
+/// Return an existing unambiguous stable signing certificate (`Apple Development:*`
+/// preferred, then `local_name`) as `(sha1_fingerprint, display_name)`.
+pub fn find_stable_identity(list: &str, local_name: &str) -> Result<Option<(String, String)>> {
+    let mut apple = identities(list).filter(|(_, name)| name.starts_with("Apple Development:"));
+    if let Some((hash, name)) = apple.next() {
+        ensure!(
+            apple.next().is_none(),
+            "Multiple Apple Development identities. Choose one with NEMO_SIGN_IDENTITY or select ad hoc signing with NEMO_SIGN_IDENTITY=-."
+        );
+        return Ok(Some((hash.to_owned(), name.to_owned())));
+    }
+
+    let mut local = identities(list).filter(|(_, name)| *name == local_name);
+    if let Some((hash, name)) = local.next() {
+        ensure!(
+            local.next().is_none(),
+            "Multiple {local_name:?} identities found. Choose one with NEMO_SIGN_IDENTITY or clean up duplicates in Keychain Access."
+        );
+        return Ok(Some((hash.to_owned(), name.to_owned())));
+    }
+
+    Ok(None)
+}
+
+/// Select an unambiguous stable signing certificate from `security find-identity` output:
+/// prefers `Apple Development:*`, then `Nemo Local Signing`, else returns `Ok(None)` for
+/// ad-hoc signing with an actionable `cargo xtask setup-signing` hint.
+pub fn first_install_identity(list: &str) -> Result<Option<String>> {
+    match find_stable_identity(list, LOCAL_SIGNING_IDENTITY_NAME)? {
+        Some((hash, name)) => {
+            eprintln!("Signing Nemo with {name}");
+            Ok(Some(hash))
+        }
+        None => {
+            eprintln!(
+                "Using ad hoc signing. Changed builds may need new microphone and Accessibility grants.\nTip: run `cargo xtask setup-signing` once to create a local signing certificate (no Apple Developer account required)."
+            );
+            Ok(None)
+        }
+    }
+}
+
+pub fn adhoc_migration_hint(list: &str) -> String {
+    let mut apple = identities(list).filter(|(_, name)| name.starts_with("Apple Development:"));
+    match (apple.next(), apple.next()) {
+        (Some((hash, name)), None) => {
+            return format!(
+                "Installed Nemo uses ad hoc signing. Changed builds may need permission approval again.\nFound stable certificate: {name} ({hash}).\nTo avoid future permission resets, migrate once with:\n  NEMO_SIGN_IDENTITY={hash} cargo xtask upgrade --allow-permission-reset"
+            );
+        }
+        (Some(_), Some(_)) => {
+            return "Installed Nemo uses ad hoc signing. Changed builds may need permission approval again.\nMultiple Apple Development certificates are available; run `security find-identity -v -p codesigning` and migrate once with:\n  NEMO_SIGN_IDENTITY=<fingerprint> cargo xtask upgrade --allow-permission-reset".into();
+        }
+        (None, _) => {}
+    }
+
+    let mut local = identities(list).filter(|(_, name)| *name == LOCAL_SIGNING_IDENTITY_NAME);
+    match (local.next(), local.next()) {
         (Some((hash, name)), None) => format!(
-            "Installed Nemo uses ad hoc signing. Changed builds may need permission approval again.\nFound stable certificate: {name} ({hash}).\nTo avoid future permission resets, migrate once with:\n  NEMO_SIGN_IDENTITY={hash} cargo xtask upgrade --allow-permission-reset"
+            "Installed Nemo uses ad hoc signing. Changed builds may need permission approval again.\nFound local signing certificate: {name} ({hash}).\nTo avoid future permission resets, migrate once with:\n  NEMO_SIGN_IDENTITY={hash} cargo xtask upgrade --allow-permission-reset"
         ),
-        (Some(_), Some(_)) => "Installed Nemo uses ad hoc signing. Changed builds may need permission approval again.\nMultiple Apple Development certificates are available; run `security find-identity -v -p codesigning` and migrate once with:\n  NEMO_SIGN_IDENTITY=<fingerprint> cargo xtask upgrade --allow-permission-reset".into(),
-        (None, _) => "Installed Nemo uses ad hoc signing. Changed builds may need permission approval again.\nTo avoid future permission resets, create a free Apple Development signing certificate in Xcode, then migrate once with:\n  NEMO_SIGN_IDENTITY=<fingerprint> cargo xtask upgrade --allow-permission-reset".into(),
+        (Some(_), Some(_)) => format!(
+            "Installed Nemo uses ad hoc signing. Changed builds may need permission approval again.\nMultiple {LOCAL_SIGNING_IDENTITY_NAME:?} certificates are available; run `security find-identity -v -p codesigning` and migrate once with:\n  NEMO_SIGN_IDENTITY=<fingerprint> cargo xtask upgrade --allow-permission-reset"
+        ),
+        (None, _) => "Installed Nemo uses ad hoc signing. Changed builds may need permission approval again.\nTo avoid future permission resets (no Apple Developer account required), create a local signing certificate and migrate once:\n  cargo xtask setup-signing\n  cargo xtask install --allow-permission-reset".into(),
     }
 }
 
@@ -120,27 +194,57 @@ mod signing_tests {
     use std::fs;
 
     #[test]
-    fn first_install_selects_only_an_unambiguous_development_identity() {
-        let hash = "1".repeat(40);
-        let dev = format!("1) {hash} \"Apple Development: Local\"");
-        let distribution = format!("2) {hash} \"Developer ID Application: Local\"");
+    fn first_install_prefers_apple_development_then_local_signing_then_adhoc() {
+        let apple_hash = "1".repeat(40);
+        let local_hash = "2".repeat(40);
+        let dev = format!("1) {apple_hash} \"Apple Development: Local\"");
+        let local = format!("2) {local_hash} \"{LOCAL_SIGNING_IDENTITY_NAME}\"");
+        let distribution = format!("3) {apple_hash} \"Developer ID Application: Local\"");
+
         assert!(first_install_identity("").unwrap().is_none());
         assert!(first_install_identity(&distribution).unwrap().is_none());
         assert_eq!(
-            first_install_identity(&format!("{dev}\n{distribution}")).unwrap(),
-            Some(hash.clone())
+            first_install_identity(&format!("{dev}\n{local}\n{distribution}")).unwrap(),
+            Some(apple_hash.clone())
+        );
+        assert_eq!(
+            first_install_identity(&format!("{local}\n{distribution}")).unwrap(),
+            Some(local_hash.clone())
         );
         assert!(first_install_identity(&format!("{dev}\n{dev}")).is_err());
+        assert!(first_install_identity(&format!("{local}\n{local}")).is_err());
 
-        let single_hint = adhoc_migration_hint(&dev);
-        assert!(single_hint.contains(&format!("NEMO_SIGN_IDENTITY={hash}")));
-        assert!(single_hint.contains("Apple Development: Local"));
+        let single_apple = adhoc_migration_hint(&dev);
+        assert!(single_apple.contains(&format!("NEMO_SIGN_IDENTITY={apple_hash}")));
+        assert!(single_apple.contains("Apple Development: Local"));
 
-        let multi_hint = adhoc_migration_hint(&format!("{dev}\n{dev}"));
-        assert!(multi_hint.contains("security find-identity"));
+        let single_local = adhoc_migration_hint(&local);
+        assert!(single_local.contains(&format!("NEMO_SIGN_IDENTITY={local_hash}")));
+        assert!(single_local.contains(LOCAL_SIGNING_IDENTITY_NAME));
+
+        let multi_apple = adhoc_migration_hint(&format!("{dev}\n{dev}"));
+        assert!(multi_apple.contains("security find-identity"));
+
+        let multi_local = adhoc_migration_hint(&format!("{local}\n{local}"));
+        assert!(multi_local.contains("security find-identity"));
 
         let none_hint = adhoc_migration_hint(&distribution);
-        assert!(none_hint.contains("NEMO_SIGN_IDENTITY=<fingerprint>"));
+        assert!(none_hint.contains("cargo xtask setup-signing"));
+    }
+
+    #[test]
+    fn apple_issued_identity_classification_distinguishes_local_self_signed() {
+        assert!(is_apple_issued_identity_name(
+            "Apple Development: Jane Doe (ABCDE12345)"
+        ));
+        assert!(is_apple_issued_identity_name(
+            "Developer ID Application: Acme Corp (ABCDE12345)"
+        ));
+        assert!(is_apple_issued_identity_name(
+            "Apple Distribution: Acme Corp (ABCDE12345)"
+        ));
+        assert!(!is_apple_issued_identity_name(LOCAL_SIGNING_IDENTITY_NAME));
+        assert!(!is_apple_issued_identity("-"));
     }
 
     #[test]

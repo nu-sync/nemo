@@ -1,6 +1,6 @@
 {
   "crates/nemo-daemon/src/main.rs": {
-    "sha256": "0e5f305443280a34de7b7254771bd8a2b3b368cb34cb2c74c2023f5beb76f24e",
+    "sha256": "06a5430ef689e0e2f03f542ac96d304d9aa6d39e42d8d70bb1cfbfcafae672ca",
     "symbols": "run; Downloader; recording worker",
     "mapping": "ChooseStartup, LockSuccess/Failure, BeginDownload, DropDownloadHelper, ReapDownloadHelper, Record"
   },

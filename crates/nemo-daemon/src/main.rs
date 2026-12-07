@@ -17,8 +17,8 @@ use nemo_daemon::{
     hotkey::{HotkeyAction, RightOptionMonitor},
     model_store::{MODEL_LABEL, MODEL_STATUS_LABEL, ModelStore, PROFILE_NAME, ProfileState},
     paths::{
-        APP_NAME, BUNDLE_ID, app_bundle_path, check_model_dir, default_data_dir,
-        default_engine_cmd, ensure_data_dir, resolve_model_dir,
+        APP_NAME, BUNDLE_ID, app_bundle_path, bundle_is_adhoc_signed, check_model_dir,
+        default_data_dir, default_engine_cmd, ensure_data_dir, resolve_model_dir,
     },
     permissions::{
         self, AccessibilityObserver, MicrophonePrompt, MicrophoneStatus, PermissionRecheck,
@@ -793,6 +793,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
 
     let app_bundle = app_bundle_path(&exe);
     let can_relaunch = app_bundle.as_ref().is_some_and(|p| p.is_dir());
+    let adhoc_signed = app_bundle.as_deref().is_some_and(bundle_is_adhoc_signed);
     let app_path_for_reveal = app_bundle.clone().unwrap_or_else(|| exe.clone());
     let app_path_display = app_path_for_reveal.display().to_string();
 
@@ -832,6 +833,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                 observed_perms,
                 mic_prompt,
                 can_relaunch,
+                adhoc_signed,
                 model_ready,
                 model_state,
                 downloading,
@@ -857,6 +859,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
     let identity_payload = self_identity_json(&exe, &exe_sha256);
     let mut recording_started_at: Option<Instant> = None;
     let mut next_overlay_tick: Option<Instant> = None;
+    let mut auto_relaunched_for_paste = false;
 
     event_loop.run(move |event, window_target, control_flow| {
         let ensure_prefs_show = |prefs: &mut Option<PreferencesWindow>, pane: Pane| {
@@ -1622,7 +1625,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                     }
                     DaemonEvent::AccessibilityChanged => {
                         permission_recheck.arm(Instant::now());
-                        sync_permissions_and_hotkey(
+                        let granted_edge = sync_permissions_and_hotkey(
                             &mut observed_perms,
                             &mut hotkey_monitor,
                             &mut status_note,
@@ -1630,6 +1633,25 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                             &proxy,
                             &telemetry,
                         );
+                        if should_auto_relaunch_for_paste(
+                            granted_edge,
+                            observed_perms,
+                            state.activity(),
+                            downloading,
+                            prefs.as_ref().is_some_and(|p| p.is_visible(Pane::Setup)),
+                            can_relaunch,
+                            auto_relaunched_for_paste,
+                        ) {
+                            auto_relaunched_for_paste = true;
+                            permissions::mark_reopen_setup(&data_dir);
+                            telemetry.emit(
+                                None,
+                                "auto_relaunch_for_paste",
+                                serde_json::json!({ "source": "accessibility_changed" }),
+                            );
+                            should_relaunch = true;
+                            should_quit = true;
+                        }
                     }
                     DaemonEvent::PermissionsChanged => {
                         mic_prompt.finish();
@@ -1643,7 +1665,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                         );
                     }
                     DaemonEvent::PermissionsRefresh => {
-                        sync_permissions_and_hotkey(
+                        let granted_edge = sync_permissions_and_hotkey(
                             &mut observed_perms,
                             &mut hotkey_monitor,
                             &mut status_note,
@@ -1651,6 +1673,25 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                             &proxy,
                             &telemetry,
                         );
+                        if should_auto_relaunch_for_paste(
+                            granted_edge,
+                            observed_perms,
+                            state.activity(),
+                            downloading,
+                            prefs.as_ref().is_some_and(|p| p.is_visible(Pane::Setup)),
+                            can_relaunch,
+                            auto_relaunched_for_paste,
+                        ) {
+                            auto_relaunched_for_paste = true;
+                            permissions::mark_reopen_setup(&data_dir);
+                            telemetry.emit(
+                                None,
+                                "auto_relaunch_for_paste",
+                                serde_json::json!({ "source": "permissions_refresh" }),
+                            );
+                            should_relaunch = true;
+                            should_quit = true;
+                        }
                     }
                     DaemonEvent::DownloadProgress(pct) => {
                         download_progress = Some(pct);
@@ -1923,6 +1964,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                             observed_perms,
                             mic_prompt,
                             can_relaunch,
+                            adhoc_signed,
                             model_ready,
                             model_state,
                             downloading,
@@ -2006,6 +2048,24 @@ fn run_preview_preferences(output_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn should_auto_relaunch_for_paste(
+    accessibility_granted_edge: bool,
+    perms: PermissionsSnapshot,
+    activity: Activity,
+    downloading: bool,
+    setup_visible: bool,
+    can_relaunch: bool,
+    auto_relaunched_for_paste: bool,
+) -> bool {
+    accessibility_granted_edge
+        && perms.needs_relaunch_for_paste()
+        && activity == Activity::Idle
+        && !downloading
+        && setup_visible
+        && can_relaunch
+        && !auto_relaunched_for_paste
+}
+
 fn sync_permissions_and_hotkey(
     observed: &mut PermissionsSnapshot,
     hotkey_monitor: &mut Option<RightOptionMonitor>,
@@ -2013,7 +2073,8 @@ fn sync_permissions_and_hotkey(
     permission_recheck: &mut PermissionRecheck,
     proxy: &tao::event_loop::EventLoopProxy<DaemonEvent>,
     telemetry: &Telemetry,
-) {
+) -> bool {
+    let was_accessibility_trusted = observed.accessibility;
     let current = PermissionsSnapshot::current();
     if hotkey_monitor.is_none() && current.accessibility {
         let (mon, note) = try_register_hotkey(proxy);
@@ -2060,6 +2121,8 @@ fn sync_permissions_and_hotkey(
     if hotkey_monitor.is_some() && current.paste_allowed() {
         permission_recheck.clear();
     }
+
+    !was_accessibility_trusted && current.accessibility
 }
 
 fn try_register_hotkey(
@@ -2107,6 +2170,7 @@ fn build_setup_snapshot(
     perms: PermissionsSnapshot,
     mic_prompt: MicrophonePrompt,
     can_relaunch: bool,
+    adhoc_signed: bool,
     model_ready: bool,
     model_state: ProfileState,
     model_downloading: bool,
@@ -2126,6 +2190,8 @@ fn build_setup_snapshot(
         "Authorized (Right Option hotkey & auto-paste enabled)".into()
     } else if perms.needs_relaunch_for_paste() {
         "Right Option active — relaunch Nemo to enable auto-paste".into()
+    } else if adhoc_signed {
+        "Needs refresh — ad-hoc build may have a stale Accessibility toggle".into()
     } else {
         "Enable in Privacy & Security → Accessibility".into()
     };
@@ -2157,6 +2223,7 @@ fn build_setup_snapshot(
         accessibility_trusted: perms.accessibility,
         post_events_allowed: perms.post_events,
         can_relaunch,
+        adhoc_signed,
         accessibility_status_text,
         model_ready,
         model_downloading,
@@ -2280,6 +2347,7 @@ mod tests {
             },
             MicrophonePrompt::Finished,
             true,
+            false,
             true,
             ProfileState::Verified,
             false,
@@ -2296,6 +2364,27 @@ mod tests {
                 .contains("Privacy & Security")
         );
 
+        let adhoc_missing = build_setup_snapshot(
+            PermissionsSnapshot {
+                accessibility: false,
+                post_events: false,
+                microphone: MicrophoneStatus::Authorized,
+            },
+            MicrophonePrompt::Finished,
+            true,
+            true,
+            true,
+            ProfileState::Verified,
+            false,
+            None,
+            false,
+            false,
+            "",
+            "~/Applications/Nemo.app",
+        );
+        assert!(adhoc_missing.adhoc_signed);
+        assert!(adhoc_missing.accessibility_status_text.contains("stale"));
+
         let stale_post = build_setup_snapshot(
             PermissionsSnapshot {
                 accessibility: true,
@@ -2304,6 +2393,7 @@ mod tests {
             },
             MicrophonePrompt::Finished,
             true,
+            false,
             true,
             ProfileState::Verified,
             false,
@@ -2326,6 +2416,7 @@ mod tests {
             },
             MicrophonePrompt::Finished,
             true,
+            false,
             true,
             ProfileState::Verified,
             false,
@@ -2342,6 +2433,97 @@ mod tests {
                 .accessibility_status_text
                 .contains("auto-paste enabled")
         );
+    }
+
+    #[test]
+    fn auto_relaunch_for_paste_fires_only_on_live_idle_visible_edge() {
+        let needs_relaunch = PermissionsSnapshot {
+            accessibility: true,
+            post_events: false,
+            microphone: MicrophoneStatus::Authorized,
+        };
+        let paste_ready = PermissionsSnapshot {
+            accessibility: true,
+            post_events: true,
+            microphone: MicrophoneStatus::Authorized,
+        };
+
+        // Fires when all safety conditions hold on a live false -> true edge.
+        assert!(should_auto_relaunch_for_paste(
+            true,
+            needs_relaunch,
+            Activity::Idle,
+            false,
+            true,
+            true,
+            false,
+        ));
+        // One-shot guard prevents repeated relaunches.
+        assert!(!should_auto_relaunch_for_paste(
+            true,
+            needs_relaunch,
+            Activity::Idle,
+            false,
+            true,
+            true,
+            true,
+        ));
+        // Does not fire without a live false -> true edge.
+        assert!(!should_auto_relaunch_for_paste(
+            false,
+            needs_relaunch,
+            Activity::Idle,
+            false,
+            true,
+            true,
+            false,
+        ));
+        // Does not fire if PostEvent is already active, busy, downloading, hidden, or unbundled.
+        assert!(!should_auto_relaunch_for_paste(
+            true,
+            paste_ready,
+            Activity::Idle,
+            false,
+            true,
+            true,
+            false,
+        ));
+        assert!(!should_auto_relaunch_for_paste(
+            true,
+            needs_relaunch,
+            Activity::Recording,
+            false,
+            true,
+            true,
+            false,
+        ));
+        assert!(!should_auto_relaunch_for_paste(
+            true,
+            needs_relaunch,
+            Activity::Idle,
+            true,
+            true,
+            true,
+            false,
+        ));
+        assert!(!should_auto_relaunch_for_paste(
+            true,
+            needs_relaunch,
+            Activity::Idle,
+            false,
+            false,
+            true,
+            false,
+        ));
+        assert!(!should_auto_relaunch_for_paste(
+            true,
+            needs_relaunch,
+            Activity::Idle,
+            false,
+            true,
+            false,
+            false,
+        ));
     }
 
     #[test]

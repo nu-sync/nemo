@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add `cargo xtask setup-signing` to create and trust a local self-signed `"Nemo Local Signing"` certificate (100% offline signing, no Apple Developer account required) so macOS permissions survive rebuilds; automatically clear stale Accessibility TCC entries on identity-changing `--allow-permission-reset` upgrades, and streamline **Setup & Repair** with 1-click **Reset & Open Accessibility…** and automatic paste-activation relaunch.
 - Unify the Cargo workspace at the repository root (`crates/nemo-*`, `xtask/`), move the Python engine to `engine/` and Seatbelt profiles to `sandbox/`, and remove the transitional `twin/` directory and dual-identity flags.
 - Switch Nemo exclusively to **Cohere Transcribe 2 (2B)** (`CohereLabs/cohere-transcribe-2.0`, Apache 2.0) on the streaming MLX engine (`twin/engine/`), cutting model download size from ~19.5 GB to **4.3 GB**, peak RAM by **74.5%** (`19.20 -> 4.89 GiB`, enabling 16 GB+ Macs), preview GPU work by **53.5%**, and LibriSpeech-150 WER from `2.40%` to `2.03%`.
 - Enable **Clean transcript** (`FLAG_CLEAN_MODE`) by default to remove `"uh"`/`"um"` fillers and repeated words, with zero-restart live toggling in Settings (`Clean transcript`) or via `set-clean on|off` / `--verbatim`.
