@@ -12,7 +12,7 @@
   "twin/crates/twin-daemon/src/main.rs": {
     "symbols": "HotkeyAction::Toggle; MenuAction::Toggle; PreferencesAction::StartTest; ControlCommand::Start; trigger_cancel; DaemonEvent::Audio/Engine; should_quit",
     "mapping": "Only explicit user triggers call begin_start() and forward RecordingPermit to AudioWorker; Stop/Cancel synchronously close active_gate",
-    "sha256": "6dedb7cdfc65cbd9e90efd564e4a837d1a34eb3e5eaa3de1c6131fa928387dd1"
+    "sha256": "d136f71fabb82d8bef1b39df5f461c798d36b0f3e92a391167b2c3e902e9938f"
   },
   "twin/crates/twin-daemon/src/sandbox.rs": {
     "symbols": "ENGINE_LOCAL_ONLY_PROFILE; confine_engine_local_only; confine_download_only",

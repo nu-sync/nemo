@@ -1966,20 +1966,23 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
             let _ = proxy.send_event(DaemonEvent::PermissionsRefresh);
         }
 
-        // Active-only 30 fps overlay tick (starting dot-matrix, waveform, timer, transcribing).
-        // When Idle with no bounded recheck armed, park indefinitely in ControlFlow::Wait.
-        if matches!(
-            state.activity(),
-            Activity::Starting | Activity::Recording | Activity::Transcribing
-        ) {
+        // Active-only overlay tick (60 fps during transitions / Clean Dissolve, 30 fps steady).
+        // When settled in Idle/Hidden with no bounded recheck armed, park indefinitely in ControlFlow::Wait.
+        if let Some(interval) = overlay.tick_interval() {
             let now = Instant::now();
             if next_overlay_tick.is_none_or(|deadline| now >= deadline) {
                 let elapsed = recording_started_at
                     .map(|started| now.saturating_duration_since(started))
                     .unwrap_or_default();
-                let rms = audio_worker.as_ref().map(|aw| aw.live_rms()).unwrap_or(0.0);
+                let rms = if state.activity() == Activity::Recording {
+                    audio_worker.as_ref().map(|aw| aw.live_rms()).unwrap_or(0.0)
+                } else {
+                    0.0
+                };
                 let _ = overlay.tick(elapsed, rms);
-                next_overlay_tick = Some(now + Duration::from_millis(33));
+                next_overlay_tick = overlay.tick_interval().map(|next_iv| now + next_iv);
+            } else if let Some(deadline) = next_overlay_tick {
+                next_overlay_tick = Some(deadline.min(now + interval));
             }
         } else {
             next_overlay_tick = None;
