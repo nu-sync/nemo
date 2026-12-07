@@ -70,9 +70,9 @@ class FinalMetrics:
         )
 
 
-def _recv_exact(conn: socket.socket, n: int) -> bytes | None:
+def _recv_exact(conn: socket.socket, n: int) -> memoryview | None:
     if n == 0:
-        return b""
+        return memoryview(b"")
     buf = bytearray(n)
     view = memoryview(buf)
     got = 0
@@ -83,10 +83,10 @@ def _recv_exact(conn: socket.socket, n: int) -> bytes | None:
                 return None
             raise EOFError(f"truncated UDS frame ({got}/{n} bytes)")
         got += chunk
-    return bytes(buf)
+    return view.toreadonly()
 
 
-def read_frame(conn: socket.socket) -> tuple[Op, int, int, bytes] | None:
+def read_frame(conn: socket.socket) -> tuple[Op, int, int, memoryview] | None:
     hdr = _recv_exact(conn, HEADER.size)
     if hdr is None:
         return None
@@ -118,18 +118,20 @@ def encode_draft_event(revision: int, text: str) -> bytes:
     return struct.pack("<I", revision) + text.encode("utf-8")
 
 
-def decode_audio_chunk(payload: bytes) -> tuple[int, memoryview]:
+def decode_audio_chunk(payload: bytes | bytearray | memoryview) -> tuple[int, memoryview]:
     if len(payload) < 8 or (len(payload) - 8) % 4 != 0:
         raise ValueError(f"invalid AUDIO_16K payload length {len(payload)}")
     (offset,) = struct.unpack_from("<Q", payload, 0)
-    return offset, memoryview(payload)[8:]
+    view = payload if isinstance(payload, memoryview) else memoryview(payload)
+    return offset, view[8:]
 
 
-def decode_stop_tail(payload: bytes) -> tuple[int, int, memoryview]:
+def decode_stop_tail(payload: bytes | bytearray | memoryview) -> tuple[int, int, memoryview]:
     if len(payload) < 12 or (len(payload) - 12) % 4 != 0:
         raise ValueError(f"invalid STOP_TAIL payload length {len(payload)}")
     total_samples, expected_crc = struct.unpack_from("<QI", payload, 0)
-    return total_samples, expected_crc, memoryview(payload)[12:]
+    view = payload if isinstance(payload, memoryview) else memoryview(payload)
+    return total_samples, expected_crc, view[12:]
 
 
 def crc32_bytes(data: bytes | bytearray | memoryview, seed: int = 0) -> int:

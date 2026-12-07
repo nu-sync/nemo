@@ -1,6 +1,6 @@
 {
   "crates/nemo-daemon/src/main.rs": {
-    "sha256": "06a5430ef689e0e2f03f542ac96d304d9aa6d39e42d8d70bb1cfbfcafae672ca",
+    "sha256": "73e904427727284da3764b08234fbe2563de0e94078a04a355e35601ee9b5467",
     "symbols": "run; Downloader; recording worker",
     "mapping": "ChooseStartup, LockSuccess/Failure, BeginDownload, DropDownloadHelper, ReapDownloadHelper, Record"
   },
@@ -10,8 +10,8 @@
     "mapping": "HelperReady, CancelPublishedResult, DropDownloadHelper, ReapDownloadHelper, ParentWatchdog, HelperKilled; fixed pipe has no audio parameter"
   },
   "crates/nemo-daemon/src/engine_worker.rs": {
-    "sha256": "3a5c2d375fb7176eab0ede992861902683a8dee7fb3583fc9bc8964d72e92e51",
-    "symbols": "EngineWorker::spawn/shutdown; build_engine_command; spawn_engine",
+    "sha256": "a9962a34638fe09e47ca2e9383ad254bba682a4247dd71749633e29ecc4232cc",
+    "symbols": "EngineWorker::spawn/shutdown; build_engine_command; build_engine_command_with_python; resolve_direct_python_exec; spawn_engine",
     "mapping": "Infer, InferenceExits; one confined inference owner"
   },
   "crates/nemo-daemon/src/sandbox.rs": {

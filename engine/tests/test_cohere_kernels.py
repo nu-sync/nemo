@@ -133,9 +133,14 @@ class CohereKernelUnitTests(unittest.TestCase):
             self.skipTest("requires Metal backend")
         mx.random.seed(11)
         eps = 2.44140625e-10
-        for heads, dh, t, offset in [(8, 160, 63, 0), (8, 160, 25, 17), (4, 64, 19, 0)]:
+        for heads, dh, t, offset, b in [
+            (8, 160, 63, 0, 1),
+            (8, 160, 25, 17, 1),
+            (4, 64, 19, 0, 2),
+            (2, 36, 11, 5, 1),  # scalar fallback (dh % 8 != 0)
+        ]:
             d = heads * dh
-            qkv = mx.random.normal((1, t, 3 * d)).astype(mx.bfloat16)
+            qkv = mx.random.normal((b, t, 3 * d)).astype(mx.bfloat16)
             q_w = (mx.ones((dh,)) + 0.1 * mx.random.normal((dh,))).astype(mx.bfloat16)
             k_w = (mx.ones((dh,)) + 0.1 * mx.random.normal((dh,))).astype(mx.bfloat16)
             inv_freq = (
@@ -148,9 +153,9 @@ class CohereKernelUnitTests(unittest.TestCase):
             kn.weight = k_w
             rope = nn.RoPE(dh, traditional=False, base=10000.0)
 
-            q_r = rope(qn(qkv[..., :d].reshape(1, t, heads, dh)).transpose(0, 2, 1, 3), offset=offset)
-            k_r = rope(kn(qkv[..., d : 2 * d].reshape(1, t, heads, dh)).transpose(0, 2, 1, 3), offset=offset)
-            v_r = qkv[..., 2 * d :].reshape(1, t, heads, dh).transpose(0, 2, 1, 3)
+            q_r = rope(qn(qkv[..., :d].reshape(b, t, heads, dh)).transpose(0, 2, 1, 3), offset=offset)
+            k_r = rope(kn(qkv[..., d : 2 * d].reshape(b, t, heads, dh)).transpose(0, 2, 1, 3), offset=offset)
+            v_r = qkv[..., 2 * d :].reshape(b, t, heads, dh).transpose(0, 2, 1, 3)
 
             got = cohere_kernels.fused_qkv_norm_rope(
                 qkv, q_w, k_w, inv_freq, heads=heads, head_dim=dh, eps=eps, rope_offset=offset
@@ -168,20 +173,95 @@ class CohereKernelUnitTests(unittest.TestCase):
             self.skipTest("requires Metal backend")
         mx.random.seed(13)
         eps = 2.44140625e-10
-        d = 1280
-        x = mx.random.normal((1, 47, d)).astype(mx.bfloat16)
-        w = (mx.ones((d,)) + 0.15 * mx.random.normal((d,))).astype(mx.bfloat16)
-        rn = nn.RMSNorm(d, eps=eps)
-        rn.weight = w
-        ref_bf = rn(x).reshape(47, d).astype(mx.float32)
-        sc_ref = mx.maximum(mx.max(mx.abs(ref_bf), axis=-1, keepdims=True) / 127.0, 1e-8)
-        ref_deq = mx.clip(mx.round(ref_bf / sc_ref), -127, 127) * sc_ref
+        # Cover exact-divisor D=1280 (5 SG bfloat4/char4), general D%4==0 (256), and scalar D=130.
+        for d in (1280, 256, 130):
+            x = mx.random.normal((1, 47, d)).astype(mx.bfloat16)
+            w = (mx.ones((d,)) + 0.15 * mx.random.normal((d,))).astype(mx.bfloat16)
+            rn = nn.RMSNorm(d, eps=eps)
+            rn.weight = w
+            ref_bf = rn(x).reshape(47, d).astype(mx.float32)
+            sc_ref = mx.maximum(mx.max(mx.abs(ref_bf), axis=-1, keepdims=True) / 127.0, 1e-8)
+            ref_deq = mx.clip(mx.round(ref_bf / sc_ref), -127, 127) * sc_ref
 
-        q, s = cohere_kernels.fused_rms_norm_i8(x, w, eps=eps)
-        got_deq = q.astype(mx.float32) * s[:, None]
-        mx.eval(ref_deq, got_deq)
-        max_diff = float(mx.max(mx.abs(ref_deq - got_deq)))
-        self.assertLess(max_diff, 0.08)
+            q, s = cohere_kernels.fused_rms_norm_i8(x, w, eps=eps)
+            got_deq = q.astype(mx.float32) * s[:, None]
+            mx.eval(ref_deq, got_deq)
+            max_diff = float(mx.max(mx.abs(ref_deq - got_deq)))
+            self.assertLess(max_diff, 0.08, f"d={d} max_diff={max_diff}")
+
+    def test_quantize_activations_row_i8_vec_bit_exact(self):
+        assert mx is not None and cohere_kernels is not None
+        if not cohere_kernels.has_metal_support():
+            self.skipTest("requires Metal backend")
+        mx.random.seed(17)
+        scalar_kern = cohere_kernels._get_quant_row_i8_kernel()
+        for k in (256, 1280, 3840, 130):
+            for m in (0, 1, 17, 64, 129):
+                x = (mx.random.normal((m, k)) * 1.5).astype(mx.bfloat16)
+                q_got, s_got = cohere_kernels.quantize_activations_row_i8(x)
+                if m == 0:
+                    self.assertEqual(q_got.shape, (0, k))
+                    self.assertEqual(s_got.shape, (0,))
+                    continue
+                q_ref, s_ref = scalar_kern(
+                    inputs=[x],
+                    grid=(m * 128, 1, 1),
+                    threadgroup=(128, 1, 1),
+                    output_shapes=[(m, k), (m,)],
+                    output_dtypes=[mx.int8, mx.float32],
+                )
+                mx.eval(q_got, s_got, q_ref, s_ref)
+                self.assertEqual(int(mx.max(mx.abs(q_got.astype(mx.int32) - q_ref.astype(mx.int32)))), 0, f"m={m} k={k}")
+                self.assertEqual(float(mx.max(mx.abs(s_got - s_ref))), 0.0, f"m={m} k={k}")
+
+    def test_nax_quant_o_proj_from_heads_parity(self):
+        assert mx is not None and cohere_kernels is not None
+        if not cohere_kernels.has_nax_support():
+            self.skipTest("requires Apple M5+ NAX support")
+        mx.random.seed(23)
+        heads, dh = 8, 160
+        d = heads * dh
+        w = (mx.random.normal((d, d)) * 0.05).astype(mx.bfloat16)
+        bias = (mx.random.normal((d,)) * 0.02).astype(mx.bfloat16)
+        q8, s8 = cohere_kernels.quantize_sym_int8_per_channel(w)
+        q4, s4 = cohere_kernels.quantize_sym_int4_per_channel(w)
+
+        y_empty = cohere_kernels.nax_quant_o_proj_from_heads(
+            mx.zeros((1, heads, 0, dh), dtype=mx.bfloat16), q8, s8, bits=8, bias=bias
+        )
+        self.assertIsNotNone(y_empty)
+        assert y_empty is not None
+        self.assertEqual(y_empty.shape, (1, 0, d))
+
+        for t in (1, 13, 31, 32, 38, 63, 64, 75, 96, 97, 130):
+            y_heads = mx.random.normal((1, heads, t, dh)).astype(mx.bfloat16)
+            res = mx.random.normal((1, t, d)).astype(mx.bfloat16)
+            y_flat = y_heads.transpose(0, 2, 1, 3).reshape(1, t, d)
+
+            ref8 = cohere_kernels.nax_quant_linear(
+                y_flat, q8, s8, bits=8, act_i8=False, bias=bias, residual=res, residual_scale=1.0
+            )
+            got8 = cohere_kernels.nax_quant_o_proj_from_heads(
+                y_heads, q8, s8, bits=8, bias=bias, residual=res
+            )
+            ref4 = cohere_kernels.nax_quant_linear(
+                y_flat, q4, s4, bits=4, act_i8=False, bias=None, residual=None
+            )
+            got4 = cohere_kernels.nax_quant_o_proj_from_heads(
+                y_heads, q4, s4, bits=4, bias=None, residual=None
+            )
+            self.assertIsNotNone(got8)
+            self.assertIsNotNone(got4)
+            assert got8 is not None and got4 is not None
+            mx.eval(ref8, got8, ref4, got4)
+            self.assertLess(float(mx.max(mx.abs(ref8.astype(mx.float32) - got8.astype(mx.float32)))), 0.03, f"o_proj w8 t={t}")
+            self.assertLess(float(mx.max(mx.abs(ref4.astype(mx.float32) - got4.astype(mx.float32)))), 0.03, f"o_proj w4 t={t}")
+
+    def test_has_metal4_nax_shares_cached_probe(self):
+        assert cohere_kernels is not None
+        self.assertEqual(cohere_kernels.has_metal4_nax(), cohere_kernels.has_nax_support())
+        with mock.patch.dict(os.environ, {"NEMO_COHERE_DISABLE_METAL_KERNELS": "1"}):
+            self.assertFalse(cohere_kernels.has_metal4_nax())
 
     def test_nax_quant_linear_and_swiglu_boundary_parity(self):
         assert mx is not None and cohere_kernels is not None
@@ -324,18 +404,37 @@ class CohereKernelUnitTests(unittest.TestCase):
     def test_fast_frontend_matches_stock_cohere_audio_frontend(self):
         assert mx is not None and np is not None and cohere_v2 is not None
         model = cohere_v2.CohereAsrV2Model(_mini_config())
+        sub = model.model["encoder"].subsampler
         rng = np.random.default_rng(42)
-        # Test both seq_len % 8 != 0 (5.00s -> 500) and seq_len % 8 == 0 (5.04s -> 504)!
-        for num_samples in (16_000, 80_000, 80_640):
+        # Test seq_len % 8 != 0 (1.0s->100, 5.0s->500) and seq_len % 8 == 0 (5.04s->504, 6.0s->600).
+        for num_samples in (16_000, 80_000, 80_640, 96_000):
             wav = mx.array((rng.standard_normal(num_samples) * 0.05).astype(np.float32))
             ref_feat, ref_len = model._frontend([wav])
             got_feat, got_len, got_len_int = model._extract_features_fast(wav)
-            mx.eval(ref_feat, ref_len, got_feat, got_len)
-            self.assertEqual(got_feat.shape, ref_feat.shape)
-            self.assertEqual(int(got_len[0].item()), int(ref_len[0].item()))
-            self.assertEqual(got_len_int, int(ref_len[0].item()))
-            max_diff = float(mx.max(mx.abs(ref_feat - got_feat)))
-            self.assertLess(max_diff, 1e-5, f"samples={num_samples} max_diff={max_diff}")
+            seq_len = int(ref_len[0].item())
+            # Trimmed trailing zero-pad frame keeps `got_feat.shape[1] == seq_len` when `pad_to == 0`.
+            self.assertEqual(got_feat.shape, (1, seq_len, 128))
+            self.assertEqual(int(got_len[0].item()), seq_len)
+            self.assertEqual(got_len_int, seq_len)
+
+            # Subsampler output on trimmed mel MUST match stock padded mel on all valid frames!
+            ref_sub, ref_sub_len, _ = sub(ref_feat, ref_len)
+            got_sub, got_sub_len, got_sub_int = sub(got_feat, got_len, valid_len_int=got_len_int)
+            mx.eval(ref_feat, got_feat, ref_sub, got_sub, ref_sub_len, got_sub_len)
+            valid_frames = int(ref_sub_len[0].item())
+            self.assertEqual(int(got_sub_len[0].item()), valid_frames)
+            self.assertEqual(got_sub_int, valid_frames)
+            self.assertEqual(got_sub.shape[1], valid_frames)
+            feat_diff = float(mx.max(mx.abs(ref_feat[:, :seq_len, :] - got_feat)))
+            sub_diff = float(mx.max(mx.abs(ref_sub[:, :valid_frames, :] - got_sub)))
+            self.assertLess(feat_diff, 1e-5, f"samples={num_samples} feat_diff={feat_diff}")
+            self.assertLess(sub_diff, 1e-4, f"samples={num_samples} sub_diff={sub_diff}")
+
+        # End-to-end encode on 6.0 s (96,000 samples, seq_len=600 % 8 == 0) must stay all_valid (`valid is None`).
+        wav_6s = (rng.standard_normal(96_000) * 0.05).astype(np.float32)
+        mem_6s, val_6s = model.encode(wav_6s)
+        self.assertIsNone(val_6s)
+        self.assertEqual(mem_6s.shape[1], 75)
 
     def test_bounded_wired_limit_respects_16gb_and_128gb_ceilings(self):
         assert mx is not None and cohere_v2 is not None
@@ -397,15 +496,34 @@ class CohereKernelUnitTests(unittest.TestCase):
         # 12 layers with sync_stride=3 -> sync at steps 3, 6, 9 (3 times, not at final step 12)
         self.assertEqual(len(sync_calls), 3)
 
-        # seq_len=63 -> mel_frames=64 -> after 3 stride-2 convs: T=8, valid_len=8 (all_valid!)
+        # seq_len=63 -> mel_frames=64 -> after 3 stride-2 convs: T=8, valid_len=8 (all_valid -> valid is None!)
         sync_calls.clear()
         feats2 = mx.zeros((1, 64, 128), dtype=mx.float32)
         lengths2 = mx.array([63], dtype=mx.int32)
         out2, valid2, _ = enc(feats2, lengths2, check=None, sync_stride=3, valid_len_int=63)
-        mx.eval(out2, valid2)
+        mx.eval(out2)
         self.assertEqual(out2.shape, (1, 8, 128))
-        self.assertEqual(valid2.tolist(), [[True] * 8])
+        self.assertIsNone(valid2)
         self.assertEqual(len(sync_calls), 0)
+
+        # Double-buffered sync_stride preemption must raise cleanly before running all layers.
+        class _Preempted(Exception):
+            pass
+
+        sync_seen = 0
+
+        def preempt_on_second_sync(*pending, sync=False):
+            nonlocal sync_seen
+            if sync:
+                self.assertEqual(len(pending), 1)
+                mx.eval(*pending)
+                sync_seen += 1
+                if sync_seen == 2:
+                    raise _Preempted
+
+        with self.assertRaises(_Preempted):
+            enc(feats2, lengths2, check=preempt_on_second_sync, sync_stride=3, valid_len_int=63)
+        self.assertEqual(sync_seen, 2)
 
 
 if __name__ == "__main__":

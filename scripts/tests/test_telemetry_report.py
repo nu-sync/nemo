@@ -495,6 +495,62 @@ class TelemetryReportTests(unittest.TestCase):
             self.assertEqual(json.loads(rows.splitlines()[1])["seconds_past_preview"], 0.5)
             self.assertRegex(note, "gap_source says where each row's value comes from.*derived, not logged")
 
+    def test_sequential_per_pid_session_ids_never_collide_across_builds_or_restarts(self):
+        # Simulate Cohere daemon logs where each process_pid starts sequential session_id 1, 2, ...
+        # `capture_start` and canceled `dictation` only carry `session_id`; `delivery` carries both.
+        cohere_log = [
+            # Build A, PID 1001: session 1 delivered, session 2 canceled.
+            event("capture_start", "2026-12-07T20:00:00.000Z", build="aaa", process_pid=1001,
+                  session_id=1, success=True, microphone_start_ms=110),
+            event("delivery", "2026-12-07T20:00:08.000Z", dictation=1, build="aaa", process_pid=1001,
+                  session_id=1, success=True, delivery_target="frontmost_app", audio_seconds=7.5,
+                  stop_to_dispatch_ms=42.0, encode_ms=35.0, score_ms=4.0, pending_ms=0.2,
+                  reused_model=True, decision="score", speech_profile="cohere-transcribe-2"),
+            event("dictation", "2026-12-07T20:00:08.001Z", dictation=1, build="aaa", process_pid=1001,
+                  session_id=1, outcome="delivered", phase="delivery", speech_profile="cohere-transcribe-2"),
+            event("capture_start", "2026-12-07T20:01:00.000Z", build="aaa", process_pid=1001,
+                  session_id=2, success=True, microphone_start_ms=105),
+            event("dictation", "2026-12-07T20:01:01.000Z", build="aaa", process_pid=1001,
+                  session_id=2, outcome="canceled", phase="recording"),
+            # Build B, PID 2002: restarts at session 1 (delivered) and session 2 (delivered)!
+            event("capture_start", "2026-12-07T21:00:00.000Z", build="bbb", process_pid=2002,
+                  session_id=1, success=True, microphone_start_ms=120),
+            event("delivery", "2026-12-07T21:00:09.000Z", dictation=1, build="bbb", process_pid=2002,
+                  session_id=1, success=True, delivery_target="frontmost_app", audio_seconds=8.5,
+                  stop_to_dispatch_ms=36.0, encode_ms=30.0, score_ms=3.5, pending_ms=0.1,
+                  reused_model=True, decision="score", speech_profile="cohere-transcribe-2"),
+            event("dictation", "2026-12-07T21:00:09.001Z", dictation=1, build="bbb", process_pid=2002,
+                  session_id=1, outcome="delivered", phase="delivery", speech_profile="cohere-transcribe-2"),
+            # Same Build B, restarted PID 3003: restarts at session 1 again (slowest = 55 ms)!
+            event("capture_start", "2026-12-07T22:00:00.000Z", build="bbb", process_pid=3003,
+                  session_id=1, success=True, microphone_start_ms=130),
+            event("delivery", "2026-12-07T22:00:10.000Z", dictation=1, build="bbb", process_pid=3003,
+                  session_id=1, success=True, delivery_target="frontmost_app", audio_seconds=9.0,
+                  stop_to_dispatch_ms=55.0, encode_ms=48.0, score_ms=5.0, pending_ms=0.3,
+                  reused_model=True, decision="score", speech_profile="cohere-transcribe-2"),
+            event("dictation", "2026-12-07T22:00:10.001Z", dictation=1, build="bbb", process_pid=3003,
+                  session_id=1, outcome="delivered", phase="delivery", speech_profile="cohere-transcribe-2"),
+        ]
+        events, _ = telemetry.stamped_events(cohere_log)
+        rows = telemetry.dictation_rows(events)
+        self.assertEqual(len(rows), 4)
+        self.assertEqual([r["process_pid"] for r in rows], [1001, 1001, 2002, 3003])
+        self.assertEqual([r["microphone_start_ms"] for r in rows], [110, 105, 120, 130])
+
+        by_build = telemetry.report(cohere_log, by="build")["groups"]
+        self.assertEqual(by_build["aaa"]["dictations"], 2)
+        self.assertEqual(by_build["bbb"]["dictations"], 2)
+        self.assertEqual(by_build["aaa"]["outcomes"], {"delivered at delivery": 1, "canceled at recording": 1})
+        self.assertEqual(by_build["bbb"]["outcomes"], {"delivered at delivery": 2})
+        self.assertEqual(by_build["bbb"]["delivered_timings"]["stop_to_dispatch_ms"]["max"], 55.0)
+
+        # `trace(..., "last")` and `trace(..., "slowest")` must return ONLY PID 3003's session 1!
+        last_trace = telemetry.trace(cohere_log, "last")
+        slowest_trace = telemetry.trace(cohere_log, "slowest")
+        self.assertEqual({ev["process_pid"] for ev in last_trace}, {3003})
+        self.assertEqual({ev["process_pid"] for ev in slowest_trace}, {3003})
+        self.assertEqual([ev["event"] for ev in slowest_trace], ["capture_start", "delivery", "dictation"])
+
 
 if __name__ == "__main__":
     unittest.main()

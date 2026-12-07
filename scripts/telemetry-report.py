@@ -41,7 +41,7 @@ STEP_FIELDS = {
     "transcription": ("audio_seconds", "request_ms", "reused_model", "engine", "preview_tokens", "runtime_profile",
                       "nemo_fast_mode", "nemo_fast_decision", "pending_ms"),
     "backend_demoted": ("failed_profile", "fallback_profile"),
-    "delivery": ("delivery_target",),
+    "delivery": ("delivery_target", "audio_seconds", "reused_model", "pending_ms", "encode_ms", "score_ms", "decision"),
 }
 TIMINGS = ("microphone_start_ms", "finalization_ms", "stop_to_inference_ms", "load_wait_ms", "request_ms",
            "stop_to_dispatch_ms", "stop_to_formatted_text_ms", "duration_ms", "trailing_quiet_ms")
@@ -104,6 +104,17 @@ def load_outcome(event):
     return "canceled" if event.get("error") == "Canceled" else "failed"
 
 
+def event_dictation_id(event):
+    """Return the dictation or session identifier on an event, or None."""
+    identifier = event.get("dictation")
+    return event.get("session_id") if identifier is None else identifier
+
+
+def row_key(event, identifier):
+    """Composite join key preventing sequential per-PID session IDs from colliding across builds/restarts."""
+    return (event.get("build"), event.get("process_pid"), identifier)
+
+
 def load_dictation(event, rows):
     """The dictation a model_load belongs to: the one it names, else the one it began in.
 
@@ -112,14 +123,18 @@ def load_dictation(event, rows):
     ID is its start in Unix milliseconds. `ts` is cut to the millisecond, so the start can read
     up to 1 ms early.
     """
-    if "dictation" in event:
-        return event["dictation"]
+    named = event_dictation_id(event)
+    if named is not None:
+        return named
     try:
         began = datetime.fromisoformat(event["ts"].replace("Z", "+00:00")).timestamp() * 1000 - event["load_ms"]
     except (KeyError, TypeError, ValueError):
         return None
+    ev_build = event.get("build")
+    ev_pid = event.get("process_pid")
     return next((row["dictation"] for row in rows
-                 if row["dictation"] - 1 <= began <= row["dictation"] + (row.get("duration_ms") or 0)), None)
+                 if row.get("build") == ev_build and row.get("process_pid") == ev_pid
+                 and row["dictation"] - 1 <= began <= row["dictation"] + (row.get("duration_ms") or 0)), None)
 
 
 def preview_schedule(row):
@@ -168,17 +183,20 @@ def add_delivery_timings(row, event):
 
 
 def dictation_rows(events):
-    """One row per dictation ID, in log order. `outcome` is None until the closing event."""
+    """One row per `(build, process_pid, dictation/session_id)`, in log order. `outcome` is None until closing."""
     rows = {}
     for event in events:
         kind = event["event"]
-        identifier = load_dictation(event, rows.values()) if kind == "model_load" else event.get("dictation")
+        identifier = load_dictation(event, rows.values()) if kind == "model_load" else event_dictation_id(event)
         if identifier is None:
             continue
-        row = rows.setdefault(identifier, {
+        key = row_key(event, identifier)
+        row = rows.setdefault(key, {
             "dictation": identifier, "ts": event["ts"], "build": event.get("build"),
             "version": event.get("version"), "outcome": None, "phase": None, "error": None,
             "failed_steps": [], "cold": False})
+        if (pid := event.get("process_pid")) is not None:
+            row.setdefault("process_pid", pid)
         if profile := event.get("speech_profile"):
             row.setdefault("speech_profile", profile)
         if kind == "dictation":
@@ -411,17 +429,25 @@ def trace(lines, which):
     rows = dictation_rows(events)
     if not rows:
         raise ValueError("no stamped dictations in the log")
+    target_key = None
     if which == "last":
-        identifier = rows[-1]["dictation"]
+        target = rows[-1]
+        identifier = target["dictation"]
+        target_key = (target.get("build"), target.get("process_pid"), identifier)
     elif which == "slowest":
         # A delivery that failed or was canceled logs the field too, and it is not a slow dictation.
         delivered = [row for row in rows if row["outcome"] == "delivered"]
         if not delivered:
             raise ValueError("no delivered dictations in the log")
-        identifier = max(delivered, key=lambda row: row.get("stop_to_dispatch_ms") or 0)["dictation"]
+        target = max(delivered, key=lambda row: row.get("stop_to_dispatch_ms") or 0)
+        identifier = target["dictation"]
+        target_key = (target.get("build"), target.get("process_pid"), identifier)
     else:
         identifier = int(which)
-    found = [event for event in events if event.get("dictation") == identifier]
+    if target_key is not None:
+        found = [event for event in events if row_key(event, event_dictation_id(event)) == target_key]
+    else:
+        found = [event for event in events if event_dictation_id(event) == identifier]
     if not found:
         raise ValueError(f"no events for dictation {identifier}")
     return found

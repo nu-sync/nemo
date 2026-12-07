@@ -60,21 +60,23 @@ _KERNEL_CACHE: dict[str, Any] = {}
 
 
 class FastKVCache:
-    """Zero-allocation prefill KV cache; only pre-allocates 256-step slabs on continuation."""
+    """Zero-allocation prefill KV cache; grows progressively (32 -> 128 -> 256) on continuation."""
 
     step = 256
+    _step_schedule = (32, 128, 256)
 
     def __init__(self) -> None:
         self.keys: mx.array | None = None
         self.values: mx.array | None = None
         self.offset: int = 0
+        self._grow_count: int = 0
 
     def update_and_fetch(
         self, keys: mx.array, values: mx.array
     ) -> tuple[mx.array, mx.array]:
         seq_len = int(keys.shape[2])
         if self.keys is None:
-            # Zero-copy prefill/verify: avoids 16x mx.zeros(256) + 16x scatter writes on verify hits.
+            # Zero-copy prefill/verify: avoids 16x mx.zeros + 16x scatter writes on verify hits.
             self.keys = keys
             self.values = values
             self.offset = seq_len
@@ -86,8 +88,12 @@ class FastKVCache:
         if new_offset > cap:
             b, n_kv_heads, _, k_dim = keys.shape
             v_dim = values.shape[3]
-            n_steps = (self.step + new_offset - cap - 1) // self.step
-            pad_len = n_steps * self.step
+            cur_step = self._step_schedule[
+                min(self._grow_count, len(self._step_schedule) - 1)
+            ]
+            self._grow_count += 1
+            n_steps = (cur_step + new_offset - cap - 1) // cur_step
+            pad_len = n_steps * cur_step
             new_k = mx.zeros((b, n_kv_heads, pad_len, k_dim), keys.dtype)
             new_v = mx.zeros((b, n_kv_heads, pad_len, v_dim), values.dtype)
             if prev < cap:
@@ -161,6 +167,18 @@ def supports_m5_nax() -> bool:
     if _MPP_SUPPORTED_CACHE is not None:
         return _MPP_SUPPORTED_CACHE
     try:
+        from . import cohere_kernels
+
+        cached_probe = getattr(cohere_kernels, "has_metal4_nax", None)
+        if callable(cached_probe):
+            _MPP_SUPPORTED_CACHE = bool(cached_probe())
+            return _MPP_SUPPORTED_CACHE
+        if getattr(cohere_kernels, "_NAX_SUPPORT_CACHE", None) is not None:
+            _MPP_SUPPORTED_CACHE = bool(cohere_kernels._NAX_SUPPORT_CACHE)
+            return _MPP_SUPPORTED_CACHE
+    except Exception:
+        pass
+    try:
         info = mx.device_info()
         arch = str(info.get("architecture", ""))
         m = re.search(r"applegpu_g(\d+)", arch)
@@ -203,11 +221,13 @@ def _nax_i8_kernel(*, add_res: bool = False, bm: int = 32, bn: int = 64, nsg: in
     key = f"nax_i8_{bm}x{bn}_sg{nsg}_res{int(add_res)}"
 
     def _build():
-        store_expr = (
-            "out_ptr[gr * N + gc] = bfloat(fma(acc[i], scales[gc], float(res[gr * N + gc])));"
-            if add_res
-            else "out_ptr[gr * N + gc] = bfloat(acc[i] * scales[gc]);"
-        )
+        if add_res:
+            epi_expr = (
+                "Dout[i] = (gr < M && gc < N) ? "
+                "bfloat(fma(acc[i], scales[gc], float(res[int64_t(gr) * N + gc]))) : bfloat(0.0f);"
+            )
+        else:
+            epi_expr = "Dout[i] = (gc < N) ? bfloat(acc[i] * scales[gc]) : bfloat(0.0f);"
         in_names = ["x", "res", "wq", "scales"] if add_res else ["x", "wq", "scales"]
         src = f"""
         constexpr int BM = {bm};
@@ -242,16 +262,28 @@ def _nax_i8_kernel(*, add_res: bool = False, bm: int = 32, bn: int = 64, nsg: in
         auto acc = mm.get_destination_cooperative_tensor<decltype(sA), decltype(sB), float>();
         mm.run(sA, sB, acc);
 
+        auto Dout = mm.get_destination_cooperative_tensor<decltype(sA), decltype(sB), bfloat>();
         #pragma clang loop unroll(full)
         for (uint16_t i = 0; i < acc.get_capacity(); ++i) {{
             if (acc.is_valid_element(i)) {{
                 auto idx = acc.get_multidimensional_index(i);
                 int gr = m0 + idx[1];
                 int gc = n0 + idx[0];
-                if (gr < M && gc < N) {{
-                    {store_expr}
-                }}
+                {epi_expr}
             }}
+        }}
+        const int rows = min(BM, M - m0);
+        const int cols = min(BN, N - n0);
+        auto tY = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+            out_ptr + int64_t(m0) * N + n0,
+            dextents<int32_t, 2>(cols, rows),
+            metal::array<int32_t, 2>{{1, N}}
+        );
+        if (rows == BM && cols == BN) {{
+            auto d = tY.template slice<BN, BM>(0, 0);
+            Dout.store(d);
+        }} else {{
+            Dout.store(tY);
         }}
         """
         return mx.fast.metal_kernel(
@@ -547,11 +579,11 @@ def _i8_gemv_plain_kernel():
 
 
 def _fused_qkv_norm_rope_kernel(
-    heads: int, kv_heads: int, head_dim: int, eps: float, rope_theta: float
+    heads: int, kv_heads: int, head_dim: int, eps: float
 ):
     assert head_dim == 128, "fused_qkv_norm_rope expects head_dim=128"
     total_heads = heads + 2 * kv_heads
-    key = f"qkv_nr_{heads}_{kv_heads}_{head_dim}_{eps:.12e}_{rope_theta:.1f}"
+    key = f"qkv_nr_{heads}_{kv_heads}_{head_dim}_{eps:.12e}"
 
     def _build():
         in_stride = total_heads * head_dim
@@ -584,10 +616,11 @@ def _fused_qkv_norm_rope_kernel(
             float ny0 = float(bfloat(y0 * inv_rms * float(nw[i0 + 64])));
             float ny1 = float(bfloat(y1 * inv_rms * float(nw[i1 + 64])));
 
-            float freq0 = float(pos) * pow({rope_theta:.1f}f, -float(i0) * (1.0f / 64.0f));
-            float freq1 = float(pos) * pow({rope_theta:.1f}f, -float(i1) * (1.0f / 64.0f));
-            float c0 = cos(freq0), s0 = sin(freq0);
-            float c1 = cos(freq1), s1 = sin(freq1);
+            float freq0 = float(pos) * inv_freq[i0];
+            float freq1 = float(pos) * inv_freq[i1];
+            float c0, c1;
+            float s0 = metal::sincos(freq0, c0);
+            float s1 = metal::sincos(freq1, c1);
 
             bfloat rx0 = bfloat(nx0 * c0 - ny0 * s0);
             bfloat ry0 = bfloat(ny0 * c0 + nx0 * s0);
@@ -611,7 +644,7 @@ def _fused_qkv_norm_rope_kernel(
         """
         return mx.fast.metal_kernel(
             name=f"nemo_dec_qkv_nr_{heads}_{kv_heads}",
-            input_names=["qkv", "q_nw", "k_nw", "offset_arr"],
+            input_names=["qkv", "q_nw", "k_nw", "inv_freq", "offset_arr"],
             output_names=["q_out", "k_out", "v_out"],
             header=_HDR_STD,
             source=src,
@@ -917,6 +950,7 @@ class TokenizerEditTables:
     def __init__(self, tokenizer: Any | None):
         self.sent_end_ids: frozenset[int] = frozenset()
         self.punct_ids: frozenset[int] = frozenset()
+        self.word_start_ids: frozenset[int] = frozenset()
         self.lower_to_cap: dict[int, int] = {}
         self.cap_to_lower: dict[int, int] = {}
         if tokenizer is None:
@@ -924,6 +958,7 @@ class TokenizerEditTables:
         vocab: dict[str, int] = tokenizer.get_vocab()
         sent_end: set[int] = set()
         punct: set[int] = set()
+        word_start: set[int] = set()
         for piece, tid in vocab.items():
             if piece.startswith("<|") and piece.endswith("|>"):
                 continue
@@ -936,6 +971,8 @@ class TokenizerEditTables:
                     sent_end.add(tid)
                 continue
             prefix = "\u2581" if piece.startswith("\u2581") else ""
+            if prefix:
+                word_start.add(tid)
             body = piece[1:] if prefix else piece
             # Never lowercase standalone English pronoun "I".
             if body and body[0].islower() and piece != "\u2581i":
@@ -950,6 +987,7 @@ class TokenizerEditTables:
                     self.lower_to_cap[tid] = cap_id
         self.sent_end_ids = frozenset(sent_end)
         self.punct_ids = frozenset(punct)
+        self.word_start_ids = frozenset(word_start)
 
 
 def propose_high_confidence_suffix(
@@ -957,6 +995,8 @@ def propose_high_confidence_suffix(
     draft: Sequence[int],
     cursor: int,
     tables: TokenizerEditTables | None,
+    *,
+    allow_substitution: bool = False,
 ) -> tuple[list[int], int] | None:
     """Propose an immediate high-confidence repair suffix (after `next_tok_id`) with 0 probe steps.
 
@@ -970,6 +1010,7 @@ def propose_high_confidence_suffix(
 
     punct_ids = tables.punct_ids if tables is not None else frozenset()
     sent_end_ids = tables.sent_end_ids if tables is not None else frozenset()
+    word_start_ids = tables.word_start_ids if tables is not None else frozenset()
     lower_to_cap = tables.lower_to_cap if tables is not None else {}
     cap_to_lower = tables.cap_to_lower if tables is not None else {}
 
@@ -1021,6 +1062,33 @@ def propose_high_confidence_suffix(
             mapped = nxt_tok
         return [mapped, *draft[cursor + 2 :]], cursor + 1
 
+    # Rule 5: Case-only flip without punctuation change (e.g., "apple" <-> "Apple").
+    if (
+        lower_to_cap.get(draft[cursor]) == next_tok_id
+        or cap_to_lower.get(draft[cursor]) == next_tok_id
+    ):
+        if draft_len - (cursor + 1) >= _MIN_REPAIR_SUFFIX:
+            return list(draft[cursor + 1 :]), cursor + 1
+        return None
+
+    # Rule 6: 1-to-1 word substitution (e.g., "their" -> "there", "in" -> "on") at a clean
+    # word/punctuation boundary when `next_tok_id` is not a distant anchor later in the window.
+    if (
+        allow_substitution
+        and draft_len - (cursor + 1) >= _MIN_REPAIR_SUFFIX
+        and next_tok_id not in punct_ids
+        and draft[cursor] not in punct_ids
+    ):
+        nxt_tok = draft[cursor + 1]
+        aligned_boundary = (
+            not word_start_ids
+            or nxt_tok in word_start_ids
+            or nxt_tok in punct_ids
+        )
+        anchor_hi = min(draft_len, cursor + 1 + _ANCHOR_WINDOW)
+        if aligned_boundary and next_tok_id not in draft[cursor + 1 : anchor_hi]:
+            return list(draft[cursor + 1 :]), cursor + 1
+
     return None
 
 
@@ -1049,6 +1117,10 @@ class OptimizedDecoderBackend(nn.Module):
         self.scale = self.head_dim**-0.5
         self.eps = float(c.rms_norm_eps)
         self.rope_theta = float(c.rope_parameters["rope_theta"])
+        self.rope_inv_freq = (
+            self.rope_theta
+            ** (-2.0 * mx.arange(0, self.head_dim // 2, dtype=mx.float32) / self.head_dim)
+        ).astype(mx.float32)
         self.use_fused_metal = (
             self.head_dim == 128 and (self.heads + 2 * self.kv_heads) <= 32
         )
@@ -1102,7 +1174,7 @@ class OptimizedDecoderBackend(nn.Module):
         b, t, _ = qkv.shape
         if self.use_fused_metal and b == 1 and t > 0:
             kern, tg = _fused_qkv_norm_rope_kernel(
-                self.heads, self.kv_heads, self.head_dim, self.eps, self.rope_theta
+                self.heads, self.kv_heads, self.head_dim, self.eps
             )
             off_arr = (
                 offset.reshape(1)
@@ -1110,7 +1182,7 @@ class OptimizedDecoderBackend(nn.Module):
                 else mx.array([int(offset)], dtype=mx.int32)
             )
             return kern(
-                inputs=[qkv, ld.sq_norm_w, ld.sk_norm_w, off_arr],
+                inputs=[qkv, ld.sq_norm_w, ld.sk_norm_w, self.rope_inv_freq, off_arr],
                 grid=(t * tg, 1, 1),
                 threadgroup=(tg, 1, 1),
                 output_shapes=[
@@ -1235,35 +1307,50 @@ class OptimizedDecoderBackend(nn.Module):
         x = self.embed_tokens(ids)
         is_nax = self.mode == "nax_i8"
         is_m1_nax = is_nax and b == 1 and t == 1
+        base_offset = cache[0]["self"].offset
+        shared_off_arr = (
+            mx.array([int(base_offset)], dtype=mx.int32)
+            if (self.use_fused_metal and b == 1 and t > 0)
+            else None
+        )
 
         for ld, layer_cache in zip(self.layers, cache):
             kv = layer_cache["self"]
             offset = kv.offset
+            rope_off: int | mx.array = (
+                shared_off_arr
+                if (shared_off_arr is not None and offset == base_offset)
+                else offset
+            )
             ck, cv = layer_cache["cross"]
 
             if is_m1_nax:
                 qkv = ld.qkv_proj.rmsnorm_m1(x, ld.in_norm_w, self.eps)
-                q, k, v = self._apply_qkv_norm_rope(qkv, ld, offset)
+                q, k, v = self._apply_qkv_norm_rope(qkv, ld, rope_off)
                 k, v = kv.update_and_fetch(k, v)
                 y = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=None)
-                x = ld.so_proj.add_residual_m1(y.transpose(0, 2, 1, 3).reshape(1, 1, -1), x)
+                x = ld.so_proj.add_residual_m1(y.reshape(1, 1, -1), x)
 
                 cq_raw = ld.cq_proj.rmsnorm_m1(x, ld.post_norm_w, self.eps)
                 cq = self._apply_cq_norm_transpose(cq_raw, ld)
                 cy = mx.fast.scaled_dot_product_attention(
                     cq, ck, cv, scale=self.scale, mask=cross_mask
                 )
-                x = ld.co_proj.add_residual_m1(cy.transpose(0, 2, 1, 3).reshape(1, 1, -1), x)
+                x = ld.co_proj.add_residual_m1(cy.reshape(1, 1, -1), x)
 
                 mid = ld.gate_up.rmsnorm_swiglu_m1(x, ld.fin_norm_w, self.eps)
                 x = ld.down_proj.add_residual_m1(mid, x)
             else:
                 h = mx.fast.rms_norm(x, ld.in_norm_w, self.eps)
                 qkv = ld.qkv_proj(h)
-                q, k, v = self._apply_qkv_norm_rope(qkv, ld, offset)
+                q, k, v = self._apply_qkv_norm_rope(qkv, ld, rope_off)
                 k, v = kv.update_and_fetch(k, v)
                 y = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask)
-                y_flat = y.transpose(0, 2, 1, 3).reshape(b, t, -1)
+                y_flat = (
+                    y.reshape(b, 1, -1)
+                    if t == 1
+                    else y.transpose(0, 2, 1, 3).reshape(b, t, -1)
+                )
                 x = ld.so_proj.add_residual(y_flat, x) if is_nax else x + ld.so_proj(y_flat)
 
                 h = mx.fast.rms_norm(x, ld.post_norm_w, self.eps)
@@ -1271,7 +1358,11 @@ class OptimizedDecoderBackend(nn.Module):
                 cy = mx.fast.scaled_dot_product_attention(
                     cq, ck, cv, scale=self.scale, mask=cross_mask
                 )
-                cy_flat = cy.transpose(0, 2, 1, 3).reshape(b, t, -1)
+                cy_flat = (
+                    cy.reshape(b, 1, -1)
+                    if t == 1
+                    else cy.transpose(0, 2, 1, 3).reshape(b, t, -1)
+                )
                 x = ld.co_proj.add_residual(cy_flat, x) if is_nax else x + ld.co_proj(cy_flat)
 
                 h = mx.fast.rms_norm(x, ld.fin_norm_w, self.eps)
@@ -1320,7 +1411,7 @@ class OptimizedDecoderBackend(nn.Module):
         mx.eval(state)
 
         qkv_nr_kern, qkv_nr_tg = _fused_qkv_norm_rope_kernel(
-            self.heads, self.kv_heads, self.head_dim, self.eps, self.rope_theta
+            self.heads, self.kv_heads, self.head_dim, self.eps
         )
         kv_arange = mx.arange(max_kv, dtype=mx.int32)[None, None, None, :]
         mx.eval(kv_arange)
@@ -1340,7 +1431,7 @@ class OptimizedDecoderBackend(nn.Module):
             for i, ld in enumerate(self.layers):
                 qkv = ld.qkv_proj(mx.fast.rms_norm(x, ld.in_norm_w, self.eps))
                 q, k, v = qkv_nr_kern(
-                    inputs=[qkv, ld.sq_norm_w, ld.sk_norm_w, pos1],
+                    inputs=[qkv, ld.sq_norm_w, ld.sk_norm_w, self.rope_inv_freq, pos1],
                     grid=(qkv_nr_tg, 1, 1),
                     threadgroup=(qkv_nr_tg, 1, 1),
                     output_shapes=[
@@ -1357,7 +1448,7 @@ class OptimizedDecoderBackend(nn.Module):
                 y = mx.fast.scaled_dot_product_attention(
                     q, sk, sv, scale=self.scale, mask=self_mask
                 )
-                x = x + ld.so_proj(y.transpose(0, 2, 1, 3).reshape(1, 1, -1))
+                x = x + ld.so_proj(y.reshape(1, 1, -1))
                 cq_raw = ld.cq_proj(mx.fast.rms_norm(x, ld.post_norm_w, self.eps))
                 cq = mx.fast.rms_norm(
                     cq_raw.reshape(1, 1, self.heads, self.head_dim),
@@ -1367,7 +1458,7 @@ class OptimizedDecoderBackend(nn.Module):
                 cy = mx.fast.scaled_dot_product_attention(
                     cq, cks[i], cvs[i], scale=self.scale, mask=cross_mask
                 )
-                x = x + ld.co_proj(cy.transpose(0, 2, 1, 3).reshape(1, 1, -1))
+                x = x + ld.co_proj(cy.reshape(1, 1, -1))
                 gu = ld.gate_up(mx.fast.rms_norm(x, ld.fin_norm_w, self.eps))
                 g, u = mx.split(gu, 2, axis=-1)
                 x = x + ld.down_proj(nn.silu(g) * u)
@@ -1510,29 +1601,36 @@ class OptimizedDecoderBackend(nn.Module):
         cursor = draft_cursor
         step = 0
         hit_eos = False
-
-        # Smart EOS guard on sentence-ending punctuation at tail end: avoid queueing a wasted
-        # speculative post-EOS GPU step when `seed_tok_id` is `.`/`?`/`!` (saves ~0.75 ms on tail1!).
-        if (
-            draft is None
-            and seed_tok_id in sent_end_ids
-            and run_limit > 1
-        ):
-            tok = int(next_tok.item())
-            if tok == eos_id:
-                hit_eos = True
-                if use_compiled:
-                    self._sync_static_kv_back_to_cache(cache, base_offset + step_count)
-                return accepted, None
-            accepted.append(tok)
-            step += 1
-            if step < run_limit:
-                next_tok = _run_step(mx.array([tok], dtype=mx.int32))
-                mx.async_eval(next_tok)
+        prev_tok_id = seed_tok_id
 
         while step < run_limit:
             if check is not None:
                 check()
+            # Smart post-EOS guard on sentence-ending punctuation (both at step==0 and in-loop):
+            # avoid queueing a wasted speculative post-EOS M=1 GPU step after `.`/`?`/`!`.
+            guard_eos = (
+                prev_tok_id in sent_end_ids
+                and (
+                    draft is None
+                    or repair_budget <= 0
+                    or draft_len - cursor < _MIN_REPAIR_SUFFIX + 2
+                )
+            )
+            if guard_eos:
+                tok = int(next_tok.item())
+                if tok == eos_id:
+                    hit_eos = True
+                    break
+                accepted.append(tok)
+                step += 1
+                prev_tok_id = tok
+                if draft is not None:
+                    cursor = min(draft_len, cursor + 1)
+                if step < run_limit:
+                    next_tok = _run_step(mx.array([tok], dtype=mx.int32))
+                    mx.async_eval(next_tok)
+                continue
+
             has_more = step + 1 < run_limit
             if has_more:
                 after_tok = _run_step(next_tok)
@@ -1543,6 +1641,7 @@ class OptimizedDecoderBackend(nn.Module):
                 break
             accepted.append(tok)
             step += 1
+            prev_tok_id = tok
 
             # Free 2-gram anchor check using the already-in-flight pipelined `after_tok`!
             if (
@@ -1567,6 +1666,7 @@ class OptimizedDecoderBackend(nn.Module):
                         break
                     accepted.append(tok2)
                     step += 1
+                    prev_tok_id = tok2
                     if draft[hit_j + 1] == tok2 and step < remaining:
                         if use_compiled:
                             self._sync_static_kv_back_to_cache(cache, base_offset + step_count)
@@ -1619,7 +1719,7 @@ def decode_greedy_optimized(
     model: Any,
     backend: OptimizedDecoderBackend,
     memory: mx.array,
-    valid: mx.array,
+    valid: mx.array | None,
     prompt_ids: Sequence[int],
     *,
     max_tokens: int = 1024,
@@ -1669,7 +1769,7 @@ def verify_and_continue_optimized(
     model: Any,
     backend: OptimizedDecoderBackend,
     memory: mx.array,
-    valid: mx.array,
+    valid: mx.array | None,
     prompt_ids: Sequence[int],
     draft_token_ids: Sequence[int],
     *,
@@ -1780,7 +1880,13 @@ def verify_and_continue_optimized(
             check()
 
         proposal = (
-            propose_high_confidence_suffix(next_tok_id, draft, cursor, backend.edit_tables)
+            propose_high_confidence_suffix(
+                next_tok_id,
+                draft,
+                cursor,
+                backend.edit_tables,
+                allow_substitution=True,
+            )
             if repairs_left > 0
             else None
         )

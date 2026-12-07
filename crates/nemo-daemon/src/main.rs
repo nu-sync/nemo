@@ -54,7 +54,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tao::{
-    event::{Event as TaoEvent, WindowEvent},
+    event::{Event as TaoEvent, StartCause, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
     platform::macos::{ActivationPolicy, EventLoopExtMacOS},
 };
@@ -274,6 +274,69 @@ enum DaemonEvent {
     DownloadProgress(u8),
     DownloadFinished(Result<(), String>),
     Quit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EventUiImpact {
+    hotkey: bool,
+    menu: bool,
+    overlay: bool,
+    prefs: bool,
+}
+
+impl EventUiImpact {
+    const ALL: Self = Self {
+        hotkey: true,
+        menu: true,
+        overlay: true,
+        prefs: true,
+    };
+
+    const NONE: Self = Self {
+        hotkey: false,
+        menu: false,
+        overlay: false,
+        prefs: false,
+    };
+}
+
+/// Classify which UI/monitor surfaces a `DaemonEvent` can possibly affect so
+/// high-frequency `DraftEvent`s (2–3×/s during speech) and read-only control queries
+/// skip menu-snapshot allocations, `last_dictation` lock probes, and prefs refreshes.
+fn classify_daemon_event_impact(ev: &DaemonEvent) -> EventUiImpact {
+    match ev {
+        DaemonEvent::Engine(EngineEvent::Draft { .. }) => EventUiImpact {
+            hotkey: false,
+            menu: false,
+            overlay: true,
+            prefs: false,
+        },
+        DaemonEvent::DownloadProgress(_) => EventUiImpact {
+            hotkey: false,
+            menu: false,
+            overlay: false,
+            prefs: true,
+        },
+        DaemonEvent::Control(req) => match req.command {
+            ControlCommand::Identity
+            | ControlCommand::Status
+            | ControlCommand::StatusJson
+            | ControlCommand::UpgradeStatus { .. }
+            | ControlCommand::Unknown(_) => EventUiImpact::NONE,
+            _ => EventUiImpact::ALL,
+        },
+        _ => EventUiImpact::ALL,
+    }
+}
+
+/// Only run overlay animation ticks and permission-recheck deadlines on timer wakes
+/// (`ResumeTimeReached`) or once per event-loop turn (`MainEventsCleared`), avoiding
+/// redundant `Instant::now()` / tick evaluations on every low-level `TaoEvent`.
+fn should_run_loop_timers<T>(event: &TaoEvent<'_, T>) -> bool {
+    matches!(
+        event,
+        TaoEvent::MainEventsCleared | TaoEvent::NewEvents(StartCause::ResumeTimeReached { .. })
+    )
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
@@ -862,6 +925,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
     let mut auto_relaunched_for_paste = false;
 
     event_loop.run(move |event, window_target, control_flow| {
+        let run_timers = should_run_loop_timers(&event);
         let ensure_prefs_show = |prefs: &mut Option<PreferencesWindow>, pane: Pane| {
             if prefs.is_none() {
                 let prefs_proxy = proxy.clone();
@@ -896,6 +960,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
             TaoEvent::UserEvent(daemon_ev) => {
                 let mut should_quit = false;
                 let mut should_relaunch = false;
+                let mut impact = classify_daemon_event_impact(&daemon_ev);
 
                 match daemon_ev {
                     DaemonEvent::Hotkey(HotkeyAction::Toggle) => match state.activity() {
@@ -1624,6 +1689,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                         }
                     }
                     DaemonEvent::AccessibilityChanged => {
+                        overlay.refresh_reduce_motion();
                         permission_recheck.arm(Instant::now());
                         let granted_edge = sync_permissions_and_hotkey(
                             &mut observed_perms,
@@ -1665,6 +1731,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                         );
                     }
                     DaemonEvent::PermissionsRefresh => {
+                        overlay.refresh_reduce_motion();
                         let granted_edge = sync_permissions_and_hotkey(
                             &mut observed_perms,
                             &mut hotkey_monitor,
@@ -1799,7 +1866,9 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                         EngineEvent::Draft {
                             session_id, text, ..
                         } => {
-                            let _ = state.on_draft(session_id, text);
+                            if !state.on_draft(session_id, text) {
+                                impact.overlay = false;
+                            }
                         }
                         EngineEvent::Delivered {
                             session_id,
@@ -1929,36 +1998,44 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                     return;
                 }
 
-                if let Some(mon) = hotkey_monitor.as_ref() {
+                if impact.hotkey
+                    && let Some(mon) = hotkey_monitor.as_ref()
+                {
                     mon.set_cancel_active(state.cancel_hotkey_active());
                 }
 
-                let next_menu = build_menu_snapshot(
-                    &state,
-                    engine_loaded,
-                    last_dictation.is_available(),
-                    &settings,
-                    &inputs,
-                    can_relaunch,
-                    observed_perms.needs_relaunch_for_paste(),
-                    status_note.as_deref(),
-                );
-                let _ = tray.apply(&next_menu);
-
-                if state.activity() == Activity::Recording {
-                    recording_started_at.get_or_insert_with(Instant::now);
-                } else {
-                    recording_started_at = None;
+                if impact.menu {
+                    let next_menu = build_menu_snapshot(
+                        &state,
+                        engine_loaded,
+                        last_dictation.is_available(),
+                        &settings,
+                        &inputs,
+                        can_relaunch,
+                        observed_perms.needs_relaunch_for_paste(),
+                        status_note.as_deref(),
+                    );
+                    let _ = tray.apply(&next_menu);
                 }
 
-                let next_overlay = OverlaySnapshot::from_state(
-                    state.activity(),
-                    settings.show_live_draft,
-                    state.latest_draft(),
-                );
-                let _ = overlay.apply(&next_overlay);
+                if impact.overlay {
+                    if state.activity() == Activity::Recording {
+                        recording_started_at.get_or_insert_with(Instant::now);
+                    } else {
+                        recording_started_at = None;
+                    }
 
-                if let Some(p) = prefs.as_ref() {
+                    let next_overlay = OverlaySnapshot::from_state(
+                        state.activity(),
+                        settings.show_live_draft,
+                        state.latest_draft(),
+                    );
+                    let _ = overlay.apply(&next_overlay);
+                }
+
+                if impact.prefs
+                    && let Some(p) = prefs.as_ref()
+                {
                     if p.is_visible(Pane::Setup) {
                         let setup_snap = build_setup_snapshot(
                             observed_perms,
@@ -1986,15 +2063,19 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
             _ => {}
         }
 
+        if !run_timers {
+            return;
+        }
+
         // Bounded TCC lag follow-up after `com.apple.accessibility.api` (returns to Wait after 1 s).
-        if permission_recheck.poll_due(Instant::now()) {
+        let now = Instant::now();
+        if permission_recheck.poll_due(now) {
             let _ = proxy.send_event(DaemonEvent::PermissionsRefresh);
         }
 
-        // Active-only overlay tick (60 fps during transitions / Clean Dissolve, 30 fps steady).
+        // Active-only overlay tick (60 fps during transitions / Clean Dissolve, 25 fps steady).
         // When settled in Idle/Hidden with no bounded recheck armed, park indefinitely in ControlFlow::Wait.
         if let Some(interval) = overlay.tick_interval() {
-            let now = Instant::now();
             if next_overlay_tick.is_none_or(|deadline| now >= deadline) {
                 let elapsed = recording_started_at
                     .map(|started| now.saturating_duration_since(started))
@@ -2539,5 +2620,59 @@ mod tests {
             .map(|b| format!("{b:02x}"))
             .collect();
         assert_eq!(sha256_file(&path).unwrap(), expected);
+    }
+
+    #[test]
+    fn draft_events_skip_menu_hotkey_and_prefs_rebuilds() {
+        let draft_ev = DaemonEvent::Engine(EngineEvent::Draft {
+            session_id: 1,
+            revision: 3,
+            text: "Move the review to Thursday".into(),
+        });
+        assert_eq!(
+            classify_daemon_event_impact(&draft_ev),
+            EventUiImpact {
+                hotkey: false,
+                menu: false,
+                overlay: true,
+                prefs: false,
+            }
+        );
+
+        let progress_ev = DaemonEvent::DownloadProgress(42);
+        assert_eq!(
+            classify_daemon_event_impact(&progress_ev),
+            EventUiImpact {
+                hotkey: false,
+                menu: false,
+                overlay: false,
+                prefs: true,
+            }
+        );
+
+        let toggle_ev = DaemonEvent::Hotkey(HotkeyAction::Toggle);
+        assert_eq!(classify_daemon_event_impact(&toggle_ev), EventUiImpact::ALL);
+
+        let loaded_ev = DaemonEvent::Engine(EngineEvent::Loaded { load_ms: 1200.0 });
+        assert_eq!(classify_daemon_event_impact(&loaded_ev), EventUiImpact::ALL);
+    }
+
+    #[test]
+    fn loop_timers_only_run_on_resume_or_main_events_cleared() {
+        assert!(should_run_loop_timers::<DaemonEvent>(
+            &TaoEvent::MainEventsCleared
+        ));
+        assert!(!should_run_loop_timers::<DaemonEvent>(
+            &TaoEvent::RedrawEventsCleared
+        ));
+        assert!(!should_run_loop_timers::<DaemonEvent>(
+            &TaoEvent::NewEvents(StartCause::Init)
+        ));
+        assert!(!should_run_loop_timers::<DaemonEvent>(
+            &TaoEvent::NewEvents(StartCause::Poll)
+        ));
+        assert!(!should_run_loop_timers::<DaemonEvent>(
+            &TaoEvent::UserEvent(DaemonEvent::Hotkey(HotkeyAction::Toggle))
+        ));
     }
 }

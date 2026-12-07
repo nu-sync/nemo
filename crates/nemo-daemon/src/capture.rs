@@ -12,10 +12,10 @@
 //!   synchronously at Stop/Cancel/Shutdown), incoming frames are dropped immediately.
 //! - The CoreAudio error callback sets only a single `AtomicBool` (no `Mutex<Option<String>>`).
 //! - One persistent `nemo-audio-worker` thread lives for the lifetime of the daemon:
-//!   idle when not recording (zero wakeups), draining the SPSC ring every ~20 ms while
+//!   idle when not recording (zero wakeups), draining the SPSC ring every ~10 ms while
 //!   recording, running `StreamingResampler` (48->16 kHz vDSP FIR), tracking peak
 //!   silence & incremental CRC-32, streaming 50 ms `AUDIO_16K` deltas directly to the
-//!   engine worker, closing `cpal::Stream` AFTER handing off `StopTail` (so CoreAudio
+//!   engine worker, closing `cpal::Stream` AFTER handing off zero-copy `StopTail` (so CoreAudio
 //!   teardown ~18 ms never sits on the Stop-to-paste critical path), and then emitting
 //!   `AudioEvent::StreamClosed { receipt }`.
 
@@ -38,7 +38,7 @@ use nemo_audio::{
 use nemo_protocol::Crc32;
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
@@ -46,8 +46,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// 20 ms SPSC drain cadence while recording (wakes immediately on Stop/Cancel).
-const DRAIN_INTERVAL: Duration = Duration::from_millis(20);
+/// 10 ms SPSC drain cadence while recording (aligns 5 ticks = exact 50 ms stride, matching `nemo-replay`; wakes immediately on Stop/Cancel).
+const DRAIN_INTERVAL: Duration = Duration::from_millis(10);
 /// 50 ms streaming stride at 16 kHz mono (`AUDIO_16K` wire deltas).
 pub const STREAM_STRIDE_16K: usize = 800;
 /// SPSC ring capacity: 131,072 mono f32 samples (~2.7 s @ 48 kHz; power-of-two).
@@ -56,6 +56,25 @@ const SPSC_CAPACITY: usize = 131_072;
 const RT_STACK_CHUNK: usize = 512;
 /// Maximum single recording length (prevents unbounded memory growth if left open).
 const MAX_RECORDING_SECONDS: usize = 120;
+
+/// Real-time safe zero-copy push for mono `f32` CoreAudio buffers directly into `Producer<f32>`.
+///
+/// Guarantees: ZERO locks, ZERO heap allocations, ZERO intermediate stack copy, ZERO syscalls.
+#[inline]
+pub fn rt_push_f32_mono(
+    data: &[f32],
+    active: &AtomicBool,
+    producer: &Producer<f32>,
+    dropped: &AtomicU64,
+) {
+    if !active.load(Ordering::Acquire) || data.is_empty() {
+        return;
+    }
+    let pushed = producer.push_slice(data);
+    if pushed < data.len() {
+        dropped.fetch_add((data.len() - pushed) as u64, Ordering::Relaxed);
+    }
+}
 
 /// Real-time safe downmix & wait-free push into `nemo_audio::spsc::Producer<f32>`.
 ///
@@ -198,8 +217,17 @@ impl CoreAudioCapture {
         let channels = usize::from(supported.channels()).max(1);
         let config: cpal::StreamConfig = supported.clone().into();
 
-        let stream = match supported.sample_format() {
-            cpal::SampleFormat::F32 => build_rt_stream::<f32>(
+        let stream = match (supported.sample_format(), channels) {
+            (cpal::SampleFormat::F32, 1) => build_rt_stream_f32_mono(
+                &device,
+                &config,
+                producer,
+                active,
+                canceled,
+                dropped,
+                stream_error,
+            )?,
+            (cpal::SampleFormat::F32, _) => build_rt_stream::<f32>(
                 &device,
                 &config,
                 channels,
@@ -209,7 +237,7 @@ impl CoreAudioCapture {
                 dropped,
                 stream_error,
             )?,
-            cpal::SampleFormat::I16 => build_rt_stream::<i16>(
+            (cpal::SampleFormat::I16, _) => build_rt_stream::<i16>(
                 &device,
                 &config,
                 channels,
@@ -219,7 +247,7 @@ impl CoreAudioCapture {
                 dropped,
                 stream_error,
             )?,
-            cpal::SampleFormat::U16 => build_rt_stream::<u16>(
+            (cpal::SampleFormat::U16, _) => build_rt_stream::<u16>(
                 &device,
                 &config,
                 channels,
@@ -229,11 +257,39 @@ impl CoreAudioCapture {
                 dropped,
                 stream_error,
             )?,
-            fmt => bail!("Unsupported microphone sample format: {fmt}"),
+            (fmt, _) => bail!("Unsupported microphone sample format: {fmt}"),
         };
         stream.play().context("start CoreAudio input stream")?;
         Ok((sample_rate, stream))
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_rt_stream_f32_mono(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    producer: Producer<f32>,
+    active: Arc<AtomicBool>,
+    canceled: Arc<AtomicBool>,
+    dropped: Arc<AtomicU64>,
+    stream_error: Arc<AtomicBool>,
+) -> Result<cpal::Stream> {
+    let err_flag = Arc::clone(&stream_error);
+    let stream = device.build_input_stream(
+        config,
+        move |data: &[f32], _info: &cpal::InputCallbackInfo| {
+            // Strictly wait-free direct push with zero intermediate stack copy.
+            if !canceled.load(Ordering::Acquire) {
+                rt_push_f32_mono(data, &active, &producer, &dropped);
+            }
+        },
+        move |_err| {
+            // Strictly wait-free: single atomic store.
+            err_flag.store(true, Ordering::Release);
+        },
+        None,
+    )?;
+    Ok(stream)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -280,15 +336,43 @@ impl CaptureBackend for CoreAudioCapture {
         dropped: Arc<AtomicU64>,
         stream_error: Arc<AtomicBool>,
     ) -> std::result::Result<LiveStream, (anyhow::Error, RecordingPermit)> {
-        let inputs = match Inputs::current() {
+        // Fast path: reuse CoreAudio HAL device cache maintained by `DeviceChangeListener`
+        // to avoid synchronous HAL property enumeration on every dictation Start.
+        let inputs = match Inputs::cached_or_current() {
             Ok(inputs) => inputs,
             Err(err) => return Err((err, permit)),
         };
         let Some(mic) = inputs.resolve(selected) else {
-            return Err((
-                anyhow::anyhow!("No microphone available. Connect an input device"),
-                permit,
-            ));
+            Inputs::invalidate_cache();
+            let fresh = match Inputs::current() {
+                Ok(fresh) => fresh,
+                Err(err) => return Err((err, permit)),
+            };
+            let Some(fresh_mic) = fresh.resolve(selected) else {
+                return Err((
+                    anyhow::anyhow!("No microphone available. Connect an input device"),
+                    permit,
+                ));
+            };
+            return match Self::open_device_stream(
+                fresh_mic,
+                producer,
+                active,
+                canceled,
+                dropped,
+                stream_error,
+            ) {
+                Ok((sample_rate, stream)) => Ok(LiveStream::new(
+                    permit,
+                    sample_rate,
+                    fresh_mic.clone(),
+                    Box::new(stream),
+                )),
+                Err(err) => Err((
+                    err.context(format!("Could not open microphone {}", fresh_mic.name)),
+                    permit,
+                )),
+            };
         };
         match Self::open_device_stream(mic, producer, active, canceled, dropped, stream_error) {
             Ok((sample_rate, stream)) => Ok(LiveStream::new(
@@ -297,10 +381,14 @@ impl CaptureBackend for CoreAudioCapture {
                 mic.clone(),
                 Box::new(stream),
             )),
-            Err(err) => Err((
-                err.context(format!("Could not open microphone {}", mic.name)),
-                permit,
-            )),
+            Err(err) => {
+                // Invalidate cache so a disconnected device doesn't stay pinned for the next Start.
+                Inputs::invalidate_cache();
+                Err((
+                    err.context(format!("Could not open microphone {}", mic.name)),
+                    permit,
+                ))
+            }
         }
     }
 }
@@ -483,8 +571,10 @@ fn run_audio_worker(
     crate::set_thread_qos_user_interactive();
 
     let mut drain_buf: Vec<f32> = Vec::with_capacity(4096);
-    // Lazily allocated on Start so idle daemon holds zero audio capture memory.
+    // Lazily allocated on Start so idle daemon holds zero audio capture memory, and
+    // recycled from `EngineWorker` across back-to-back dictations (released on idle/unload).
     let mut full_16k: Vec<f32> = Vec::new();
+    let full_16k_pool: Arc<Mutex<Option<Vec<f32>>>> = Arc::new(Mutex::new(None));
     let mut recycled_ring: Option<(Producer<f32>, Consumer<f32>)> = None;
     let mut active: Option<ActiveSession> = None;
 
@@ -524,6 +614,9 @@ fn run_audio_worker(
                 let receipt = sess.stream.close();
                 recycled_ring = consumer.try_recycle();
                 full_16k = Vec::new();
+                if let Ok(mut slot) = full_16k_pool.lock() {
+                    *slot = None;
+                }
                 engine.send(EngineCmd::DiscardSession { session_id: sid });
                 on_event(AudioEvent::StreamError {
                     receipt,
@@ -538,6 +631,9 @@ fn run_audio_worker(
                 let receipt = sess.stream.close();
                 recycled_ring = consumer.try_recycle();
                 full_16k = Vec::new();
+                if let Ok(mut slot) = full_16k_pool.lock() {
+                    *slot = None;
+                }
                 engine.send(EngineCmd::DiscardSession { session_id: sid });
                 on_event(AudioEvent::StreamError {
                     receipt,
@@ -554,6 +650,7 @@ fn run_audio_worker(
                     &active_gate,
                     &mut drain_buf,
                     &mut full_16k,
+                    &full_16k_pool,
                     &engine,
                     &telemetry,
                     &on_event,
@@ -585,6 +682,13 @@ fn run_audio_worker(
                     let receipt = prev.stream.close();
                     recycled_ring = consumer.try_recycle();
                     on_event(AudioEvent::StreamClosed { receipt });
+                }
+                if full_16k.capacity() == 0
+                    && let Ok(mut slot) = full_16k_pool.lock()
+                    && let Some(mut pooled) = slot.take()
+                {
+                    pooled.clear();
+                    full_16k = pooled;
                 }
                 full_16k.clear();
                 if full_16k.capacity() < 16_000 * 16 {
@@ -719,6 +823,7 @@ fn run_audio_worker(
                             &active_gate,
                             &mut drain_buf,
                             &mut full_16k,
+                            &full_16k_pool,
                             &engine,
                             &telemetry,
                             &on_event,
@@ -733,6 +838,9 @@ fn run_audio_worker(
                 active_gate.store(false, Ordering::Release);
                 live_rms.store(0.0_f32.to_bits(), Ordering::Relaxed);
                 full_16k = Vec::new();
+                if let Ok(mut slot) = full_16k_pool.lock() {
+                    *slot = None;
+                }
                 drain_buf.clear();
                 engine.send(EngineCmd::CancelSession { session_id });
                 if let Some(sess) = active.take() {
@@ -744,6 +852,9 @@ fn run_audio_worker(
             }
             AudioCmd::Shutdown => {
                 active_gate.store(false, Ordering::Release);
+                if let Ok(mut slot) = full_16k_pool.lock() {
+                    *slot = None;
+                }
                 if let Some(sess) = active.take() {
                     let _receipt = sess.stream.close();
                 }
@@ -797,6 +908,7 @@ fn finalize_session(
     active_gate: &AtomicBool,
     drain_buf: &mut Vec<f32>,
     full_16k: &mut Vec<f32>,
+    full_16k_pool: &Arc<Mutex<Option<Vec<f32>>>>,
     engine: &EngineWorkerHandle,
     telemetry: &Telemetry,
     on_event: &Arc<dyn Fn(AudioEvent) + Send + Sync>,
@@ -865,18 +977,21 @@ fn finalize_session(
         return consumer.try_recycle();
     }
 
-    let tail = full_16k[sess.sent_offset..].to_vec();
     let total_samples = full_16k.len() as u64;
+    let tail_offset = sess.sent_offset.min(full_16k.len());
     let crc32 = sess.crc.finalize();
-    // Move `full_16k` with zero copy and restore capacity lazily on next Start.
+    // Move `full_16k` with zero copy and slice the unsent tail directly via `tail_offset`
+    // (zero allocation on the Stop critical path); `EngineWorker` recycles the buffer back
+    // into `full_16k_pool` after delivery and releases it on idle unload.
     let owned_full = std::mem::take(full_16k);
 
-    engine.send(EngineCmd::StopTail {
+    engine.send(EngineCmd::StopTailSliced {
         session_id: sid,
         total_samples,
         crc32,
-        tail,
+        tail_offset,
         full_16k: owned_full,
+        recycle_pool: Some(Arc::clone(full_16k_pool)),
         canceled: sess.canceled,
         stopped_at,
         audio_finalize_ms,
@@ -929,6 +1044,24 @@ mod tests {
         assert_eq!(dropped.load(Ordering::Relaxed), 2);
         let mut out = Vec::new();
         rx.drain_into(&mut out);
+        assert_eq!(out, vec![0.1, 0.2, 0.3, 0.4]);
+    }
+
+    #[test]
+    fn rt_push_f32_mono_pushes_directly_and_respects_active_gate_and_overflow() {
+        let (tx, rx) = spsc::channel::<f32>(4);
+        let active = AtomicBool::new(false);
+        let dropped = AtomicU64::new(0);
+
+        rt_push_f32_mono(&[0.5, -0.5], &active, &tx, &dropped);
+        let mut out = Vec::new();
+        assert_eq!(rx.drain_into(&mut out), 0);
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+
+        active.store(true, Ordering::Release);
+        rt_push_f32_mono(&[0.1, 0.2, 0.3, 0.4, 0.5, 0.6], &active, &tx, &dropped);
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
+        assert_eq!(rx.drain_into(&mut out), 4);
         assert_eq!(out, vec![0.1, 0.2, 0.3, 0.4]);
     }
 }

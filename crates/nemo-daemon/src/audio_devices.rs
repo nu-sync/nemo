@@ -19,9 +19,22 @@ use objc2_core_audio::{
 };
 use objc2_core_foundation::{CFArray, CFRetained, CFString};
 use serde::{Deserialize, Serialize};
-use std::{mem::size_of, ptr::NonNull};
+use std::{
+    mem::size_of,
+    ptr::NonNull,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 
 const SYSTEM: AudioObjectID = kAudioObjectSystemObject as AudioObjectID;
+/// TTL for cached CoreAudio HAL input enumeration (invalidated immediately by `DeviceChangeListener`).
+const INPUTS_CACHE_TTL: Duration = Duration::from_secs(60);
+
+static INPUTS_CACHE: OnceLock<Mutex<Option<(Instant, Inputs)>>> = OnceLock::new();
+
+fn inputs_cache() -> &'static Mutex<Option<(Instant, Inputs)>> {
+    INPUTS_CACHE.get_or_init(|| Mutex::new(None))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Microphone {
@@ -70,7 +83,30 @@ impl Inputs {
             }
             inputs.devices.push(device);
         }
+        if let Ok(mut guard) = inputs_cache().lock() {
+            *guard = Some((Instant::now(), inputs.clone()));
+        }
         Ok(inputs)
+    }
+
+    /// Return the recently observed CoreAudio HAL input list without issuing synchronous
+    /// HAL property IPC on every dictation Start. Refreshes automatically when empty,
+    /// expired, or invalidated by [`DeviceChangeListener`] / [`Self::invalidate_cache`].
+    pub fn cached_or_current() -> Result<Self> {
+        if let Ok(guard) = inputs_cache().lock()
+            && let Some((captured_at, cached)) = guard.as_ref()
+            && captured_at.elapsed() < INPUTS_CACHE_TTL
+        {
+            return Ok(cached.clone());
+        }
+        Self::current()
+    }
+
+    /// Invalidate the cached CoreAudio HAL input list so the next lookup queries live HAL state.
+    pub fn invalidate_cache() {
+        if let Ok(mut guard) = inputs_cache().lock() {
+            *guard = None;
+        }
     }
 
     pub fn resolve(&self, selected: Option<&Microphone>) -> Option<&Microphone> {
@@ -96,6 +132,7 @@ impl DeviceChangeListener {
         let queue = DispatchQueue::new("computer.nemo.dictate.coreaudio", None);
         let block = RcBlock::new(
             move |_num_addresses: u32, _addresses: NonNull<AudioObjectPropertyAddress>| {
+                Inputs::invalidate_cache();
                 on_change();
             },
         );
@@ -306,5 +343,16 @@ mod tests {
         })
         .expect("register CoreAudio property listener blocks");
         drop(listener);
+    }
+
+    #[test]
+    fn cached_inputs_reuses_snapshot_until_invalidated() {
+        Inputs::invalidate_cache();
+        let fresh = Inputs::current().expect("initial CoreAudio HAL query");
+        let cached = Inputs::cached_or_current().expect("cached CoreAudio HAL lookup");
+        assert_eq!(fresh, cached);
+        Inputs::invalidate_cache();
+        let reloaded = Inputs::cached_or_current().expect("reloaded CoreAudio HAL lookup");
+        assert_eq!(reloaded.devices.len(), fresh.devices.len());
     }
 }

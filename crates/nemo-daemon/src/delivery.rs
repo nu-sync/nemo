@@ -75,15 +75,20 @@ pub fn frontmost_app_name() -> String {
 }
 
 /// In-memory store for `Copy Last Dictation`.
+///
+/// Tracks availability with a dedicated `AtomicBool` so UI/control queries
+/// (`is_available()`) never contend on the text `Mutex`.
 #[derive(Clone, Default)]
 pub struct LastDictation {
     inner: Arc<Mutex<Option<String>>>,
+    available: Arc<AtomicBool>,
 }
 
 impl LastDictation {
     pub fn set(&self, text: impl Into<String>) {
         if let Ok(mut guard) = self.inner.lock() {
             *guard = Some(text.into());
+            self.available.store(true, Ordering::Release);
         }
     }
 
@@ -92,7 +97,7 @@ impl LastDictation {
     }
 
     pub fn is_available(&self) -> bool {
-        self.inner.lock().ok().is_some_and(|g| g.is_some())
+        self.available.load(Ordering::Acquire)
     }
 }
 
@@ -180,9 +185,20 @@ impl DeliverySink for MacOsDeliverySink {
     }
 
     fn refresh_paste_trust(&self) {
-        let trusted = is_accessibility_trusted() && can_post_events();
+        // `AXIsProcessTrusted()` is cached in-process (~0.5 µs). Only invoke synchronous
+        // `tccd` Mach IPC (`CGPreflightPostEventAccess()`, 0.3–80 ms) when trust is not
+        // yet cached `TRUST_GRANTED`, since WindowServer's per-PID `PostEvent` grant is
+        // sticky until relaunch or Accessibility revocation.
+        if !is_accessibility_trusted() {
+            POST_EVENTS_TRUST_CACHE.store(TRUST_DENIED, Ordering::Release);
+            return;
+        }
+        if POST_EVENTS_TRUST_CACHE.load(Ordering::Acquire) == TRUST_GRANTED {
+            return;
+        }
+        let granted = can_post_events();
         POST_EVENTS_TRUST_CACHE.store(
-            if trusted { TRUST_GRANTED } else { TRUST_DENIED },
+            if granted { TRUST_GRANTED } else { TRUST_DENIED },
             Ordering::Release,
         );
     }
@@ -341,9 +357,9 @@ pub fn deliver_transcript_timed(
     let copy_started = Instant::now();
     sink.copy_to_clipboard(formatted)?;
     let clipboard_ms = copy_started.elapsed().as_secs_f64() * 1000.0;
-    last_dictation.set(formatted);
 
     if !paste {
+        last_dictation.set(formatted);
         return Ok(DeliveryReport {
             outcome: DeliveryOutcome::CopiedOnly,
             clipboard_ms,
@@ -351,6 +367,7 @@ pub fn deliver_transcript_timed(
         });
     }
     if canceled.load(Ordering::Acquire) {
+        last_dictation.set(formatted);
         return Ok(DeliveryReport {
             outcome: DeliveryOutcome::CanceledBeforePaste,
             clipboard_ms,
@@ -359,15 +376,22 @@ pub fn deliver_transcript_timed(
     }
     let paste_started = Instant::now();
     if !sink.can_paste() {
+        let paste_ms = paste_started.elapsed().as_secs_f64() * 1000.0;
+        last_dictation.set(formatted);
         return Ok(DeliveryReport {
             outcome: DeliveryOutcome::CopiedAccessibilityMissing,
             clipboard_ms,
-            paste_ms: paste_started.elapsed().as_secs_f64() * 1000.0,
+            paste_ms,
         });
     }
 
-    let posted = sink.post_paste(canceled)?;
+    // Dispatch `Cmd+V` BEFORE updating `last_dictation` so neither `String` allocation
+    // nor `Mutex` acquisition sits between clipboard copy and `CGEventPost`, while still
+    // recording `last_dictation` even if `post_paste` returns an error (dictation-spec.md).
+    let paste_res = sink.post_paste(canceled);
     let paste_ms = paste_started.elapsed().as_secs_f64() * 1000.0;
+    last_dictation.set(formatted);
+    let posted = paste_res?;
     Ok(DeliveryReport {
         outcome: if posted {
             DeliveryOutcome::Pasted
@@ -526,5 +550,83 @@ mod tests {
         assert!(copy_last_dictation(&last, &sink).unwrap());
         assert_eq!(sink.copied(), vec!["Remembered phrase"]);
         assert!(sink.pasted().is_empty());
+    }
+
+    #[test]
+    fn last_dictation_is_available_is_lock_free_and_updates_after_post_paste() {
+        let last = LastDictation::default();
+        assert!(!last.is_available());
+
+        // Hold the internal text mutex on the current thread while calling `is_available()`:
+        // if `is_available()` tried to lock `inner`, this would deadlock immediately.
+        let guard = last.inner.lock().unwrap();
+        assert!(!last.is_available());
+        drop(guard);
+
+        last.set("First phrase");
+        let guard = last.inner.lock().unwrap();
+        assert!(last.is_available());
+        drop(guard);
+
+        // Verify `post_paste` executes BEFORE `last_dictation.set` updates to the new transcript.
+        struct OrderCheckSink {
+            last: LastDictation,
+            seen_before_paste: Mutex<Option<String>>,
+        }
+        impl DeliverySink for OrderCheckSink {
+            fn copy_to_clipboard(&self, _text: &str) -> Result<()> {
+                Ok(())
+            }
+            fn can_paste(&self) -> bool {
+                true
+            }
+            fn post_paste(&self, _canceled: &AtomicBool) -> Result<bool> {
+                *self.seen_before_paste.lock().unwrap() = self.last.get();
+                Ok(true)
+            }
+        }
+
+        let sink = OrderCheckSink {
+            last: last.clone(),
+            seen_before_paste: Mutex::new(None),
+        };
+        let canceled = AtomicBool::new(false);
+        let report =
+            deliver_transcript_timed("Second phrase.", true, true, &canceled, &sink, &last)
+                .unwrap();
+        assert_eq!(report.outcome, DeliveryOutcome::Pasted);
+        assert_eq!(
+            sink.seen_before_paste.lock().unwrap().as_deref(),
+            Some("First phrase"),
+            "last_dictation must be updated after post_paste so it never sits before Cmd+V"
+        );
+        assert_eq!(last.get().as_deref(), Some("Second phrase"));
+        assert!(last.is_available());
+
+        // Verify `post_paste` error still preserves the copied transcript in `last_dictation`.
+        struct FailingPasteSink;
+        impl DeliverySink for FailingPasteSink {
+            fn copy_to_clipboard(&self, _text: &str) -> Result<()> {
+                Ok(())
+            }
+            fn can_paste(&self) -> bool {
+                true
+            }
+            fn post_paste(&self, _canceled: &AtomicBool) -> Result<bool> {
+                bail!("synthetic CGEventPost failure")
+            }
+        }
+        let err = deliver_transcript_timed(
+            "Third phrase.",
+            true,
+            true,
+            &canceled,
+            &FailingPasteSink,
+            &last,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("synthetic CGEventPost failure"));
+        assert_eq!(last.get().as_deref(), Some("Third phrase"));
+        assert!(last.is_available());
     }
 }

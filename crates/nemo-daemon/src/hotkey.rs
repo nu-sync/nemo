@@ -13,9 +13,16 @@
 use crate::delivery::is_accessibility_trusted;
 use anyhow::{Context, Result, bail, ensure};
 use block2::RcBlock;
+use dispatch2::DispatchQueue;
 use objc2::{rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{NSEvent, NSEventMask, NSEventType};
-use std::{cell::RefCell, ptr::NonNull, rc::Rc, sync::Arc};
+use std::{
+    cell::RefCell,
+    ffi::c_void,
+    ptr::NonNull,
+    rc::{Rc, Weak},
+    sync::Arc,
+};
 
 pub const RIGHT_OPTION_KEYCODE: u16 = 61;
 pub const ESCAPE_KEYCODE: u16 = 53;
@@ -58,6 +65,30 @@ impl AuxMonitorMode {
             ),
         }
     }
+
+    /// Coalesced live WindowServer `NSEventMask` installed for this mode.
+    ///
+    /// While `None` (idle) installs ZERO monitors (preserving zero idle wakeups),
+    /// any active mode (`EscapeOnly`, `ChordOnly`, `ChordAndEscape`) shares a single
+    /// `KeyDown | MouseDown` mask so pressing and releasing Right Option to Stop
+    /// while recording performs ZERO synchronous WindowServer monitor swaps.
+    pub fn live_install_mask(self) -> Option<NSEventMask> {
+        match self {
+            Self::None => None,
+            Self::EscapeOnly | Self::ChordOnly | Self::ChordAndEscape => Some(
+                NSEventMask::KeyDown
+                    | NSEventMask::LeftMouseDown
+                    | NSEventMask::RightMouseDown
+                    | NSEventMask::OtherMouseDown,
+            ),
+        }
+    }
+}
+
+/// Returns `true` iff transitioning from `current_mask` to `desired` requires
+/// removing and/or re-registering global/local `NSEvent` monitors with WindowServer.
+pub fn needs_aux_monitor_swap(current_mask: Option<NSEventMask>, desired: AuxMonitorMode) -> bool {
+    current_mask != desired.live_install_mask()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -148,7 +179,7 @@ impl HotkeyStateMachine {
 }
 
 struct AuxMonitors {
-    mode: AuxMonitorMode,
+    mask: NSEventMask,
     global: Retained<AnyObject>,
     local: Retained<AnyObject>,
 }
@@ -165,6 +196,7 @@ impl Drop for AuxMonitors {
 struct SharedMonitorState {
     sm: HotkeyStateMachine,
     aux: Option<AuxMonitors>,
+    sync_pending: bool,
 }
 
 /// Live macOS `NSEvent` monitor for Right Option toggle + dynamic chord/Escape monitors.
@@ -188,6 +220,7 @@ impl RightOptionMonitor {
         let state = Rc::new(RefCell::new(SharedMonitorState {
             sm: HotkeyStateMachine::new(),
             aux: None,
+            sync_pending: false,
         }));
 
         // Idle mask is STRICTLY `FlagsChanged` ONLY — zero KeyDown or mouse wakeups!
@@ -255,12 +288,15 @@ fn handle_flags_event(
     let keycode = event.keyCode();
     let flags = event.modifierFlags().bits() as u64;
     let (action, desired) = state.borrow_mut().sm.on_flags_changed(keycode, flags);
-    // Dispatch Stop/Start/Cancel BEFORE swapping global WindowServer NSEvent monitors so
-    // monitor teardown/re-registration IPC never adds invisible pre-`stopped_at` latency.
     if let Some(act) = action {
+        // Dispatch Start/Stop/Cancel immediately and defer any aux-monitor teardown
+        // to the next main-queue turn so synchronous WindowServer IPC never delays
+        // event delivery or pre-`stopped_at` capture freeze.
         on_action(act);
+        schedule_deferred_aux_sync(state, on_action, desired);
+    } else {
+        sync_aux_monitors(state, on_action, desired);
     }
-    sync_aux_monitors(state, on_action, desired);
 }
 
 fn handle_aux_event(
@@ -281,8 +317,53 @@ fn handle_aux_event(
     };
     if let Some(act) = action {
         on_action(act);
+        schedule_deferred_aux_sync(state, on_action, desired);
+    } else {
+        sync_aux_monitors(state, on_action, desired);
     }
-    sync_aux_monitors(state, on_action, desired);
+}
+
+struct DeferredAuxSyncContext {
+    state: Weak<RefCell<SharedMonitorState>>,
+    on_action: Arc<dyn Fn(HotkeyAction) + Send + Sync>,
+}
+
+extern "C" fn deferred_aux_sync_trampoline(ctx: *mut c_void) {
+    // SAFETY: `ctx` was allocated via `Box::into_raw` in `schedule_deferred_aux_sync`
+    // and is executed on the main AppKit thread via `DispatchQueue::main()`.
+    let boxed = unsafe { Box::from_raw(ctx.cast::<DeferredAuxSyncContext>()) };
+    let Some(state) = boxed.state.upgrade() else {
+        return;
+    };
+    let desired = {
+        let mut guard = state.borrow_mut();
+        guard.sync_pending = false;
+        guard.sm.aux_mode()
+    };
+    sync_aux_monitors(&state, &boxed.on_action, desired);
+}
+
+fn schedule_deferred_aux_sync(
+    state: &Rc<RefCell<SharedMonitorState>>,
+    on_action: &Arc<dyn Fn(HotkeyAction) + Send + Sync>,
+    desired: AuxMonitorMode,
+) {
+    {
+        let mut guard = state.borrow_mut();
+        let current_mask = guard.aux.as_ref().map(|m| m.mask);
+        if !needs_aux_monitor_swap(current_mask, desired) || guard.sync_pending {
+            return;
+        }
+        guard.sync_pending = true;
+    }
+    let ctx = Box::new(DeferredAuxSyncContext {
+        state: Rc::downgrade(state),
+        on_action: Arc::clone(on_action),
+    });
+    // SAFETY: `deferred_aux_sync_trampoline` always reclaims `ctx` on the main queue.
+    unsafe {
+        DispatchQueue::main().exec_async_f(Box::into_raw(ctx).cast(), deferred_aux_sync_trampoline);
+    }
 }
 
 fn sync_aux_monitors(
@@ -290,15 +371,15 @@ fn sync_aux_monitors(
     on_action: &Arc<dyn Fn(HotkeyAction) + Send + Sync>,
     desired: AuxMonitorMode,
 ) {
-    let current = state.borrow().aux.as_ref().map(|m| m.mode);
-    if current == Some(desired) || (current.is_none() && desired == AuxMonitorMode::None) {
+    let current_mask = state.borrow().aux.as_ref().map(|m| m.mask);
+    if !needs_aux_monitor_swap(current_mask, desired) {
         return;
     }
 
     // Remove previous auxiliary monitors before installing any new mask.
     state.borrow_mut().aux = None;
 
-    let Some(mask) = desired.event_mask() else {
+    let Some(mask) = desired.live_install_mask() else {
         return;
     };
 
@@ -329,7 +410,7 @@ fn sync_aux_monitors(
     };
 
     state.borrow_mut().aux = Some(AuxMonitors {
-        mode: desired,
+        mask,
         global,
         local,
     });
@@ -438,5 +519,44 @@ mod tests {
 
         // Return to idle -> restores zero KeyDown monitors!
         assert_eq!(sm.set_cancel_active(false), AuxMonitorMode::None);
+    }
+
+    #[test]
+    fn active_recording_stop_performs_zero_aux_monitor_swaps() {
+        let mut sm = HotkeyStateMachine::new();
+        assert_eq!(AuxMonitorMode::None.live_install_mask(), None);
+
+        // Enter active dictation (Recording): installs one coalesced KeyDown|MouseDown mask.
+        let active_mode = sm.set_cancel_active(true);
+        assert_eq!(active_mode, AuxMonitorMode::EscapeOnly);
+        let active_mask = active_mode.live_install_mask();
+        assert!(active_mask.is_some());
+        assert!(needs_aux_monitor_swap(None, active_mode));
+
+        // Pressing Right Option down while Recording transitions EscapeOnly -> ChordAndEscape
+        // with ZERO monitor swaps because both share the coalesced live mask.
+        let (act, down_mode) = sm.on_flags_changed(RIGHT_OPTION_KEYCODE, RIGHT_DOWN);
+        assert_eq!(act, None);
+        assert_eq!(down_mode, AuxMonitorMode::ChordAndEscape);
+        assert!(!needs_aux_monitor_swap(active_mask, down_mode));
+
+        // Releasing Right Option to Stop transitions ChordAndEscape -> EscapeOnly
+        // and emits Toggle with ZERO monitor swaps before Stop runs!
+        let (act, up_mode) = sm.on_flags_changed(RIGHT_OPTION_KEYCODE, 0);
+        assert_eq!(act, Some(HotkeyAction::Toggle));
+        assert_eq!(up_mode, AuxMonitorMode::EscapeOnly);
+        assert!(!needs_aux_monitor_swap(active_mask, up_mode));
+
+        // Unrelated mouse click while Recording (Right Option released) stays a no-op with zero swaps.
+        let (act, click_mode) = sm.on_mouse_down();
+        assert_eq!(act, None);
+        assert_eq!(click_mode, AuxMonitorMode::EscapeOnly);
+        assert!(!needs_aux_monitor_swap(active_mask, click_mode));
+
+        // Returning to Idle after delivery tears down aux monitors cleanly (zero idle wakeups).
+        let idle_mode = sm.set_cancel_active(false);
+        assert_eq!(idle_mode, AuxMonitorMode::None);
+        assert!(needs_aux_monitor_swap(active_mask, idle_mode));
+        assert!(!needs_aux_monitor_swap(None, idle_mode));
     }
 }
