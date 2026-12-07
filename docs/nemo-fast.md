@@ -256,7 +256,8 @@ NVFP4 release. [convert-nemo-fast-4bit.py](../scripts/convert-nemo-fast-4bit.py)
 rebuilds it from both pinned sources and compares the result with the
 manifest. On 150 LibriSpeech dev clips of 5–15 seconds it made 90 word errors
 in each of two streamed runs, against 95 and 96 for the three-bit experts.
-The engine peaked at 19 GB instead of 26 GB. Setup checks each size and SHA-256. Setup, readiness checks and cold launch
+The engine peaked at 19 GB instead of 26 GB. [Expert precision](expert-precision.md) records
+what was ruled out and the precision experiments that remain open. Setup checks each size and SHA-256. Setup, readiness checks and cold launch
 verify the checkpoint Python sources, including same-size changes. The timestamp
 head lives under `ending/` so MLX cannot load it as a main model shard.
 
