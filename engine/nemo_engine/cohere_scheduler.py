@@ -71,6 +71,7 @@ def _env_flag(name: str, default: bool = True) -> bool:
 FIRST_DRAFT_MS = _env_int("NEMO_COHERE_FIRST_DRAFT_MS", 500, minimum=200)
 DRAFT_STEP_MS = _env_int("NEMO_COHERE_DRAFT_STEP_MS", 300, minimum=100)
 PAUSE_DRAFT_STEP_MS = 220
+PREVIEW_SYNC_STRIDE = _env_int("NEMO_COHERE_PREVIEW_SYNC_STRIDE", 4, minimum=1)
 
 # Pause-coalescing: when a regular preview falls mid-pause (60..179 ms silent), defer briefly
 # so we either settle cleanly in 1 shot at SETTLE_SILENCE_MS or avoid stalling an imminent Stop.
@@ -534,19 +535,20 @@ class CohereRuntime:
 
         # Warm >96-frame (11 s), 65..96-frame (6 s), 32..64-frame (3 s), and <32-frame (1.5 s)
         # Metal/NAX tile buckets largest-to-smallest so activation buffers stay hot in MLX's
-        # bounded cache for Dictation #1.
+        # bounded cache for Dictation #1. `max_tokens=2` suffices to warm M>=2 verify and M=1
+        # greedy kernels without wasting ~20-40 ms decoding random noise.
         synth_11s = (rng.standard_normal(11 * SAMPLE_RATE) * 1e-3).astype(np.float32)
         mem3, val3 = self.model.encode(synth_11s)
-        _ = self.model.verify_and_continue(mem3, val3, prompt_clean, sample_draft, max_tokens=16)
+        _ = self.model.verify_and_continue(mem3, val3, prompt_clean, sample_draft, max_tokens=2)
 
         synth_6s = (rng.standard_normal(6 * SAMPLE_RATE) * 1e-3).astype(np.float32)
         mem2, val2 = self.model.encode(synth_6s)
-        _ = self.model.verify_and_continue(mem2, val2, prompt_clean, sample_draft, max_tokens=16)
+        _ = self.model.verify_and_continue(mem2, val2, prompt_clean, sample_draft, max_tokens=2)
 
         synth_3s = (rng.standard_normal(3 * SAMPLE_RATE) * 1e-3).astype(np.float32)
         mem, val = self.model.encode(synth_3s)
-        _ = self.model.decode_greedy(mem, val, prompt_verb, max_tokens=8)
-        _ = self.model.verify_and_continue(mem, val, prompt_clean, sample_draft, max_tokens=16)
+        _ = self.model.decode_greedy(mem, val, prompt_verb, max_tokens=2)
+        _ = self.model.verify_and_continue(mem, val, prompt_clean, sample_draft, max_tokens=2)
 
         synth_1_5s = (rng.standard_normal(int(1.5 * SAMPLE_RATE)) * 1e-3).astype(np.float32)
         _ = self.model.encode(synth_1_5s)
@@ -672,62 +674,85 @@ class CohereRuntime:
         sess.draft = None
         return True
 
-    def _should_schedule_preview(self, sess: CohereSession, elapsed_ms: int) -> bool:
+    def _eval_preview_schedule(
+        self, sess: CohereSession, elapsed_ms: int
+    ) -> tuple[bool, int, int]:
+        """Decide whether to schedule a preview, returning `(should_sched, active_start, trail_sil_ms)`.
+
+        Computes `active_rms` and `adaptive_silence_threshold` at most once per chunk so
+        `push_audio` does not re-scan the session RMS array when scheduling a preview.
+        """
         if elapsed_ms < FIRST_DRAFT_MS or sess.in_flight:
-            return False
+            return False, 0, 0
 
         active_start = sess.active_chunk_start()
         active_samples = sess.sample_count - active_start
         active_elapsed_ms = (active_samples * 1000) // SAMPLE_RATE
         gap_ms = elapsed_ms - sess.last_draft_sched_ms
 
+        audio_view = sess.audio_view()
         full_rms = sess.rms_view()
-        active_rms = _frame_rms_slice(
-            sess.audio_view(), active_start, sess.sample_count, full_rms
-        )
+        active_rms = _frame_rms_slice(audio_view, active_start, sess.sample_count, full_rms)
+
+        def _trail_sil_for(rms_arr: np.ndarray, peak: float | None = None, thresh: float | None = None) -> int:
+            pk = (float(np.max(rms_arr)) if rms_arr.size else 0.0) if peak is None else peak
+            if pk < WHOLE_SILENCE_RMS:
+                return 0
+            th = adaptive_silence_threshold(pk, rms_arr) if thresh is None else thresh
+            return trailing_silence_ms_from_rms(rms_arr, th)
 
         if sess.draft is None:
             if sess.frozen_chunks:
                 # Newly opened chunk after a frozen sentence: wait for meaningful speech duration.
                 if active_elapsed_ms < DRAFT_STEP_MS:
-                    return False
-                if active_rms.size == 0 or float(np.max(active_rms)) < WHOLE_SILENCE_RMS:
-                    return False
-                return True
-            return gap_ms >= DRAFT_STEP_MS or sess.last_draft_sched_ms == 0
+                    return False, active_start, 0
+                active_peak = float(np.max(active_rms)) if active_rms.size else 0.0
+                if active_peak < WHOLE_SILENCE_RMS:
+                    return False, active_start, 0
+                return True, active_start, _trail_sil_for(active_rms, peak=active_peak)
+            if gap_ms >= DRAFT_STEP_MS or sess.last_draft_sched_ms == 0:
+                return True, active_start, _trail_sil_for(active_rms)
+            return False, active_start, 0
 
         # If the previous draft already settled into silence, stay idle while silence continues
         # to save GPU power and keep the GPU completely free for Stop.
         if sess.draft.settled:
             tail_rms = _frame_rms_slice(
-                sess.audio_view(), sess.draft.audio_samples, sess.sample_count, full_rms
+                audio_view, sess.draft.audio_samples, sess.sample_count, full_rms
             )
             tail_peak = float(np.max(tail_rms)) if tail_rms.size else 0.0
             peak_rms = max(sess.draft.peak_rms, tail_peak)
             thresh = adaptive_silence_threshold(peak_rms, active_rms)
             if tail_rms.size == 0 or tail_peak < thresh:
-                return False
+                return False, active_start, 0
             # New speech energy arrived after a settled pause!
             if self._maybe_freeze_settled_sentence(sess, active_rms, active_start, thresh):
                 # Completed sentence frozen; wait until new chunk accumulates enough speech.
-                new_active_ms = ((sess.sample_count - sess.active_chunk_start()) * 1000) // SAMPLE_RATE
-                return new_active_ms >= DRAFT_STEP_MS
-            return gap_ms >= PAUSE_DRAFT_STEP_MS
+                new_start = sess.active_chunk_start()
+                new_active_ms = ((sess.sample_count - new_start) * 1000) // SAMPLE_RATE
+                if new_active_ms < DRAFT_STEP_MS:
+                    return False, new_start, 0
+                new_rms = _frame_rms_slice(audio_view, new_start, sess.sample_count, full_rms)
+                return True, new_start, _trail_sil_for(new_rms)
+            if gap_ms >= PAUSE_DRAFT_STEP_MS:
+                return True, active_start, _trail_sil_for(active_rms, peak=peak_rms, thresh=thresh)
+            return False, active_start, 0
 
         # Unsettled draft: check current trailing silence using precomputed O(1)-slice frame RMS.
-        peak_rms = max(
-            sess.draft.peak_rms,
-            float(np.max(active_rms)) if active_rms.size else 0.0,
-        )
+        active_peak = float(np.max(active_rms)) if active_rms.size else 0.0
+        peak_rms = max(sess.draft.peak_rms, active_peak)
         thresh = adaptive_silence_threshold(peak_rms, active_rms)
         tsil_now = trailing_silence_ms_from_rms(active_rms, thresh)
+        snap_tsil = tsil_now if active_peak >= WHOLE_SILENCE_RMS else 0
 
         if tsil_now >= SETTLE_SILENCE_MS:
             # First time crossing into settled silence since this unsettled draft: fire the
             # settling draft IMMEDIATELY (no 220 ms refractory delay!) so Stop hits SPEAKER <1 ms.
             if sess.draft.trailing_silence_ms < SETTLE_SILENCE_MS:
-                return True
-            return gap_ms >= PAUSE_DRAFT_STEP_MS
+                return True, active_start, snap_tsil
+            if gap_ms >= PAUSE_DRAFT_STEP_MS:
+                return True, active_start, snap_tsil
+            return False, active_start, 0
 
         if gap_ms >= DRAFT_STEP_MS:
             # Pause coalescing: if speaker is freshly pausing (60..179 ms), defer up to 120 ms
@@ -736,10 +761,13 @@ class CohereRuntime:
                 PAUSE_COALESCE_MIN_SILENCE_MS <= tsil_now < SETTLE_SILENCE_MS
                 and gap_ms < DRAFT_STEP_MS + PAUSE_COALESCE_MAX_DEFER_MS
             ):
-                return False
-            return True
+                return False, active_start, 0
+            return True, active_start, snap_tsil
 
-        return False
+        return False, active_start, 0
+
+    def _should_schedule_preview(self, sess: CohereSession, elapsed_ms: int) -> bool:
+        return self._eval_preview_schedule(sess, elapsed_ms)[0]
 
     def _can_adopt_inflight_preview(
         self,
@@ -822,7 +850,10 @@ class CohereRuntime:
             sess.crc = crc32_bytes(f32_bytes, sess.crc)
 
             elapsed_ms = (sess.sample_count * 1000) // SAMPLE_RATE
-            if not self._should_schedule_preview(sess, elapsed_ms):
+            should_sched, active_start, snap_trail_sil = self._eval_preview_schedule(
+                sess, elapsed_ms
+            )
+            if not should_sched:
                 return
             sess.last_draft_sched_ms = elapsed_ms
             # Zero-copy immutable slice views (growable buffer reallocates on growth).
@@ -830,15 +861,6 @@ class CohereRuntime:
             snap_audio = sess.audio_view(snap_samples)
             snap_rms = sess.rms_view(snap_samples)
             snap_clean = sess.clean_mode
-            active_start = sess.active_chunk_start()
-            active_rms = _frame_rms_slice(snap_audio, active_start, snap_samples, snap_rms)
-            active_peak = float(np.max(active_rms)) if active_rms.size else 0.0
-            snap_thresh = adaptive_silence_threshold(active_peak, active_rms)
-            snap_trail_sil = (
-                trailing_silence_ms_from_rms(active_rms, snap_thresh)
-                if active_peak >= WHOLE_SILENCE_RMS
-                else 0
-            )
             sess.in_flight = True
             sess.in_flight_samples = snap_samples
             sess.in_flight_chunk_start = active_start
@@ -961,7 +983,9 @@ class CohereRuntime:
                 prev_tokens = prev_draft.tokens
 
             ran_gpu = True
-            mem, val = self.model.encode(active_audio, check=check)
+            mem, val = self.model.encode(
+                active_audio, check=check, sync_stride=PREVIEW_SYNC_STRIDE
+            )
             if prev_tokens:
                 toks = self.model.verify_and_continue(
                     mem, val, prompt_ids, prev_tokens, check=check
@@ -1066,7 +1090,11 @@ class CohereRuntime:
                 text = ""
             else:
                 t_e0 = perf_counter()
-                mem, val = self.model.encode(chunk_audio, check=check)
+                mem, val = self.model.encode(
+                    chunk_audio,
+                    check=check,
+                    sync_stride=PREVIEW_SYNC_STRIDE if check is not None else None,
+                )
                 enc_ms += (perf_counter() - t_e0) * 1000.0
 
                 t_d0 = perf_counter()

@@ -176,6 +176,15 @@ pub struct Frame {
     pub payload: Vec<u8>,
 }
 
+/// Borrowed view of an incoming frame backed by [`FrameReader`]'s reusable payload buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameRef<'a> {
+    pub op: Op,
+    pub flags: u8,
+    pub session_id: u32,
+    pub payload: &'a [u8],
+}
+
 #[inline]
 fn build_header(
     op: Op,
@@ -394,12 +403,14 @@ pub fn write_stop_tail_frame<W: Write>(
 /// Reusable poll-aware buffered reader for `NTM2` UDS frames.
 ///
 /// Reads header + payload in a single `read(2)` syscall for small frames (`FinalText`,
-/// `DraftEvent`, `Ack`, `NeedFull`), while exposing `has_buffered()` so callers using
-/// `poll(2)` never block waiting on bytes that are already buffered in user space.
+/// `DraftEvent`, `Ack`, `NeedFull`), reuses an internal payload buffer across calls to
+/// [`Self::read_frame_ref`] (zero heap allocation per frame in steady state), and exposes
+/// `has_buffered()` so callers using `poll(2)` never block waiting on already-buffered bytes.
 pub struct FrameReader {
     buf: Vec<u8>,
     pos: usize,
     filled: usize,
+    payload_buf: Vec<u8>,
 }
 
 impl Default for FrameReader {
@@ -409,11 +420,15 @@ impl Default for FrameReader {
 }
 
 impl FrameReader {
+    const PAYLOAD_SHRINK_THRESHOLD: usize = 64 * 1024;
+    const PAYLOAD_RETAIN_CAP: usize = 4096;
+
     pub fn new() -> Self {
         Self {
             buf: vec![0u8; 4096],
             pos: 0,
             filled: 0,
+            payload_buf: Vec::with_capacity(512),
         }
     }
 
@@ -421,6 +436,12 @@ impl FrameReader {
     #[inline]
     pub fn has_buffered(&self) -> bool {
         self.pos < self.filled
+    }
+
+    /// Current capacity of the reusable payload buffer (primarily for tests/diagnostics).
+    #[inline]
+    pub fn payload_capacity(&self) -> usize {
+        self.payload_buf.capacity()
     }
 
     fn read_exact_into<R: Read>(&mut self, reader: &mut R, mut dst: &mut [u8]) -> io::Result<()> {
@@ -460,7 +481,8 @@ impl FrameReader {
         Ok(())
     }
 
-    pub fn read_frame<R: Read>(&mut self, reader: &mut R) -> Result<Frame> {
+    /// Read the next frame into `self`'s reusable payload buffer without allocating per frame.
+    pub fn read_frame_ref<R: Read>(&mut self, reader: &mut R) -> Result<FrameRef<'_>> {
         let mut header = [0u8; HEADER_LEN];
         self.read_exact_into(reader, &mut header)
             .context("read frame header")?;
@@ -475,16 +497,37 @@ impl FrameReader {
             payload_len,
             MAX_PAYLOAD_LEN
         );
-        let mut payload = vec![0u8; payload_len];
-        if payload_len > 0 {
-            self.read_exact_into(reader, &mut payload)
-                .context("read frame payload")?;
+        // Trim oversized capacity left behind by an unusually large frame so steady-state RAM stays tiny.
+        if self.payload_buf.capacity() > Self::PAYLOAD_SHRINK_THRESHOLD
+            && payload_len <= Self::PAYLOAD_RETAIN_CAP
+        {
+            self.payload_buf = Vec::with_capacity(Self::PAYLOAD_RETAIN_CAP);
         }
-        Ok(Frame {
+        let mut payload = std::mem::take(&mut self.payload_buf);
+        payload.resize(payload_len, 0);
+        let read_res = if payload_len > 0 {
+            self.read_exact_into(reader, &mut payload)
+                .context("read frame payload")
+        } else {
+            Ok(())
+        };
+        self.payload_buf = payload;
+        read_res?;
+        Ok(FrameRef {
             op,
             flags,
             session_id,
-            payload,
+            payload: &self.payload_buf[..payload_len],
+        })
+    }
+
+    pub fn read_frame<R: Read>(&mut self, reader: &mut R) -> Result<Frame> {
+        let frame = self.read_frame_ref(reader)?;
+        Ok(Frame {
+            op: frame.op,
+            flags: frame.flags,
+            session_id: frame.session_id,
+            payload: frame.payload.to_vec(),
         })
     }
 }
@@ -552,7 +595,8 @@ pub fn encode_stop_tail(total_samples: u64, crc: u32, tail_f32: &[f32]) -> Vec<u
     out
 }
 
-pub fn decode_final_text(payload: &[u8]) -> Result<(String, FinalMetrics)> {
+/// Decode a `FinalText` payload into a zero-copy `&str` slice and [`FinalMetrics`].
+pub fn decode_final_text_str(payload: &[u8]) -> Result<(&str, FinalMetrics)> {
     ensure!(
         payload.len() >= 4 + FinalMetrics::WIRE_LEN,
         "FinalText payload too short: {}",
@@ -565,17 +609,27 @@ pub fn decode_final_text(payload: &[u8]) -> Result<(String, FinalMetrics)> {
         payload.len(),
         4 + text_len + FinalMetrics::WIRE_LEN
     );
-    let text =
-        String::from_utf8(payload[4..4 + text_len].to_vec()).context("FinalText invalid UTF-8")?;
+    let text = std::str::from_utf8(&payload[4..4 + text_len]).context("FinalText invalid UTF-8")?;
     let metrics = FinalMetrics::decode(&payload[4 + text_len..])?;
     Ok((text, metrics))
 }
 
-pub fn decode_draft_event(payload: &[u8]) -> Result<(u32, String)> {
+pub fn decode_final_text(payload: &[u8]) -> Result<(String, FinalMetrics)> {
+    let (text, metrics) = decode_final_text_str(payload)?;
+    Ok((text.to_owned(), metrics))
+}
+
+/// Decode a `DraftEvent` payload into `(revision, &str)` with zero intermediate allocation.
+pub fn decode_draft_event_str(payload: &[u8]) -> Result<(u32, &str)> {
     ensure!(payload.len() >= 4, "DraftEvent payload too short");
     let revision = u32::from_le_bytes(payload[0..4].try_into().unwrap());
-    let text = String::from_utf8(payload[4..].to_vec()).context("DraftEvent invalid UTF-8")?;
+    let text = std::str::from_utf8(&payload[4..]).context("DraftEvent invalid UTF-8")?;
     Ok((revision, text))
+}
+
+pub fn decode_draft_event(payload: &[u8]) -> Result<(u32, String)> {
+    let (revision, text) = decode_draft_event_str(payload)?;
+    Ok((revision, text.to_owned()))
 }
 
 /// Incremental IEEE 802.3 CRC-32 matching Python `zlib.crc32` byte-for-byte.
@@ -862,5 +916,59 @@ mod tests {
         assert_eq!(f2.op, Op::StopTail);
         assert_eq!(f2.payload, stop_payload);
         assert!(!reader.has_buffered());
+    }
+
+    #[test]
+    fn frame_reader_reuses_payload_buffer_and_trims_after_large_frame() {
+        let mut wire = Vec::new();
+        let draft1 = [1u32.to_le_bytes().as_slice(), b"hello world"].concat();
+        let draft2 = [2u32.to_le_bytes().as_slice(), b"hello world again"].concat();
+        let huge = vec![0xABu8; 80 * 1024];
+        write_frame(&mut wire, Op::DraftEvent, 0, 5, &draft1).unwrap();
+        write_frame(&mut wire, Op::DraftEvent, 0, 5, &draft2).unwrap();
+        write_frame(&mut wire, Op::Error, 0, 5, &huge).unwrap();
+        write_frame(&mut wire, Op::DraftEvent, 0, 5, &draft1).unwrap();
+
+        let mut cursor = Cursor::new(wire);
+        let mut reader = FrameReader::new();
+
+        let ptr1 = {
+            let f = reader.read_frame_ref(&mut cursor).unwrap();
+            assert_eq!(f.op, Op::DraftEvent);
+            assert_eq!(
+                decode_draft_event_str(f.payload).unwrap(),
+                (1, "hello world")
+            );
+            f.payload.as_ptr()
+        };
+        let ptr2 = {
+            let f = reader.read_frame_ref(&mut cursor).unwrap();
+            assert_eq!(
+                decode_draft_event_str(f.payload).unwrap(),
+                (2, "hello world again")
+            );
+            f.payload.as_ptr()
+        };
+        assert_eq!(
+            ptr1, ptr2,
+            "steady-state small frames must reuse the exact same payload buffer allocation"
+        );
+
+        {
+            let f = reader.read_frame_ref(&mut cursor).unwrap();
+            assert_eq!(f.payload.len(), huge.len());
+            assert!(reader.payload_capacity() >= huge.len());
+        }
+        {
+            let f = reader.read_frame_ref(&mut cursor).unwrap();
+            assert_eq!(
+                decode_draft_event_str(f.payload).unwrap(),
+                (1, "hello world")
+            );
+        }
+        assert!(
+            reader.payload_capacity() <= 8192,
+            "oversized payload capacity should trim back after returning to small frames"
+        );
     }
 }

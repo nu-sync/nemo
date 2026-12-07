@@ -24,12 +24,13 @@ use objc2::{
     rc::Retained, sel,
 };
 use objc2_app_kit::{
-    NSAccessibility, NSBackingStoreType, NSBezierPath, NSBitmapImageFileType, NSButton,
-    NSButtonType, NSCellImagePosition, NSColor, NSEvent, NSFont, NSFontAttributeName,
-    NSFontWeightMedium, NSFontWeightSemibold, NSForegroundColorAttributeName, NSGraphicsContext,
-    NSLineBreakMode, NSLineCapStyle, NSMutableParagraphStyle, NSPanel,
-    NSParagraphStyleAttributeName, NSPopUpMenuWindowLevel, NSScreen, NSScrollView, NSTextAlignment,
-    NSTextField, NSView, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+    NSAccessibility, NSBackingStoreType, NSBezierPath, NSBitmapImageFileType, NSBitmapImageRep,
+    NSButton, NSButtonType, NSCellImagePosition, NSColor, NSCompositingOperation,
+    NSDeviceRGBColorSpace, NSEvent, NSFont, NSFontAttributeName, NSFontWeightMedium,
+    NSFontWeightSemibold, NSForegroundColorAttributeName, NSGraphicsContext, NSLineBreakMode,
+    NSLineCapStyle, NSMutableParagraphStyle, NSPanel, NSParagraphStyleAttributeName,
+    NSPopUpMenuWindowLevel, NSScreen, NSScrollView, NSTextAlignment, NSTextField, NSView,
+    NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
     NSDictionary, NSMutableAttributedString, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize,
@@ -219,8 +220,35 @@ pub enum MenuAction {
     Quit,
 }
 
+/// Bounded cache for the 5 fixed menu-bar status dot colors so state transitions
+/// reuse pre-built `Icon`s instead of allocating and rasterizing 22×22 RGBA buffers.
+struct TrayIconCache {
+    entries: Vec<([u8; 3], Icon)>,
+    builds: usize,
+}
+
+impl TrayIconCache {
+    fn new() -> Self {
+        Self {
+            entries: Vec::with_capacity(5),
+            builds: 0,
+        }
+    }
+
+    fn get_or_build(&mut self, color: [u8; 3]) -> Icon {
+        if let Some((_, icon)) = self.entries.iter().find(|(c, _)| *c == color) {
+            return icon.clone();
+        }
+        let icon = build_dot_icon(color);
+        self.builds += 1;
+        self.entries.push((color, icon.clone()));
+        icon
+    }
+}
+
 pub struct TrayController {
     tray: TrayIcon,
+    icon_cache: TrayIconCache,
     status_item: MenuItem,
     toggle_item: MenuItem,
     cancel_item: MenuItem,
@@ -275,14 +303,16 @@ impl TrayController {
         menu.append(&relaunch_item)?;
         menu.append(&quit_item)?;
 
+        let mut icon_cache = TrayIconCache::new();
         let tray = TrayIconBuilder::new()
             .with_tooltip(app_name)
-            .with_icon(build_dot_icon(initial.icon_rgb()))
+            .with_icon(icon_cache.get_or_build(initial.icon_rgb()))
             .with_menu(Box::new(menu))
             .build()?;
 
         Ok(Self {
             tray,
+            icon_cache,
             status_item,
             toggle_item,
             cancel_item,
@@ -332,7 +362,8 @@ impl TrayController {
             return diff;
         }
         if diff.icon {
-            let _ = self.tray.set_icon(Some(build_dot_icon(next.icon_rgb())));
+            let icon = self.icon_cache.get_or_build(next.icon_rgb());
+            let _ = self.tray.set_icon(Some(icon));
         }
         if diff.status_line {
             self.status_item.set_text(next.status_line());
@@ -422,7 +453,7 @@ const UPDATING_HOLD_SECS: f64 = 1.10;
 const STOP_ALPHA_STARTING: f64 = 0.42;
 const STOP_ALPHA_CALM: f64 = 0.35;
 const TICK_TRANSITION_MS: u64 = 16;
-const TICK_STEADY_MS: u64 = 33;
+const TICK_STEADY_MS: u64 = 40;
 
 /// Cubic ease-out deceleration curve used for entrance glide and Clean Dissolve exit.
 pub fn ease_out_cubic(t: f64) -> f64 {
@@ -928,11 +959,49 @@ pub fn overlay_panel_origin(anchor: NSPoint, width: f64) -> NSPoint {
     NSPoint::new(anchor.x + (OVERLAY_WIDTH - width) * 0.5, anchor.y)
 }
 
-/// Decide whether the physical `NSPanel` frame must be updated via `setFrame_display`.
-///
-/// Always returns `true` when `force_reposition` is set (every `Hidden -> Visible` transition),
-/// when no physical frame has been applied yet (`current_origin.is_none()`), or when either
-/// the target origin or size differs from the last applied frame by at least 0.25 pt.
+/// Physical `NSPanel` geometry operation required for the next frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelFrameAction {
+    /// Geometry unchanged within 0.25 pt; skip all WindowServer calls.
+    NoOp,
+    /// Only origin moved (e.g. entrance glide or exit dissolve); use lightweight `setFrameOrigin`.
+    MoveOriginOnly,
+    /// Size changed or initial/forced reposition; use `setFrame:display:NO` + update canvas frame.
+    ResizeAndMove,
+}
+
+/// Classify whether the physical `NSPanel` frame can be skipped, moved via `setFrameOrigin`
+/// (zero backing-store reallocation or child re-layout), or requires a full frame resize.
+pub fn classify_panel_frame_update(
+    current_origin: Option<NSPoint>,
+    current_width: f64,
+    current_height: f64,
+    next_origin: NSPoint,
+    next_width: f64,
+    next_height: f64,
+    force_reposition: bool,
+) -> PanelFrameAction {
+    if force_reposition {
+        return PanelFrameAction::ResizeAndMove;
+    }
+    let Some(cur) = current_origin else {
+        return PanelFrameAction::ResizeAndMove;
+    };
+    let size_changed =
+        (current_width - next_width).abs() >= 0.25 || (current_height - next_height).abs() >= 0.25;
+    if size_changed {
+        return PanelFrameAction::ResizeAndMove;
+    }
+    let origin_changed =
+        (cur.x - next_origin.x).abs() >= 0.25 || (cur.y - next_origin.y).abs() >= 0.25;
+    if origin_changed {
+        PanelFrameAction::MoveOriginOnly
+    } else {
+        PanelFrameAction::NoOp
+    }
+}
+
+/// Decide whether the physical `NSPanel` frame must be updated.
 pub fn needs_panel_frame_update(
     current_origin: Option<NSPoint>,
     current_width: f64,
@@ -942,16 +1011,15 @@ pub fn needs_panel_frame_update(
     next_height: f64,
     force_reposition: bool,
 ) -> bool {
-    if force_reposition {
-        return true;
-    }
-    let Some(cur) = current_origin else {
-        return true;
-    };
-    (cur.x - next_origin.x).abs() >= 0.25
-        || (cur.y - next_origin.y).abs() >= 0.25
-        || (current_width - next_width).abs() >= 0.25
-        || (current_height - next_height).abs() >= 0.25
+    classify_panel_frame_update(
+        current_origin,
+        current_width,
+        current_height,
+        next_origin,
+        next_width,
+        next_height,
+        force_reposition,
+    ) != PanelFrameAction::NoOp
 }
 
 fn point_in_rect_half_open(point: NSPoint, rect: NSRect) -> bool {
@@ -1117,65 +1185,225 @@ fn srgb(r: f64, g: f64, b: f64, a: f64) -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a)
 }
 
-/// Fixed Antigravity cool-obsidian palette tokens for Nemo's live draft overlay.
-mod palette {
-    use super::srgb;
-    use objc2::rc::Retained;
-    use objc2_app_kit::NSColor;
+const ALPHA_LUT_LEN: usize = 32;
 
-    pub fn outer_frame() -> Retained<NSColor> {
-        srgb(0.067, 0.067, 0.078, 1.0) // #111114
-    }
-    pub fn outer_border() -> Retained<NSColor> {
-        srgb(0.141, 0.141, 0.165, 1.0) // #24242A
-    }
-    pub fn draft_well(alpha: f64) -> Retained<NSColor> {
-        srgb(0.027, 0.027, 0.031, alpha) // #070708
-    }
-    pub fn well_border(alpha: f64) -> Retained<NSColor> {
-        srgb(0.114, 0.114, 0.118, alpha) // #1D1D1E
-    }
-    pub fn divider() -> Retained<NSColor> {
-        srgb(0.133, 0.133, 0.149, 1.0) // #222226
-    }
-    pub fn ink_primary() -> Retained<NSColor> {
-        srgb(1.0, 1.0, 1.0, 1.0) // #FFFFFF
-    }
-    pub fn ink_secondary() -> Retained<NSColor> {
-        srgb(0.737, 0.741, 0.773, 1.0) // #BCBDC5
-    }
-    pub fn ink_muted() -> Retained<NSColor> {
-        srgb(0.529, 0.533, 0.561, 1.0) // #87888F
-    }
-    pub fn cobalt(alpha: f64) -> Retained<NSColor> {
-        srgb(0.255, 0.439, 0.863, alpha) // #4170DC
-    }
-    pub fn cobalt_soft(alpha: f64) -> Retained<NSColor> {
-        srgb(0.463, 0.620, 0.780, alpha) // #769EC7
-    }
-    pub fn wave_quiet(alpha: f64) -> Retained<NSColor> {
-        srgb(0.196, 0.208, 0.243, alpha) // #32353E
-    }
-    pub fn stop_coral(highlighted: bool) -> Retained<NSColor> {
-        if highlighted {
-            srgb(0.720, 0.188, 0.188, 1.0)
-        } else {
-            srgb(0.851, 0.231, 0.231, 1.0) // #D93B3B
+#[inline]
+fn alpha_bucket(alpha: f64) -> usize {
+    ((alpha.clamp(0.0, 1.0) * (ALPHA_LUT_LEN - 1) as f64).round() as usize).min(ALPHA_LUT_LEN - 1)
+}
+
+fn build_alpha_lut(r: f64, g: f64, b: f64) -> [Retained<NSColor>; ALPHA_LUT_LEN] {
+    std::array::from_fn(|i| {
+        let a = i as f64 / (ALPHA_LUT_LEN - 1) as f64;
+        srgb(r, g, b, a)
+    })
+}
+
+/// Pre-allocated AppKit `NSColor` palette for the overlay, eliminating ~40–60
+/// Objective-C color allocations on every 25–60 fps `drawRect` frame.
+struct CachedPalette {
+    outer_frame: Retained<NSColor>,
+    outer_border: Retained<NSColor>,
+    divider: Retained<NSColor>,
+    ink_primary: Retained<NSColor>,
+    ink_secondary: Retained<NSColor>,
+    ink_muted: Retained<NSColor>,
+    stop_coral_normal: Retained<NSColor>,
+    stop_coral_hi: Retained<NSColor>,
+    cancel_bg_normal: Retained<NSColor>,
+    cancel_bg_hi: Retained<NSColor>,
+    cancel_border: Retained<NSColor>,
+    draft_well: [Retained<NSColor>; ALPHA_LUT_LEN],
+    well_border: [Retained<NSColor>; ALPHA_LUT_LEN],
+    cobalt: [Retained<NSColor>; ALPHA_LUT_LEN],
+    cobalt_soft: [Retained<NSColor>; ALPHA_LUT_LEN],
+    wave_quiet: [Retained<NSColor>; ALPHA_LUT_LEN],
+    mic_red: [Retained<NSColor>; ALPHA_LUT_LEN],
+}
+
+impl CachedPalette {
+    fn new() -> Self {
+        Self {
+            outer_frame: srgb(0.067, 0.067, 0.078, 1.0),   // #111114
+            outer_border: srgb(0.141, 0.141, 0.165, 1.0),  // #24242A
+            divider: srgb(0.133, 0.133, 0.149, 1.0),       // #222226
+            ink_primary: srgb(1.0, 1.0, 1.0, 1.0),         // #FFFFFF
+            ink_secondary: srgb(0.737, 0.741, 0.773, 1.0), // #BCBDC5
+            ink_muted: srgb(0.529, 0.533, 0.561, 1.0),     // #87888F
+            stop_coral_normal: srgb(0.851, 0.231, 0.231, 1.0), // #D93B3B
+            stop_coral_hi: srgb(0.720, 0.188, 0.188, 1.0),
+            cancel_bg_normal: srgb(0.122, 0.122, 0.141, 1.0), // #1F1F24
+            cancel_bg_hi: srgb(0.173, 0.173, 0.200, 1.0),     // #2C2C33
+            cancel_border: srgb(0.173, 0.173, 0.196, 1.0),    // #2C2C32
+            draft_well: build_alpha_lut(0.027, 0.027, 0.031), // #070708
+            well_border: build_alpha_lut(0.114, 0.114, 0.118), // #1D1D1E
+            cobalt: build_alpha_lut(0.255, 0.439, 0.863),     // #4170DC
+            cobalt_soft: build_alpha_lut(0.463, 0.620, 0.780), // #769EC7
+            wave_quiet: build_alpha_lut(0.196, 0.208, 0.243), // #32353E
+            mic_red: build_alpha_lut(0.937, 0.267, 0.267),    // #EF4444
         }
     }
-    pub fn cancel_bg(highlighted: bool) -> Retained<NSColor> {
+
+    #[inline]
+    fn draft_well(&self, alpha: f64) -> &NSColor {
+        &self.draft_well[alpha_bucket(alpha)]
+    }
+
+    #[inline]
+    fn well_border(&self, alpha: f64) -> &NSColor {
+        &self.well_border[alpha_bucket(alpha)]
+    }
+
+    #[inline]
+    fn cobalt(&self, alpha: f64) -> &NSColor {
+        &self.cobalt[alpha_bucket(alpha)]
+    }
+
+    #[inline]
+    fn wave_quiet(&self, alpha: f64) -> &NSColor {
+        &self.wave_quiet[alpha_bucket(alpha)]
+    }
+
+    #[inline]
+    fn mic_red(&self, alpha: f64) -> &NSColor {
+        &self.mic_red[alpha_bucket(alpha)]
+    }
+
+    #[inline]
+    fn stop_coral(&self, highlighted: bool) -> &NSColor {
         if highlighted {
-            srgb(0.173, 0.173, 0.200, 1.0) // #2C2C33
+            &self.stop_coral_hi
         } else {
-            srgb(0.122, 0.122, 0.141, 1.0) // #1F1F24
+            &self.stop_coral_normal
         }
     }
-    pub fn cancel_border() -> Retained<NSColor> {
-        srgb(0.173, 0.173, 0.196, 1.0) // #2C2C32
+
+    #[inline]
+    fn cancel_bg(&self, highlighted: bool) -> &NSColor {
+        if highlighted {
+            &self.cancel_bg_hi
+        } else {
+            &self.cancel_bg_normal
+        }
     }
-    pub fn mic_red(alpha: f64) -> Retained<NSColor> {
-        srgb(0.937, 0.267, 0.267, alpha) // #EF4444
+}
+
+/// Pre-render the 10-layer radial cobalt horizon glow at `intensity = 1.0` into a
+/// premultiplied RGBA buffer (top-down row order matching `NSBitmapImageRep`).
+fn render_horizon_glow_rgba(width: usize, height: usize) -> Vec<u8> {
+    let mut rgba = vec![0u8; width * height * 4];
+    let w = width as f64;
+    let h = height as f64;
+    let center_x = w * 0.44;
+    let center_y = -10.0;
+    const LAYERS: usize = 10;
+    let mut inv_rx2 = [0.0f64; LAYERS];
+    let mut inv_ry2 = [0.0f64; LAYERS];
+    let mut layer_a = [0.0f64; LAYERS];
+    for i in 0..LAYERS {
+        let frac = 1.0 - (i as f64 / LAYERS as f64);
+        let rx = w * (0.14 + 0.30 * frac);
+        let ry = 14.0 + 30.0 * frac;
+        inv_rx2[i] = 1.0 / (rx * rx);
+        inv_ry2[i] = 1.0 / (ry * ry);
+        layer_a[i] = 0.012 + 0.010 * (1.0 - frac);
     }
+
+    for row in 0..height {
+        // Row 0 in NSBitmapImageRep is top of image (AppKit y = h - 0.5).
+        let py = h - (row as f64 + 0.5);
+        let dy = py - center_y;
+        let dy2 = dy * dy;
+        for col in 0..width {
+            let px = col as f64 + 0.5;
+            let dx = px - center_x;
+            let dx2 = dx * dx;
+            let mut alpha = 0.0f64;
+            for i in 0..LAYERS {
+                if dx2 * inv_rx2[i] + dy2 * inv_ry2[i] <= 1.0 {
+                    alpha += layer_a[i] * (1.0 - alpha);
+                }
+            }
+            if alpha > 0.0 {
+                let idx = (row * width + col) * 4;
+                let a = alpha.clamp(0.0, 1.0);
+                // Premultiplied sRGB cobalt (#4170DC = 0.255, 0.439, 0.863)
+                rgba[idx] = (0.255 * a * 255.0).round() as u8;
+                rgba[idx + 1] = (0.439 * a * 255.0).round() as u8;
+                rgba[idx + 2] = (0.863 * a * 255.0).round() as u8;
+                rgba[idx + 3] = (a * 255.0).round() as u8;
+            }
+        }
+    }
+    rgba
+}
+
+/// Pre-render the top-edge recessed-well fade scrim (`#070708`, alpha 1 -> 0) into a
+/// `1 × steps` premultiplied RGBA strip (top-down row order matching `NSBitmapImageRep`).
+fn render_top_fade_rgba(steps: usize) -> Vec<u8> {
+    let steps = steps.max(1);
+    let mut rgba = vec![0u8; steps * 4];
+    for i in 0..steps {
+        let frac_from_top = i as f64 / steps as f64;
+        let a = (1.0 - frac_from_top).powf(1.85).clamp(0.0, 1.0);
+        let idx = i * 4;
+        rgba[idx] = (0.027 * a * 255.0).round() as u8;
+        rgba[idx + 1] = (0.027 * a * 255.0).round() as u8;
+        rgba[idx + 2] = (0.031 * a * 255.0).round() as u8;
+        rgba[idx + 3] = (a * 255.0).round() as u8;
+    }
+    rgba
+}
+
+/// Build an AppKit-owned premultiplied RGBA `NSBitmapImageRep` from raw pixel bytes.
+fn build_rgba_bitmap_rep(
+    width: usize,
+    height: usize,
+    size_pt: NSSize,
+    rgba: &[u8],
+) -> Option<Retained<NSBitmapImageRep>> {
+    debug_assert_eq!(rgba.len(), width * height * 4);
+    let bytes_per_row = (width * 4) as isize;
+    let rep = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            width as isize,
+            height as isize,
+            8,
+            4,
+            true,
+            false,
+            NSDeviceRGBColorSpace,
+            bytes_per_row,
+            32,
+        )
+    }?;
+    let dst = rep.bitmapData();
+    if dst.is_null() {
+        return None;
+    }
+    // SAFETY: AppKit allocated `width * height * 4` contiguous bytes for this rep.
+    unsafe {
+        std::ptr::copy_nonoverlapping(rgba.as_ptr(), dst, rgba.len());
+    }
+    rep.setSize(size_pt);
+    Some(rep)
+}
+
+/// Determine which vertical regions of `OverlayCanvasView` intersect `dirty`.
+///
+/// Skipping draft-well painting on footer-only waveform ticks (95%+ of steady
+/// recording frames) avoids redundant rounded-rect path fills/strokes above the dock.
+pub fn classify_canvas_dirty_regions(dirty: NSRect, total_height: f64) -> (bool, bool) {
+    let has_well_space = total_height > FOOTER_HEIGHT + WELL_INSET + 2.0;
+    if dirty.size.width <= 0.0 || dirty.size.height <= 0.0 {
+        return (true, has_well_space);
+    }
+    let dirty_max_y = dirty.origin.y + dirty.size.height;
+    let draw_footer = dirty.origin.y < FOOTER_HEIGHT + 0.5;
+    let draw_well = has_well_space && dirty_max_y > FOOTER_HEIGHT + 0.5;
+    (draw_footer, draw_well)
 }
 
 fn should_reduce_motion() -> bool {
@@ -1229,24 +1457,42 @@ fn styled_draft_string(
 }
 
 /// Draw Antigravity's compact 3×2 animated cobalt dot-matrix activity indicator.
-fn draw_dot_matrix(origin_x: f64, center_y: f64, phase: f64, reduce_motion: bool) {
+fn draw_dot_matrix(
+    palette: &CachedPalette,
+    origin_x: f64,
+    center_y: f64,
+    phase: f64,
+    reduce_motion: bool,
+) {
     const COLS: usize = 3;
     const ROWS: usize = 2;
     const DIAMETER: f64 = 2.4;
     const PITCH: f64 = 4.4;
     let base_y = center_y - PITCH * 0.5;
+    if reduce_motion {
+        let path = NSBezierPath::bezierPath();
+        for row in 0..ROWS {
+            for col in 0..COLS {
+                let cx = origin_x + col as f64 * PITCH;
+                let cy = base_y + (1 - row) as f64 * PITCH;
+                path.appendBezierPathWithOvalInRect(NSRect::new(
+                    NSPoint::new(cx - DIAMETER * 0.5, cy - DIAMETER * 0.5),
+                    NSSize::new(DIAMETER, DIAMETER),
+                ));
+            }
+        }
+        palette.cobalt(0.82).setFill();
+        path.fill();
+        return;
+    }
     for row in 0..ROWS {
         for col in 0..COLS {
             let idx = (row * COLS + col) as f64;
-            let alpha = if reduce_motion {
-                0.82
-            } else {
-                let wave = ((phase - idx * 0.65).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
-                0.24 + 0.76 * wave
-            };
+            let wave = ((phase - idx * 0.65).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+            let alpha = 0.24 + 0.76 * wave;
             let cx = origin_x + col as f64 * PITCH;
             let cy = base_y + (1 - row) as f64 * PITCH;
-            palette::cobalt(alpha).setFill();
+            palette.cobalt(alpha).setFill();
             NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
                 NSPoint::new(cx - DIAMETER * 0.5, cy - DIAMETER * 0.5),
                 NSSize::new(DIAMETER, DIAMETER),
@@ -1256,31 +1502,38 @@ fn draw_dot_matrix(origin_x: f64, center_y: f64, phase: f64, reduce_motion: bool
     }
 }
 
-/// Draw the whisper-subtle bottom radial cobalt horizon sheen inside the footer dock.
-fn draw_horizon_glow(w: f64, smoothed_rms: f64, reduce_motion: bool) {
+/// Blit the pre-rendered bottom radial cobalt horizon sheen inside the footer dock
+/// in a single CoreGraphics image operation (replacing 10 per-frame oval allocations).
+fn draw_horizon_glow(
+    glow_rep: &Option<Retained<NSBitmapImageRep>>,
+    w: f64,
+    smoothed_rms: f64,
+    reduce_motion: bool,
+) {
     if reduce_motion {
         return;
     }
+    let Some(rep) = glow_rep.as_ref() else {
+        return;
+    };
     let intensity = 0.55 + 0.45 * smoothed_rms.clamp(0.0, 1.0);
-    let center_x = w * 0.44;
-    let center_y = -10.0;
-    const LAYERS: usize = 10;
-    for i in 0..LAYERS {
-        let frac = 1.0 - (i as f64 / LAYERS as f64);
-        let rx = w * (0.14 + 0.30 * frac);
-        let ry = 14.0 + 30.0 * frac;
-        let alpha = (0.012 + 0.010 * (1.0 - frac)) * intensity;
-        palette::cobalt(alpha).setFill();
-        NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
-            NSPoint::new(center_x - rx, center_y - ry),
-            NSSize::new(rx * 2.0, ry * 2.0),
-        ))
-        .fill();
+    let dst = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, FOOTER_HEIGHT));
+    let src = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0));
+    unsafe {
+        let _ = rep.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
+            dst,
+            src,
+            NSCompositingOperation::SourceOver,
+            intensity,
+            true,
+            None,
+        );
     }
 }
 
 struct PillButtonIvars {
     action: OverlayAction,
+    palette: Rc<CachedPalette>,
     on_action: Rc<dyn Fn(OverlayAction)>,
 }
 
@@ -1308,6 +1561,7 @@ define_class!(
             let bounds = self.bounds();
             let highlighted = self.isHighlighted();
             let radius = bounds.size.height * 0.5;
+            let palette = &self.ivars().palette;
             match self.ivars().action {
                 OverlayAction::Stop => {
                     let pill = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
@@ -1318,7 +1572,7 @@ define_class!(
                         radius,
                         radius,
                     );
-                    palette::stop_coral(highlighted).setFill();
+                    palette.stop_coral(highlighted).setFill();
                     pill.fill();
 
                     // Crisp pixel-aligned white stop square glyph
@@ -1331,7 +1585,7 @@ define_class!(
                         1.8,
                         1.8,
                     );
-                    palette::ink_primary().setFill();
+                    palette.ink_primary.setFill();
                     glyph.fill();
 
                     // Draw attributed title directly so NSButtonCell doesn't double-dim text
@@ -1355,9 +1609,9 @@ define_class!(
                         radius - 0.5,
                         radius - 0.5,
                     );
-                    palette::cancel_bg(highlighted).setFill();
+                    palette.cancel_bg(highlighted).setFill();
                     circle.fill();
-                    palette::cancel_border().setStroke();
+                    palette.cancel_border.setStroke();
                     circle.setLineWidth(1.0);
                     circle.stroke();
 
@@ -1372,9 +1626,9 @@ define_class!(
                     x.lineToPoint(NSPoint::new(cx + d, cy - d));
                     x.setLineWidth(1.6);
                     let ink = if highlighted {
-                        palette::ink_primary()
+                        &palette.ink_primary
                     } else {
-                        palette::ink_secondary()
+                        &palette.ink_secondary
                     };
                     ink.setStroke();
                     x.stroke();
@@ -1393,10 +1647,15 @@ impl PillButton {
     fn new(
         action: OverlayAction,
         frame: NSRect,
+        palette: Rc<CachedPalette>,
         on_action: Rc<dyn Fn(OverlayAction)>,
         mtm: MainThreadMarker,
     ) -> Retained<Self> {
-        let btn = Self::alloc(mtm).set_ivars(PillButtonIvars { action, on_action });
+        let btn = Self::alloc(mtm).set_ivars(PillButtonIvars {
+            action,
+            palette: Rc::clone(&palette),
+            on_action,
+        });
         let btn: Retained<Self> = unsafe { msg_send![super(btn), initWithFrame: frame] };
         btn.setButtonType(NSButtonType::MomentaryPushIn);
         btn.setImagePosition(NSCellImagePosition::NoImage);
@@ -1404,8 +1663,12 @@ impl PillButton {
         match action {
             OverlayAction::Stop => {
                 let font = NSFont::systemFontOfSize_weight(12.5, unsafe { NSFontWeightSemibold });
-                let ink = palette::ink_primary();
-                btn.setAttributedTitle(&styled_button_string("Stop", &font, &ink, 24.0));
+                btn.setAttributedTitle(&styled_button_string(
+                    "Stop",
+                    &font,
+                    &palette.ink_primary,
+                    24.0,
+                ));
                 btn.setAccessibilityLabel(Some(&NSString::from_str("Stop and transcribe")));
                 btn.setToolTip(Some(&NSString::from_str(
                     "Stop and transcribe (Right Option)",
@@ -1446,6 +1709,8 @@ define_class!(
 );
 
 struct CanvasState {
+    palette: Rc<CachedPalette>,
+    glow_rep: Option<Retained<NSBitmapImageRep>>,
     footer_mode: FooterVisualMode,
     levels: VecDeque<f32>,
     smoothed_rms: f64,
@@ -1460,8 +1725,18 @@ struct CanvasState {
 }
 
 impl CanvasState {
-    fn new(reduce_motion: bool) -> Self {
+    fn new(palette: Rc<CachedPalette>, reduce_motion: bool) -> Self {
+        let glow_rep = (!reduce_motion)
+            .then(|| {
+                let w = OVERLAY_WIDTH as usize;
+                let h = FOOTER_HEIGHT as usize;
+                let rgba = render_horizon_glow_rgba(w, h);
+                build_rgba_bitmap_rep(w, h, NSSize::new(OVERLAY_WIDTH, FOOTER_HEIGHT), &rgba)
+            })
+            .flatten();
         Self {
+            palette,
+            glow_rep,
             footer_mode: FooterVisualMode::Hidden,
             levels: VecDeque::from(vec![0.0; WAVE_BARS]),
             smoothed_rms: 0.0,
@@ -1473,6 +1748,16 @@ impl CanvasState {
             draft_updating: false,
             well_header_center_y: 0.0,
             reduce_motion,
+        }
+    }
+
+    fn ensure_glow_rep(&mut self) {
+        if !self.reduce_motion && self.glow_rep.is_none() {
+            let w = OVERLAY_WIDTH as usize;
+            let h = FOOTER_HEIGHT as usize;
+            let rgba = render_horizon_glow_rgba(w, h);
+            self.glow_rep =
+                build_rgba_bitmap_rep(w, h, NSSize::new(OVERLAY_WIDTH, FOOTER_HEIGHT), &rgba);
         }
     }
 
@@ -1525,11 +1810,13 @@ define_class!(
 
     impl OverlayCanvasView {
         #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _dirty: NSRect) {
+        fn draw_rect(&self, dirty: NSRect) {
             let bounds = self.bounds();
             let w = bounds.size.width;
             let h = bounds.size.height;
             let state = self.ivars().borrow();
+            let palette = &state.palette;
+            let (draw_footer, draw_well) = classify_canvas_dirty_regions(dirty, h);
 
             // Smooth corner radius morph (23 pt pill -> 18 pt card) as height eases upward
             let card_t = ((h - FOOTER_HEIGHT) / 24.0).clamp(0.0, 1.0);
@@ -1549,22 +1836,25 @@ define_class!(
             outline.addClip();
 
             // Continuous Antigravity outer chrome shell (#111114)
-            palette::outer_frame().setFill();
+            palette.outer_frame.setFill();
             outline.fill();
 
-            // Whisper-subtle bottom cobalt horizon sheen across the stationary dock
-            let glow_energy = match state.footer_mode {
-                FooterVisualMode::RecordingLive => state.smoothed_rms,
-                FooterVisualMode::StartingShimmer | FooterVisualMode::StartingSlowLabel => 0.28,
-                FooterVisualMode::CalmHold => state.smoothed_rms * 0.5,
-                FooterVisualMode::SlowTranscribing => 0.45,
-                FooterVisualMode::Hidden => 0.0,
-            };
-            draw_horizon_glow(w, glow_energy, state.reduce_motion);
+            if draw_footer {
+                // Whisper-subtle bottom cobalt horizon sheen across the stationary dock (1 cached blit)
+                let glow_energy = match state.footer_mode {
+                    FooterVisualMode::RecordingLive => state.smoothed_rms,
+                    FooterVisualMode::StartingShimmer | FooterVisualMode::StartingSlowLabel => 0.28,
+                    FooterVisualMode::CalmHold => state.smoothed_rms * 0.5,
+                    FooterVisualMode::SlowTranscribing => 0.45,
+                    FooterVisualMode::Hidden => 0.0,
+                };
+                draw_horizon_glow(&state.glow_rep, w, glow_energy, state.reduce_motion);
+            }
 
-            // Recessed near-black draft well (#070708) inset inside the outer shell
+            // Recessed near-black draft well (#070708) inset inside the outer shell —
+            // skipped completely on footer-only waveform ticks!
             let well_h = h - FOOTER_HEIGHT - WELL_INSET - 1.0;
-            if state.has_draft && well_h > 2.0 && state.draft_reveal_alpha > 0.01 {
+            if draw_well && state.has_draft && well_h > 2.0 && state.draft_reveal_alpha > 0.01 {
                 let well_rect = NSRect::new(
                     NSPoint::new(WELL_INSET + 0.5, FOOTER_HEIGHT + 0.5),
                     NSSize::new((w - WELL_INSET * 2.0 - 1.0).max(0.0), well_h.max(0.0)),
@@ -1575,9 +1865,9 @@ define_class!(
                     WELL_CORNER_RADIUS,
                 );
                 let da = state.draft_reveal_alpha.clamp(0.0, 1.0);
-                palette::draft_well(da).setFill();
+                palette.draft_well(da).setFill();
                 well_path.fill();
-                palette::well_border(da).setStroke();
+                palette.well_border(da).setStroke();
                 well_path.setLineWidth(1.0);
                 well_path.stroke();
 
@@ -1585,6 +1875,7 @@ define_class!(
                 if state.draft_updating && state.well_header_center_y > FOOTER_HEIGHT + 4.0 {
                     let dots_x = w - WELL_INSET - WELL_PAD_X - STATUS_UPDATING_LABEL_WIDTH - 15.0;
                     draw_dot_matrix(
+                        palette,
                         dots_x,
                         state.well_header_center_y,
                         state.dot_phase,
@@ -1595,15 +1886,19 @@ define_class!(
             NSGraphicsContext::restoreGraphicsState_class();
 
             // Crisp outer hairline rim (#24242A)
-            palette::outer_border().setStroke();
+            palette.outer_border.setStroke();
             outline.setLineWidth(1.0);
             outline.stroke();
+
+            if !draw_footer {
+                return;
+            }
 
             let mid_y = FOOTER_HEIGHT * 0.5;
             match state.footer_mode {
                 FooterVisualMode::StartingShimmer | FooterVisualMode::StartingSlowLabel => {
                     // Non-red cobalt dot-matrix while CoreAudio opens (red dot strictly OFF)
-                    draw_dot_matrix(15.5, mid_y, state.dot_phase, state.reduce_motion);
+                    draw_dot_matrix(palette, 15.5, mid_y, state.dot_phase, state.reduce_motion);
 
                     let slow = state.footer_mode == FooterVisualMode::StartingSlowLabel;
                     let left = if slow { 142.0 } else { 92.0 };
@@ -1611,6 +1906,8 @@ define_class!(
                     let count = if slow { SLOW_MIC_WAVE_BARS } else { WAVE_BARS };
                     let step = (right - left) / (count - 1) as f64;
                     let bar_w = 2.4;
+                    let quiet_path = NSBezierPath::bezierPath();
+                    let mut has_quiet = false;
                     for i in 0..count {
                         let frac = i as f64 / (count - 1) as f64;
                         let glow = if state.reduce_motion {
@@ -1620,25 +1917,34 @@ define_class!(
                             (1.0 - dist * 4.5).max(0.0)
                         };
                         let bar_h = 2.8 + glow * 3.4;
-                        let fill = if glow > 0.12 {
-                            palette::cobalt(0.34 + 0.58 * glow)
-                        } else {
-                            palette::wave_quiet(0.76)
-                        };
-                        fill.setFill();
                         let x = left + i as f64 * step;
-                        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                            NSRect::new(
-                                NSPoint::new(x - bar_w * 0.5, mid_y - bar_h * 0.5),
-                                NSSize::new(bar_w, bar_h),
-                            ),
-                            bar_w * 0.5,
-                            bar_w * 0.5,
-                        )
-                        .fill();
+                        let rect = NSRect::new(
+                            NSPoint::new(x - bar_w * 0.5, mid_y - bar_h * 0.5),
+                            NSSize::new(bar_w, bar_h),
+                        );
+                        if glow > 0.12 {
+                            palette.cobalt(0.34 + 0.58 * glow).setFill();
+                            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                                rect,
+                                bar_w * 0.5,
+                                bar_w * 0.5,
+                            )
+                            .fill();
+                        } else {
+                            quiet_path.appendBezierPathWithRoundedRect_xRadius_yRadius(
+                                rect,
+                                bar_w * 0.5,
+                                bar_w * 0.5,
+                            );
+                            has_quiet = true;
+                        }
+                    }
+                    if has_quiet {
+                        palette.wave_quiet(0.76).setFill();
+                        quiet_path.fill();
                     }
 
-                    palette::divider().setFill();
+                    palette.divider.setFill();
                     NSBezierPath::fillRect(NSRect::new(
                         NSPoint::new(w - 122.0, mid_y - 9.0),
                         NSSize::new(1.0, 18.0),
@@ -1653,7 +1959,7 @@ define_class!(
                             (state.pulse_phase.sin() * 0.5 + 0.5).clamp(0.0, 1.0)
                         };
                         let halo_r = 6.2 + 1.0 * pulse;
-                        palette::mic_red(0.18 + 0.10 * pulse).setFill();
+                        palette.mic_red(0.18 + 0.10 * pulse).setFill();
                         NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
                             NSPoint::new(20.0 - halo_r, mid_y - halo_r),
                             NSSize::new(halo_r * 2.0, halo_r * 2.0),
@@ -1661,7 +1967,7 @@ define_class!(
                         .fill();
 
                         let core_r = 3.6;
-                        palette::mic_red(1.0).setFill();
+                        palette.mic_red(1.0).setFill();
                         NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
                             NSPoint::new(20.0 - core_r, mid_y - core_r),
                             NSSize::new(core_r * 2.0, core_r * 2.0),
@@ -1670,7 +1976,7 @@ define_class!(
                     } else {
                         // Red mic dot strictly OFF on Stop frame 0 & during Clean Dissolve
                         let core_r = 3.4;
-                        palette::wave_quiet(1.0).setFill();
+                        palette.wave_quiet(1.0).setFill();
                         NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
                             NSPoint::new(20.0 - core_r, mid_y - core_r),
                             NSSize::new(core_r * 2.0, core_r * 2.0),
@@ -1678,39 +1984,59 @@ define_class!(
                         .fill();
                     }
 
-                    // Quiet slate-to-cobalt scrolling live waveform (x = 92..322)
+                    // Quiet slate-to-cobalt scrolling live waveform (x = 92..322),
+                    // batching adjacent bars that share the same cached color bucket.
                     let left = 92.0;
                     let right = w - 142.0;
                     let count = state.levels.len().max(2);
                     let step = (right - left) / (count - 1) as f64;
                     let bar_w = 2.4;
+                    let mut batch_key: Option<(u8, usize)> = None;
+                    let mut batch_path: Option<Retained<NSBezierPath>> = None;
+                    let flush_batch = |key: Option<(u8, usize)>, path: Option<Retained<NSBezierPath>>| {
+                        if let (Some((kind, bucket)), Some(p)) = (key, path) {
+                            let color = match kind {
+                                0 => &palette.cobalt[bucket],
+                                1 => &palette.cobalt_soft[bucket],
+                                _ => &palette.wave_quiet[bucket],
+                            };
+                            color.setFill();
+                            p.fill();
+                        }
+                    };
                     for (i, &level) in state.levels.iter().enumerate() {
                         let age = i as f64 / (count - 1) as f64;
                         let lv = f64::from(level);
                         let x = left + i as f64 * step;
                         let bar_h = 2.8 + 18.0 * lv;
-                        let fill = if lv > 0.40 && age > 0.22 {
-                            palette::cobalt((0.72 + 0.28 * age).min(1.0))
+                        let key = if lv > 0.40 && age > 0.22 {
+                            (0u8, alpha_bucket((0.72 + 0.28 * age).min(1.0)))
                         } else if lv > 0.18 && age > 0.58 {
-                            palette::cobalt_soft((0.58 + 0.36 * age).min(1.0))
+                            (1u8, alpha_bucket((0.58 + 0.36 * age).min(1.0)))
                         } else {
-                            palette::wave_quiet((0.68 + 0.32 * age).min(1.0))
+                            (2u8, alpha_bucket((0.68 + 0.32 * age).min(1.0)))
                         };
-                        fill.setFill();
+                        if batch_key != Some(key) {
+                            flush_batch(batch_key, batch_path.take());
+                            batch_key = Some(key);
+                            batch_path = Some(NSBezierPath::bezierPath());
+                        }
                         let rect = NSRect::new(
                             NSPoint::new(x - bar_w * 0.5, mid_y - bar_h * 0.5),
                             NSSize::new(bar_w, bar_h),
                         );
-                        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                            rect,
-                            bar_w * 0.5,
-                            bar_w * 0.5,
-                        )
-                        .fill();
+                        if let Some(p) = batch_path.as_ref() {
+                            p.appendBezierPathWithRoundedRect_xRadius_yRadius(
+                                rect,
+                                bar_w * 0.5,
+                                bar_w * 0.5,
+                            );
+                        }
                     }
+                    flush_batch(batch_key, batch_path);
 
                     // Hairline vertical separator between waveform and Stop/Cancel cluster
-                    palette::divider().setFill();
+                    palette.divider.setFill();
                     NSBezierPath::fillRect(NSRect::new(
                         NSPoint::new(w - 122.0, mid_y - 9.0),
                         NSSize::new(1.0, 18.0),
@@ -1718,7 +2044,7 @@ define_class!(
                 }
                 FooterVisualMode::SlowTranscribing => {
                     // Antigravity 3×2 animated cobalt dot-matrix inside unified 464 pt dock
-                    draw_dot_matrix(20.0, mid_y, state.dot_phase, state.reduce_motion);
+                    draw_dot_matrix(palette, 20.0, mid_y, state.dot_phase, state.reduce_motion);
                 }
                 FooterVisualMode::Hidden => {}
             }
@@ -1729,6 +2055,7 @@ define_class!(
 define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
+    #[ivars = Option<Retained<NSBitmapImageRep>>]
     struct DraftTopFadeView;
 
     unsafe impl NSObjectProtocol for DraftTopFadeView {}
@@ -1742,24 +2069,21 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
             let bounds = self.bounds();
-            let w = bounds.size.width;
-            let h = bounds.size.height;
-            if h <= 0.0 || w <= 0.0 {
+            if bounds.size.height <= 0.0 || bounds.size.width <= 0.0 {
                 return;
             }
-            // Non-flipped AppKit coordinates: y = h is top edge (exact #070708 recessed well),
-            // y = 0 is bottom edge (transparent into scrolling draft text).
-            let steps = h.ceil().max(1.0) as usize;
-            let slice_h = h / steps as f64;
-            for i in 0..steps {
-                let frac_from_top = i as f64 / steps as f64;
-                let alpha = (1.0 - frac_from_top).powf(1.85);
-                palette::draft_well(alpha).setFill();
-                let y = h - (i as f64 + 1.0) * slice_h;
-                NSBezierPath::fillRect(NSRect::new(
-                    NSPoint::new(0.0, y),
-                    NSSize::new(w, slice_h),
-                ));
+            if let Some(rep) = self.ivars().as_ref() {
+                let src = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0));
+                unsafe {
+                    let _ = rep.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
+                        bounds,
+                        src,
+                        NSCompositingOperation::SourceOver,
+                        1.0,
+                        true,
+                        None,
+                    );
+                }
             }
         }
     }
@@ -1769,6 +2093,7 @@ define_class!(
 pub struct OverlayController {
     panel: Retained<OverlayNSPanel>,
     canvas: Retained<OverlayCanvasView>,
+    palette: Rc<CachedPalette>,
     draft_tag: Retained<NSTextField>,
     draft_status: Retained<NSTextField>,
     draft_scroll: Retained<NSScrollView>,
@@ -1785,6 +2110,9 @@ pub struct OverlayController {
     current_height: f64,
     motion: OverlayMotion,
     draft_layout: OverlayLayout,
+    cached_reduce_motion: bool,
+    last_panel_alpha: f64,
+    last_stop_alpha: f64,
     last_tick_at: Option<Instant>,
     last_footer_mode: FooterVisualMode,
     last_draft_updating: Option<bool>,
@@ -1842,25 +2170,27 @@ impl OverlayController {
             NSSize::new(OVERLAY_WIDTH, FOOTER_HEIGHT),
         );
         let reduce_motion = should_reduce_motion();
-        let canvas =
-            OverlayCanvasView::alloc(mtm).set_ivars(RefCell::new(CanvasState::new(reduce_motion)));
+        let palette = Rc::new(CachedPalette::new());
+        let canvas = OverlayCanvasView::alloc(mtm).set_ivars(RefCell::new(CanvasState::new(
+            Rc::clone(&palette),
+            reduce_motion,
+        )));
         let canvas: Retained<OverlayCanvasView> =
             unsafe { msg_send![super(canvas), initWithFrame: content_rect] };
 
         let meta_font = NSFont::systemFontOfSize_weight(11.5, unsafe { NSFontWeightMedium });
-        let muted_ink = palette::ink_muted();
 
         // Quiet left micro-header inside the recessed draft well ("Live draft")
         let draft_tag = NSTextField::labelWithString(&NSString::from_str("Live draft"), mtm);
         draft_tag.setFont(Some(&meta_font));
-        draft_tag.setTextColor(Some(&muted_ink));
+        draft_tag.setTextColor(Some(&palette.ink_muted));
         draft_tag.setHidden(true);
         canvas.addSubview(&draft_tag);
 
         // Right-aligned activity micro-status ("Updating" or "Listening · Right ⌥")
         let draft_status = NSTextField::labelWithString(&NSString::from_str(""), mtm);
         draft_status.setFont(Some(&meta_font));
-        draft_status.setTextColor(Some(&muted_ink));
+        draft_status.setTextColor(Some(&palette.ink_muted));
         draft_status.setAlignment(NSTextAlignment::Right);
         draft_status.setHidden(true);
         canvas.addSubview(&draft_status);
@@ -1871,7 +2201,7 @@ impl OverlayController {
         draft_text.setMaximumNumberOfLines(0);
         draft_text.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
         draft_text.setFont(Some(&draft_font));
-        draft_text.setTextColor(Some(&palette::ink_primary()));
+        draft_text.setTextColor(Some(&palette.ink_primary));
         draft_text.setAccessibilityLabel(Some(&NSString::from_str("Live dictation draft")));
 
         let draft_scroll = NSScrollView::new(mtm);
@@ -1883,7 +2213,12 @@ impl OverlayController {
         canvas.addSubview(&draft_scroll);
 
         // Seamless #070708 top-edge gradient scrim shown only when long drafts scroll upward
-        let draft_top_fade = DraftTopFadeView::alloc(mtm).set_ivars(());
+        // (pre-rendered once into a 1×48 bitmap rep for single-blit painting).
+        let fade_steps = (TOP_FADE_HEIGHT as usize) * 2;
+        let fade_rgba = render_top_fade_rgba(fade_steps);
+        let fade_rep =
+            build_rgba_bitmap_rep(1, fade_steps, NSSize::new(1.0, TOP_FADE_HEIGHT), &fade_rgba);
+        let draft_top_fade = DraftTopFadeView::alloc(mtm).set_ivars(fade_rep);
         let draft_top_fade: Retained<DraftTopFadeView> = unsafe {
             msg_send![
                 super(draft_top_fade),
@@ -1903,7 +2238,7 @@ impl OverlayController {
             13.0,
             unsafe { NSFontWeightMedium },
         )));
-        timer_label.setTextColor(Some(&palette::ink_secondary()));
+        timer_label.setTextColor(Some(&palette.ink_secondary));
         timer_label.setAccessibilityLabel(Some(&NSString::from_str("Recording duration")));
         timer_label.setHidden(true);
         canvas.addSubview(&timer_label);
@@ -1917,7 +2252,7 @@ impl OverlayController {
         compact_status_label.setFont(Some(&NSFont::systemFontOfSize_weight(13.0, unsafe {
             NSFontWeightMedium
         })));
-        compact_status_label.setTextColor(Some(&palette::ink_primary()));
+        compact_status_label.setTextColor(Some(&palette.ink_primary));
         compact_status_label.setHidden(true);
         canvas.addSubview(&compact_status_label);
 
@@ -1929,6 +2264,7 @@ impl OverlayController {
                 NSPoint::new(OVERLAY_WIDTH - 110.0, 9.0),
                 NSSize::new(68.0, 28.0),
             ),
+            Rc::clone(&palette),
             Rc::clone(&shared_cb),
             mtm,
         );
@@ -1938,6 +2274,7 @@ impl OverlayController {
                 NSPoint::new(OVERLAY_WIDTH - 36.0, 9.0),
                 NSSize::new(28.0, 28.0),
             ),
+            Rc::clone(&palette),
             shared_cb,
             mtm,
         );
@@ -1948,6 +2285,7 @@ impl OverlayController {
         Self {
             panel,
             canvas,
+            palette,
             draft_tag,
             draft_status,
             draft_scroll,
@@ -1964,6 +2302,9 @@ impl OverlayController {
             current_height: FOOTER_HEIGHT,
             motion: OverlayMotion::new(reduce_motion),
             draft_layout: compute_overlay_layout(false, 0.0),
+            cached_reduce_motion: reduce_motion,
+            last_panel_alpha: 1.0,
+            last_stop_alpha: STOP_ALPHA_STARTING,
             last_tick_at: None,
             last_footer_mode: FooterVisualMode::Hidden,
             last_draft_updating: None,
@@ -1975,10 +2316,21 @@ impl OverlayController {
 
     /// Adaptive tick cadence for the daemon event loop:
     /// - `Some(16 ms)` (60 fps) during smooth transitions (entrance, height ease, Stop decay, Clean Dissolve)
-    /// - `Some(33 ms)` (30 fps) during steady active capture
+    /// - `Some(40 ms)` (25 fps) during steady active capture
     /// - `None` (0% idle CPU) once completely ordered out
     pub fn tick_interval(&self) -> Option<Duration> {
         self.motion.tick_interval()
+    }
+
+    /// Refresh the cached macOS Reduce Motion preference (called on session start and
+    /// accessibility notifications so live draft updates never query `NSWorkspace`).
+    pub fn refresh_reduce_motion(&mut self) {
+        let rm = should_reduce_motion();
+        self.cached_reduce_motion = rm;
+        self.motion.reduce_motion = rm;
+        let mut cs = self.canvas.ivars().borrow_mut();
+        cs.reduce_motion = rm;
+        cs.ensure_glow_rep();
     }
 
     /// Apply a new overlay snapshot strictly via diffing. Returns `true` iff a UI
@@ -1999,7 +2351,10 @@ impl OverlayController {
             .as_ref()
             .map(|s| s.draft_text.as_str())
             .unwrap_or("");
-        let reduce_motion = should_reduce_motion();
+        if diff.visibility_changed && next.phase != OverlayPhase::Hidden {
+            self.cached_reduce_motion = should_reduce_motion();
+        }
+        let reduce_motion = self.cached_reduce_motion;
 
         if next.phase == OverlayPhase::Hidden {
             // Immediately become click-through on frame 0 so the user can click through the dissolve.
@@ -2036,6 +2391,7 @@ impl OverlayController {
                     let mut cs = self.canvas.ivars().borrow_mut();
                     cs.reset_meter();
                     cs.reduce_motion = reduce_motion;
+                    cs.ensure_glow_rep();
                 }
                 force_reposition = true;
             } else if prev_phase != next.phase {
@@ -2157,8 +2513,7 @@ impl OverlayController {
         if mode_changed {
             self.sync_controls_for_mode(false);
         } else {
-            self.stop_button
-                .setAlphaValue(self.motion.current_stop_alpha);
+            self.set_stop_alpha_if_changed(self.motion.current_stop_alpha);
         }
 
         let now_updating = self.motion.updating_remaining > 0.0;
@@ -2224,10 +2579,24 @@ impl OverlayController {
         self.cancel_button.setHidden(true);
         self.cancel_button.setEnabled(false);
         self.panel.setIgnoresMouseEvents(false);
-        self.panel.setAlphaValue(1.0);
+        self.set_panel_alpha_if_changed(1.0);
         self.resize_panel_to(self.anchor, OVERLAY_WIDTH, FOOTER_HEIGHT, false);
         if self.present_on_screen {
             self.panel.orderOut(None);
+        }
+    }
+
+    fn set_panel_alpha_if_changed(&mut self, alpha: f64) {
+        if (alpha - self.last_panel_alpha).abs() > 0.002 {
+            self.panel.setAlphaValue(alpha);
+            self.last_panel_alpha = alpha;
+        }
+    }
+
+    fn set_stop_alpha_if_changed(&mut self, alpha: f64) {
+        if (alpha - self.last_stop_alpha).abs() > 0.002 {
+            self.stop_button.setAlphaValue(alpha);
+            self.last_stop_alpha = alpha;
         }
     }
 
@@ -2239,8 +2608,7 @@ impl OverlayController {
             cs.shimmer_pos = self.motion.shimmer_pos;
         }
         if !force && mode == self.last_footer_mode {
-            self.stop_button
-                .setAlphaValue(self.motion.current_stop_alpha);
+            self.set_stop_alpha_if_changed(self.motion.current_stop_alpha);
             return;
         }
         self.last_footer_mode = mode;
@@ -2249,12 +2617,11 @@ impl OverlayController {
         match mode {
             FooterVisualMode::StartingShimmer => {
                 self.timer_label.setHidden(false);
-                self.timer_label.setTextColor(Some(&palette::ink_muted()));
+                self.timer_label.setTextColor(Some(&self.palette.ink_muted));
                 self.compact_status_label.setHidden(true);
                 self.stop_button.setHidden(false);
                 self.stop_button.setEnabled(false);
-                self.stop_button
-                    .setAlphaValue(self.motion.current_stop_alpha);
+                self.set_stop_alpha_if_changed(self.motion.current_stop_alpha);
                 self.cancel_button.setHidden(false);
                 self.cancel_button.setEnabled(interactive);
             }
@@ -2268,34 +2635,31 @@ impl OverlayController {
                 self.compact_status_label
                     .setStringValue(&NSString::from_str("Opening mic…"));
                 self.compact_status_label
-                    .setTextColor(Some(&palette::ink_secondary()));
+                    .setTextColor(Some(&self.palette.ink_secondary));
                 self.stop_button.setHidden(false);
                 self.stop_button.setEnabled(false);
-                self.stop_button
-                    .setAlphaValue(self.motion.current_stop_alpha);
+                self.set_stop_alpha_if_changed(self.motion.current_stop_alpha);
                 self.cancel_button.setHidden(false);
                 self.cancel_button.setEnabled(interactive);
             }
             FooterVisualMode::RecordingLive => {
                 self.timer_label.setHidden(false);
                 self.timer_label
-                    .setTextColor(Some(&palette::ink_secondary()));
+                    .setTextColor(Some(&self.palette.ink_secondary));
                 self.compact_status_label.setHidden(true);
                 self.stop_button.setHidden(false);
                 self.stop_button.setEnabled(interactive);
-                self.stop_button
-                    .setAlphaValue(self.motion.current_stop_alpha);
+                self.set_stop_alpha_if_changed(self.motion.current_stop_alpha);
                 self.cancel_button.setHidden(false);
                 self.cancel_button.setEnabled(interactive);
             }
             FooterVisualMode::CalmHold => {
                 self.timer_label.setHidden(false);
-                self.timer_label.setTextColor(Some(&palette::ink_muted()));
+                self.timer_label.setTextColor(Some(&self.palette.ink_muted));
                 self.compact_status_label.setHidden(true);
                 self.stop_button.setHidden(false);
                 self.stop_button.setEnabled(false);
-                self.stop_button
-                    .setAlphaValue(self.motion.current_stop_alpha);
+                self.set_stop_alpha_if_changed(self.motion.current_stop_alpha);
                 self.cancel_button.setHidden(false);
                 self.cancel_button.setEnabled(interactive);
             }
@@ -2309,7 +2673,7 @@ impl OverlayController {
                 self.compact_status_label
                     .setStringValue(&NSString::from_str("Transcribing…"));
                 self.compact_status_label
-                    .setTextColor(Some(&palette::ink_primary()));
+                    .setTextColor(Some(&self.palette.ink_primary));
                 self.stop_button.setHidden(true);
                 self.stop_button.setEnabled(false);
                 self.cancel_button.setHidden(false);
@@ -2343,7 +2707,7 @@ impl OverlayController {
                 shown.origin.y <= 2.0
             };
 
-        let styled = styled_draft_string(text, &self.draft_font, &palette::ink_primary());
+        let styled = styled_draft_string(text, &self.draft_font, &self.palette.ink_primary);
         self.draft_text.setAttributedStringValue(&styled);
 
         let text_x = WELL_INSET + WELL_PAD_X;
@@ -2489,9 +2853,8 @@ impl OverlayController {
         let base_origin = overlay_panel_origin(self.anchor, width);
         let origin = NSPoint::new(base_origin.x, base_origin.y + self.motion.panel_y_offset());
         self.resize_panel_to(origin, width, height, force_reposition);
-        self.panel.setAlphaValue(self.motion.panel_alpha());
-        self.stop_button
-            .setAlphaValue(self.motion.current_stop_alpha);
+        self.set_panel_alpha_if_changed(self.motion.panel_alpha());
+        self.set_stop_alpha_if_changed(self.motion.current_stop_alpha);
     }
 
     fn resize_panel_to(
@@ -2501,7 +2864,7 @@ impl OverlayController {
         height: f64,
         force_reposition: bool,
     ) {
-        if !needs_panel_frame_update(
+        match classify_panel_frame_update(
             self.current_origin,
             self.current_width,
             self.current_height,
@@ -2510,13 +2873,23 @@ impl OverlayController {
             height,
             force_reposition,
         ) {
-            return;
+            PanelFrameAction::NoOp => return,
+            PanelFrameAction::MoveOriginOnly => {
+                // Lightweight WindowServer origin move during entrance glide & Clean Dissolve:
+                // zero backing-store reallocation, zero child re-layout, zero synchronous drawRect!
+                self.current_origin = Some(origin);
+                self.panel.setFrameOrigin(origin);
+                return;
+            }
+            PanelFrameAction::ResizeAndMove => {}
         }
         self.current_origin = Some(origin);
         self.current_width = width;
         self.current_height = height;
         let frame = NSRect::new(origin, NSSize::new(width, height));
-        self.panel.setFrame_display(frame, true);
+        // Pass `display: false` so AppKit coalesces redraws into one VSync pass instead of
+        // forcing a synchronous full-window display flush inside the event loop tick.
+        self.panel.setFrame_display(frame, false);
         self.canvas.setFrame(NSRect::new(
             NSPoint::new(0.0, 0.0),
             NSSize::new(width, height),
@@ -3077,5 +3450,146 @@ mod tests {
         assert!(normalize_rms_level(0.03) > 0.35);
         assert_eq!(normalize_rms_level(1.0), 1.0);
         assert_eq!(normalize_rms_level(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn tray_icon_cache_reuses_fixed_status_icons_across_transitions() {
+        let mut cache = TrayIconCache::new();
+        let colors = [
+            [156, 163, 175], // idle
+            [130, 155, 235], // starting
+            [235, 68, 60],   // recording
+            [242, 169, 44],  // transcribing
+            [56, 198, 122],  // warm
+        ];
+        // Simulate 10 full dictation cycles across all 5 status colors.
+        for _ in 0..10 {
+            for color in colors {
+                let _ = cache.get_or_build(color);
+            }
+        }
+        assert_eq!(cache.builds, 5, "must build each fixed dot icon only once");
+        assert_eq!(cache.entries.len(), 5);
+    }
+
+    #[test]
+    fn panel_frame_classifier_uses_origin_only_for_glides_and_resize_for_height_changes() {
+        let base = NSPoint::new(500.0, 36.0);
+        let glided = NSPoint::new(500.0, 32.0);
+        assert_eq!(
+            classify_panel_frame_update(
+                Some(base),
+                OVERLAY_WIDTH,
+                FOOTER_HEIGHT,
+                base,
+                OVERLAY_WIDTH,
+                FOOTER_HEIGHT,
+                false,
+            ),
+            PanelFrameAction::NoOp
+        );
+        // Entrance / Clean Dissolve Y-only glide uses MoveOriginOnly (no setFrame_display).
+        assert_eq!(
+            classify_panel_frame_update(
+                Some(base),
+                OVERLAY_WIDTH,
+                FOOTER_HEIGHT,
+                glided,
+                OVERLAY_WIDTH,
+                FOOTER_HEIGHT,
+                false,
+            ),
+            PanelFrameAction::MoveOriginOnly
+        );
+        // Height ease requires ResizeAndMove.
+        assert_eq!(
+            classify_panel_frame_update(
+                Some(base),
+                OVERLAY_WIDTH,
+                FOOTER_HEIGHT,
+                base,
+                OVERLAY_WIDTH,
+                115.0,
+                false,
+            ),
+            PanelFrameAction::ResizeAndMove
+        );
+        // Forced Hidden -> Visible reposition requires ResizeAndMove.
+        assert_eq!(
+            classify_panel_frame_update(
+                Some(base),
+                OVERLAY_WIDTH,
+                FOOTER_HEIGHT,
+                base,
+                OVERLAY_WIDTH,
+                FOOTER_HEIGHT,
+                true,
+            ),
+            PanelFrameAction::ResizeAndMove
+        );
+    }
+
+    #[test]
+    fn canvas_dirty_region_classifier_skips_draft_well_on_footer_only_ticks() {
+        let tall = 140.0;
+        let footer_dirty = NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new(OVERLAY_WIDTH, FOOTER_HEIGHT),
+        );
+        assert_eq!(
+            classify_canvas_dirty_regions(footer_dirty, tall),
+            (true, false)
+        );
+
+        let header_dirty = NSRect::new(
+            NSPoint::new(WELL_INSET, 110.0),
+            NSSize::new(OVERLAY_WIDTH - WELL_INSET * 2.0, 19.0),
+        );
+        assert_eq!(
+            classify_canvas_dirty_regions(header_dirty, tall),
+            (false, true)
+        );
+
+        let full_dirty = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(OVERLAY_WIDTH, tall));
+        assert_eq!(
+            classify_canvas_dirty_regions(full_dirty, tall),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn prerendered_glow_and_top_fade_sprites_preserve_expected_alpha_profiles() {
+        let w = OVERLAY_WIDTH as usize;
+        let h = FOOTER_HEIGHT as usize;
+        let glow = render_horizon_glow_rgba(w, h);
+        assert_eq!(glow.len(), w * h * 4);
+        // Bottom row near center_x (0.44 * w) is brightest; top-right corner is transparent.
+        let bottom_center_a = glow[((h - 1) * w + (w * 44 / 100)) * 4 + 3];
+        let top_corner_a = glow[(w - 1) * 4 + 3];
+        assert!(
+            bottom_center_a > 20,
+            "expected visible bottom glow, got {bottom_center_a}"
+        );
+        assert_eq!(top_corner_a, 0);
+
+        let fade = render_top_fade_rgba(48);
+        assert_eq!(fade.len(), 48 * 4);
+        let top_a = fade[3];
+        let mid_a = fade[24 * 4 + 3];
+        let bot_a = fade[47 * 4 + 3];
+        assert_eq!(top_a, 255);
+        assert!(top_a > mid_a && mid_a > bot_a);
+        assert!(bot_a < 10);
+    }
+
+    #[test]
+    fn steady_recording_tick_cadence_is_capped_to_25_fps() {
+        let mut m = OverlayMotion::new(false);
+        m.begin_visible(OverlayPhase::Recording, false, false);
+        // Settle entrance glide.
+        for _ in 0..10 {
+            m.advance(0.020);
+        }
+        assert_eq!(m.tick_interval(), Some(Duration::from_millis(40)));
     }
 }

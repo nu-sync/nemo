@@ -1,4 +1,4 @@
-//! Exact incremental 48 kHz -> 16 kHz FIR decimation using macOS Accelerate `vDSP_dotprD`.
+//! Exact incremental 48 kHz -> 16 kHz FIR decimation using macOS Accelerate `vDSP_desampD`.
 //!
 //! Emits immutable 16 kHz `f32` samples as soon as their 192-sample right FIR halo arrives,
 //! guaranteeing bit-for-bit equality between chunked streaming and whole-buffer decimation.
@@ -8,24 +8,84 @@ use anyhow::{Result, ensure};
 
 #[link(name = "Accelerate", kind = "framework")]
 unsafe extern "C" {
-    fn vDSP_dotprD(a: *const f64, ia: isize, b: *const f64, ib: isize, c: *mut f64, n: usize);
+    fn vDSP_desampD(a: *const f64, df: isize, f: *const f64, c: *mut f64, n: usize, p: usize);
+    fn vDSP_vspdp(a: *const f32, ia: isize, c: *mut f64, ic: isize, n: usize);
+    fn vDSP_vdpsp(a: *const f64, ia: isize, c: *mut f32, ic: isize, n: usize);
+    fn vDSP_maxmgv(a: *const f32, ia: isize, c: *mut f32, n: usize);
 }
 
 #[inline]
-fn dot_385(window: &[f64]) -> f32 {
-    debug_assert_eq!(window.len(), CAPTURE_TAPS.len());
-    let mut sum = 0.0f64;
+fn max_abs_f32(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut peak = 0.0f32;
+    // SAFETY: `samples` is a valid non-empty slice of `f32` elements.
     unsafe {
-        vDSP_dotprD(
-            window.as_ptr(),
+        vDSP_maxmgv(samples.as_ptr(), 1, &mut peak, samples.len());
+    }
+    peak
+}
+
+#[inline]
+fn extend_f64_from_f32(dst: &mut Vec<f64>, samples: &[f32]) {
+    if samples.is_empty() {
+        return;
+    }
+    dst.reserve(samples.len());
+    let old_len = dst.len();
+    // SAFETY: `dst` has reserved capacity for `samples.len()` elements past `old_len`.
+    unsafe {
+        vDSP_vspdp(
+            samples.as_ptr(),
             1,
+            dst.as_mut_ptr().add(old_len),
+            1,
+            samples.len(),
+        );
+        dst.set_len(old_len + samples.len());
+    }
+}
+
+#[inline]
+fn decimate_block(
+    buf: &[f64],
+    start_idx: usize,
+    count: usize,
+    scratch_f64: &mut Vec<f64>,
+    out: &mut Vec<f32>,
+) {
+    if count == 0 {
+        return;
+    }
+    debug_assert!(start_idx + (count - 1) * DOWNSAMPLE + CAPTURE_TAPS.len() <= buf.len());
+    scratch_f64.clear();
+    scratch_f64.reserve(count);
+    out.reserve(count);
+    let out_old = out.len();
+    // SAFETY:
+    // - `buf[start_idx..]` holds at least `(count - 1) * DOWNSAMPLE + CAPTURE_TAPS.len()` elements.
+    // - `scratch_f64` has reserved capacity for `count` `f64` outputs.
+    // - `out` has reserved capacity for `count` `f32` outputs past `out_old`.
+    unsafe {
+        vDSP_desampD(
+            buf.as_ptr().add(start_idx),
+            DOWNSAMPLE as isize,
             CAPTURE_TAPS.as_ptr(),
-            1,
-            &mut sum,
+            scratch_f64.as_mut_ptr(),
+            count,
             CAPTURE_TAPS.len(),
         );
+        scratch_f64.set_len(count);
+        vDSP_vdpsp(
+            scratch_f64.as_ptr(),
+            1,
+            out.as_mut_ptr().add(out_old),
+            1,
+            count,
+        );
+        out.set_len(out_old + count);
     }
-    sum as f32
 }
 
 pub enum StreamingResampler {
@@ -36,6 +96,8 @@ pub enum StreamingResampler {
     Decimate48k {
         /// Sliding f64 buffer starting at logical input index `buf_origin` (starts at -(HALO as isize)).
         buf: Vec<f64>,
+        /// Reusable f64 scratch buffer for block `vDSP_desampD` outputs.
+        out_f64: Vec<f64>,
         buf_origin: isize,
         total_in: usize,
         last_in: f64,
@@ -65,6 +127,7 @@ impl StreamingResampler {
             }),
             48_000 => Ok(Self::Decimate48k {
                 buf: Vec::with_capacity(8192),
+                out_f64: Vec::with_capacity(2048),
                 buf_origin: -(HALO as isize),
                 total_in: 0,
                 last_in: 0.0,
@@ -121,20 +184,17 @@ impl StreamingResampler {
         }
         match self {
             Self::PassThrough16k { emitted, peak_abs } => {
-                let mut peak = *peak_abs;
-                for &s in samples {
-                    let a = s.abs();
-                    if a > peak {
-                        peak = a;
-                    }
+                let chunk_peak = max_abs_f32(samples);
+                if chunk_peak > *peak_abs {
+                    *peak_abs = chunk_peak;
                 }
-                *peak_abs = peak;
                 out.extend_from_slice(samples);
                 *emitted += samples.len();
                 Ok(())
             }
             Self::Decimate48k {
                 buf,
+                out_f64,
                 buf_origin,
                 total_in,
                 last_in,
@@ -147,32 +207,23 @@ impl StreamingResampler {
                     buf.resize(HALO, f64::from(samples[0]));
                     *buf_origin = -(HALO as isize);
                 }
-                let mut peak = *peak_abs;
-                buf.reserve(samples.len());
-                for &s in samples {
-                    let a = s.abs();
-                    if a > peak {
-                        peak = a;
-                    }
-                    buf.push(f64::from(s));
+                let chunk_peak = max_abs_f32(samples);
+                if chunk_peak > *peak_abs {
+                    *peak_abs = chunk_peak;
                 }
-                *peak_abs = peak;
+                extend_f64_from_f32(buf, samples);
                 *last_in = f64::from(*samples.last().unwrap());
                 *total_in += samples.len();
 
-                // Emit every output k whose right halo 3*k + HALO < total_in.
+                // Emit every output k whose right halo 3*k + HALO < total_in in one vDSP block call.
                 let ready_end = total_in.saturating_sub(HALO + 1);
                 if *total_in > HALO {
                     let max_k = ready_end / DOWNSAMPLE;
                     if max_k >= *next_out {
-                        out.reserve(max_k - *next_out + 1);
-                        while *next_out <= max_k {
-                            let start =
-                                (*next_out * DOWNSAMPLE) as isize - HALO as isize - *buf_origin;
-                            let idx = start as usize;
-                            out.push(dot_385(&buf[idx..idx + CAPTURE_TAPS.len()]));
-                            *next_out += 1;
-                        }
+                        let count = max_k - *next_out + 1;
+                        let start = (*next_out * DOWNSAMPLE) as isize - HALO as isize - *buf_origin;
+                        decimate_block(buf, start as usize, count, out_f64, out);
+                        *next_out += count;
                     }
                 }
 
@@ -226,6 +277,7 @@ impl StreamingResampler {
             }
             Self::Decimate48k {
                 buf,
+                out_f64,
                 buf_origin,
                 total_in,
                 last_in,
@@ -252,19 +304,15 @@ impl StreamingResampler {
                 }
                 *total_in += len;
 
-                // Emit every output k whose right halo 3*k + HALO < total_in.
+                // Emit every output k whose right halo 3*k + HALO < total_in in one vDSP block call.
                 let ready_end = total_in.saturating_sub(HALO + 1);
                 if *total_in > HALO {
                     let max_k = ready_end / DOWNSAMPLE;
                     if max_k >= *next_out {
-                        out.reserve(max_k - *next_out + 1);
-                        while *next_out <= max_k {
-                            let start =
-                                (*next_out * DOWNSAMPLE) as isize - HALO as isize - *buf_origin;
-                            let idx = start as usize;
-                            out.push(dot_385(&buf[idx..idx + CAPTURE_TAPS.len()]));
-                            *next_out += 1;
-                        }
+                        let count = max_k - *next_out + 1;
+                        let start = (*next_out * DOWNSAMPLE) as isize - HALO as isize - *buf_origin;
+                        decimate_block(buf, start as usize, count, out_f64, out);
+                        *next_out += count;
                     }
                 }
 
@@ -325,6 +373,7 @@ impl StreamingResampler {
             Self::PassThrough16k { .. } => Ok(()),
             Self::Decimate48k {
                 buf,
+                out_f64,
                 buf_origin,
                 total_in,
                 last_in,
@@ -343,12 +392,11 @@ impl StreamingResampler {
                 if needed_end > current_end {
                     buf.resize(buf.len() + (needed_end - current_end) as usize, *last_in);
                 }
-                out.reserve(target_out.saturating_sub(*next_out));
-                while *next_out < target_out {
+                let count = target_out.saturating_sub(*next_out);
+                if count > 0 {
                     let start = (*next_out * DOWNSAMPLE) as isize - HALO as isize - *buf_origin;
-                    let idx = start as usize;
-                    out.push(dot_385(&buf[idx..idx + CAPTURE_TAPS.len()]));
-                    *next_out += 1;
+                    decimate_block(buf, start as usize, count, out_f64, out);
+                    *next_out = target_out;
                 }
                 Ok(())
             }
@@ -494,5 +542,76 @@ mod tests {
         for &v in &out {
             assert!((v - 0.25).abs() < 1e-5, "expected ~0.25, got {v}");
         }
+    }
+
+    #[test]
+    fn vdsp_desamp_matches_dotpr_reference_within_one_ulp() {
+        #[link(name = "Accelerate", kind = "framework")]
+        unsafe extern "C" {
+            fn vDSP_dotprD(
+                a: *const f64,
+                ia: isize,
+                b: *const f64,
+                ib: isize,
+                c: *mut f64,
+                n: usize,
+            );
+        }
+
+        let pcm = synthetic_48k(48_000 * 2 + 521);
+        let f32_samples: Vec<f32> = pcm
+            .iter()
+            .map(|&s| (f64::from(s) / 32_768.0) as f32)
+            .collect();
+
+        // Build padded reference input matching edge-replicated halo.
+        let mut padded = Vec::with_capacity(HALO + f32_samples.len() + HALO + DOWNSAMPLE);
+        padded.resize(HALO, f64::from(f32_samples[0]));
+        padded.extend(f32_samples.iter().map(|&s| f64::from(s)));
+        let target_out = f32_samples.len().div_ceil(DOWNSAMPLE);
+        let needed_len = (target_out - 1) * DOWNSAMPLE + CAPTURE_TAPS.len();
+        if padded.len() < needed_len {
+            padded.resize(needed_len, f64::from(*f32_samples.last().unwrap()));
+        }
+
+        let mut reference = Vec::with_capacity(target_out);
+        for k in 0..target_out {
+            let mut sum = 0.0f64;
+            unsafe {
+                vDSP_dotprD(
+                    padded.as_ptr().add(k * DOWNSAMPLE),
+                    1,
+                    CAPTURE_TAPS.as_ptr(),
+                    1,
+                    &mut sum,
+                    CAPTURE_TAPS.len(),
+                );
+            }
+            reference.push(sum as f32);
+        }
+
+        let mut r = StreamingResampler::new_live(48_000).unwrap();
+        let mut actual = Vec::new();
+        for chunk in f32_samples.chunks(480) {
+            r.push_f32(chunk, &mut actual).unwrap();
+        }
+        r.finish(&mut actual).unwrap();
+
+        assert_eq!(actual.len(), reference.len());
+        let mut max_ulp = 0u32;
+        for (idx, (&a, &b)) in actual.iter().zip(reference.iter()).enumerate() {
+            let ulp = a.to_bits().abs_diff(b.to_bits());
+            if ulp > max_ulp {
+                max_ulp = ulp;
+            }
+            assert!(
+                ulp <= 1,
+                "vDSP_desampD diverged from vDSP_dotprD at sample {idx}: actual={a} ref={b} ulp={ulp}"
+            );
+        }
+        // Verify peak tracking matches scalar abs max exactly.
+        let expected_peak = f32_samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        assert_eq!(r.peak_abs().to_bits(), expected_peak.to_bits());
+        assert!(max_ulp <= 1);
     }
 }

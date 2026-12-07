@@ -42,6 +42,8 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 enum LauncherRequest {
     Spawn {
         engine_cmd: String,
+        #[serde(default)]
+        args: Vec<String>,
         model_dir: String,
         socket: String,
         env: Vec<(String, String)>,
@@ -133,8 +135,22 @@ impl EngineLauncher {
         socket: &Path,
         env: &[(String, String)],
     ) -> Result<()> {
+        self.send_spawn_with_args(engine_cmd, &[], model_dir, socket, env)
+    }
+
+    /// Ask the confined launcher to spawn `engine_cmd` with leading arguments (e.g.
+    /// direct `python3 -B nemo-engine.py` on cache hit) and explicit allowlisted env.
+    pub fn send_spawn_with_args(
+        &mut self,
+        engine_cmd: &Path,
+        args: &[String],
+        model_dir: &Path,
+        socket: &Path,
+        env: &[(String, String)],
+    ) -> Result<()> {
         self.send(&LauncherRequest::Spawn {
             engine_cmd: engine_cmd.to_string_lossy().into_owned(),
+            args: args.to_vec(),
             model_dir: model_dir.to_string_lossy().into_owned(),
             socket: socket.to_string_lossy().into_owned(),
             env: env.to_vec(),
@@ -318,6 +334,137 @@ fn emit_event(out: &mut impl Write, ev: &LauncherEvent) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParentWatchOutcome {
+    ParentExited,
+    Stopped,
+}
+
+struct FdGuard(RawFd);
+
+impl Drop for FdGuard {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+}
+
+/// Zero-wakeup parent-exit monitor using macOS `kqueue(2)` `EVFILT_PROC` + `NOTE_EXIT`.
+///
+/// Parks in the kernel with zero periodic timers until `parent` exits or `stop_read_fd`
+/// becomes readable. Handles `ESRCH` cleanly when `parent` has already exited before
+/// registration, and verifies `getppid() == parent` when `verify_ppid` is true.
+fn wait_for_parent_exit_kqueue(
+    parent: libc::pid_t,
+    stop_read_fd: Option<RawFd>,
+    verify_ppid: bool,
+) -> io::Result<ParentWatchOutcome> {
+    if verify_ppid && unsafe { libc::getppid() } != parent {
+        return Ok(ParentWatchOutcome::ParentExited);
+    }
+    let kq = unsafe { libc::kqueue() };
+    if kq < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _kq_guard = FdGuard(kq);
+
+    let changes = [
+        libc::kevent {
+            ident: parent as usize,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT,
+            fflags: libc::NOTE_EXIT,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        },
+        libc::kevent {
+            ident: stop_read_fd.unwrap_or(0) as usize,
+            filter: libc::EVFILT_READ,
+            flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        },
+    ];
+    let nchanges = if stop_read_fd.is_some() { 2 } else { 1 };
+    let mut reg_out = [unsafe { std::mem::zeroed::<libc::kevent>() }; 2];
+    let zero_timeout = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+
+    // Register filters with a zero timeout so `EV_ERROR` (e.g. `ESRCH` if parent already
+    // exited) is observed immediately without blocking.
+    let reg_rc = loop {
+        let rc = unsafe {
+            libc::kevent(
+                kq,
+                changes.as_ptr(),
+                nchanges,
+                reg_out.as_mut_ptr(),
+                nchanges,
+                &zero_timeout,
+            )
+        };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(ParentWatchOutcome::ParentExited);
+            }
+            return Err(err);
+        }
+        break rc;
+    };
+
+    for ev in &reg_out[..reg_rc as usize] {
+        if ev.flags & libc::EV_ERROR != 0 {
+            let code = ev.data as i32;
+            if ev.filter == libc::EVFILT_PROC && code == libc::ESRCH {
+                return Ok(ParentWatchOutcome::ParentExited);
+            }
+            if code != 0 {
+                return Err(io::Error::from_raw_os_error(code));
+            }
+        } else if ev.filter == libc::EVFILT_PROC {
+            return Ok(ParentWatchOutcome::ParentExited);
+        } else if ev.filter == libc::EVFILT_READ {
+            return Ok(ParentWatchOutcome::Stopped);
+        }
+    }
+
+    // Re-check ppid after successful registration to close any tiny PID-reuse window.
+    if verify_ppid && unsafe { libc::getppid() } != parent {
+        return Ok(ParentWatchOutcome::ParentExited);
+    }
+
+    // Park indefinitely with ZERO wakeups until parent exits or shutdown pipe fires.
+    let mut out = unsafe { std::mem::zeroed::<libc::kevent>() };
+    loop {
+        let rc = unsafe { libc::kevent(kq, std::ptr::null(), 0, &mut out, 1, std::ptr::null()) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if rc > 0 {
+            if out.filter == libc::EVFILT_PROC {
+                return Ok(ParentWatchOutcome::ParentExited);
+            }
+            if out.filter == libc::EVFILT_READ {
+                return Ok(ParentWatchOutcome::Stopped);
+            }
+        }
+    }
+}
+
 /// Entry point for the internal `engine-launcher` subprocess.
 ///
 /// Immediately applies fail-closed `ENGINE_LOCAL_ONLY_PROFILE` (`(deny network*)`
@@ -328,29 +475,59 @@ pub fn run_worker(parent_pid: u32) -> Result<()> {
 
     let active_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
     let shutting_down = Arc::new(AtomicBool::new(false));
+    let mut stop_pipe = [-1 as libc::c_int; 2];
+    let has_stop_pipe = unsafe { libc::pipe(stop_pipe.as_mut_ptr()) } == 0;
+    if has_stop_pipe {
+        for &fd in &stop_pipe {
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+                libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+    let stop_read_fd = has_stop_pipe.then_some(stop_pipe[0]);
+    let stop_write_guard = has_stop_pipe.then_some(FdGuard(stop_pipe[1]));
 
-    // 2. Parent-death watchdog so an abrupt daemon crash never orphans `nemo-engine`.
+    // 2. Zero-wakeup `kqueue` parent-death watchdog so an abrupt daemon crash reaps
+    //    `nemo-engine` immediately while consuming 0 idle wakeups/hour.
     let watchdog_child = Arc::clone(&active_child);
     let watchdog_stop = Arc::clone(&shutting_down);
     thread::Builder::new()
         .name("nemo-engine-launcher-watchdog".into())
         .spawn(move || {
+            let _read_guard = stop_read_fd.map(FdGuard);
             let parent = parent_pid as libc::pid_t;
-            while !watchdog_stop.load(Ordering::Acquire) {
-                let alive = unsafe { libc::getppid() } == parent
-                    && (unsafe { libc::kill(parent, 0) } == 0
-                        || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM));
-                if !alive {
-                    if let Ok(mut guard) = watchdog_child.lock()
-                        && let Some(mut child) = guard.take()
-                    {
-                        let _ = kill_and_wait(&mut child);
+            match wait_for_parent_exit_kqueue(parent, stop_read_fd, true) {
+                Ok(ParentWatchOutcome::Stopped) => return,
+                Ok(ParentWatchOutcome::ParentExited) => {}
+                Err(_) => {
+                    // Fallback only if `kqueue(2)` itself is unavailable.
+                    while !watchdog_stop.load(Ordering::Acquire) {
+                        let alive = unsafe { libc::getppid() } == parent
+                            && (unsafe { libc::kill(parent, 0) } == 0
+                                || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM));
+                        if !alive {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(250));
                     }
-                    unsafe {
-                        libc::_exit(0);
+                    if watchdog_stop.load(Ordering::Acquire) {
+                        return;
                     }
                 }
-                thread::sleep(Duration::from_millis(250));
+            }
+            if watchdog_stop.load(Ordering::Acquire) {
+                return;
+            }
+            if let Ok(mut guard) = watchdog_child.lock()
+                && let Some(mut child) = guard.take()
+            {
+                let _ = kill_and_wait(&mut child);
+            }
+            unsafe {
+                libc::_exit(0);
             }
         })
         .context("spawn engine launcher watchdog")?;
@@ -391,6 +568,7 @@ pub fn run_worker(parent_pid: u32) -> Result<()> {
         match req {
             LauncherRequest::Spawn {
                 engine_cmd,
+                args,
                 model_dir,
                 socket,
                 env,
@@ -403,7 +581,8 @@ pub fn run_worker(parent_pid: u32) -> Result<()> {
                 }
 
                 let mut cmd = Command::new(&engine_cmd);
-                cmd.arg("--model-dir")
+                cmd.args(&args)
+                    .arg("--model-dir")
                     .arg(&model_dir)
                     .arg("--socket")
                     .arg(&socket)
@@ -477,8 +656,8 @@ pub fn run_worker(parent_pid: u32) -> Result<()> {
                         break Ok(false);
                     }
                     if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-                        let mut byte = [0u8; 1];
-                        match child_stdout.read(&mut byte) {
+                        let mut buf = [0u8; 64];
+                        match child_stdout.read(&mut buf) {
                             Ok(0) => {
                                 let partial = String::from_utf8_lossy(&ready_bytes);
                                 break Err(format!(
@@ -486,10 +665,10 @@ pub fn run_worker(parent_pid: u32) -> Result<()> {
                                     partial.trim()
                                 ));
                             }
-                            Ok(_) => {
-                                ready_bytes.push(byte[0]);
-                                if byte[0] == b'\n' || ready_bytes.len() >= 128 {
-                                    let ready_line = String::from_utf8_lossy(&ready_bytes);
+                            Ok(n) => {
+                                ready_bytes.extend_from_slice(&buf[..n]);
+                                if let Some(nl) = ready_bytes.iter().position(|&b| b == b'\n') {
+                                    let ready_line = String::from_utf8_lossy(&ready_bytes[..=nl]);
                                     if ready_line.trim() == "READY" {
                                         break Ok(true);
                                     } else {
@@ -498,6 +677,12 @@ pub fn run_worker(parent_pid: u32) -> Result<()> {
                                             ready_line.trim()
                                         ));
                                     }
+                                } else if ready_bytes.len() >= 128 {
+                                    let ready_line = String::from_utf8_lossy(&ready_bytes);
+                                    break Err(format!(
+                                        "unexpected nemo-engine readiness line: {:?}",
+                                        ready_line.trim()
+                                    ));
                                 }
                             }
                             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -566,6 +751,12 @@ pub fn run_worker(parent_pid: u32) -> Result<()> {
     }
 
     shutting_down.store(true, Ordering::Release);
+    if let Some(ref wfd) = stop_write_guard {
+        let byte: u8 = 1;
+        unsafe {
+            let _ = libc::write(wfd.0, (&byte as *const u8).cast(), 1);
+        }
+    }
     if let Ok(mut guard) = active_child.lock()
         && let Some(mut child) = guard.take()
     {
@@ -586,5 +777,50 @@ mod tests {
             .err()
             .expect("invalid greeting must fail");
         assert!(err.to_string().contains("Invalid engine launcher greeting"));
+    }
+
+    #[test]
+    fn kqueue_watchdog_detects_live_exit_esrch_and_stop_wakeup() {
+        // 1. Live short-lived child process -> wakes promptly on NOTE_EXIT.
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "sleep 0.05"])
+            .spawn()
+            .unwrap();
+        let child_pid = child.id() as libc::pid_t;
+        let started = Instant::now();
+        let outcome = wait_for_parent_exit_kqueue(child_pid, None, false).unwrap();
+        let _ = child.wait();
+        assert_eq!(outcome, ParentWatchOutcome::ParentExited);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "kqueue EVFILT_PROC should wake immediately on process exit"
+        );
+
+        // 2. Already-reaped PID -> ESRCH returns ParentExited immediately without blocking.
+        let started = Instant::now();
+        let esrch_outcome = wait_for_parent_exit_kqueue(child_pid, None, false).unwrap();
+        assert_eq!(esrch_outcome, ParentWatchOutcome::ParentExited);
+        assert!(started.elapsed() < Duration::from_millis(200));
+
+        // 3. Shutdown pipe wakes kqueue cleanly while watched process (self) is still alive.
+        let mut fds = [-1 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let read_fd = fds[0];
+        let write_fd = fds[1];
+        let self_pid = std::process::id() as libc::pid_t;
+        let handle =
+            thread::spawn(move || wait_for_parent_exit_kqueue(self_pid, Some(read_fd), false));
+        thread::sleep(Duration::from_millis(20));
+        let byte: u8 = 1;
+        assert_eq!(
+            unsafe { libc::write(write_fd, (&byte as *const u8).cast(), 1) },
+            1
+        );
+        let stop_outcome = handle.join().unwrap().unwrap();
+        unsafe {
+            libc::close(read_fd);
+            libc::close(write_fd);
+        }
+        assert_eq!(stop_outcome, ParentWatchOutcome::Stopped);
     }
 }

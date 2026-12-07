@@ -45,16 +45,20 @@ class _FakeModel:
         self.encode_delay_s = encode_delay_s
         self.sync_checkpoints = sync_checkpoints
         self.encode_calls: list[tuple[int, bool]] = []
+        self.encode_sync_strides: list[int | None] = []
         self.verify_calls: int = 0
         self.greedy_calls: int = 0
+        self.verify_max_tokens: list[int] = []
+        self.greedy_max_tokens: list[int] = []
         self.last_prompt_modes: list[str] = []
 
     def prompt_tokens(self, language: str = "en", transcript_mode: str = "verbatim") -> list[int]:
         self.last_prompt_modes.append(transcript_mode)
         return [1, 2, 3] if transcript_mode == "verbatim" else [1, 2, 4]
 
-    def encode(self, audio_16k: np.ndarray, *, check=None):
+    def encode(self, audio_16k: np.ndarray, *, check=None, sync_stride: int | None = None):
         self.encode_calls.append((len(audio_16k), check is not None))
+        self.encode_sync_strides.append(sync_stride)
         if check is not None:
             check()
             for _ in range(self.sync_checkpoints):
@@ -69,6 +73,7 @@ class _FakeModel:
         if check is not None:
             check()
         self.greedy_calls += 1
+        self.greedy_max_tokens.append(max_tokens)
         mode = "clean" if prompt_ids[-1] == 4 else "verbatim"
         txt = self.text_fn(mem, mode)
         return [ord(ch) for ch in txt]
@@ -79,6 +84,7 @@ class _FakeModel:
         if check is not None:
             check()
         self.verify_calls += 1
+        self.verify_max_tokens.append(max_tokens)
         mode = "clean" if prompt_ids[-1] == 4 else "verbatim"
         txt = self.text_fn(mem, mode)
         return [ord(ch) for ch in txt]
@@ -425,7 +431,7 @@ class SchedulerBehaviorTests(unittest.TestCase):
         started = threading.Event()
 
         class _SlowPreviewModel(_FakeModel):
-            def encode(self, audio_16k, *, check=None):
+            def encode(self, audio_16k, *, check=None, sync_stride=None):
                 if check is not None:
                     started.set()
                     for _ in range(20):
@@ -462,7 +468,7 @@ class SchedulerBehaviorTests(unittest.TestCase):
         drafts: list[tuple[int, int, str]] = []
 
         class _SlowSettlingModel(_FakeModel):
-            def encode(self, audio_16k, *, check=None):
+            def encode(self, audio_16k, *, check=None, sync_stride=None):
                 self.encode_calls.append((len(audio_16k), check is not None))
                 if check is not None:
                     started.set()
@@ -508,7 +514,7 @@ class SchedulerBehaviorTests(unittest.TestCase):
         started = threading.Event()
 
         class _SlowModel(_FakeModel):
-            def encode(self, audio_16k, *, check=None):
+            def encode(self, audio_16k, *, check=None, sync_stride=None):
                 self.encode_calls.append((len(audio_16k), check is not None))
                 if check is not None:
                     started.set()
@@ -651,6 +657,127 @@ class SchedulerBehaviorTests(unittest.TestCase):
             self.assertEqual(rt2.wired_limit_bytes, 0)
         finally:
             rt2.executor.shutdown(wait=True)
+
+    def test_warm_uses_compact_max_tokens_and_preview_uses_sync_stride_4(self):
+        model = _FakeModel(text_fn=lambda a, m: "Stride test")
+        rt = _make_mock_runtime(model, sentence_freeze=False)
+        try:
+            rt.warm()
+            self.assertEqual(model.verify_max_tokens, [2, 2, 2])
+            self.assertEqual(model.greedy_max_tokens, [2])
+
+            model.encode_sync_strides.clear()
+            audio = _tone(0.85, amp=0.18)
+            _stream_deterministic(rt, 61, audio, chunk_ms=50, tail_ms=40)
+            # Preview encode passes PREVIEW_SYNC_STRIDE (default 4); Stop encode passes None.
+            self.assertIn(cs.PREVIEW_SYNC_STRIDE, model.encode_sync_strides)
+            self.assertEqual(cs.PREVIEW_SYNC_STRIDE, 4)
+            self.assertIsNone(model.encode_sync_strides[-1])
+        finally:
+            rt.executor.shutdown(wait=True)
+
+    def test_push_audio_deduplicates_adaptive_silence_threshold_when_scheduling_preview(self):
+        model = _FakeModel(text_fn=lambda a, m: "Dedup test")
+        rt = _make_mock_runtime(model, sentence_freeze=False)
+        try:
+            # Prime an unsettled draft at 0.6 s.
+            part1 = _tone(0.60, amp=0.18)
+            rt.push_audio(62, 0, memoryview(part1.tobytes()), True, None)
+            rt.executor.submit(lambda: None).result()
+            self.assertIsNotNone(rt.sessions[62].draft)
+
+            # Push 0.32 s more audio -> triggers a scheduled preview on unsettled draft.
+            part2 = _tone(0.32, amp=0.18)
+            with mock.patch.object(
+                cs, "adaptive_silence_threshold", wraps=cs.adaptive_silence_threshold
+            ) as thresh_spy:
+                rt.push_audio(62, len(part1), memoryview(part2.tobytes()), True, None)
+                # Must scan `adaptive_silence_threshold` at most ONCE during push_audio!
+                self.assertEqual(thresh_spy.call_count, 1)
+            rt.executor.submit(lambda: None).result()
+        finally:
+            rt.executor.shutdown(wait=True)
+
+
+class ServerGcAndProtocolZeroCopyTests(unittest.TestCase):
+    def test_read_frame_returns_readonly_memoryview_zero_copy(self):
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            raw = b"\x01\x02\x03\x04" * 16
+            payload = (0).to_bytes(8, "little") + raw
+            protocol.write_frame(a, protocol.Op.AUDIO_16K, protocol.FLAG_WANT_DRAFT, 9, payload)
+            frame = protocol.read_frame(b)
+            self.assertIsNotNone(frame)
+            assert frame is not None
+            op, flags, sid, got = frame
+            self.assertEqual((op, flags, sid), (protocol.Op.AUDIO_16K, protocol.FLAG_WANT_DRAFT, 9))
+            self.assertIsInstance(got, memoryview)
+            self.assertTrue(got.readonly)
+            self.assertEqual(got, payload)
+            off, view = protocol.decode_audio_chunk(got)
+            self.assertEqual(off, 0)
+            self.assertIsInstance(view, memoryview)
+            self.assertTrue(view.readonly)
+            self.assertEqual(protocol.crc32_bytes(view), protocol.crc32_bytes(raw))
+        finally:
+            a.close()
+            b.close()
+
+    def test_server_freezes_gc_and_sets_256k_uds_buffers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model_dir = Path(tmp) / "model"
+            model_dir.mkdir()
+            sock_path = Path(tmp) / "engine.sock"
+
+            fake_rt = mock.MagicMock()
+            fake_rt.warm.return_value = {}
+            observed_bufs: list[tuple[int, int]] = []
+            orig_accept = socket.socket.accept
+
+            def spy_accept(self_sock):
+                conn, addr = orig_accept(self_sock)
+                return conn, addr
+
+            real_read_frame = protocol.read_frame
+
+            def capture_sock_bufs(conn):
+                if not observed_bufs:
+                    observed_bufs.append(
+                        (
+                            conn.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF),
+                            conn.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF),
+                        )
+                    )
+                return real_read_frame(conn)
+
+            with (
+                mock.patch.object(server, "create_runtime", return_value=fake_rt),
+                mock.patch.object(server.signal, "signal"),
+                mock.patch.object(server.gc, "freeze") as freeze_mock,
+                mock.patch.object(server, "read_frame", side_effect=capture_sock_bufs),
+            ):
+                t = threading.Thread(
+                    target=server.serve, args=(model_dir, sock_path), daemon=True
+                )
+                t.start()
+                deadline = time.monotonic() + 5.0
+                while not sock_path.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(sock_path.exists())
+
+                c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                c.connect(str(sock_path))
+                protocol.write_frame(c, protocol.Op.UNLOAD, 0, 0)
+                op, _, _, _ = protocol.read_frame(c)
+                self.assertEqual(op, protocol.Op.ACK)
+                c.close()
+                t.join(timeout=3.0)
+                self.assertFalse(t.is_alive())
+                freeze_mock.assert_called_once()
+                self.assertEqual(len(observed_bufs), 1)
+                rcv, snd = observed_bufs[0]
+                self.assertGreaterEqual(rcv, server.UDS_SOCKET_BUF_BYTES)
+                self.assertGreaterEqual(snd, server.UDS_SOCKET_BUF_BYTES)
 
 
 if __name__ == "__main__":

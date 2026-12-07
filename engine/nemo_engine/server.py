@@ -1,6 +1,7 @@
 """Persistent `0600` Unix domain socket server with zero-poll readiness pipe."""
 
 import argparse
+import gc
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,8 @@ import signal
 import socket
 import sys
 import threading
+
+UDS_SOCKET_BUF_BYTES = 262_144
 
 from .protocol import (
     FLAG_CLEAN_MODE,
@@ -53,6 +56,10 @@ def create_runtime(model_dir: Path):
 def serve(model_dir: Path, sock_path: Path) -> None:
     runtime = create_runtime(model_dir)
     runtime.warm()
+    # Collect warmup temporaries and freeze permanent model/kernel objects out of Gen-2 GC
+    # so cyclic collections cannot trigger stop-the-world p99 stalls during Stop finalization.
+    gc.collect()
+    gc.freeze()
 
     if sock_path.exists():
         sock_path.unlink()
@@ -83,6 +90,11 @@ def serve(model_dir: Path, sock_path: Path) -> None:
                 conn, _ = srv.accept()
             except OSError:
                 break
+            for opt in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+                try:
+                    conn.setsockopt(socket.SOL_SOCKET, opt, UDS_SOCKET_BUF_BYTES)
+                except OSError:
+                    pass
             send_lock = threading.Lock()
 
             def push_draft(sid: int, rev: int, text: str):

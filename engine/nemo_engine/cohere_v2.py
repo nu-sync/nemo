@@ -41,7 +41,7 @@ from . import cohere_kernels
 
 SAMPLE_RATE = 16_000
 DEFAULT_CACHE_LIMIT_MB = 512
-DEFAULT_PREVIEW_SYNC_STRIDE = 6
+DEFAULT_PREVIEW_SYNC_STRIDE = 4
 CHUNK_SECONDS = 35
 CHUNK_SEARCH_SECONDS = 5
 CHUNK_SEARCH_WINDOW_SAMPLES = 1600
@@ -271,6 +271,7 @@ class ModelConfig:
 
 
 _SWIGLU_FN = mx.compile(lambda g, u: nn.silu(g) * u, shapeless=True)
+_GLU_FN = mx.compile(lambda a, b: a * mx.sigmoid(b), shapeless=True)
 _GLU_MASK_FN = mx.compile(lambda a, b, m: (a * mx.sigmoid(b)) * m, shapeless=True)
 _RES_HALF_FN = mx.compile(lambda x, y: x + 0.5 * y, shapeless=True)
 _BN_SILU_FN = mx.compile(
@@ -601,8 +602,19 @@ class Attention(nn.Module):
                 q = self.rope(q, offset=rope_offset)
                 k = self.rope(k, offset=rope_offset)
             y = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask)
-            y_flat = y.transpose(0, 2, 1, 3).reshape(b, t, -1)
             if self._nax_quant:
+                direct = cohere_kernels.nax_quant_o_proj_from_heads(
+                    y,
+                    self._q_o_w,
+                    self._q_o_s,
+                    bits=self._q_bits,
+                    group_size=self._q_group_size,
+                    bias=self._q_o_b,
+                    residual=residual,
+                )
+                if direct is not None:
+                    return direct
+                y_flat = y.transpose(0, 2, 1, 3).reshape(b, t, -1)
                 return cohere_kernels.nax_quant_linear(
                     y_flat,
                     self._q_o_w,
@@ -614,6 +626,7 @@ class Attention(nn.Module):
                     residual=residual,
                     residual_scale=1.0,
                 )
+            y_flat = y.transpose(0, 2, 1, 3).reshape(b, t, -1)
             out = self.o_proj(y_flat)
             return residual + out if residual is not None else out
         q = self.q_norm(
@@ -727,7 +740,7 @@ class Convolution(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        valid: mx.array,
+        valid: mx.array | None,
         valid_f: mx.array | None = None,
         *,
         lengths: mx.array | None = None,
@@ -771,8 +784,11 @@ class Convolution(nn.Module):
             if fused_conv is not None:
                 x = fused_conv
             else:
-                mask = valid_f if valid_f is not None else valid[:, :, None].astype(ab.dtype)
-                x = _GLU_MASK_FN(ab[..., :d], ab[..., d:], mask)
+                if valid_f is None and valid is None:
+                    x = _GLU_FN(ab[..., :d], ab[..., d:])
+                else:
+                    mask = valid_f if valid_f is not None else valid[:, :, None].astype(ab.dtype)
+                    x = _GLU_MASK_FN(ab[..., :d], ab[..., d:], mask)
                 x = mx.conv1d(x, self._dw_w, stride=1, padding=self.padding, groups=d)
                 x = _BN_SILU_FN(x, self._bn_scale, self._bn_bias)
             if self._nax_quant:
@@ -795,7 +811,8 @@ class Convolution(nn.Module):
             return residual + out if residual is not None else out
         a, b = mx.split(self.pointwise_conv1(x), 2, axis=-1)
         x = a * mx.sigmoid(b)
-        x = x * valid[:, :, None].astype(x.dtype)
+        if valid is not None:
+            x = x * valid[:, :, None].astype(x.dtype)
         out = self.pointwise_conv2(nn.silu(self.norm(self.depthwise_conv(x))))
         return residual + out if residual is not None else out
 
@@ -882,7 +899,7 @@ class EncoderLayer(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        valid: mx.array,
+        valid: mx.array | None,
         attn_mask: mx.array | None,
         valid_f: mx.array | None,
         lengths: mx.array | None = None,
@@ -955,10 +972,14 @@ class Encoder(nn.Module):
         self.out_norm = nn.RMSNorm(c.hidden_size, eps=c.rms_norm_eps)
         self.quant_mode: str = "bf16"
 
-    def fuse(self, *, quant_mode: str = "bf16") -> None:
+    def fuse(self, *, quant_mode: str = "bf16", eval_batch_layers: int = 4) -> None:
         eff_mode = resolve_encoder_quant(quant_mode)
-        arrays: list[mx.array] = []
-        for layer in self.layers:
+        batch_size = max(1, int(eval_batch_layers))
+        batch_arrays: list[mx.array] = []
+        n_layers = len(self.layers)
+        # Fuse and materialize in small layer batches so BF16 source weights and FP32
+        # quantization intermediates are released incrementally (cuts load peak RAM by GiBs).
+        for idx, layer in enumerate(self.layers):
             layer.fuse(quant_mode=eff_mode)
             for arr in (
                 layer.feed_forward1._gate_up_w,
@@ -996,14 +1017,16 @@ class Encoder(nn.Module):
                 layer.conv._q_pw2_s,
             ):
                 if arr is not None:
-                    arrays.append(arr)
+                    batch_arrays.append(arr)
+            if batch_arrays and ((idx + 1) % batch_size == 0 or idx + 1 == n_layers):
+                mx.eval(*batch_arrays)
+                batch_arrays.clear()
         self.quant_mode = (
             eff_mode
             if self.layers and self.layers[0].feed_forward1._nax_quant
             else "bf16"
         )
-        if arrays:
-            mx.eval(*arrays)
+        mx.clear_cache()
 
     def __call__(
         self,
@@ -1014,7 +1037,7 @@ class Encoder(nn.Module):
         *,
         sync_stride: int | None = None,
         valid_len_int: int | None = None,
-    ) -> tuple[mx.array, mx.array, dict[int, mx.array]]:
+    ) -> tuple[mx.array, mx.array | None, dict[int, mx.array]]:
         if check is not None:
             check()
         x, lengths, out_valid_len = self.subsampler(
@@ -1027,28 +1050,35 @@ class Encoder(nn.Module):
             and out_valid_len >= t_len
         )
         valid = (
-            mx.ones((1, t_len), dtype=mx.bool_)
+            None
             if all_valid
             else (mx.arange(t_len)[None, :] < lengths[:, None])
         )
         attn_mask = None if all_valid else valid[:, None, None, :]
         use_metal = cohere_kernels.has_metal_support()
-        # Only materialize `valid_f` when falling back to stock MLX conv1d.
+        # Only materialize `valid_f` when falling back to stock MLX conv1d with masked frames.
         use_metal_dwconv = (
             use_metal
             and x.dtype == mx.bfloat16
             and bool(self.layers)
             and self.layers[0].conv._fused
         )
-        valid_f = None if use_metal_dwconv else valid[:, :, None].astype(x.dtype)
+        valid_f = (
+            None
+            if (use_metal_dwconv or valid is None)
+            else valid[:, :, None].astype(x.dtype)
+        )
         states: dict[int, mx.array] = {}
         n_layers = len(self.layers)
-        # Single-graph execution on Stop (`check is None`); cooperative checkpoints
-        # every `sync_stride` layers during background previews to cap Stop preemption wait.
+        # Single-graph execution on Stop (`check is None`); double-buffered async
+        # checkpoints every `sync_stride` layers during background previews: build
+        # stride `k+1` on CPU while GPU executes stride `k`, then sync `k` and check
+        # for preemption before submitting `k+1` (zero idle bubbles, <=1 stride wait).
         if sync_stride is not None and sync_stride > 0:
             eff_stride = int(sync_stride)
         else:
             eff_stride = DEFAULT_PREVIEW_SYNC_STRIDE if n_layers >= 24 else n_layers
+        prev_pending: mx.array | None = None
         for i, layer in enumerate(self.layers):
             x = layer(x, valid, attn_mask, valid_f, lengths=lengths, use_metal=use_metal)
             if i in capture:
@@ -1056,9 +1086,16 @@ class Encoder(nn.Module):
             if check is not None:
                 step = i + 1
                 if step < n_layers and step % eff_stride == 0:
-                    check(x, sync=True)
+                    if prev_pending is not None:
+                        check(prev_pending, sync=True)
+                    else:
+                        check()
+                    mx.async_eval(x)
+                    prev_pending = x
                 elif step % 4 == 0:
                     check()
+        if check is not None and prev_pending is not None:
+            check(prev_pending, sync=True)
         return self.out_norm(x), valid, states
 
 
@@ -1120,7 +1157,9 @@ class Decoder(nn.Module):
         mx.eval(backend.parameters())
         return resolved in ("nax_i8", "q8")
 
-    def __call__(self, ids: mx.array, memory: mx.array, valid: mx.array, cache) -> mx.array:
+    def __call__(
+        self, ids: mx.array, memory: mx.array, valid: mx.array | None, cache
+    ) -> mx.array:
         if self._optimized is not None:
             h = self._optimized.forward_hidden(ids, memory, valid, cache)
             return mx.fast.rms_norm(h, self._optimized.norm_w, self._optimized.eps)
@@ -1206,7 +1245,8 @@ class CohereAsrV2Model(nn.Module):
             self.word_boundary_head = WordBoundaryHead(c)
         self._frontend = CohereAudioFrontend(PreprocessorConfig())
         self._stft_window_cached: mx.array = self._frontend._stft_window()
-        mx.eval(self._stft_window_cached)
+        self._mel_fb_t: mx.array = mx.contiguous(self._frontend.fb.T)
+        mx.eval(self._stft_window_cached, self._mel_fb_t)
         self._tokenizer: Tokenizer | None = None
         self._prompt_cache: dict[tuple[str, str], tuple[int, ...]] = {}
         self.decoder_quantized: bool = False
@@ -1361,7 +1401,7 @@ class CohereAsrV2Model(nn.Module):
         return self.model["encoder"].subsampler.layers[0].weight.dtype
 
     def _extract_features_fast(self, waveform: mx.array) -> tuple[mx.array, mx.array, int]:
-        """Exact single-utterance log-mel frontend reusing cached STFT window."""
+        """Exact single-utterance log-mel frontend reusing cached STFT window and transposed filterbank."""
         fe = self._frontend
         cfg = fe.config
         if waveform.ndim != 1:
@@ -1384,25 +1424,30 @@ class CohereAsrV2Model(nn.Module):
         frames = mx.as_strided(x_pad, shape=(num_frames, n_fft), strides=(hop, 1))
         spec = mx.fft.rfft(frames * self._stft_window_cached)
         power = mx.square(mx.abs(spec)).astype(mx.float32)
-        mel = fe.fb @ power.T
+        mel = power @ self._mel_fb_t  # [num_frames, num_mel_bins] with zero transposes
         if cfg.log:
             mel = mx.log(mel + cfg.log_zero_guard_value)
 
-        seq_len = min(max(waveform.shape[0] // hop, 0), mel.shape[1])
+        seq_len = min(max(waveform.shape[0] // hop, 0), mel.shape[0])
+        if cfg.pad_to == 0 and cfg.pad_value == 0.0 and seq_len > 0 and seq_len < mel.shape[0]:
+            # Trim trailing zero-padded STFT frame(s): Conv2d(padding=1) zero-pads identically
+            # to `pad_value=0.0`, while keeping `seq_len % 8 == 0` clips `all_valid=True` with
+            # zero wasted encoder frame and mask-free SDPA across all 48+8 layers.
+            mel = mel[:seq_len]
+
         if cfg.normalize == "per_feature" and seq_len > 0:
-            valid = mel[:, :seq_len]
-            mean = mx.mean(valid, axis=1, keepdims=True)
+            valid = mel[:seq_len] if seq_len < mel.shape[0] else mel
+            mean = mx.mean(valid, axis=0, keepdims=True)
             if seq_len > 1:
-                var = mx.sum((valid - mean) ** 2, axis=1, keepdims=True) / (seq_len - 1)
+                var = mx.sum((valid - mean) ** 2, axis=0, keepdims=True) / (seq_len - 1)
             else:
                 var = mx.zeros_like(mean)
             mel = (mel - mean) / (mx.sqrt(var) + 1e-5)
 
-        if seq_len < mel.shape[1]:
-            valid_mask = mx.arange(mel.shape[1])[None, :] < seq_len
+        if seq_len < mel.shape[0]:
+            valid_mask = mx.arange(mel.shape[0])[:, None] < seq_len
             mel = mx.where(valid_mask, mel, cfg.pad_value)
 
-        mel = mel.T
         if cfg.pad_to > 0 and mel.shape[0] % cfg.pad_to != 0:
             pad_frames = cfg.pad_to - (mel.shape[0] % cfg.pad_to)
             mel = mx.pad(
@@ -1418,7 +1463,7 @@ class CohereAsrV2Model(nn.Module):
         *,
         check: Callable[..., None] | None = None,
         sync_stride: int | None = None,
-    ) -> tuple[mx.array, mx.array]:
+    ) -> tuple[mx.array, mx.array | None]:
         """Run log-mel frontend + 48L FastConformer encoder + decoder bridge projection."""
         if check is not None:
             check()
@@ -1431,7 +1476,7 @@ class CohereAsrV2Model(nn.Module):
             hidden = self.config.decoder_config["hidden_size"]
             return (
                 mx.zeros((1, 0, hidden), dtype=self._encoder_dtype()),
-                mx.zeros((1, 0), dtype=mx.bool_),
+                None,
             )
         features, lengths, seq_len_int = self._extract_features_fast(waveform)
         features = features.astype(self._encoder_dtype())
@@ -1443,14 +1488,17 @@ class CohereAsrV2Model(nn.Module):
             valid_len_int=seq_len_int,
         )
         memory = self.model["decoder"].proj(encoded)
-        mx.eval(memory, valid)
+        if valid is None:
+            mx.eval(memory)
+        else:
+            mx.eval(memory, valid)
         return memory, valid
 
     def decode(
         self,
         ids: mx.array,
         memory: mx.array,
-        valid: mx.array,
+        valid: mx.array | None,
         cache: list[dict],
         *,
         start_pos: int = 0,
@@ -1479,7 +1527,7 @@ class CohereAsrV2Model(nn.Module):
         seed_tok_id: int,
         remaining: int,
         memory: mx.array,
-        valid: mx.array,
+        valid: mx.array | None,
         cache: list[dict],
         *,
         check: Callable[..., None] | None = None,
@@ -1527,7 +1575,7 @@ class CohereAsrV2Model(nn.Module):
     def decode_greedy(
         self,
         memory: mx.array,
-        valid: mx.array,
+        valid: mx.array | None,
         prompt_ids: Sequence[int],
         *,
         max_tokens: int = 1024,
@@ -1577,7 +1625,7 @@ class CohereAsrV2Model(nn.Module):
     def verify_and_continue(
         self,
         memory: mx.array,
-        valid: mx.array,
+        valid: mx.array | None,
         prompt_ids: Sequence[int],
         draft_token_ids: Sequence[int],
         *,

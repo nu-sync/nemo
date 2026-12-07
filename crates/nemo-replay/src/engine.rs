@@ -71,6 +71,7 @@ pub struct Engine {
     child: Option<Child>,
     stream: UnixStream,
     reader: FrameReader,
+    pending_last_draft: Option<(u32, String)>,
     next_session: u32,
     pub load_ms: f64,
 }
@@ -141,9 +142,43 @@ impl Engine {
             child: Some(child),
             stream,
             reader: FrameReader::new(),
+            pending_last_draft: None,
             next_session: 1,
             load_ms,
         })
+    }
+
+    /// Non-blocking drain of any `Op::DraftEvent` frames already waiting on the UDS socket
+    /// during paced streaming so unread drafts never pile up and inflate `finish_tail`.
+    fn drain_drafts(&mut self, session_id: u32) -> Result<()> {
+        let fd = self.stream.as_raw_fd();
+        loop {
+            if !self.reader.has_buffered() {
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+                if rc <= 0 || (pfd.revents & libc::POLLIN == 0) {
+                    break;
+                }
+            }
+            let frame = self.reader.read_frame_ref(&mut self.stream)?;
+            match frame.op {
+                Op::Error => {
+                    let msg = String::from_utf8_lossy(frame.payload);
+                    bail!("nemo-engine error: {msg}");
+                }
+                Op::DraftEvent if frame.session_id == session_id => {
+                    if let Ok((_rev, text)) = decode_draft_event(frame.payload) {
+                        self.pending_last_draft = Some((session_id, text));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     pub fn alloc_session(&mut self) -> u32 {
@@ -177,6 +212,9 @@ impl Engine {
             sample_offset,
             samples_16k,
         )?;
+        if want_draft {
+            self.drain_drafts(session_id)?;
+        }
         Ok(())
     }
 
@@ -200,16 +238,19 @@ impl Engine {
             tail_16k,
         )?;
 
-        let mut last_draft: Option<String> = None;
+        let mut last_draft: Option<String> = self
+            .pending_last_draft
+            .take()
+            .and_then(|(sid, text)| (sid == session_id).then_some(text));
         loop {
-            let frame = self.reader.read_frame(&mut self.stream)?;
+            let frame = self.reader.read_frame_ref(&mut self.stream)?;
             if frame.session_id != session_id && frame.op != Op::Error {
                 // Ignore stale drafts from any prior session.
                 continue;
             }
             match frame.op {
                 Op::DraftEvent => {
-                    if let Ok((_rev, text)) = decode_draft_event(&frame.payload) {
+                    if let Ok((_rev, text)) = decode_draft_event(frame.payload) {
                         last_draft = Some(text);
                     }
                 }
@@ -225,7 +266,7 @@ impl Engine {
                     )?;
                 }
                 Op::FinalText => {
-                    let (text, metrics) = decode_final_text(&frame.payload)?;
+                    let (text, metrics) = decode_final_text(frame.payload)?;
                     return Ok(EngineReply {
                         text,
                         metrics,
@@ -233,7 +274,7 @@ impl Engine {
                     });
                 }
                 Op::Error => {
-                    let msg = String::from_utf8_lossy(&frame.payload);
+                    let msg = String::from_utf8_lossy(frame.payload);
                     bail!("nemo-engine error: {msg}");
                 }
                 other => {
@@ -263,10 +304,10 @@ impl Engine {
         )?;
 
         loop {
-            let frame = self.reader.read_frame(&mut self.stream)?;
+            let frame = self.reader.read_frame_ref(&mut self.stream)?;
             match frame.op {
                 Op::FinalText => {
-                    let (text, metrics) = decode_final_text(&frame.payload)?;
+                    let (text, metrics) = decode_final_text(frame.payload)?;
                     return Ok(EngineReply {
                         text,
                         metrics,
@@ -274,7 +315,7 @@ impl Engine {
                     });
                 }
                 Op::Error => {
-                    let msg = String::from_utf8_lossy(&frame.payload);
+                    let msg = String::from_utf8_lossy(frame.payload);
                     bail!("nemo-engine error: {msg}");
                 }
                 Op::DraftEvent => continue,
@@ -391,5 +432,55 @@ mod tests {
         assert!(check_model_dir(&cohere).is_err());
         fs::write(cohere.join("processor_config.json"), b"{}").unwrap();
         assert!(check_model_dir(&cohere).is_ok());
+    }
+
+    #[test]
+    fn send_chunk_drains_pending_draft_events_nonblocking() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("unused.sock");
+        let mut engine = Engine {
+            _run_dir: tmp,
+            sock_path,
+            child: None,
+            stream: client,
+            reader: FrameReader::new(),
+            pending_last_draft: None,
+            next_session: 1,
+            load_ms: 0.0,
+        };
+
+        // Pre-enqueue two DraftEvent frames on the server side before send_chunk.
+        for (rev, text) in [(1u32, "hello"), (2u32, "hello world")] {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&rev.to_le_bytes());
+            payload.extend_from_slice(text.as_bytes());
+            write_frame(&mut server, Op::DraftEvent, 0, 7, &payload).unwrap();
+        }
+        server.flush().unwrap();
+
+        engine
+            .send_chunk(7, 0, &[0.1, -0.2, 0.3], true, true)
+            .unwrap();
+        assert_eq!(
+            engine.pending_last_draft,
+            Some((7, "hello world".to_owned())),
+            "send_chunk must drain queued DraftEvents non-blockingly"
+        );
+        assert!(
+            !engine.reader.has_buffered(),
+            "all queued DraftEvents should be drained before finish_tail"
+        );
+
+        // Mid-stream Op::Error from the engine must surface immediately during send_chunk.
+        write_frame(&mut server, Op::Error, 0, 7, b"mid-stream boom").unwrap();
+        server.flush().unwrap();
+        let err = engine
+            .send_chunk(7, 3, &[0.4, 0.5], true, true)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("mid-stream boom"),
+            "expected Op::Error to surface from drain_drafts, got: {err:#}"
+        );
     }
 }

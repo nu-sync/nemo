@@ -21,7 +21,8 @@ use crate::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use nemo_protocol::{
     FLAG_CLEAN_MODE, FLAG_WANT_DRAFT, FinalMetrics, FrameReader, Op, decode_draft_event,
-    decode_final_text, write_audio_chunk_slices_frame, write_frame, write_stop_tail_slices_frame,
+    decode_final_text, write_audio_chunk_frame, write_audio_chunk_slices_frame, write_frame,
+    write_stop_tail_slices_frame,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -38,7 +39,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
         mpsc,
     },
@@ -387,6 +388,21 @@ pub enum EngineCmd {
         audio_seconds: f64,
         dropped_frames: u64,
     },
+    /// Zero-copy variant of [`Self::StopTail`] where the unsent tail is sliced directly from
+    /// `&full_16k[tail_offset..]` and `full_16k` is recycled back into `recycle_pool` after use.
+    StopTailSliced {
+        session_id: u32,
+        total_samples: u64,
+        crc32: u32,
+        tail_offset: usize,
+        full_16k: Vec<f32>,
+        recycle_pool: Option<Arc<Mutex<Option<Vec<f32>>>>>,
+        canceled: Arc<AtomicBool>,
+        stopped_at: Instant,
+        audio_finalize_ms: f64,
+        audio_seconds: f64,
+        dropped_frames: u64,
+    },
     /// Cancel a session cleanly (`Op::Cancel` + `Op::Ack` when idle, or reap if wedged).
     CancelSession { session_id: u32 },
     /// Discard engine-side streamed buffer after local silence or stream error (no cancel event).
@@ -714,10 +730,48 @@ fn poll_fd_or_cancel(
     }
 }
 
+/// Direct Python execution parameters bypassing `env` + `bash` + `run-engine.sh`
+/// when `engine_cmd` is `run-engine.sh` paired with sibling `nemo-engine.py` and a
+/// validated pre-resolved Python binary is available.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectPythonExec {
+    pub program: PathBuf,
+    pub prefix_args: Vec<String>,
+}
+
+/// Resolve direct `python3 -B <nemo-engine.py>` invocation when `engine_cmd` is
+/// `run-engine.sh` alongside `nemo-engine.py` and a validated Python executable is known.
+pub fn resolve_direct_python_exec(
+    engine_cmd: &Path,
+    resolved_python: Option<&Path>,
+) -> Option<DirectPythonExec> {
+    if engine_cmd.file_name().and_then(|s| s.to_str()) != Some("run-engine.sh") {
+        return None;
+    }
+    let py = validated_python_override(std::env::var_os("NEMO_PYTHON").as_deref())
+        .or_else(|| resolved_python.and_then(|p| validated_python_override(Some(p.as_os_str()))))?;
+    let script_path = engine_cmd.parent()?.join("nemo-engine.py");
+    if !script_path.is_file() {
+        return None;
+    }
+    let canonical_script = script_path.canonicalize().unwrap_or(script_path);
+    Some(DirectPythonExec {
+        program: py,
+        prefix_args: vec![
+            "-B".to_owned(),
+            canonical_script.to_string_lossy().into_owned(),
+        ],
+    })
+}
+
 /// Build the minimal allowlisted environment passed to `nemo-engine`.
+///
+/// When `direct_python` is true, also injects the static offline/MLX env vars normally
+/// exported by `run-engine.sh` (honoring any explicit override in `cfg.extra_env`).
 fn build_engine_env(
     cfg: &EngineWorkerConfig,
     resolved_python: Option<&Path>,
+    direct_python: bool,
 ) -> Vec<(String, String)> {
     let home = std::env::var_os("HOME");
     let fixed_path = helper_path_for_home(home.as_deref())
@@ -737,6 +791,21 @@ fn build_engine_env(
     {
         env.push(("NEMO_PYTHON".into(), py.to_string_lossy().into_owned()));
     }
+    if direct_python {
+        env.push(("HF_HUB_OFFLINE".into(), "1".into()));
+        env.push(("TRANSFORMERS_OFFLINE".into(), "1".into()));
+        env.push(("PYTHONDONTWRITEBYTECODE".into(), "1".into()));
+        if !cfg
+            .extra_env
+            .iter()
+            .any(|(k, _)| k == "MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS")
+        {
+            env.push((
+                "MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS".into(),
+                "1000".into(),
+            ));
+        }
+    }
     for (k, v) in &cfg.extra_env {
         env.push((k.clone(), v.clone()));
     }
@@ -754,17 +823,25 @@ pub fn build_engine_command(cfg: &EngineWorkerConfig, sock_path: &Path) -> Comma
 }
 
 /// Same as [`build_engine_command`], optionally injecting a pre-resolved, lockfile-verified
-/// `NEMO_PYTHON` executable so `run-engine.sh` skips `uv sync` + `uv python find`.
+/// Python executable to exec `python3 -B nemo-engine.py` directly (skipping `env`/`bash`/`run-engine.sh`).
 pub fn build_engine_command_with_python(
     cfg: &EngineWorkerConfig,
     sock_path: &Path,
     resolved_python: Option<&Path>,
 ) -> Command {
+    let direct = resolve_direct_python_exec(&cfg.engine_cmd, resolved_python);
     let mut cmd = if cfg.sandbox {
         let mut c = Command::new("/usr/bin/sandbox-exec");
-        c.arg("-p")
-            .arg(ENGINE_LOCAL_ONLY_PROFILE)
-            .arg(&cfg.engine_cmd);
+        c.arg("-p").arg(ENGINE_LOCAL_ONLY_PROFILE);
+        if let Some(ref exec) = direct {
+            c.arg(&exec.program).args(&exec.prefix_args);
+        } else {
+            c.arg(&cfg.engine_cmd);
+        }
+        c
+    } else if let Some(ref exec) = direct {
+        let mut c = Command::new(&exec.program);
+        c.args(&exec.prefix_args);
         c
     } else {
         Command::new(&cfg.engine_cmd)
@@ -774,7 +851,7 @@ pub fn build_engine_command_with_python(
         .arg("--socket")
         .arg(sock_path)
         .env_clear();
-    for (k, v) in build_engine_env(cfg, resolved_python) {
+    for (k, v) in build_engine_env(cfg, resolved_python, direct.is_some()) {
         cmd.env(k, v);
     }
     cmd.stdout(Stdio::piped())
@@ -933,8 +1010,19 @@ impl EngineSupervisor {
         let sock_path = run_dir.path().join("engine.sock");
 
         let child_handle = if let Some(launcher) = self.launcher.as_mut() {
-            let env = build_engine_env(&self.cfg, resolved.path.as_deref());
-            launcher.send_spawn(&self.cfg.engine_cmd, &self.cfg.model_dir, &sock_path, &env)?;
+            let direct = resolve_direct_python_exec(&self.cfg.engine_cmd, resolved.path.as_deref());
+            let env = build_engine_env(&self.cfg, resolved.path.as_deref(), direct.is_some());
+            if let Some(ref exec) = direct {
+                launcher.send_spawn_with_args(
+                    &exec.program,
+                    &exec.prefix_args,
+                    &self.cfg.model_dir,
+                    &sock_path,
+                    &env,
+                )?;
+            } else {
+                launcher.send_spawn(&self.cfg.engine_cmd, &self.cfg.model_dir, &sock_path, &env)?;
+            }
 
             let deadline = Instant::now() + READY_TIMEOUT;
             let mut spawned_counted = false;
@@ -1043,8 +1131,8 @@ impl EngineSupervisor {
                         ));
                     }
                     Ok(PollResult::Readable) => {
-                        let mut byte = [0u8; 1];
-                        match stdout.read(&mut byte) {
+                        let mut buf = [0u8; 64];
+                        match stdout.read(&mut buf) {
                             Ok(0) => {
                                 let partial = String::from_utf8_lossy(&line_bytes);
                                 break Err(anyhow!(
@@ -1052,13 +1140,19 @@ impl EngineSupervisor {
                                     partial.trim()
                                 ));
                             }
-                            Ok(_) => {
-                                line_bytes.push(byte[0]);
-                                if byte[0] == b'\n' || line_bytes.len() >= 128 {
-                                    let line = String::from_utf8_lossy(&line_bytes);
+                            Ok(n) => {
+                                line_bytes.extend_from_slice(&buf[..n]);
+                                if let Some(nl) = line_bytes.iter().position(|&b| b == b'\n') {
+                                    let line = String::from_utf8_lossy(&line_bytes[..=nl]);
                                     if line.trim() == "READY" {
                                         break Ok(true);
                                     }
+                                    break Err(anyhow!(
+                                        "unexpected nemo-engine readiness line: {:?}",
+                                        line.trim()
+                                    ));
+                                } else if line_bytes.len() >= 128 {
+                                    let line = String::from_utf8_lossy(&line_bytes);
                                     break Err(anyhow!(
                                         "unexpected nemo-engine readiness line: {:?}",
                                         line.trim()
@@ -1219,11 +1313,11 @@ impl EngineSupervisor {
                     break;
                 }
             }
-            let frame = live.reader.read_frame(&mut live.stream)?;
+            let frame = live.reader.read_frame_ref(&mut live.stream)?;
             if frame.op == Op::DraftEvent
                 && frame.session_id == active_session_id
                 && !canceled.load(Ordering::Acquire)
-                && let Ok((revision, text)) = decode_draft_event(&frame.payload)
+                && let Ok((revision, text)) = decode_draft_event(frame.payload)
             {
                 saw_draft = true;
                 // Drafts ONLY go to UI — NEVER to DeliverySink or LastDictation!
@@ -1257,7 +1351,7 @@ impl EngineSupervisor {
                 poll_fd_or_cancel(fd, &self.wake, &never_cancel, &self.shutting_down, deadline)
             };
             match ready {
-                Ok(PollResult::Readable) => match live.reader.read_frame(&mut live.stream) {
+                Ok(PollResult::Readable) => match live.reader.read_frame_ref(&mut live.stream) {
                     Ok(frame) if frame.op == Op::Ack && frame.session_id == session_id => {
                         return false;
                     }
@@ -1344,6 +1438,7 @@ fn run_engine_worker(
     let mut last_draft_at: Option<(u32, Instant)> = None;
     let mut last_chunk_at: Option<(u32, Instant)> = None;
     let mut last_dictation_end_at: Option<Instant> = None;
+    let mut last_recycle_pool: Option<Arc<Mutex<Option<Vec<f32>>>>> = None;
 
     loop {
         let cmd = if let Some(queued) = pending_cmds.pop_front() {
@@ -1357,6 +1452,7 @@ fn run_engine_worker(
             match recv {
                 Ok(cmd) => cmd,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    release_recycle_pool(&mut last_recycle_pool);
                     if sup.unload_graceful() {
                         telemetry.emit(None, "model_unload", serde_json::json!({"reason": "idle"}));
                         on_event(EngineEvent::Unloaded { reason: "idle" });
@@ -1509,13 +1605,50 @@ fn run_engine_worker(
 
                 let stop_tail_behind = matches!(
                     after_contiguous,
-                    Some(EngineCmd::StopTail { session_id: sid, .. }) if *sid == session_id
+                    Some(
+                        EngineCmd::StopTail { session_id: sid, .. }
+                            | EngineCmd::StopTailSliced { session_id: sid, .. }
+                    ) if *sid == session_id
                 );
                 let should_fold_into_stop =
                     stop_tail_behind && expected_next_offset >= FOLD_INTO_STOP_MIN_SAMPLES;
                 let should_coalesce_chunks = should_fold_into_stop || !stop_tail_behind;
 
-                let mut coalesced: Vec<Vec<f32>> = vec![samples];
+                // Fast path for the common single non-coalesced `AudioChunk`: zero extra `Vec` allocs.
+                if !should_fold_into_stop && (!should_coalesce_chunks || contiguous_chunks == 0) {
+                    if let Some(live) = sup.live.as_mut() {
+                        let mut flags = 0u8;
+                        if want_draft {
+                            flags |= FLAG_WANT_DRAFT;
+                        }
+                        if clean_transcript {
+                            flags |= FLAG_CLEAN_MODE;
+                        }
+                        let write_res = write_audio_chunk_frame(
+                            &mut live.stream,
+                            flags,
+                            session_id,
+                            sample_offset,
+                            &samples,
+                        );
+                        if write_res.is_err() {
+                            let _ = sup.force_reap();
+                            continue;
+                        }
+                        last_chunk_at = Some((session_id, Instant::now()));
+                        match sup.drain_drafts(session_id, &canceled, &on_event) {
+                            Ok(true) => last_draft_at = Some((session_id, Instant::now())),
+                            Ok(false) => {}
+                            Err(_) => {
+                                let _ = sup.force_reap();
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                let mut coalesced: Vec<Vec<f32>> = Vec::with_capacity(1 + contiguous_chunks);
+                coalesced.push(samples);
                 let mut effective_want_draft = want_draft;
                 if should_coalesce_chunks {
                     for _ in 0..contiguous_chunks {
@@ -1533,52 +1666,98 @@ fn run_engine_worker(
                 }
 
                 if should_fold_into_stop {
-                    let Some(EngineCmd::StopTail {
-                        session_id,
-                        total_samples,
-                        crc32,
-                        tail,
-                        full_16k,
-                        canceled,
-                        stopped_at,
-                        audio_finalize_ms,
-                        audio_seconds,
-                        dropped_frames,
-                    }) = pending_cmds.pop_front()
-                    else {
-                        unreachable!()
-                    };
                     let coalesced_count = coalesced.len();
                     let missing_prefix = freshly_spawned_here && sample_offset > 0;
-                    handle_stop_tail(
-                        &mut sup,
-                        &mut session_in_progress,
-                        &mut canceled_sessions,
-                        &mut last_draft_at,
-                        &mut last_chunk_at,
-                        &mut last_dictation_end_at,
-                        &delivery_sink,
-                        &last_dictation,
-                        &telemetry,
-                        &on_event,
-                        remove_trailing_period,
-                        paste_enabled,
-                        clean_transcript,
-                        freshly_spawned_here,
-                        missing_prefix,
-                        session_id,
-                        total_samples,
-                        crc32,
-                        &coalesced,
-                        coalesced_count,
-                        &tail,
-                        &full_16k,
-                        canceled,
-                        stopped_at,
-                        audio_finalize_ms,
-                        audio_seconds,
-                        dropped_frames,
-                    );
+                    match pending_cmds.pop_front() {
+                        Some(EngineCmd::StopTail {
+                            session_id,
+                            total_samples,
+                            crc32,
+                            tail,
+                            full_16k,
+                            canceled,
+                            stopped_at,
+                            audio_finalize_ms,
+                            audio_seconds,
+                            dropped_frames,
+                        }) => {
+                            handle_stop_tail(
+                                &mut sup,
+                                &mut session_in_progress,
+                                &mut canceled_sessions,
+                                &mut last_draft_at,
+                                &mut last_chunk_at,
+                                &mut last_dictation_end_at,
+                                &delivery_sink,
+                                &last_dictation,
+                                &telemetry,
+                                &on_event,
+                                remove_trailing_period,
+                                paste_enabled,
+                                clean_transcript,
+                                freshly_spawned_here,
+                                missing_prefix,
+                                session_id,
+                                total_samples,
+                                crc32,
+                                &coalesced,
+                                coalesced_count,
+                                &tail,
+                                &full_16k,
+                                canceled,
+                                stopped_at,
+                                audio_finalize_ms,
+                                audio_seconds,
+                                dropped_frames,
+                            );
+                        }
+                        Some(EngineCmd::StopTailSliced {
+                            session_id,
+                            total_samples,
+                            crc32,
+                            tail_offset,
+                            full_16k,
+                            recycle_pool,
+                            canceled,
+                            stopped_at,
+                            audio_finalize_ms,
+                            audio_seconds,
+                            dropped_frames,
+                        }) => {
+                            let tail = &full_16k[tail_offset.min(full_16k.len())..];
+                            handle_stop_tail(
+                                &mut sup,
+                                &mut session_in_progress,
+                                &mut canceled_sessions,
+                                &mut last_draft_at,
+                                &mut last_chunk_at,
+                                &mut last_dictation_end_at,
+                                &delivery_sink,
+                                &last_dictation,
+                                &telemetry,
+                                &on_event,
+                                remove_trailing_period,
+                                paste_enabled,
+                                clean_transcript,
+                                freshly_spawned_here,
+                                missing_prefix,
+                                session_id,
+                                total_samples,
+                                crc32,
+                                &coalesced,
+                                coalesced_count,
+                                tail,
+                                &full_16k,
+                                canceled,
+                                stopped_at,
+                                audio_finalize_ms,
+                                audio_seconds,
+                                dropped_frames,
+                            );
+                            recycle_full_16k(full_16k, recycle_pool, &mut last_recycle_pool);
+                        }
+                        _ => unreachable!(),
+                    }
                     continue;
                 }
 
@@ -1655,6 +1834,51 @@ fn run_engine_worker(
                     dropped_frames,
                 );
             }
+            EngineCmd::StopTailSliced {
+                session_id,
+                total_samples,
+                crc32,
+                tail_offset,
+                full_16k,
+                recycle_pool,
+                canceled,
+                stopped_at,
+                audio_finalize_ms,
+                audio_seconds,
+                dropped_frames,
+            } => {
+                let tail = &full_16k[tail_offset.min(full_16k.len())..];
+                handle_stop_tail(
+                    &mut sup,
+                    &mut session_in_progress,
+                    &mut canceled_sessions,
+                    &mut last_draft_at,
+                    &mut last_chunk_at,
+                    &mut last_dictation_end_at,
+                    &delivery_sink,
+                    &last_dictation,
+                    &telemetry,
+                    &on_event,
+                    remove_trailing_period,
+                    paste_enabled,
+                    clean_transcript,
+                    false,
+                    false,
+                    session_id,
+                    total_samples,
+                    crc32,
+                    &[],
+                    0,
+                    tail,
+                    &full_16k,
+                    canceled,
+                    stopped_at,
+                    audio_finalize_ms,
+                    audio_seconds,
+                    dropped_frames,
+                );
+                recycle_full_16k(full_16k, recycle_pool, &mut last_recycle_pool);
+            }
             EngineCmd::CancelSession { session_id } => {
                 session_in_progress = false;
                 // Avoid double-emitting if StopTail/Prepare already handled this session.
@@ -1712,6 +1936,7 @@ fn run_engine_worker(
                 }
             }
             EngineCmd::Unload => {
+                release_recycle_pool(&mut last_recycle_pool);
                 if sup.unload_graceful() {
                     telemetry.emit(
                         None,
@@ -1722,10 +1947,42 @@ fn run_engine_worker(
                 }
             }
             EngineCmd::Shutdown => {
+                release_recycle_pool(&mut last_recycle_pool);
                 sup.unload_graceful();
                 break;
             }
         }
+    }
+}
+
+/// Cap recycled warm audio buffer capacity at 2 MiB (32 s @ 16 kHz f32) so long recordings
+/// never pin oversized allocations, while typical 5–15 s dictations reuse a warm 1 MiB buffer.
+const MAX_RECYCLED_FULL_16K_CAP: usize = 16_000 * 32;
+
+fn recycle_full_16k(
+    mut full_16k: Vec<f32>,
+    pool: Option<Arc<Mutex<Option<Vec<f32>>>>>,
+    last_pool: &mut Option<Arc<Mutex<Option<Vec<f32>>>>>,
+) {
+    let Some(pool) = pool else {
+        return;
+    };
+    if full_16k.capacity() > 0 && full_16k.capacity() <= MAX_RECYCLED_FULL_16K_CAP {
+        full_16k.clear();
+        if let Ok(mut slot) = pool.lock() {
+            *slot = Some(full_16k);
+        }
+        *last_pool = Some(pool);
+    } else if let Ok(mut slot) = pool.lock() {
+        *slot = None;
+    }
+}
+
+fn release_recycle_pool(last_pool: &mut Option<Arc<Mutex<Option<Vec<f32>>>>>) {
+    if let Some(pool) = last_pool.take()
+        && let Ok(mut slot) = pool.lock()
+    {
+        *slot = None;
     }
 }
 
@@ -2058,6 +2315,26 @@ fn execute_stop_tail(
             crc32,
             &[tail],
         )?;
+    } else if coalesced_prefix.len() <= 7 {
+        let mut stack_slices: [&[f32]; 8] = [&[]; 8];
+        let mut count = 0usize;
+        for chunk in coalesced_prefix {
+            stack_slices[count] = chunk.as_slice();
+            count += 1;
+        }
+        if !tail.is_empty() {
+            stack_slices[count] = tail;
+            count += 1;
+        }
+        write_stop_tail_slices_frame(
+            &mut live.stream,
+            Op::StopTail,
+            flags,
+            session_id,
+            total_samples,
+            crc32,
+            &stack_slices[..count],
+        )?;
     } else {
         let mut slices: Vec<&[f32]> = Vec::with_capacity(coalesced_prefix.len() + 1);
         for chunk in coalesced_prefix {
@@ -2090,7 +2367,7 @@ fn execute_stop_tail(
             PollResult::Canceled => return Ok(StopTailResult::Canceled),
             PollResult::TimedOut => bail!("nemo-engine timed out waiting for FinalText"),
             PollResult::Readable => {
-                let frame = live.reader.read_frame(&mut live.stream)?;
+                let frame = live.reader.read_frame_ref(&mut live.stream)?;
                 if frame.session_id != session_id && frame.op != Op::Error {
                     continue;
                 }
@@ -2113,7 +2390,7 @@ fn execute_stop_tail(
                         )?;
                     }
                     Op::FinalText => {
-                        let (text, metrics) = decode_final_text(&frame.payload)?;
+                        let (text, metrics) = decode_final_text(frame.payload)?;
                         if canceled.load(Ordering::Acquire) {
                             return Ok(StopTailResult::Canceled);
                         }
@@ -2124,7 +2401,7 @@ fn execute_stop_tail(
                         });
                     }
                     Op::Error => {
-                        let msg = String::from_utf8_lossy(&frame.payload);
+                        let msg = String::from_utf8_lossy(frame.payload);
                         bail!("nemo-engine error: {msg}");
                     }
                     other => {
@@ -2277,5 +2554,108 @@ mod tests {
             let key_b = lock_cache_key(&script_py, &lock_file).unwrap();
             assert_ne!(key_a, key_b);
         }
+    }
+
+    #[test]
+    fn direct_cached_python_command_skips_shell_preserves_sandbox_and_offline_env() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine_dir = tmp.path().join("engine");
+        fs::create_dir_all(&engine_dir).unwrap();
+        let run_sh = engine_dir.join("run-engine.sh");
+        let script_py = engine_dir.join("nemo-engine.py");
+        let fake_py = tmp.path().join("python3");
+        fs::write(&run_sh, "#!/bin/bash\n").unwrap();
+        fs::write(&script_py, "# engine\n").unwrap();
+        fs::write(&fake_py, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&fake_py, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = EngineWorkerConfig {
+            engine_cmd: run_sh.clone(),
+            model_dir: PathBuf::from("/models/cohere"),
+            sandbox: true,
+            extra_env: vec![],
+            idle_unload: Duration::from_secs(300),
+            remove_trailing_period: true,
+            paste_enabled: true,
+            clean_transcript: true,
+        };
+        let cmd =
+            build_engine_command_with_python(&cfg, Path::new("/tmp/engine.sock"), Some(&fake_py));
+        assert_eq!(cmd.get_program(), "/usr/bin/sandbox-exec");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args[0], "-p");
+        assert!(args[1].contains("(deny network*)"));
+        assert!(args[1].contains("(deny device-microphone)"));
+        if std::env::var_os("NEMO_PYTHON").is_none() {
+            assert_eq!(args[2], fake_py.to_string_lossy());
+        }
+        assert_eq!(args[3], "-B");
+        assert_eq!(args[4], script_py.canonicalize().unwrap().to_string_lossy());
+        assert_eq!(args[5], "--model-dir");
+        assert_eq!(args[6], "/models/cohere");
+        assert_eq!(args[7], "--socket");
+        assert_eq!(args[8], "/tmp/engine.sock");
+
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|s| s.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == "HF_HUB_OFFLINE" && v.as_deref() == Some("1"))
+        );
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == "TRANSFORMERS_OFFLINE" && v.as_deref() == Some("1"))
+        );
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == "PYTHONDONTWRITEBYTECODE" && v.as_deref() == Some("1"))
+        );
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == "MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS"
+                    && v.as_deref() == Some("1000"))
+        );
+
+        // Non-`run-engine.sh` engine commands never rewrite into `python3 -B`.
+        assert!(
+            resolve_direct_python_exec(Path::new("/tmp/mock-engine.py"), Some(&fake_py)).is_none()
+        );
+    }
+
+    #[test]
+    fn full_16k_recycle_pool_reuses_typical_buffers_and_releases_on_idle_or_oversize() {
+        let pool: Arc<Mutex<Option<Vec<f32>>>> = Arc::new(Mutex::new(None));
+        let mut last_pool = None;
+
+        // Typical 16 s warm buffer (1 MiB) is cleared and recycled back to pool.
+        let mut buf = Vec::with_capacity(16_000 * 16);
+        buf.extend_from_slice(&[0.25, -0.5, 0.75]);
+        let ptr = buf.as_ptr();
+        recycle_full_16k(buf, Some(Arc::clone(&pool)), &mut last_pool);
+        {
+            let guard = pool.lock().unwrap();
+            let recycled = guard.as_ref().expect("typical buffer must be recycled");
+            assert!(recycled.is_empty());
+            assert_eq!(recycled.as_ptr(), ptr);
+        }
+
+        // Idle unload clears the pool back to zero retained audio memory.
+        release_recycle_pool(&mut last_pool);
+        assert!(pool.lock().unwrap().is_none());
+
+        // Oversized (> 32 s) buffer is dropped instead of pinned in the pool.
+        let huge = Vec::with_capacity(MAX_RECYCLED_FULL_16K_CAP + 1024);
+        recycle_full_16k(huge, Some(Arc::clone(&pool)), &mut last_pool);
+        assert!(pool.lock().unwrap().is_none());
     }
 }

@@ -567,25 +567,35 @@ class CohereEngineIntegrationTests(unittest.TestCase):
         )
 
     def test_trailing_invalid_encoder_frame_matches_decoder_all_valid_contract(self):
-        assert self.runtime.model is not None and cohere_decoder is not None
+        assert self.runtime.model is not None and cohere_decoder is not None and np is not None
         model = self.runtime.model
         prompt = model.prompt_tokens("en", "verbatim")
-        # 160 samples/mel-frame: 480 frames (% 8 == 0) has a trailing invalid subsampled frame;
-        # 481 frames (% 8 == 1) is all-valid.
+        # 160 samples/mel-frame: trimming trailing zero-pad mel frame keeps BOTH
+        # seq_len % 8 == 0 (480 frames -> 60 enc frames; 6.0 s = 600 frames -> 75 enc frames)
+        # and seq_len % 8 == 1 (481 frames -> 61 enc frames) strictly all_valid (`valid is None`).
         wav_mod0 = self.wav_005s[: 480 * 160]
         wav_mod1 = self.wav_005s[: 481 * 160]
+        wav_6s = np.pad(self.wav_005s, (0, max(0, 96_000 - len(self.wav_005s))))[:96_000]
 
         def run_checks():
             mem0, val0 = model.encode(wav_mod0)
-            self.assertFalse(cohere_decoder._all_valid_fast(val0))
-            self.assertFalse(bool(val0[0, -1].item()))
+            self.assertIsNone(val0)
+            self.assertEqual(mem0.shape[1], 60)
+            self.assertTrue(cohere_decoder._all_valid_fast(val0))
             ref0 = model.decode_greedy(mem0, val0, prompt)
             self.assertEqual(model.verify_and_continue(mem0, val0, prompt, ref0[:-3]), ref0)
 
             mem1, val1 = model.encode(wav_mod1)
+            self.assertIsNone(val1)
+            self.assertEqual(mem1.shape[1], 61)
             self.assertTrue(cohere_decoder._all_valid_fast(val1))
             ref1 = model.decode_greedy(mem1, val1, prompt)
             self.assertEqual(model.verify_and_continue(mem1, val1, prompt, ref1[:-3]), ref1)
+
+            mem6, val6 = model.encode(wav_6s)
+            self.assertIsNone(val6)
+            self.assertEqual(mem6.shape[1], 75)
+            self.assertTrue(cohere_decoder._all_valid_fast(val6))
 
         self.runtime.executor.submit(run_checks).result()
 
@@ -684,7 +694,10 @@ class CohereEngineIntegrationTests(unittest.TestCase):
 
                 # 8. Masked (non-all-valid) encoder memory with trailing padded frames
                 mem_pad = mx.pad(mem, ((0, 0), (0, 4), (0, 0)))
-                val_pad = mx.concatenate([val, mx.zeros((1, 4), dtype=mx.bool_)], axis=1)
+                base_val = (
+                    val if val is not None else mx.ones((1, mem.shape[1]), dtype=mx.bool_)
+                )
+                val_pad = mx.concatenate([base_val, mx.zeros((1, 4), dtype=mx.bool_)], axis=1)
                 mx.eval(mem_pad, val_pad)
                 ref_pad = model.decode_greedy(mem_pad, val_pad, prompt)
                 self.assertEqual(
