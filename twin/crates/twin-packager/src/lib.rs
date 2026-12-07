@@ -215,6 +215,18 @@ pub fn first_install_identity(list: &str) -> Result<Option<String>> {
     Ok(Some(hash.to_owned()))
 }
 
+fn adhoc_migration_hint(list: &str) -> String {
+    let mut candidates =
+        identities(list).filter(|(_, name)| name.starts_with("Apple Development:"));
+    match (candidates.next(), candidates.next()) {
+        (Some((hash, name)), None) => format!(
+            "Installed app uses ad hoc signing. Changed builds may need permission approval again.\nFound stable certificate: {name} ({hash}).\nTo avoid future permission resets, migrate once with:\n  NEMO_SIGN_IDENTITY={hash} cargo xtask upgrade --allow-permission-reset"
+        ),
+        (Some(_), Some(_)) => "Installed app uses ad hoc signing. Changed builds may need permission approval again.\nMultiple Apple Development certificates are available; run `security find-identity -v -p codesigning` and migrate once with:\n  NEMO_SIGN_IDENTITY=<fingerprint> cargo xtask upgrade --allow-permission-reset".into(),
+        (None, _) => "Installed app uses ad hoc signing. Changed builds may need permission approval again.\nTo avoid future permission resets, create a free Apple Development signing certificate in Xcode, then migrate once with:\n  NEMO_SIGN_IDENTITY=<fingerprint> cargo xtask upgrade --allow-permission-reset".into(),
+    }
+}
+
 /// Detect the code signing identity that matches an existing installed app bundle,
 /// or fall back to [`first_install_identity`] when no installed app exists yet.
 pub fn signing_identity(existing_app: &Path) -> Result<Option<String>> {
@@ -236,9 +248,8 @@ pub fn signing_identity(existing_app: &Path) -> Result<Option<String>> {
         .lines()
         .find_map(|line| line.strip_prefix("Authority="))
     else {
-        eprintln!(
-            "Installed app uses ad hoc signing. Changed builds may need permission approval again. To migrate, set NEMO_SIGN_IDENTITY to an approved Apple certificate fingerprint and allow the identity change once."
-        );
+        let available = available_identities().unwrap_or_default();
+        eprintln!("{}", adhoc_migration_hint(&available));
         return Ok(None);
     };
     for (hash, name) in identities(&available_identities()?) {
@@ -1044,5 +1055,20 @@ mod tests {
                 assert!(path.is_file(), "missing {}", path.display());
             }
         }
+    }
+
+    #[test]
+    fn adhoc_migration_hint_suggests_detected_development_certificate() {
+        let hash = "a".repeat(40);
+        let dev = format!("1) {hash} \"Apple Development: Local\"");
+        let single = adhoc_migration_hint(&dev);
+        assert!(single.contains(&format!("NEMO_SIGN_IDENTITY={hash}")));
+        assert!(single.contains("Apple Development: Local"));
+
+        let multi = adhoc_migration_hint(&format!("{dev}\n{dev}"));
+        assert!(multi.contains("security find-identity"));
+
+        let none = adhoc_migration_hint("");
+        assert!(none.contains("NEMO_SIGN_IDENTITY=<fingerprint>"));
     }
 }

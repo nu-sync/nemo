@@ -64,6 +64,7 @@ pub enum ControlCommand {
     Settings,
     Setup,
     Menu,
+    Relaunch,
     Quit,
     QuitIfIdle,
     SetClean(bool),
@@ -96,6 +97,7 @@ impl ControlCommand {
             (Some("settings"), None, None) => Self::Settings,
             (Some("setup"), None, None) => Self::Setup,
             (Some("menu"), None, None) => Self::Menu,
+            (Some("relaunch"), None, None) => Self::Relaunch,
             (Some("quit"), None, None) => Self::Quit,
             (Some("quit-idle"), None, None) | (Some("quit"), Some("--if-idle"), None) => {
                 Self::QuitIfIdle
@@ -165,6 +167,9 @@ pub struct ReadinessJson {
     pub model_ready: bool,
     pub microphone_ready: bool,
     pub accessibility_ready: bool,
+    pub post_events_ready: bool,
+    pub paste_ready: bool,
+    pub relaunch_required_for_paste: bool,
 }
 
 /// Self-pipe wakeup primitive so `Drop` interrupts `poll(2)` immediately without polling sleeps.
@@ -455,6 +460,7 @@ mod tests {
         assert_eq!(ControlCommand::parse("settings"), ControlCommand::Settings);
         assert_eq!(ControlCommand::parse("setup"), ControlCommand::Setup);
         assert_eq!(ControlCommand::parse("menu"), ControlCommand::Menu);
+        assert_eq!(ControlCommand::parse("relaunch"), ControlCommand::Relaunch);
         assert_eq!(ControlCommand::parse("quit"), ControlCommand::Quit);
         assert_eq!(
             ControlCommand::parse("quit-idle"),
@@ -546,6 +552,9 @@ mod tests {
                     model_ready: true,
                     microphone_ready: true,
                     accessibility_ready: true,
+                    post_events_ready: false,
+                    paste_ready: false,
+                    relaunch_required_for_paste: true,
                 };
                 req.respond(serde_json::to_string(&payload).unwrap());
             }
@@ -592,6 +601,10 @@ mod tests {
         assert_eq!(readiness.activity, "recording");
         assert!(readiness.engine_loaded);
         assert_eq!(readiness.engine_pid, Some(4242));
+        assert!(readiness.accessibility_ready);
+        assert!(!readiness.post_events_ready);
+        assert!(!readiness.paste_ready);
+        assert!(readiness.relaunch_required_for_paste);
 
         assert_eq!(
             send(tmp.path(), "upgrade-status --deferred").unwrap(),

@@ -12,6 +12,10 @@ path = "src/lib.rs"
 name = "nemo-twin-daemon"
 path = "src/main.rs"
 
+[[test]]
+name = "accessibility_observer_main"
+harness = false
+
 [dependencies]
 anyhow = "1"
 block2 = "0.6"

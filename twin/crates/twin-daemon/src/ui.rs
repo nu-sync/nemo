@@ -53,6 +53,8 @@ pub struct MenuSnapshot {
     pub drafts_enabled: bool,
     pub active_mic_name: Option<String>,
     pub mic_count: usize,
+    pub can_relaunch: bool,
+    pub needs_relaunch_for_paste: bool,
     pub status_note: Option<String>,
 }
 
@@ -67,16 +69,23 @@ impl MenuSnapshot {
         }
     }
 
+    fn effective_app_name(&self) -> &str {
+        if self.app_name.is_empty() {
+            "Nemo Twin"
+        } else {
+            self.app_name.as_str()
+        }
+    }
+
     pub fn status_line(&self) -> String {
         if let Some(note) = &self.status_note {
             return note.clone();
         }
-        let name = if self.app_name.is_empty() {
-            "Nemo Twin"
-        } else {
-            self.app_name.as_str()
-        };
+        let name = self.effective_app_name();
         match self.activity {
+            Activity::Idle if self.needs_relaunch_for_paste => {
+                format!("{name} — Relaunch to Enable Auto-Paste")
+            }
             Activity::Idle if self.engine_loaded => format!("{name} — Ready (Warm)"),
             Activity::Idle => format!("{name} — Idle (On Demand)"),
             Activity::Starting => format!("{name} — Opening Microphone…"),
@@ -84,6 +93,19 @@ impl MenuSnapshot {
             Activity::Transcribing => format!("{name} — Transcribing…"),
             Activity::Canceling => format!("{name} — Canceling…"),
         }
+    }
+
+    pub fn relaunch_label(&self) -> String {
+        let name = self.effective_app_name();
+        if self.needs_relaunch_for_paste {
+            format!("Relaunch {name} (Enable Auto-Paste)")
+        } else {
+            format!("Relaunch {name}")
+        }
+    }
+
+    pub fn relaunch_enabled(&self) -> bool {
+        self.can_relaunch && self.activity == Activity::Idle
     }
 
     pub fn toggle_label(&self) -> &'static str {
@@ -129,6 +151,7 @@ pub struct MenuDiff {
     pub drafts_toggle: bool,
     pub mic_line: bool,
     pub model_action: bool,
+    pub relaunch: bool,
 }
 
 impl MenuDiff {
@@ -144,6 +167,7 @@ impl MenuDiff {
                 drafts_toggle: true,
                 mic_line: true,
                 model_action: true,
+                relaunch: true,
             };
         };
         Self {
@@ -157,6 +181,8 @@ impl MenuDiff {
             drafts_toggle: old.drafts_enabled != new.drafts_enabled,
             mic_line: old.mic_line() != new.mic_line(),
             model_action: old.engine_loaded != new.engine_loaded || old.activity != new.activity,
+            relaunch: old.relaunch_label() != new.relaunch_label()
+                || old.relaunch_enabled() != new.relaunch_enabled(),
         }
     }
 
@@ -170,6 +196,7 @@ impl MenuDiff {
             || self.drafts_toggle
             || self.mic_line
             || self.model_action
+            || self.relaunch
     }
 }
 
@@ -183,6 +210,7 @@ pub enum MenuAction {
     ToggleModel,
     OpenSettings,
     OpenSetup,
+    Relaunch,
     Quit,
 }
 
@@ -198,6 +226,7 @@ pub struct TrayController {
     model_item: MenuItem,
     settings_id: MenuId,
     setup_id: MenuId,
+    relaunch_item: MenuItem,
     quit_id: MenuId,
     last: Option<MenuSnapshot>,
 }
@@ -205,11 +234,7 @@ pub struct TrayController {
 impl TrayController {
     pub fn new(initial: &MenuSnapshot) -> Result<Self> {
         let menu = Menu::new();
-        let app_name = if initial.app_name.is_empty() {
-            "Nemo Twin"
-        } else {
-            initial.app_name.as_str()
-        };
+        let app_name = initial.effective_app_name();
         let status_item = MenuItem::new(initial.status_line(), false, None);
         let toggle_item = MenuItem::new(initial.toggle_label(), initial.toggle_enabled(), None);
         let cancel_item = MenuItem::new("Cancel Dictation (Esc)", initial.cancel_enabled(), None);
@@ -221,6 +246,8 @@ impl TrayController {
         let model_item = MenuItem::new(initial.model_action_label(), true, None);
         let settings_item = MenuItem::new("Settings…", true, None);
         let setup_item = MenuItem::new("Setup & Repair…", true, None);
+        let relaunch_item =
+            MenuItem::new(initial.relaunch_label(), initial.relaunch_enabled(), None);
         let quit_item = MenuItem::new(format!("Quit {app_name}"), true, None);
         let settings_id = settings_item.id().clone();
         let setup_id = setup_item.id().clone();
@@ -240,6 +267,7 @@ impl TrayController {
         menu.append(&settings_item)?;
         menu.append(&setup_item)?;
         menu.append(&PredefinedMenuItem::separator())?;
+        menu.append(&relaunch_item)?;
         menu.append(&quit_item)?;
 
         let tray = TrayIconBuilder::new()
@@ -260,6 +288,7 @@ impl TrayController {
             model_item,
             settings_id,
             setup_id,
+            relaunch_item,
             quit_id,
             last: Some(initial.clone()),
         })
@@ -282,6 +311,8 @@ impl TrayController {
             Some(MenuAction::OpenSettings)
         } else if id == &self.setup_id {
             Some(MenuAction::OpenSetup)
+        } else if id == self.relaunch_item.id() {
+            Some(MenuAction::Relaunch)
         } else if id == &self.quit_id {
             Some(MenuAction::Quit)
         } else {
@@ -324,6 +355,10 @@ impl TrayController {
             self.model_item.set_text(next.model_action_label());
             self.model_item
                 .set_enabled(matches!(next.activity, Activity::Idle));
+        }
+        if diff.relaunch {
+            self.relaunch_item.set_text(next.relaunch_label());
+            self.relaunch_item.set_enabled(next.relaunch_enabled());
         }
         self.last = Some(next.clone());
         diff
@@ -1355,6 +1390,8 @@ mod tests {
             drafts_enabled: true,
             active_mic_name: Some("MacBook Pro Microphone".into()),
             mic_count: 1,
+            can_relaunch: true,
+            needs_relaunch_for_paste: false,
             status_note: None,
         }
     }
@@ -1377,6 +1414,23 @@ mod tests {
         assert!(!diff.status_line);
         assert!(!diff.toggle);
         assert!(!diff.mic_line);
+        assert!(!diff.relaunch);
+
+        let mut relaunch_needed = old.clone();
+        relaunch_needed.needs_relaunch_for_paste = true;
+        let diff = MenuDiff::compute(Some(&old), &relaunch_needed);
+        assert!(diff.status_line);
+        assert!(diff.relaunch);
+        assert!(relaunch_needed.status_line().contains("Relaunch"));
+        assert!(
+            relaunch_needed
+                .relaunch_label()
+                .contains("Enable Auto-Paste")
+        );
+        assert!(relaunch_needed.relaunch_enabled());
+
+        relaunch_needed.activity = Activity::Recording;
+        assert!(!relaunch_needed.relaunch_enabled());
     }
 
     #[test]

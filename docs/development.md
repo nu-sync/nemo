@@ -81,6 +81,7 @@ NEMO="$HOME/Applications/Nemo.app/Contents/MacOS/nemo"
 "$NEMO" settings
 "$NEMO" setup
 "$NEMO" config
+"$NEMO" relaunch
 "$NEMO" quit
 "$NEMO" model status
 "$NEMO" model verify
@@ -183,7 +184,7 @@ Run `~/Applications/Nemo.app/Contents/MacOS/nemo readiness` (or `status --json`)
 | Observation | Readiness transition |
 | --- | --- |
 | Accessibility absent for Right Option | Accessibility blocker; settings action available |
-| Accessibility granted, registration unsuccessful | Shortcut unavailable; retry every two seconds |
+| Accessibility granted while running, `post_events` cached false | Right Option registers live via `com.apple.accessibility.api`; **Relaunch Nemo** offered to activate auto-paste |
 | Shortcut registered and all dependencies available | Ready when idle |
 | Permission revoked or dependency lost | Corresponding blocker returns |
 | Recording/transcription begins | Activity changes; existing blockers remain visible |

@@ -1,6 +1,6 @@
 {
   "twin/crates/twin-daemon/src/main.rs": {
-    "sha256": "766696c45ca347dc5b62dc015a8d4a777e7c6e59fd6b1b2a365099b70b59808d",
+    "sha256": "e3efb0d14e8959dae9b8dcdb2faeb82862632c5bac67d243ce3da6500bb043aa",
     "symbols": "run; Downloader; recording worker",
     "mapping": "ChooseStartup, LockSuccess/Failure, BeginDownload, DropDownloadHelper, ReapDownloadHelper, Record"
   },
