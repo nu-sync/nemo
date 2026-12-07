@@ -1014,17 +1014,19 @@ fn run_engine_worker(
                                     delivery_ms,
                                     metrics,
                                 });
+                                let delivered_ok = matches!(
+                                    outcome,
+                                    DeliveryOutcome::Pasted
+                                        | DeliveryOutcome::CopiedOnly
+                                        | DeliveryOutcome::CopiedAccessibilityMissing
+                                );
                                 telemetry.emit(
                                     Some(session_id),
                                     "delivery",
                                     serde_json::json!({
                                         "dictation": session_id,
-                                        "success": matches!(
-                                            outcome,
-                                            DeliveryOutcome::Pasted
-                                                | DeliveryOutcome::CopiedOnly
-                                                | DeliveryOutcome::CopiedAccessibilityMissing
-                                        ),
+                                        "speech_profile": "nemo-twin-fast",
+                                        "success": delivered_ok,
                                         "reused_model": !freshly_spawned,
                                         "outcome": outcome.as_str(),
                                         "delivery_target": outcome.target_str(),
@@ -1043,6 +1045,25 @@ fn run_engine_worker(
                                         "total_engine_ms": metrics.total_engine_ms,
                                         "phys_footprint_mb": metrics.phys_footprint_mb,
                                         "output_tokens": metrics.output_tokens,
+                                    }),
+                                );
+                                telemetry.emit(
+                                    Some(session_id),
+                                    "dictation",
+                                    serde_json::json!({
+                                        "dictation": session_id,
+                                        "speech_profile": "nemo-twin-fast",
+                                        "outcome": if delivered_ok {
+                                            "delivered"
+                                        } else if outcome == DeliveryOutcome::Empty {
+                                            "empty"
+                                        } else {
+                                            "canceled"
+                                        },
+                                        "phase": "delivery",
+                                        "audio_seconds": audio_seconds,
+                                        "stop_to_dispatch_ms": stop_to_dispatch_ms,
+                                        "decision": metrics.decision().as_str(),
                                     }),
                                 );
                             }
