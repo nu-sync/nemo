@@ -25,7 +25,13 @@ use twin_daemon::{
     audio_devices::Microphone,
     capture::{AudioEvent, AudioWorker, CaptureBackend, LiveStream, rt_push_interleaved},
     delivery::{DeliveryOutcome, DeliverySink, DryRunDeliverySink, LastDictation},
+    engine_launcher::EngineLauncher,
     engine_worker::{EngineCmd, EngineEvent, EngineWorker, EngineWorkerConfig},
+    sandbox,
+    state::{
+        Activity, AudioCloseTransition, CancelTarget, DaemonState, RecordingPermit,
+        SessionFinishTransition,
+    },
     telemetry::Telemetry,
 };
 
@@ -285,12 +291,14 @@ struct SyntheticCapture {
 impl CaptureBackend for SyntheticCapture {
     fn open(
         &self,
+        permit: RecordingPermit,
         _selected: Option<&Microphone>,
         producer: Producer<f32>,
         active: Arc<AtomicBool>,
+        canceled: Arc<AtomicBool>,
         dropped: Arc<AtomicU64>,
         _stream_error: Arc<AtomicBool>,
-    ) -> Result<LiveStream> {
+    ) -> std::result::Result<LiveStream, (anyhow::Error, RecordingPermit)> {
         let stop_feeder = Arc::new(AtomicBool::new(false));
         let stop_feeder_bg = Arc::clone(&stop_feeder);
         let sr = self.sample_rate;
@@ -312,7 +320,9 @@ impl CaptureBackend for SyntheticCapture {
                         buf[i * ch + c] = sample;
                     }
                 }
-                rt_push_interleaved(&buf[..n * ch], ch, &active, &producer, &dropped);
+                if !canceled.load(Ordering::Acquire) {
+                    rt_push_interleaved(&buf[..n * ch], ch, &active, &producer, &dropped);
+                }
                 pushed += n;
                 if !interval.is_zero() {
                     thread::sleep(interval);
@@ -333,17 +343,18 @@ impl CaptureBackend for SyntheticCapture {
             }
         }
 
-        Ok(LiveStream {
-            sample_rate: sr,
-            microphone: Microphone {
+        Ok(LiveStream::new(
+            permit,
+            sr,
+            Microphone {
                 id: "CoreAudio:mock-mic".into(),
                 name: "Mock Mic".into(),
             },
-            _guard: Box::new(FeederGuard {
+            Box::new(FeederGuard {
                 stop: stop_feeder,
                 handle: Some(handle),
             }),
-        })
+        ))
     }
 }
 
@@ -461,8 +472,9 @@ fn end_to_end_spsc_resample_uds_drafts_direct_worker_delivery_and_telemetry() {
     )
     .unwrap();
 
-    let canceled = Arc::new(AtomicBool::new(false));
-    audio.start(1, None, true, Arc::clone(&canceled));
+    let mut state = DaemonState::new();
+    let (h1, permit1) = state.begin_start().unwrap();
+    audio.start(permit1, None, true, Arc::clone(&h1.canceled));
 
     match aev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
         AudioEvent::Started {
@@ -625,7 +637,9 @@ fn need_full_crc_recovery_end_to_end() {
     )
     .unwrap();
 
-    audio.start(1, None, false, Arc::new(AtomicBool::new(false)));
+    let mut state = DaemonState::new();
+    let (h1, permit1) = state.begin_start().unwrap();
+    audio.start(permit1, None, false, h1.canceled);
     assert!(matches!(
         aev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
         AudioEvent::Started { .. }
@@ -687,7 +701,9 @@ fn silence_recording_never_touches_clipboard_or_last_dictation() {
     )
     .unwrap();
 
-    audio.start(1, None, false, Arc::new(AtomicBool::new(false)));
+    let mut state = DaemonState::new();
+    let (h1, permit1) = state.begin_start().unwrap();
+    audio.start(permit1, None, false, h1.canceled);
     assert!(matches!(
         aev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
         AudioEvent::Started { .. }
@@ -697,7 +713,7 @@ fn silence_recording_never_touches_clipboard_or_last_dictation() {
 
     assert!(matches!(
         aev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-        AudioEvent::FinishedSilence { session_id: 1, .. }
+        AudioEvent::FinishedSilence { ref receipt, .. } if receipt.session_id() == 1
     ));
     assert!(sink.copied().is_empty());
     assert!(sink.pasted().is_empty());
@@ -750,7 +766,9 @@ fn empty_final_text_never_touches_clipboard_or_paste() {
     )
     .unwrap();
 
-    audio.start(1, None, false, Arc::new(AtomicBool::new(false)));
+    let mut state = DaemonState::new();
+    let (h1, permit1) = state.begin_start().unwrap();
+    audio.start(permit1, None, false, h1.canceled);
     assert!(matches!(
         aev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
         AudioEvent::Started { .. }
@@ -832,21 +850,30 @@ fn cancel_during_recording_retains_warm_engine_and_only_delivers_next_session() 
     .unwrap();
 
     // Session 1: start, stream briefly, then cancel.
-    let c1 = Arc::new(AtomicBool::new(false));
-    audio.start(1, None, true, Arc::clone(&c1));
+    let mut state = DaemonState::new();
+    let (h1, permit1) = state.begin_start().unwrap();
+    let c1 = Arc::clone(&h1.canceled);
+    audio.start(permit1, None, true, Arc::clone(&c1));
     assert!(matches!(
         aev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
         AudioEvent::Started { session_id: 1, .. }
     ));
+    assert!(state.on_recording_started(1, Instant::now()));
     thread::sleep(Duration::from_millis(120));
-    c1.store(true, Ordering::Release);
+    assert_eq!(state.request_cancel(), CancelTarget::Recording(1));
     ehandle.wake_cancel();
     audio.cancel(1);
 
-    assert!(matches!(
-        aev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-        AudioEvent::Canceled { session_id: 1 }
-    ));
+    match aev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+        AudioEvent::Canceled { receipt } => {
+            assert_eq!(receipt.session_id(), 1);
+            assert_eq!(
+                state.on_audio_canceled(receipt),
+                AudioCloseTransition::StillBusy
+            );
+        }
+        other => panic!("expected AudioEvent::Canceled, got {other:?}"),
+    }
     loop {
         match ev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
             EngineEvent::SessionCanceled {
@@ -856,6 +883,10 @@ fn cancel_during_recording_retains_warm_engine_and_only_delivers_next_session() 
                 assert!(
                     !engine_reaped,
                     "warm engine should stay loaded on recording cancel"
+                );
+                assert_eq!(
+                    state.on_session_finished(1),
+                    SessionFinishTransition::BecameIdle
                 );
                 break;
             }
@@ -869,8 +900,8 @@ fn cancel_during_recording_retains_warm_engine_and_only_delivers_next_session() 
     assert!(sink.pasted().is_empty());
 
     // Session 2: complete normally on the same warm engine.
-    let c2 = Arc::new(AtomicBool::new(false));
-    audio.start(2, None, false, c2);
+    let (h2, permit2) = state.begin_start().unwrap();
+    audio.start(permit2, None, false, h2.canceled);
     assert!(matches!(
         aev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
         AudioEvent::Started { session_id: 2, .. }
@@ -943,8 +974,10 @@ fn cancel_during_slow_stop_tail_reaps_helper_immediately_and_vetoes_paste() {
     )
     .unwrap();
 
-    let canceled = Arc::new(AtomicBool::new(false));
-    audio.start(1, None, false, Arc::clone(&canceled));
+    let mut state = DaemonState::new();
+    let (h1, permit1) = state.begin_start().unwrap();
+    let canceled = Arc::clone(&h1.canceled);
+    audio.start(permit1, None, false, Arc::clone(&canceled));
     assert!(matches!(
         aev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
         AudioEvent::Started { .. }
@@ -1153,7 +1186,7 @@ fn seatbelt_sandbox_denies_external_network_while_allowing_uds() {
         base_cfg(
             &script,
             &model_dir,
-            true, // Real fail-closed Seatbelt `sandbox-exec -p LOCAL_ONLY_PROFILE`!
+            true, // Real fail-closed Seatbelt `sandbox-exec -p ENGINE_LOCAL_ONLY_PROFILE`!
             vec![("MOCK_PROBE_NET".into(), "1".into())],
             Duration::from_secs(60),
         ),
@@ -1489,4 +1522,482 @@ fn clean_mode_toggles_without_restart_and_model_switch_reaps_warm_helper() {
     );
     engine.shutdown();
     assert_eq!(ehandle.active_helpers(), 0);
+}
+
+/// Capture backend whose stream `Drop` blocks until `release_close` is signaled,
+/// simulating slow CoreAudio teardown while verifying linear receipt & gate guarantees.
+struct SlowCloseCapture {
+    stream_open: Arc<AtomicBool>,
+    release_close: Arc<AtomicBool>,
+    post_stop_attempts: Arc<AtomicU64>,
+}
+
+impl CaptureBackend for SlowCloseCapture {
+    fn open(
+        &self,
+        permit: RecordingPermit,
+        _selected: Option<&Microphone>,
+        producer: Producer<f32>,
+        active: Arc<AtomicBool>,
+        canceled: Arc<AtomicBool>,
+        dropped: Arc<AtomicU64>,
+        _stream_error: Arc<AtomicBool>,
+    ) -> std::result::Result<LiveStream, (anyhow::Error, RecordingPermit)> {
+        self.stream_open.store(true, Ordering::Release);
+        let stream_open = Arc::clone(&self.stream_open);
+        let release_close = Arc::clone(&self.release_close);
+        let post_stop_attempts = Arc::clone(&self.post_stop_attempts);
+        let stop_feeder = Arc::new(AtomicBool::new(false));
+        let stop_feeder_bg = Arc::clone(&stop_feeder);
+
+        let feeder = thread::spawn(move || {
+            let mut idx = 0usize;
+            let mut buf = vec![0.0f32; 960];
+            while !stop_feeder_bg.load(Ordering::Acquire) {
+                for s in &mut buf {
+                    let t = idx as f32 / 48_000.0;
+                    *s = 0.4 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+                    idx += 1;
+                }
+                if !active.load(Ordering::Acquire) {
+                    post_stop_attempts.fetch_add(1, Ordering::Relaxed);
+                }
+                if !canceled.load(Ordering::Acquire) {
+                    rt_push_interleaved(&buf, 1, &active, &producer, &dropped);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        struct SlowGuard {
+            stream_open: Arc<AtomicBool>,
+            release_close: Arc<AtomicBool>,
+            stop_feeder: Arc<AtomicBool>,
+            feeder: Option<thread::JoinHandle<()>>,
+        }
+
+        impl Drop for SlowGuard {
+            fn drop(&mut self) {
+                while !self.release_close.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                self.stop_feeder.store(true, Ordering::Release);
+                if let Some(h) = self.feeder.take() {
+                    let _ = h.join();
+                }
+                self.stream_open.store(false, Ordering::Release);
+            }
+        }
+
+        Ok(LiveStream::new(
+            permit,
+            48_000,
+            Microphone {
+                id: "CoreAudio:slow-close-mic".into(),
+                name: "Slow Close Mock Mic".into(),
+            },
+            Box::new(SlowGuard {
+                stream_open,
+                release_close,
+                stop_feeder,
+                feeder: Some(feeder),
+            }),
+        ))
+    }
+}
+
+struct ReleaseOnDrop(Arc<AtomicBool>);
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[test]
+fn deferred_stream_close_keeps_daemon_out_of_idle_until_receipt_without_delaying_paste() {
+    let (_tmp, script, model_dir) = create_mock_fixture();
+    let sink = Arc::new(DryRunDeliverySink::new(true));
+    let last = LastDictation::default();
+    let (ev_tx, ev_rx) = mpsc::channel();
+    let (aev_tx, aev_rx) = mpsc::channel();
+
+    let mut engine = EngineWorker::spawn(
+        base_cfg(
+            &script,
+            &model_dir,
+            false,
+            vec![(
+                "MOCK_FINAL_TEXT".into(),
+                "Fast paste before mic drop.".into(),
+            )],
+            Duration::from_secs(60),
+        ),
+        Arc::clone(&sink) as Arc<dyn DeliverySink>,
+        last,
+        Telemetry::noop(),
+        Arc::new(move |ev| {
+            let _ = ev_tx.send(ev);
+        }),
+    )
+    .unwrap();
+    let ehandle = engine.handle();
+
+    let stream_open = Arc::new(AtomicBool::new(false));
+    let release_close = Arc::new(AtomicBool::new(false));
+    let _release_guard = ReleaseOnDrop(Arc::clone(&release_close));
+    let post_stop_attempts = Arc::new(AtomicU64::new(0));
+    let capture = Arc::new(SlowCloseCapture {
+        stream_open: Arc::clone(&stream_open),
+        release_close: Arc::clone(&release_close),
+        post_stop_attempts: Arc::clone(&post_stop_attempts),
+    });
+    let mut audio = AudioWorker::spawn(
+        capture,
+        ehandle,
+        Telemetry::noop(),
+        Arc::new(move |ev| {
+            let _ = aev_tx.send(ev);
+        }),
+    )
+    .unwrap();
+
+    let mut state = DaemonState::new();
+    let (h1, permit1) = state.begin_start().unwrap();
+    audio.start(permit1, None, false, h1.canceled);
+    assert!(matches!(
+        aev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        AudioEvent::Started { session_id: 1, .. }
+    ));
+    assert!(state.on_recording_started(1, Instant::now()));
+    assert!(stream_open.load(Ordering::Acquire));
+
+    thread::sleep(Duration::from_millis(80));
+    let stopped_at = Instant::now();
+    assert!(state.begin_stop(stopped_at).is_some());
+    audio.stop(1, stopped_at);
+    assert!(
+        !audio.is_gate_open(),
+        "Stop must close RT gate synchronously"
+    );
+
+    // Engine delivers and pastes BEFORE SlowGuard finishes dropping!
+    loop {
+        match ev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            EngineEvent::Delivered {
+                session_id: 1,
+                outcome,
+                ..
+            } => {
+                assert_eq!(outcome, DeliveryOutcome::Pasted);
+                assert_eq!(
+                    state.on_session_finished(1),
+                    SessionFinishTransition::WaitingForAudioClose
+                );
+                break;
+            }
+            EngineEvent::Loaded { .. } => {}
+            other => panic!("unexpected engine event: {other:?}"),
+        }
+    }
+
+    // Paste already succeeded, yet DaemonState MUST NOT be Idle while stream_open == true!
+    assert_eq!(sink.pasted(), vec!["Fast paste before mic drop"]);
+    assert!(stream_open.load(Ordering::Acquire));
+    assert!(state.is_closing_audio());
+    assert!(state.awaiting_stream_close());
+    assert_ne!(state.activity(), Activity::Idle);
+    assert!(state.begin_start().is_none());
+
+    // Release slow CoreAudio teardown -> receipt arrives -> Idle with stream_open == false!
+    release_close.store(true, Ordering::Release);
+    match aev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+        AudioEvent::StreamClosed { receipt } => {
+            assert!(!stream_open.load(Ordering::Acquire));
+            assert_eq!(
+                state.on_stream_closed(receipt, Instant::now()),
+                AudioCloseTransition::BecameIdle { canceled: false }
+            );
+        }
+        other => panic!("expected AudioEvent::StreamClosed, got {other:?}"),
+    }
+    assert_eq!(state.activity(), Activity::Idle);
+    assert!(!state.awaiting_stream_close());
+    assert!(!stream_open.load(Ordering::Acquire));
+    assert!(
+        post_stop_attempts.load(Ordering::Relaxed) > 0,
+        "expected feeder to attempt post-Stop callbacks while stream was dropping"
+    );
+
+    audio.shutdown();
+    engine.shutdown();
+}
+
+#[test]
+fn cancel_during_transcribing_waits_for_slow_stream_close_before_idle() {
+    let (_tmp, script, model_dir) = create_mock_fixture();
+    let sink = Arc::new(DryRunDeliverySink::new(true));
+    let last = LastDictation::default();
+    let (ev_tx, ev_rx) = mpsc::channel();
+    let (aev_tx, aev_rx) = mpsc::channel();
+
+    let mut engine = EngineWorker::spawn(
+        base_cfg(
+            &script,
+            &model_dir,
+            false,
+            vec![("MOCK_FINAL_DELAY_SECS".into(), "15".into())],
+            Duration::from_secs(60),
+        ),
+        Arc::clone(&sink) as Arc<dyn DeliverySink>,
+        last,
+        Telemetry::noop(),
+        Arc::new(move |ev| {
+            let _ = ev_tx.send(ev);
+        }),
+    )
+    .unwrap();
+    let ehandle = engine.handle();
+
+    let stream_open = Arc::new(AtomicBool::new(false));
+    let release_close = Arc::new(AtomicBool::new(false));
+    let _release_guard = ReleaseOnDrop(Arc::clone(&release_close));
+    let post_stop_attempts = Arc::new(AtomicU64::new(0));
+    let capture = Arc::new(SlowCloseCapture {
+        stream_open: Arc::clone(&stream_open),
+        release_close: Arc::clone(&release_close),
+        post_stop_attempts: Arc::clone(&post_stop_attempts),
+    });
+    let mut audio = AudioWorker::spawn(
+        capture,
+        ehandle.clone(),
+        Telemetry::noop(),
+        Arc::new(move |ev| {
+            let _ = aev_tx.send(ev);
+        }),
+    )
+    .unwrap();
+
+    let mut state = DaemonState::new();
+    let (h1, permit1) = state.begin_start().unwrap();
+    audio.start(permit1, None, false, h1.canceled);
+    assert!(matches!(
+        aev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        AudioEvent::Started { session_id: 1, .. }
+    ));
+    assert!(state.on_recording_started(1, Instant::now()));
+
+    thread::sleep(Duration::from_millis(80));
+    let stopped_at = Instant::now();
+    assert!(state.begin_stop(stopped_at).is_some());
+    audio.stop(1, stopped_at);
+
+    // Wait for engine to load and block in slow STOP_TAIL while stream is STILL dropping.
+    assert!(matches!(
+        ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        EngineEvent::Loaded { .. }
+    ));
+    thread::sleep(Duration::from_millis(80));
+    assert!(stream_open.load(Ordering::Acquire));
+
+    // User cancels during Transcribing while CoreAudio stream is still closing!
+    assert_eq!(state.request_cancel(), CancelTarget::Transcribing(1));
+    ehandle.wake_cancel();
+    ehandle.send(EngineCmd::CancelSession { session_id: 1 });
+
+    // Engine cancels FIRST -> DaemonState MUST stay Canceling until stream close receipt!
+    match ev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+        EngineEvent::SessionCanceled { session_id: 1, .. } => {}
+        other => panic!("expected EngineEvent::SessionCanceled for session 1, got {other:?}"),
+    }
+    assert_eq!(
+        state.on_session_finished(1),
+        SessionFinishTransition::WaitingForAudioClose
+    );
+    assert_eq!(state.activity(), Activity::Canceling);
+    assert!(state.awaiting_stream_close());
+    assert!(state.begin_start().is_none());
+
+    // Now finish dropping stream -> receipt arrives -> Idle with stream_open == false!
+    release_close.store(true, Ordering::Release);
+    match aev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+        AudioEvent::StreamClosed { receipt } => {
+            assert!(!stream_open.load(Ordering::Acquire));
+            assert_eq!(
+                state.on_stream_closed(receipt, Instant::now()),
+                AudioCloseTransition::BecameIdle { canceled: true }
+            );
+        }
+        other => panic!("expected AudioEvent::StreamClosed, got {other:?}"),
+    }
+    assert_eq!(state.activity(), Activity::Idle);
+    assert!(!state.awaiting_stream_close());
+    assert!(sink.pasted().is_empty());
+
+    audio.shutdown();
+    engine.shutdown();
+}
+
+#[test]
+fn confined_daemon_runs_microphone_denied_python_engine_via_preconfined_launcher() {
+    const MARKER: &str = "NEMO_TWIN_CONFINED_LAUNCHER_E2E";
+    if std::env::var_os(MARKER).is_some() {
+        let daemon_bin = env!("CARGO_BIN_EXE_nemo-twin-daemon");
+        // 1. Spawn the REAL `nemo-twin-daemon engine-launcher` BEFORE confining this daemon!
+        let mut launcher_cmd = Command::new(daemon_bin);
+        launcher_cmd
+            .arg("engine-launcher")
+            .arg("--parent-pid")
+            .arg(std::process::id().to_string())
+            .env_clear();
+        let launcher = EngineLauncher::start(&mut launcher_cmd).unwrap();
+
+        // 2. Confine this process into LOCAL_ONLY_PROFILE (just like `twin-daemon`!).
+        sandbox::confine_local_only().unwrap();
+
+        // 3. Create a Python mock UDS engine that reports its OWN macOS kernel Seatbelt
+        //    `sandbox_check("device-microphone")` + outbound TCP `EPERM` inside the transcript!
+        let tmp = tempfile::tempdir().unwrap();
+        let model_dir = tmp.path().join("model");
+        fs::create_dir_all(&model_dir).unwrap();
+        let script = tmp.path().join("probe-uds-engine.py");
+        fs::write(
+            &script,
+            r#"#!/usr/bin/python3
+import argparse, ctypes, errno, os, socket, struct, sys, zlib
+
+MAGIC = b"NTM2"
+HDR = struct.Struct("<4sBBHII")
+METRICS = struct.Struct("<7fIIBB2xII")
+
+def recv_exact(conn, n):
+    buf = bytearray(n)
+    mv = memoryview(buf)
+    got = 0
+    while got < n:
+        r = conn.recv_into(mv[got:])
+        if r == 0:
+            return None if got == 0 else (_ for _ in ()).throw(EOFError())
+        got += r
+    return bytes(buf)
+
+def read_frame(conn):
+    h = recv_exact(conn, HDR.size)
+    if h is None:
+        return None
+    magic, op, flags, _res, sid, plen = HDR.unpack(h)
+    assert magic == MAGIC
+    return op, flags, sid, recv_exact(conn, plen)
+
+def write_frame(conn, op, sid, payload=b""):
+    conn.sendall(HDR.pack(MAGIC, op, 0, 0, sid, len(payload)) + payload)
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--model-dir", required=True)
+parser.add_argument("--socket", required=True)
+args = parser.parse_args()
+
+lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+mic_denied = lib.sandbox_check(lib.getpid(), b"device-microphone", 0)
+net_errno = 0
+try:
+    s = socket.create_connection(("1.1.1.1", 443), timeout=2)
+    s.close()
+except OSError as e:
+    net_errno = e.errno
+
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(args.socket)
+os.chmod(args.socket, 0o600)
+srv.listen(2)
+sys.stdout.write("READY\n")
+sys.stdout.flush()
+
+conn, _ = srv.accept()
+with conn:
+    while True:
+        frame = read_frame(conn)
+        if frame is None:
+            break
+        op, _flags, sid, payload = frame
+        if op in (0x02, 0x07):  # STOP_TAIL / FULL_AUDIO
+            total, _crc = struct.unpack_from("<QI", payload, 0)
+            text = f"mic_denied={mic_denied};net_eperm={int(net_errno == errno.EPERM)}".encode("utf-8")
+            metrics = METRICS.pack(1.0, 0.2, 1.0, 0.0, 2.2, 0.0, 64.0, 0, 1, 1, 1, 2, total)
+            write_frame(conn, 0x05, sid, struct.pack("<I", len(text)) + text + metrics)
+        elif op == 0x0A:  # UNLOAD
+            write_frame(conn, 0x08, sid)
+            break
+srv.close()
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sink = Arc::new(DryRunDeliverySink::new(true));
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let mut engine = EngineWorker::spawn_with_launcher(
+            base_cfg(&script, &model_dir, true, vec![], Duration::from_secs(60)),
+            Some(launcher),
+            Arc::clone(&sink) as Arc<dyn DeliverySink>,
+            LastDictation::default(),
+            Telemetry::noop(),
+            Arc::new(move |ev| {
+                let _ = ev_tx.send(ev);
+            }),
+        )
+        .unwrap();
+        let ehandle = engine.handle();
+
+        let pcm = vec![0.25f32; 1600];
+        let mut crc = twin_protocol::Crc32::new();
+        crc.update_f32(&pcm);
+        ehandle.send(EngineCmd::StopTail {
+            session_id: 1,
+            total_samples: pcm.len() as u64,
+            crc32: crc.finalize(),
+            tail: pcm.clone(),
+            full_16k: pcm,
+            canceled: Arc::new(AtomicBool::new(false)),
+            stopped_at: Instant::now(),
+            audio_finalize_ms: 0.1,
+            audio_seconds: 0.1,
+            dropped_frames: 0,
+        });
+
+        assert!(matches!(
+            ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            EngineEvent::Loaded { .. }
+        ));
+        let child_pid = ehandle.engine_pid().unwrap();
+        assert!(matches!(
+            ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            EngineEvent::Delivered {
+                session_id: 1,
+                outcome: DeliveryOutcome::Pasted,
+                ..
+            }
+        ));
+        assert_eq!(sink.pasted(), vec!["mic_denied=1;net_eperm=1"]);
+
+        engine.shutdown();
+        assert_eq!(ehandle.active_helpers(), 0);
+        assert!(wait_until_dead(child_pid));
+        return;
+    }
+
+    let result = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "confined_daemon_runs_microphone_denied_python_engine_via_preconfined_launcher",
+            "--nocapture",
+        ])
+        .env(MARKER, "1")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
 }

@@ -6,8 +6,8 @@
 //! and guarantees `killpg(SIGKILL)` + `wait()` cleanup in a drop guard so no engine process leaks.
 
 use crate::{
-    engine_worker::helper_path_for_home, format::format_transcript, sandbox::LOCAL_ONLY_PROFILE,
-    telemetry::rfc3339_utc,
+    engine_worker::helper_path_for_home, format::format_transcript,
+    sandbox::ENGINE_LOCAL_ONLY_PROFILE, telemetry::rfc3339_utc,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -206,7 +206,9 @@ fn validated_python_override(raw: Option<&OsStr>) -> Option<PathBuf> {
 pub fn build_transcribe_command(cfg: &TranscribeConfig, sock_path: &Path) -> Command {
     let mut cmd = if cfg.sandbox {
         let mut c = Command::new("/usr/bin/sandbox-exec");
-        c.arg("-p").arg(LOCAL_ONLY_PROFILE).arg(&cfg.engine_cmd);
+        c.arg("-p")
+            .arg(ENGINE_LOCAL_ONLY_PROFILE)
+            .arg(&cfg.engine_cmd);
         c
     } else {
         Command::new(&cfg.engine_cmd)
@@ -757,6 +759,17 @@ srv.close()
         };
         let cmd = build_transcribe_command(&cfg, Path::new("/tmp/run/engine.sock"));
         assert_eq!(cmd.get_program(), "/usr/bin/sandbox-exec");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args.first().map(String::as_str), Some("-p"));
+        assert!(
+            args.get(1).is_some_and(
+                |p| p.contains("(deny network*)") && p.contains("(deny device-microphone)")
+            ),
+            "transcribe engine sandbox must deny both network and microphone: {args:?}"
+        );
         let envs: Vec<(String, Option<String>)> = cmd
             .get_envs()
             .map(|(k, v)| {

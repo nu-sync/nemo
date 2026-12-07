@@ -3,17 +3,17 @@
 use anyhow::{Result, bail};
 use std::ffi::{CStr, CString, c_char, c_int};
 
-pub const LOCAL_ONLY_PROFILE: &str = include_str!("../../../local-only.sb");
+pub const ENGINE_LOCAL_ONLY_PROFILE: &str = include_str!("../../../engine-local-only.sb");
 
 unsafe extern "C" {
     fn sandbox_init(profile: *const c_char, flags: u64, errorbuf: *mut *mut c_char) -> c_int;
     fn sandbox_free_error(errorbuf: *mut c_char);
 }
 
-/// Apply fail-closed local-only Seatbelt confinement to the current process.
-/// Denies all non-loopback network traffic while allowing local Unix domain sockets.
-pub fn confine_local_only() -> Result<()> {
-    let profile = CString::new(LOCAL_ONLY_PROFILE)?;
+/// Apply fail-closed local-only + microphone-denied Seatbelt confinement to `nemo-twin`.
+/// Denies all non-loopback network traffic and `device-microphone` while allowing local UDS.
+pub fn confine_engine_local_only() -> Result<()> {
+    let profile = CString::new(ENGINE_LOCAL_ONLY_PROFILE)?;
     let mut err: *mut c_char = std::ptr::null_mut();
     let rc = unsafe { sandbox_init(profile.as_ptr(), 0, &mut err) };
     if rc != 0 {

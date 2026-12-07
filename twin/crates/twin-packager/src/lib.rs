@@ -30,7 +30,7 @@ pub const ENGINE_FILES: &[&str] = &[
 const MICROPHONE_USAGE_DESCRIPTION: &str =
     "Nemo records your voice when you toggle dictation. Audio stays on this Mac.";
 const MINIMUM_SYSTEM_VERSION: &str = "26.0";
-const SANDBOX_PROFILE: &str = "local-only.sb";
+const SANDBOX_PROFILES: &[&str] = &["local-only.sb", "engine-local-only.sb"];
 
 /// Target macOS bundle identity and naming mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -140,7 +140,7 @@ pub fn sha256(path: &Path) -> Result<String> {
     }
 }
 
-/// Compute a deterministic SHA-256 hash covering all `ENGINE_FILES` and `local-only.sb`.
+/// Compute a deterministic SHA-256 hash covering all `ENGINE_FILES` and Seatbelt profiles.
 pub fn engine_sha256(twin_root: &Path) -> Result<String> {
     let mut digest = Sha256::new();
     for &name in ENGINE_FILES {
@@ -152,13 +152,15 @@ pub fn engine_sha256(twin_root: &Path) -> Result<String> {
         digest.update((bytes.len() as u64).to_le_bytes());
         digest.update(&bytes);
     }
-    let sandbox_path = twin_root.join(SANDBOX_PROFILE);
-    let sandbox_bytes = fs::read(&sandbox_path)
-        .with_context(|| format!("Cannot read sandbox profile {}", sandbox_path.display()))?;
-    digest.update(SANDBOX_PROFILE.as_bytes());
-    digest.update([0]);
-    digest.update((sandbox_bytes.len() as u64).to_le_bytes());
-    digest.update(&sandbox_bytes);
+    for &profile in SANDBOX_PROFILES {
+        let sandbox_path = twin_root.join(profile);
+        let sandbox_bytes = fs::read(&sandbox_path)
+            .with_context(|| format!("Cannot read sandbox profile {}", sandbox_path.display()))?;
+        digest.update(profile.as_bytes());
+        digest.update([0]);
+        digest.update((sandbox_bytes.len() as u64).to_le_bytes());
+        digest.update(&sandbox_bytes);
+    }
     Ok(format!("{:x}", digest.finalize()))
 }
 
@@ -440,9 +442,12 @@ pub fn build_bundle(options: &PackageOptions) -> Result<PathBuf> {
             fs::set_permissions(&destination, fs::Permissions::from_mode(0o755))?;
         }
     }
-    let sandbox_source = options.twin_root.join(SANDBOX_PROFILE);
-    fs::copy(&sandbox_source, engine_dir.join(SANDBOX_PROFILE))
-        .with_context(|| format!("Cannot bundle sandbox profile {}", sandbox_source.display()))?;
+    for &profile in SANDBOX_PROFILES {
+        let sandbox_source = options.twin_root.join(profile);
+        fs::copy(&sandbox_source, engine_dir.join(profile)).with_context(|| {
+            format!("Cannot bundle sandbox profile {}", sandbox_source.display())
+        })?;
+    }
     let engine_hash = engine_sha256(&options.twin_root)?;
 
     // 3. Copy bundled licenses and model manifest.
@@ -624,6 +629,11 @@ mod tests {
                 b"(version 1)\n(allow default)\n(deny network*)\n",
             )
             .unwrap();
+            fs::write(
+                twin_root.join("engine-local-only.sb"),
+                b"(version 1)\n(allow default)\n(deny network*)\n(deny device-microphone)\n",
+            )
+            .unwrap();
             for &name in ENGINE_FILES {
                 let path = twin_root.join("engine").join(name);
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -740,6 +750,7 @@ mod tests {
             );
         }
         assert!(engine_dir.join("local-only.sb").is_file());
+        assert!(engine_dir.join("engine-local-only.sb").is_file());
         let runner_mode = fs::metadata(engine_dir.join("run-engine.sh"))
             .unwrap()
             .permissions()
@@ -782,12 +793,14 @@ mod tests {
         assert_ne!(receipt.engine_sha256, engine_sha256(&fx.twin_root).unwrap());
         fs::write(&scheduler, original_scheduler).unwrap();
 
-        // Editing local-only.sb changes engine_sha256
-        let sb = fx.twin_root.join("local-only.sb");
-        let original_sb = fs::read(&sb).unwrap();
-        fs::write(&sb, b"(version 1)\n(deny default)\n").unwrap();
-        assert_ne!(receipt.engine_sha256, engine_sha256(&fx.twin_root).unwrap());
-        fs::write(&sb, original_sb).unwrap();
+        // Editing local-only.sb or engine-local-only.sb changes engine_sha256
+        for profile in SANDBOX_PROFILES {
+            let sb = fx.twin_root.join(profile);
+            let original_sb = fs::read(&sb).unwrap();
+            fs::write(&sb, b"(version 1)\n(deny default)\n").unwrap();
+            assert_ne!(receipt.engine_sha256, engine_sha256(&fx.twin_root).unwrap());
+            fs::write(&sb, original_sb).unwrap();
+        }
 
         // Editing manifest.json changes bundle_inputs
         let manifest = fx.repo_root.join("models/manifest.json");
@@ -860,6 +873,7 @@ mod tests {
             );
         }
         assert!(engine_dir.join("local-only.sb").is_file());
+        assert!(engine_dir.join("engine-local-only.sb").is_file());
         assert_ne!(
             fs::metadata(engine_dir.join("run-engine.sh"))
                 .unwrap()
@@ -1039,11 +1053,13 @@ mod tests {
         let twin_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let repo_root = twin_root.join("..");
         if twin_root.join("engine").is_dir() {
-            assert!(
-                twin_root.join(SANDBOX_PROFILE).is_file(),
-                "missing {}",
-                twin_root.join(SANDBOX_PROFILE).display()
-            );
+            for &profile in SANDBOX_PROFILES {
+                assert!(
+                    twin_root.join(profile).is_file(),
+                    "missing {}",
+                    twin_root.join(profile).display()
+                );
+            }
             assert!(
                 repo_root
                     .join("models/Cohere-Transcribe-2-Apache-2.0.txt")

@@ -30,6 +30,7 @@ use twin_daemon::{
         copy_last_dictation,
     },
     downloader::{self, Downloader},
+    engine_launcher::{self, EngineLauncher},
     engine_worker::{EngineCmd, EngineEvent, EngineWorker, EngineWorkerConfig},
     hotkey::{HotkeyAction, RightOptionMonitor},
     model_store::{MODEL_LABEL, MODEL_STATUS_LABEL, ModelStore, PROFILE_NAME, ProfileState},
@@ -49,7 +50,7 @@ use twin_daemon::{
     settings::{Settings, SoundPack},
     sounds::{Cue, SoundPlayer},
     startup,
-    state::{Activity, CancelTarget, DaemonState},
+    state::{Activity, AudioCloseTransition, CancelTarget, DaemonState, SessionFinishTransition},
     telemetry::Telemetry,
     transcribe::{TranscribeConfig, transcribe_wavs},
     ui::{
@@ -203,6 +204,12 @@ enum Command {
         #[arg(long)]
         data_dir: PathBuf,
     },
+    /// Internal pre-confined microphone-denied launcher for `twin-engine` (`Capture.tla`).
+    #[command(hide = true)]
+    EngineLauncher {
+        #[arg(long)]
+        parent_pid: u32,
+    },
     /// Render offscreen PNG snapshots of the live overlay states for visual verification.
     #[command(hide = true)]
     PreviewOverlay {
@@ -303,13 +310,16 @@ fn main() -> Result<()> {
     let exe = env::current_exe()?.canonicalize()?;
     let identity = RuntimeIdentity::detect(cli.official, &exe);
 
-    // Internal constrained download worker must run BEFORE any extra disk/IPC initialization.
+    // Internal constrained workers must run BEFORE any extra disk/IPC initialization.
     if let Some(Command::DownloadWorker {
         parent_pid,
         data_dir,
     }) = cli.command
     {
         return downloader::worker(parent_pid, &data_dir);
+    }
+    if let Some(Command::EngineLauncher { parent_pid }) = cli.command {
+        return engine_launcher::run_worker(parent_pid);
     }
 
     let exe_sha256 = sha256_file(&exe)?;
@@ -444,7 +454,10 @@ fn main() -> Result<()> {
             };
             let sandbox_enabled = cli.sandbox_enabled();
             if sandbox_enabled {
-                sandbox::confine_local_only()?;
+                // CLI file transcription never accesses the microphone; deny both
+                // external network and device-microphone up front so child
+                // `sandbox-exec -p ENGINE_LOCAL_ONLY_PROFILE` matches identically.
+                sandbox::confine_engine_local_only()?;
             }
             let remove_period = if cli.keep_period {
                 false
@@ -476,7 +489,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some(Command::Model { action }) => run_model_command(&cli, identity, action),
-        Some(Command::DownloadWorker { .. }) => unreachable!(),
+        Some(Command::DownloadWorker { .. } | Command::EngineLauncher { .. }) => unreachable!(),
         Some(Command::PreviewOverlay { output }) => run_preview_overlay(output),
         Some(Command::PreviewPreferences { output }) => run_preview_preferences(output),
     }
@@ -633,6 +646,15 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
             Arc::new(Mutex::new(None))
         };
 
+    // Spawn pre-confined `engine-launcher` (`(deny network*)(deny device-microphone)`)
+    // BEFORE `confine_local_only()` so every `twin-engine` subprocess inherits kernel-level
+    // microphone denial despite macOS Seatbelt disallowing cross-profile nested `sandbox_apply`.
+    let engine_launcher = if sandbox_enabled {
+        Some(EngineLauncher::spawn()?)
+    } else {
+        None
+    };
+
     // Fail-closed Seatbelt local-only confinement (`Offline.tla`: `OperationalConfined`).
     if sandbox_enabled {
         sandbox::confine_local_only()?;
@@ -712,8 +734,9 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
     };
 
     let engine_proxy = proxy.clone();
-    let mut engine_worker = Some(EngineWorker::spawn(
+    let mut engine_worker = Some(EngineWorker::spawn_with_launcher(
         engine_cfg,
+        engine_launcher,
         Arc::clone(&delivery_sink),
         last_dictation.clone(),
         telemetry.clone(),
@@ -854,7 +877,7 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                                 status_note =
                                     Some("Speech model not ready — open Setup & Repair".into());
                                 prefs.show(Pane::Setup);
-                            } else if let Some(handle) = state.begin_start() {
+                            } else if let Some((handle, permit)) = state.begin_start() {
                                 status_note = None;
                                 unloaded_status_hint = false;
                                 if let Some(sp) = sound_player.as_ref() {
@@ -870,11 +893,13 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                                 });
                                 if let Some(aw) = audio_worker.as_ref() {
                                     aw.start(
-                                        handle.session_id,
+                                        permit,
                                         settings.microphone.clone(),
                                         settings.show_live_draft,
                                         handle.canceled,
                                     );
+                                } else {
+                                    let _ = state.on_start_failed(permit.revoke());
                                 }
                             }
                         }
@@ -928,7 +953,7 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                                                     .into(),
                                             );
                                             prefs.show(Pane::Setup);
-                                        } else if let Some(handle) = state.begin_start() {
+                                        } else if let Some((handle, permit)) = state.begin_start() {
                                             status_note = None;
                                             unloaded_status_hint = false;
                                             if let Some(sp) = sound_player.as_ref() {
@@ -944,11 +969,13 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                                             });
                                             if let Some(aw) = audio_worker.as_ref() {
                                                 aw.start(
-                                                    handle.session_id,
+                                                    permit,
                                                     settings.microphone.clone(),
                                                     settings.show_live_draft,
                                                     handle.canceled,
                                                 );
+                                            } else {
+                                                let _ = state.on_start_failed(permit.revoke());
                                             }
                                         }
                                     }
@@ -1274,7 +1301,7 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                             PreferencesAction::StartTest => {
                                 if state.activity() == Activity::Idle
                                     && model_ready
-                                    && let Some(handle) = state.begin_start()
+                                    && let Some((handle, permit)) = state.begin_start()
                                 {
                                     test_transcript.clear();
                                     engine_handle.send(EngineCmd::Prepare {
@@ -1283,11 +1310,13 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                                     });
                                     if let Some(aw) = audio_worker.as_ref() {
                                         aw.start(
-                                            handle.session_id,
+                                            permit,
                                             settings.microphone.clone(),
                                             settings.show_live_draft,
                                             handle.canceled,
                                         );
+                                    } else {
+                                        let _ = state.on_start_failed(permit.revoke());
                                     }
                                 }
                             }
@@ -1377,7 +1406,7 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                             Activity::Idle => {
                                 if !model_ready {
                                     req.respond("ERR:model not ready");
-                                } else if let Some(handle) = state.begin_start() {
+                                } else if let Some((handle, permit)) = state.begin_start() {
                                     status_note = None;
                                     unloaded_status_hint = false;
                                     if let Some(sp) = sound_player.as_ref() {
@@ -1393,11 +1422,13 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                                     });
                                     if let Some(aw) = audio_worker.as_ref() {
                                         aw.start(
-                                            handle.session_id,
+                                            permit,
                                             settings.microphone.clone(),
                                             settings.show_live_draft,
                                             handle.canceled,
                                         );
+                                    } else {
+                                        let _ = state.on_start_failed(permit.revoke());
                                     }
                                     req.respond("starting");
                                 } else {
@@ -1632,25 +1663,58 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                                 }
                             }
                         }
-                        AudioEvent::StartFailed { session_id, error } => {
-                            if state.on_start_failed(session_id) {
-                                state.record_completed(session_id, "failed");
-                                status_note = Some(error);
+                        AudioEvent::StartFailed { receipt, error } => {
+                            let session_id = receipt.session_id();
+                            match state.on_start_failed(receipt) {
+                                AudioCloseTransition::BecameIdle { canceled: false } => {
+                                    state.record_completed(session_id, "failed");
+                                    status_note = Some(error);
+                                }
+                                AudioCloseTransition::BecameIdle { canceled: true } => {
+                                    state.record_completed(session_id, "canceled");
+                                }
+                                AudioCloseTransition::StillBusy | AudioCloseTransition::Ignored => {
+                                }
                             }
                         }
-                        AudioEvent::FinishedSilence { session_id, .. } => {
-                            if state.on_session_finished(session_id) {
-                                state.record_completed(session_id, "delivered");
+                        AudioEvent::StreamClosed { receipt } => {
+                            let session_id = receipt.session_id();
+                            if let AudioCloseTransition::BecameIdle { canceled: true } =
+                                state.on_stream_closed(receipt, Instant::now())
+                            {
+                                state.record_completed(session_id, "canceled");
                             }
                         }
-                        AudioEvent::StreamError { session_id, error } => {
-                            if state.on_session_finished(session_id) {
-                                state.record_completed(session_id, "failed");
-                                status_note = Some(error);
+                        AudioEvent::FinishedSilence { receipt, .. } => {
+                            let session_id = receipt.session_id();
+                            if let AudioCloseTransition::BecameIdle { canceled } =
+                                state.on_audio_terminated(receipt)
+                            {
+                                state.record_completed(
+                                    session_id,
+                                    if canceled { "canceled" } else { "delivered" },
+                                );
                             }
                         }
-                        AudioEvent::Canceled { session_id } => {
-                            if state.on_audio_canceled(session_id) {
+                        AudioEvent::StreamError { receipt, error } => {
+                            let session_id = receipt.session_id();
+                            match state.on_audio_terminated(receipt) {
+                                AudioCloseTransition::BecameIdle { canceled: false } => {
+                                    state.record_completed(session_id, "failed");
+                                    status_note = Some(error);
+                                }
+                                AudioCloseTransition::BecameIdle { canceled: true } => {
+                                    state.record_completed(session_id, "canceled");
+                                }
+                                AudioCloseTransition::StillBusy | AudioCloseTransition::Ignored => {
+                                }
+                            }
+                        }
+                        AudioEvent::Canceled { receipt } => {
+                            let session_id = receipt.session_id();
+                            if let AudioCloseTransition::BecameIdle { .. } =
+                                state.on_audio_canceled(receipt)
+                            {
                                 state.record_completed(session_id, "canceled");
                             }
                         }
@@ -1723,13 +1787,17 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                             if engine_reaped {
                                 engine_loaded = false;
                             }
-                            if state.on_session_finished(session_id) {
+                            if state.on_session_finished(session_id)
+                                == SessionFinishTransition::BecameIdle
+                            {
                                 state.record_completed(session_id, "canceled");
                             }
                         }
                         EngineEvent::SessionFailed { session_id, error } => {
                             engine_loaded = engine_handle.active_helpers() > 0;
-                            if state.on_session_finished(session_id) {
+                            if state.on_session_finished(session_id)
+                                != SessionFinishTransition::Ignored
+                            {
                                 state.record_completed(session_id, "failed");
                                 status_note = Some(error);
                             }

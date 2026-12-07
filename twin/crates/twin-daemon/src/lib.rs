@@ -23,6 +23,7 @@ pub mod capture;
 pub mod control;
 pub mod delivery;
 pub mod downloader;
+pub mod engine_launcher;
 pub mod engine_worker;
 pub mod format;
 pub mod hotkey;

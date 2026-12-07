@@ -4,7 +4,7 @@
 //! (`killpg(SIGKILL)` + `wait()`) before process slot reuse, and uses a zero-poll
 //! stdout readiness pipe instead of 100 ms `/health` sleeps.
 
-use crate::sandbox::LOCAL_ONLY_PROFILE;
+use crate::sandbox::ENGINE_LOCAL_ONLY_PROFILE;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::{
     fs,
@@ -55,7 +55,9 @@ impl Engine {
 
         let mut cmd = if cfg.sandbox {
             let mut c = Command::new("/usr/bin/sandbox-exec");
-            c.arg("-p").arg(LOCAL_ONLY_PROFILE).arg(&cfg.engine_cmd);
+            c.arg("-p")
+                .arg(ENGINE_LOCAL_ONLY_PROFILE)
+                .arg(&cfg.engine_cmd);
             c
         } else {
             Command::new(&cfg.engine_cmd)

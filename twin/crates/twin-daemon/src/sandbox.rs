@@ -1,8 +1,12 @@
-//! Fail-closed macOS Seatbelt confinement (`Offline.tla`).
+//! Fail-closed macOS Seatbelt confinement (`Offline.tla`, `Capture.tla`).
 //!
 //! - `confine_local_only()`: mirrors `twin/local-only.sb`; denies all non-loopback
 //!   network traffic while allowing local Unix domain sockets. Failure to confine
 //!   aborts startup (`FailClosed == TRUE`).
+//! - `ENGINE_LOCAL_ONLY_PROFILE` / `confine_engine_local_only()`: mirrors
+//!   `twin/engine-local-only.sb`; denies both external network traffic AND
+//!   `device-microphone` so the Python/MLX inference subprocess can never open
+//!   any microphone even though it inherits the parent app's TCC grant.
 //! - `confine_download_only(data_dir)`: confines the isolated model download helper
 //!   so it can reach HTTPS `*:443` and write only inside `<data_dir>/models`, while
 //!   denying microphone access, `process-exec`, and reads of private user files.
@@ -15,6 +19,7 @@ use std::{
 };
 
 pub const LOCAL_ONLY_PROFILE: &str = include_str!("../../../local-only.sb");
+pub const ENGINE_LOCAL_ONLY_PROFILE: &str = include_str!("../../../engine-local-only.sb");
 
 unsafe extern "C" {
     fn sandbox_init(profile: *const c_char, flags: u64, errorbuf: *mut *mut c_char) -> c_int;
@@ -27,6 +32,12 @@ unsafe extern "C" {
 /// (`OperationalConfined` / `AudioConfined` in `Offline.tla`).
 pub fn confine_local_only() -> Result<()> {
     confine_with_profile(LOCAL_ONLY_PROFILE)
+}
+
+/// Apply fail-closed local-only + microphone-denied Seatbelt confinement to the
+/// current process (`twin-engine`).
+pub fn confine_engine_local_only() -> Result<()> {
+    confine_with_profile(ENGINE_LOCAL_ONLY_PROFILE)
 }
 
 /// Apply fail-closed download-only Seatbelt confinement to the current process.
@@ -110,6 +121,56 @@ mod tests {
             LOCAL_ONLY_PROFILE
                 .contains("(allow network* (local unix-socket) (remote unix-socket))")
         );
+        assert!(ENGINE_LOCAL_ONLY_PROFILE.contains("(deny network*)"));
+        assert!(ENGINE_LOCAL_ONLY_PROFILE.contains("(deny device-microphone)"));
+        assert!(
+            ENGINE_LOCAL_ONLY_PROFILE
+                .contains("(allow network* (local unix-socket) (remote unix-socket))")
+        );
+    }
+
+    #[test]
+    fn engine_sandbox_denies_microphone_and_external_network_in_kernel() {
+        unsafe extern "C" {
+            fn sandbox_check(
+                pid: libc::pid_t,
+                operation: *const c_char,
+                filter_type: c_int,
+            ) -> c_int;
+        }
+        const MARKER: &str = "NEMO_TWIN_ENGINE_SANDBOX_MIC_TEST";
+        if std::env::var_os(MARKER).is_some() {
+            confine_engine_local_only().unwrap();
+            let pid = unsafe { libc::getpid() };
+            let mic_op = CString::new("device-microphone").unwrap();
+            let mic_rc = unsafe { sandbox_check(pid, mic_op.as_ptr(), 0) };
+            assert_eq!(
+                mic_rc, 1,
+                "expected kernel Seatbelt denial (1) for device-microphone, got {mic_rc}"
+            );
+            let err = std::net::TcpStream::connect_timeout(
+                &"1.1.1.1:443".parse().unwrap(),
+                std::time::Duration::from_secs(2),
+            )
+            .expect_err("engine sandbox must deny external TCP connections");
+            assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+            return;
+        }
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sandbox::tests::engine_sandbox_denies_microphone_and_external_network_in_kernel",
+                "--nocapture",
+            ])
+            .env(MARKER, "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
     }
 
     #[test]
@@ -138,6 +199,20 @@ mod tests {
         {
             let data_dir = PathBuf::from(data_dir);
             confine_download_only(&data_dir).unwrap();
+            unsafe extern "C" {
+                fn sandbox_check(
+                    pid: libc::pid_t,
+                    operation: *const c_char,
+                    filter_type: c_int,
+                ) -> c_int;
+            }
+            let pid = unsafe { libc::getpid() };
+            let mic_op = CString::new("device-microphone").unwrap();
+            assert_eq!(
+                unsafe { sandbox_check(pid, mic_op.as_ptr(), 0) },
+                1,
+                "download sandbox must deny device-microphone in kernel"
+            );
             assert_eq!(
                 Command::new("/usr/bin/true")
                     .status()

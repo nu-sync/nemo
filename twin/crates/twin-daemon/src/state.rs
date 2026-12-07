@@ -1,11 +1,16 @@
-//! Pure daemon session lifecycle state machine upholding `Fast.tla` invariants.
+#![forbid(unsafe_code)]
+//! Pure daemon session lifecycle state machine upholding `Fast.tla` and `Capture.tla` invariants.
 //!
 //! Guarantees:
 //! - Single active dictation session at a time with strictly monotonic session IDs.
+//! - Linear microphone capability tokens ([`RecordingPermit`] -> [`StreamClosedReceipt`]):
+//!   only [`DaemonState::begin_start`] (from `Phase::Idle`) can mint a `RecordingPermit`,
+//!   and `DaemonState` never returns to `Phase::Idle` until the matching
+//!   `StreamClosedReceipt` proves the OS audio stream is closed (or never opened).
 //! - Repeated controls while busy never start a second session or duplicate delivery.
 //! - Late drafts or completions from a previous session are rejected.
-//! - `NoPrematureIdle`: canceling an in-flight session enters `Canceling` until the
-//!   worker confirms work completion and (when needed) process reaping.
+//! - `NoPrematureIdle`: canceling an in-flight session enters `Canceling` until BOTH
+//!   the audio worker confirms stream closure and the engine worker confirms drain/reap.
 
 use crate::control::CompletedResult;
 use std::{
@@ -15,6 +20,48 @@ use std::{
     },
     time::Instant,
 };
+
+/// Linear capability token granting authority to open at most one live microphone
+/// stream for `session_id`.
+///
+/// Neither `Clone` nor `Copy`. Constructible ONLY by [`DaemonState::begin_start`]
+/// when transitioning out of `Phase::Idle`.
+#[derive(Debug)]
+pub struct RecordingPermit {
+    session_id: u32,
+}
+
+impl RecordingPermit {
+    fn mint(session_id: u32) -> Self {
+        Self { session_id }
+    }
+
+    pub fn session_id(&self) -> u32 {
+        self.session_id
+    }
+
+    /// Retire this capability token after ensuring no live OS microphone stream
+    /// remains open, producing the linear receipt required for `DaemonState` to
+    /// return to `Phase::Idle`.
+    pub fn revoke(self) -> StreamClosedReceipt {
+        StreamClosedReceipt {
+            session_id: self.session_id,
+        }
+    }
+}
+
+/// Linear proof that the microphone stream for `session_id` is closed (or never
+/// opened) and its [`RecordingPermit`] has been retired.
+#[derive(Debug)]
+pub struct StreamClosedReceipt {
+    session_id: u32,
+}
+
+impl StreamClosedReceipt {
+    pub fn session_id(&self) -> u32 {
+        self.session_id
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Activity {
@@ -34,6 +81,28 @@ pub enum CancelTarget {
     Recording(u32),
     /// Cancel in-flight finalization/inference/delivery (atomic cancel + wake engine worker).
     Transcribing(u32),
+}
+
+/// Outcome of delivering a [`StreamClosedReceipt`] to [`DaemonState`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioCloseTransition {
+    /// Receipt did not match the active session.
+    Ignored,
+    /// Stream close recorded; still waiting on engine completion/cancel.
+    StillBusy,
+    /// Transitioned back to `Phase::Idle` with the microphone confirmed closed.
+    BecameIdle { canceled: bool },
+}
+
+/// Outcome of notifying [`DaemonState`] that the engine finished a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionFinishTransition {
+    /// Event did not match the active session.
+    Ignored,
+    /// Engine finished, but still waiting for [`StreamClosedReceipt`] before returning to `Idle`.
+    WaitingForAudioClose,
+    /// Both engine work and microphone stream close are confirmed; now `Idle`.
+    BecameIdle,
 }
 
 #[derive(Debug)]
@@ -60,8 +129,14 @@ pub enum Phase {
         session_id: u32,
         stopped_at: Instant,
         canceled: Arc<AtomicBool>,
+        awaiting_stream_close: bool,
     },
-    /// Waiting for worker drain + confirmed helper reap (`NoPrematureIdle`).
+    /// Engine finished (delivery already dispatched) while CoreAudio stream teardown completes.
+    /// Holds the session busy until `StreamClosedReceipt` arrives (`IdleMeansMicClosed`).
+    ClosingAudio {
+        session_id: u32,
+    },
+    /// Waiting for audio stream close + confirmed engine drain/reap (`NoPrematureIdle`).
     Canceling {
         session_id: u32,
         awaiting_audio: bool,
@@ -128,9 +203,30 @@ impl DaemonState {
             Phase::Idle => Activity::Idle,
             Phase::Starting { .. } => Activity::Starting,
             Phase::Recording { .. } => Activity::Recording,
-            Phase::Transcribing { .. } => Activity::Transcribing,
+            Phase::Transcribing { .. } | Phase::ClosingAudio { .. } => Activity::Transcribing,
             Phase::Canceling { .. } => Activity::Canceling,
         }
+    }
+
+    /// True if a [`RecordingPermit`] is currently outstanding and its
+    /// [`StreamClosedReceipt`] has not yet been returned.
+    ///
+    /// Invariant (`IdleMeansMicClosed`): `self.activity() == Activity::Idle` implies
+    /// `!self.awaiting_stream_close()`.
+    pub fn awaiting_stream_close(&self) -> bool {
+        match self.phase {
+            Phase::Idle => false,
+            Phase::Starting { .. } | Phase::Recording { .. } | Phase::ClosingAudio { .. } => true,
+            Phase::Transcribing {
+                awaiting_stream_close,
+                ..
+            } => awaiting_stream_close,
+            Phase::Canceling { awaiting_audio, .. } => awaiting_audio,
+        }
+    }
+
+    pub fn is_closing_audio(&self) -> bool {
+        matches!(self.phase, Phase::ClosingAudio { .. })
     }
 
     pub fn active_session_id(&self) -> Option<u32> {
@@ -139,6 +235,7 @@ impl DaemonState {
             Phase::Starting { session_id, .. }
             | Phase::Recording { session_id, .. }
             | Phase::Transcribing { session_id, .. }
+            | Phase::ClosingAudio { session_id }
             | Phase::Canceling { session_id, .. } => Some(session_id),
         }
     }
@@ -163,7 +260,9 @@ impl DaemonState {
     }
 
     /// Attempt to start a new dictation session. Returns `None` if already busy.
-    pub fn begin_start(&mut self) -> Option<SessionHandle> {
+    ///
+    /// This is the sole minting site for [`RecordingPermit`].
+    pub fn begin_start(&mut self) -> Option<(SessionHandle, RecordingPermit)> {
         if !matches!(self.phase, Phase::Idle) {
             return None;
         }
@@ -175,10 +274,13 @@ impl DaemonState {
             canceled: Arc::clone(&canceled),
             stop_queued: false,
         };
-        Some(SessionHandle {
-            session_id,
-            canceled,
-        })
+        Some((
+            SessionHandle {
+                session_id,
+                canceled,
+            },
+            RecordingPermit::mint(session_id),
+        ))
     }
 
     /// Transition `Starting -> Recording` if `session_id` still matches the active session.
@@ -213,33 +315,34 @@ impl DaemonState {
         }
     }
 
-    /// Record a startup failure if `session_id` matches `Starting`.
-    pub fn on_start_failed(&mut self, session_id: u32) -> bool {
+    /// Record a microphone startup failure once the linear permit is retired.
+    pub fn on_start_failed(&mut self, receipt: StreamClosedReceipt) -> AudioCloseTransition {
+        let session_id = receipt.session_id();
         match self.phase {
             Phase::Starting {
                 session_id: cur, ..
             } if cur == session_id => {
                 self.phase = Phase::Idle;
-                true
+                AudioCloseTransition::BecameIdle { canceled: false }
             }
             Phase::Canceling {
                 session_id: cur,
-                awaiting_audio,
                 awaiting_engine,
+                ..
             } if cur == session_id => {
                 if !awaiting_engine {
                     self.phase = Phase::Idle;
+                    AudioCloseTransition::BecameIdle { canceled: true }
                 } else {
                     self.phase = Phase::Canceling {
                         session_id: cur,
                         awaiting_audio: false,
                         awaiting_engine,
                     };
+                    AudioCloseTransition::StillBusy
                 }
-                let _ = awaiting_audio;
-                true
             }
-            _ => false,
+            _ => AudioCloseTransition::Ignored,
         }
     }
 
@@ -274,6 +377,7 @@ impl DaemonState {
             session_id,
             stopped_at: now,
             canceled: Arc::clone(&canceled),
+            awaiting_stream_close: true,
         };
         Some(SessionHandle {
             session_id,
@@ -281,19 +385,119 @@ impl DaemonState {
         })
     }
 
+    /// Record confirmed CoreAudio stream teardown after `StopTail` handoff
+    /// (or after hitting `MAX_RECORDING_SECONDS` auto-finalize).
+    pub fn on_stream_closed(
+        &mut self,
+        receipt: StreamClosedReceipt,
+        now: Instant,
+    ) -> AudioCloseTransition {
+        let session_id = receipt.session_id();
+        match &mut self.phase {
+            Phase::Transcribing {
+                session_id: cur,
+                awaiting_stream_close,
+                ..
+            } if *cur == session_id => {
+                *awaiting_stream_close = false;
+                AudioCloseTransition::StillBusy
+            }
+            Phase::ClosingAudio { session_id: cur } if *cur == session_id => {
+                self.phase = Phase::Idle;
+                AudioCloseTransition::BecameIdle { canceled: false }
+            }
+            Phase::Canceling {
+                session_id: cur,
+                awaiting_audio,
+                awaiting_engine,
+            } if *cur == session_id => {
+                *awaiting_audio = false;
+                if !*awaiting_engine {
+                    self.phase = Phase::Idle;
+                    AudioCloseTransition::BecameIdle { canceled: true }
+                } else {
+                    AudioCloseTransition::StillBusy
+                }
+            }
+            // Auto-finalize reached `MAX_RECORDING_SECONDS` before user pressed Stop
+            // (or before `Started` was processed): stream is already closed, engine is
+            // now transcribing `StopTail`.
+            Phase::Starting {
+                session_id: cur,
+                canceled,
+                ..
+            }
+            | Phase::Recording {
+                session_id: cur,
+                canceled,
+                ..
+            } if *cur == session_id => {
+                let canceled = Arc::clone(canceled);
+                self.phase = Phase::Transcribing {
+                    session_id,
+                    stopped_at: now,
+                    canceled,
+                    awaiting_stream_close: false,
+                };
+                AudioCloseTransition::StillBusy
+            }
+            _ => AudioCloseTransition::Ignored,
+        }
+    }
+
+    /// Record that audio capture terminated cleanly without handing off `StopTail`
+    /// (silence short-circuit or stream hardware error, where engine received `DiscardSession`).
+    pub fn on_audio_terminated(&mut self, receipt: StreamClosedReceipt) -> AudioCloseTransition {
+        let session_id = receipt.session_id();
+        match &mut self.phase {
+            Phase::Starting {
+                session_id: cur, ..
+            }
+            | Phase::Transcribing {
+                session_id: cur, ..
+            }
+            | Phase::Recording {
+                session_id: cur, ..
+            }
+            | Phase::ClosingAudio { session_id: cur }
+                if *cur == session_id =>
+            {
+                self.phase = Phase::Idle;
+                AudioCloseTransition::BecameIdle { canceled: false }
+            }
+            Phase::Canceling {
+                session_id: cur,
+                awaiting_audio,
+                awaiting_engine,
+            } if *cur == session_id => {
+                *awaiting_audio = false;
+                if !*awaiting_engine {
+                    self.phase = Phase::Idle;
+                    AudioCloseTransition::BecameIdle { canceled: true }
+                } else {
+                    AudioCloseTransition::StillBusy
+                }
+            }
+            _ => AudioCloseTransition::Ignored,
+        }
+    }
+
     /// Request cancellation of the active session. Sets the session's `canceled` atomic
     /// immediately (`Release`) so worker delivery/paste checks veto synchronously, and
-    /// transitions to `Canceling` until workers confirm drain/reap (`NoPrematureIdle`).
+    /// transitions to `Canceling` until BOTH audio stream closure and engine drain/reap
+    /// are confirmed (`NoPrematureIdle`, `IdleMeansMicClosed`).
     pub fn request_cancel(&mut self) -> CancelTarget {
         match &self.phase {
-            Phase::Idle | Phase::Canceling { .. } => CancelTarget::None,
+            Phase::Idle | Phase::ClosingAudio { .. } | Phase::Canceling { .. } => {
+                CancelTarget::None
+            }
             Phase::Starting {
                 session_id,
                 canceled,
                 ..
             } => {
                 let sid = *session_id;
-                canceled.store(true, Ordering::Release);
+                canceled.store(true, Ordering::SeqCst);
                 self.phase = Phase::Canceling {
                     session_id: sid,
                     awaiting_audio: true,
@@ -307,7 +511,7 @@ impl DaemonState {
                 ..
             } => {
                 let sid = *session_id;
-                canceled.store(true, Ordering::Release);
+                canceled.store(true, Ordering::SeqCst);
                 self.phase = Phase::Canceling {
                     session_id: sid,
                     awaiting_audio: true,
@@ -318,13 +522,15 @@ impl DaemonState {
             Phase::Transcribing {
                 session_id,
                 canceled,
+                awaiting_stream_close,
                 ..
             } => {
                 let sid = *session_id;
-                canceled.store(true, Ordering::Release);
+                let still_closing_audio = *awaiting_stream_close;
+                canceled.store(true, Ordering::SeqCst);
                 self.phase = Phase::Canceling {
                     session_id: sid,
-                    awaiting_audio: false,
+                    awaiting_audio: still_closing_audio,
                     awaiting_engine: true,
                 };
                 CancelTarget::Transcribing(sid)
@@ -332,40 +538,56 @@ impl DaemonState {
         }
     }
 
-    /// Called when audio worker confirms a canceled session's capture is discarded.
-    pub fn on_audio_canceled(&mut self, session_id: u32) -> bool {
-        if let Phase::Canceling {
-            session_id: cur,
-            awaiting_audio,
-            awaiting_engine,
-        } = &mut self.phase
-            && *cur == session_id
-        {
-            *awaiting_audio = false;
-            if !*awaiting_engine {
-                self.phase = Phase::Idle;
-                return true;
+    /// Called when audio worker confirms a canceled session's capture is closed and discarded.
+    pub fn on_audio_canceled(&mut self, receipt: StreamClosedReceipt) -> AudioCloseTransition {
+        let session_id = receipt.session_id();
+        match &mut self.phase {
+            Phase::Canceling {
+                session_id: cur,
+                awaiting_audio,
+                awaiting_engine,
+            } if *cur == session_id => {
+                *awaiting_audio = false;
+                if !*awaiting_engine {
+                    self.phase = Phase::Idle;
+                    AudioCloseTransition::BecameIdle { canceled: true }
+                } else {
+                    AudioCloseTransition::StillBusy
+                }
             }
+            Phase::ClosingAudio { session_id: cur } if *cur == session_id => {
+                self.phase = Phase::Idle;
+                AudioCloseTransition::BecameIdle { canceled: true }
+            }
+            _ => AudioCloseTransition::Ignored,
         }
-        false
     }
 
-    /// Called when engine worker confirms a session finished (delivered, empty/silence,
-    /// failed, or canceled & reaped). Rejects stale session IDs.
-    pub fn on_session_finished(&mut self, session_id: u32) -> bool {
+    /// Called when engine worker confirms a session finished (delivered, empty,
+    /// failed, or canceled & reaped). Rejects stale session IDs, and holds in
+    /// `ClosingAudio` if the microphone stream has not yet emitted its
+    /// [`StreamClosedReceipt`].
+    pub fn on_session_finished(&mut self, session_id: u32) -> SessionFinishTransition {
         match &mut self.phase {
             Phase::Transcribing {
-                session_id: cur, ..
+                session_id: cur,
+                awaiting_stream_close,
+                ..
             } if *cur == session_id => {
-                self.phase = Phase::Idle;
-                true
+                if *awaiting_stream_close {
+                    self.phase = Phase::ClosingAudio { session_id };
+                    SessionFinishTransition::WaitingForAudioClose
+                } else {
+                    self.phase = Phase::Idle;
+                    SessionFinishTransition::BecameIdle
+                }
             }
-            // Audio worker can short-circuit silence directly after Stop or before engine runs.
+            // 120s auto-finalize: engine delivered before `AudioEvent::StreamClosed` arrived.
             Phase::Recording {
                 session_id: cur, ..
             } if *cur == session_id => {
-                self.phase = Phase::Idle;
-                true
+                self.phase = Phase::ClosingAudio { session_id };
+                SessionFinishTransition::WaitingForAudioClose
             }
             Phase::Canceling {
                 session_id: cur,
@@ -375,11 +597,12 @@ impl DaemonState {
                 *awaiting_engine = false;
                 if !*awaiting_audio {
                     self.phase = Phase::Idle;
-                    return true;
+                    SessionFinishTransition::BecameIdle
+                } else {
+                    SessionFinishTransition::WaitingForAudioClose
                 }
-                false
             }
-            _ => false,
+            _ => SessionFinishTransition::Ignored,
         }
     }
 }
@@ -389,11 +612,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn single_session_and_monotonic_ids() {
+    fn single_session_and_monotonic_ids_require_stream_close_receipt() {
         let mut st = DaemonState::new();
         assert_eq!(st.activity(), Activity::Idle);
-        let h1 = st.begin_start().unwrap();
+        assert!(!st.awaiting_stream_close());
+
+        let (h1, permit1) = st.begin_start().unwrap();
         assert_eq!(h1.session_id, 1);
+        assert_eq!(permit1.session_id(), 1);
+        assert!(st.awaiting_stream_close());
         assert!(st.begin_start().is_none(), "must reject overlapping start");
 
         assert!(st.on_recording_started(1, Instant::now()));
@@ -406,58 +633,198 @@ mod tests {
         let stop = st.begin_stop(Instant::now()).unwrap();
         assert_eq!(stop.session_id, 1);
         assert_eq!(st.activity(), Activity::Transcribing);
+        assert!(st.awaiting_stream_close());
         assert_eq!(st.latest_draft(), "", "draft cleared on Stop");
         assert!(
             st.begin_stop(Instant::now()).is_none(),
             "double Stop is no-op"
         );
 
-        assert!(!st.on_session_finished(99), "stale finish ignored");
-        assert!(st.on_session_finished(1));
-        assert_eq!(st.activity(), Activity::Idle);
+        assert_eq!(
+            st.on_session_finished(99),
+            SessionFinishTransition::Ignored,
+            "stale finish ignored"
+        );
+        // Engine finishes BEFORE CoreAudio stream drop completes -> ClosingAudio, NOT Idle!
+        assert_eq!(
+            st.on_session_finished(1),
+            SessionFinishTransition::WaitingForAudioClose
+        );
+        assert!(st.is_closing_audio());
+        assert!(st.awaiting_stream_close());
+        assert_ne!(st.activity(), Activity::Idle);
+        assert!(
+            st.begin_start().is_none(),
+            "cannot start session 2 until stream 1 is closed"
+        );
 
-        let h2 = st.begin_start().unwrap();
+        // Once stream closes and linear receipt returns -> Idle!
+        let receipt1 = permit1.revoke();
+        assert_eq!(
+            st.on_stream_closed(receipt1, Instant::now()),
+            AudioCloseTransition::BecameIdle { canceled: false }
+        );
+        assert_eq!(st.activity(), Activity::Idle);
+        assert!(!st.awaiting_stream_close());
+
+        let (h2, _permit2) = st.begin_start().unwrap();
         assert_eq!(h2.session_id, 2);
+    }
+
+    #[test]
+    fn stream_closed_before_engine_finished_returns_idle_on_engine_finish() {
+        let mut st = DaemonState::new();
+        let (h, permit) = st.begin_start().unwrap();
+        assert!(st.on_recording_started(h.session_id, Instant::now()));
+        st.begin_stop(Instant::now()).unwrap();
+
+        assert_eq!(
+            st.on_stream_closed(permit.revoke(), Instant::now()),
+            AudioCloseTransition::StillBusy
+        );
+        assert!(!st.awaiting_stream_close());
+        assert_eq!(st.activity(), Activity::Transcribing);
+
+        assert_eq!(
+            st.on_session_finished(h.session_id),
+            SessionFinishTransition::BecameIdle
+        );
+        assert_eq!(st.activity(), Activity::Idle);
     }
 
     #[test]
     fn cancel_waits_for_both_workers_before_idle() {
         let mut st = DaemonState::new();
-        let h = st.begin_start().unwrap();
+        let (h, permit) = st.begin_start().unwrap();
         assert!(st.on_recording_started(h.session_id, Instant::now()));
         assert_eq!(st.request_cancel(), CancelTarget::Recording(1));
         assert!(h.canceled.load(Ordering::Acquire));
         assert_eq!(st.activity(), Activity::Canceling);
+        assert!(st.awaiting_stream_close());
         assert!(st.begin_start().is_none(), "NoPrematureIdle during cancel");
 
         // Only audio done -> still Canceling until engine acknowledges/reaps.
-        assert!(!st.on_audio_canceled(1));
+        assert_eq!(
+            st.on_audio_canceled(permit.revoke()),
+            AudioCloseTransition::StillBusy
+        );
+        assert!(!st.awaiting_stream_close());
         assert_eq!(st.activity(), Activity::Canceling);
 
         // Engine confirms -> now Idle.
-        assert!(st.on_session_finished(1));
+        assert_eq!(
+            st.on_session_finished(1),
+            SessionFinishTransition::BecameIdle
+        );
         assert_eq!(st.activity(), Activity::Idle);
         assert!(st.begin_start().is_some());
     }
 
     #[test]
-    fn cancel_during_transcribing_holds_until_engine_reap_or_drain() {
+    fn cancel_during_transcribing_before_stream_close_waits_for_audio_receipt() {
         let mut st = DaemonState::new();
-        let h = st.begin_start().unwrap();
+        let (h, permit) = st.begin_start().unwrap();
         st.on_recording_started(h.session_id, Instant::now());
         st.begin_stop(Instant::now()).unwrap();
+
+        // Cancel immediately after Stop while CoreAudio stream is still closing!
         assert_eq!(st.request_cancel(), CancelTarget::Transcribing(1));
         assert!(h.canceled.load(Ordering::Acquire));
         assert_eq!(st.activity(), Activity::Canceling);
+        assert!(st.awaiting_stream_close());
+
+        // Engine finishes cancel FIRST -> MUST stay Canceling until stream close receipt!
+        assert_eq!(
+            st.on_session_finished(1),
+            SessionFinishTransition::WaitingForAudioClose
+        );
+        assert_eq!(st.activity(), Activity::Canceling);
         assert!(st.begin_start().is_none());
-        assert!(st.on_session_finished(1));
+
+        // Stream close receipt arrives -> now Idle!
+        assert_eq!(
+            st.on_stream_closed(permit.revoke(), Instant::now()),
+            AudioCloseTransition::BecameIdle { canceled: true }
+        );
         assert_eq!(st.activity(), Activity::Idle);
+        assert!(!st.awaiting_stream_close());
+    }
+
+    #[test]
+    fn cancel_during_transcribing_after_stream_close_waits_only_for_engine() {
+        let mut st = DaemonState::new();
+        let (h, permit) = st.begin_start().unwrap();
+        st.on_recording_started(h.session_id, Instant::now());
+        st.begin_stop(Instant::now()).unwrap();
+        assert_eq!(
+            st.on_stream_closed(permit.revoke(), Instant::now()),
+            AudioCloseTransition::StillBusy
+        );
+        assert!(!st.awaiting_stream_close());
+
+        assert_eq!(st.request_cancel(), CancelTarget::Transcribing(1));
+        assert_eq!(st.activity(), Activity::Canceling);
+        assert!(!st.awaiting_stream_close());
+
+        assert_eq!(
+            st.on_session_finished(1),
+            SessionFinishTransition::BecameIdle
+        );
+        assert_eq!(st.activity(), Activity::Idle);
+    }
+
+    #[test]
+    fn auto_finalize_from_recording_handles_both_event_orders() {
+        // Order A: StreamClosed arrives before Engine Delivered.
+        let mut st = DaemonState::new();
+        let (h, permit) = st.begin_start().unwrap();
+        st.on_recording_started(h.session_id, Instant::now());
+        assert_eq!(
+            st.on_stream_closed(permit.revoke(), Instant::now()),
+            AudioCloseTransition::StillBusy
+        );
+        assert_eq!(st.activity(), Activity::Transcribing);
+        assert!(!st.awaiting_stream_close());
+        assert_eq!(
+            st.on_session_finished(h.session_id),
+            SessionFinishTransition::BecameIdle
+        );
+        assert_eq!(st.activity(), Activity::Idle);
+
+        // Order B: Engine Delivered arrives before StreamClosed.
+        let (h2, permit2) = st.begin_start().unwrap();
+        st.on_recording_started(h2.session_id, Instant::now());
+        assert_eq!(
+            st.on_session_finished(h2.session_id),
+            SessionFinishTransition::WaitingForAudioClose
+        );
+        assert!(st.is_closing_audio());
+        assert_eq!(
+            st.on_stream_closed(permit2.revoke(), Instant::now()),
+            AudioCloseTransition::BecameIdle { canceled: false }
+        );
+        assert_eq!(st.activity(), Activity::Idle);
+    }
+
+    #[test]
+    fn stream_error_during_starting_returns_idle_without_deadlock() {
+        let mut st = DaemonState::new();
+        let (h, permit) = st.begin_start().unwrap();
+        assert_eq!(st.activity(), Activity::Starting);
+        assert_eq!(
+            st.on_audio_terminated(permit.revoke()),
+            AudioCloseTransition::BecameIdle { canceled: false }
+        );
+        assert_eq!(st.activity(), Activity::Idle);
+        assert!(!st.awaiting_stream_close());
+        assert_eq!(st.active_session_id(), None);
+        assert_ne!(st.begin_start().unwrap().0.session_id, h.session_id);
     }
 
     #[test]
     fn queued_stop_during_starting_fires_once_recording_begins() {
         let mut st = DaemonState::new();
-        let h = st.begin_start().unwrap();
+        let (h, permit) = st.begin_start().unwrap();
         assert_eq!(st.activity(), Activity::Starting);
         assert!(st.queue_stop_during_start());
         assert!(
@@ -472,7 +839,14 @@ mod tests {
         assert_eq!(st.activity(), Activity::Recording);
         assert!(st.begin_stop(Instant::now()).is_some());
         assert_eq!(st.activity(), Activity::Transcribing);
-        assert!(st.on_session_finished(h.session_id));
+        assert_eq!(
+            st.on_stream_closed(permit.revoke(), Instant::now()),
+            AudioCloseTransition::StillBusy
+        );
+        assert_eq!(
+            st.on_session_finished(h.session_id),
+            SessionFinishTransition::BecameIdle
+        );
         st.record_completed(h.session_id, "delivered");
         assert_eq!(
             st.last_completed(),

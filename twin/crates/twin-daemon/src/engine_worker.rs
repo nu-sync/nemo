@@ -14,7 +14,8 @@
 
 use crate::{
     delivery::{DeliveryOutcome, DeliverySink, LastDictation, deliver_transcript},
-    sandbox::LOCAL_ONLY_PROFILE,
+    engine_launcher::{EngineLauncher, LauncherEvent},
+    sandbox::ENGINE_LOCAL_ONLY_PROFILE,
     telemetry::Telemetry,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -273,6 +274,24 @@ impl EngineWorker {
         telemetry: Telemetry,
         on_event: Arc<dyn Fn(EngineEvent) + Send + Sync>,
     ) -> Result<Self> {
+        Self::spawn_with_launcher(
+            cfg,
+            None,
+            delivery_sink,
+            last_dictation,
+            telemetry,
+            on_event,
+        )
+    }
+
+    pub fn spawn_with_launcher(
+        cfg: EngineWorkerConfig,
+        launcher: Option<EngineLauncher>,
+        delivery_sink: Arc<dyn DeliverySink>,
+        last_dictation: LastDictation,
+        telemetry: Telemetry,
+        on_event: Arc<dyn Fn(EngineEvent) + Send + Sync>,
+    ) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
         let wake = Arc::new(WakePipe::new()?);
         let shutting_down = Arc::new(AtomicBool::new(false));
@@ -292,6 +311,7 @@ impl EngineWorker {
             .spawn(move || {
                 run_engine_worker(
                     cfg,
+                    launcher,
                     rx,
                     wake,
                     shutting_down,
@@ -331,10 +351,15 @@ impl Drop for EngineWorker {
     }
 }
 
+enum LiveEngineChild {
+    Direct(Child),
+    Launched,
+}
+
 struct LiveEngine {
     _run_dir: TempDir,
     sock_path: PathBuf,
-    child: Child,
+    child: LiveEngineChild,
     stream: UnixStream,
 }
 
@@ -399,6 +424,28 @@ fn poll_fd_or_cancel(
     }
 }
 
+/// Build the minimal allowlisted environment passed to `twin-engine`.
+fn build_engine_env(cfg: &EngineWorkerConfig) -> Vec<(String, String)> {
+    let home = std::env::var_os("HOME");
+    let fixed_path = helper_path_for_home(home.as_deref())
+        .to_string_lossy()
+        .into_owned();
+    let mut env = vec![("PATH".into(), fixed_path)];
+    if let Some(home) = home {
+        env.push(("HOME".into(), home.to_string_lossy().into_owned()));
+    }
+    if let Some(cache) = std::env::var_os("UV_CACHE_DIR") {
+        env.push(("UV_CACHE_DIR".into(), cache.to_string_lossy().into_owned()));
+    }
+    if let Some(py) = validated_python_override(std::env::var_os("NEMO_TWIN_PYTHON").as_deref()) {
+        env.push(("NEMO_TWIN_PYTHON".into(), py.to_string_lossy().into_owned()));
+    }
+    for (k, v) in &cfg.extra_env {
+        env.push((k.clone(), v.clone()));
+    }
+    env
+}
+
 /// Construct the spawned `twin-engine` command with `env_clear()`, a minimal fixed
 /// allowlist (`PATH` covering standard `uv`/Homebrew/Nix/system dirs, `HOME`,
 /// `UV_CACHE_DIR`, and validated absolute executable `NEMO_TWIN_PYTHON`), optional
@@ -408,29 +455,19 @@ fn poll_fd_or_cancel(
 pub fn build_engine_command(cfg: &EngineWorkerConfig, sock_path: &std::path::Path) -> Command {
     let mut cmd = if cfg.sandbox {
         let mut c = Command::new("/usr/bin/sandbox-exec");
-        c.arg("-p").arg(LOCAL_ONLY_PROFILE).arg(&cfg.engine_cmd);
+        c.arg("-p")
+            .arg(ENGINE_LOCAL_ONLY_PROFILE)
+            .arg(&cfg.engine_cmd);
         c
     } else {
         Command::new(&cfg.engine_cmd)
     };
-    let home = std::env::var_os("HOME");
-    let fixed_path = helper_path_for_home(home.as_deref());
     cmd.arg("--model-dir")
         .arg(&cfg.model_dir)
         .arg("--socket")
         .arg(sock_path)
-        .env_clear()
-        .env("PATH", fixed_path);
-    if let Some(home) = home {
-        cmd.env("HOME", home);
-    }
-    if let Some(cache) = std::env::var_os("UV_CACHE_DIR") {
-        cmd.env("UV_CACHE_DIR", cache);
-    }
-    if let Some(py) = validated_python_override(std::env::var_os("NEMO_TWIN_PYTHON").as_deref()) {
-        cmd.env("NEMO_TWIN_PYTHON", py);
-    }
-    for (k, v) in &cfg.extra_env {
+        .env_clear();
+    for (k, v) in build_engine_env(cfg) {
         cmd.env(k, v);
     }
     cmd.stdout(Stdio::piped())
@@ -451,6 +488,7 @@ fn reap_child(child: &mut Child) -> Option<std::process::ExitStatus> {
 
 struct EngineSupervisor {
     cfg: EngineWorkerConfig,
+    launcher: Option<EngineLauncher>,
     live: Option<LiveEngine>,
     active_helpers: Arc<AtomicUsize>,
     engine_pid: Arc<AtomicU32>,
@@ -466,6 +504,7 @@ enum SpawnOutcome {
 impl EngineSupervisor {
     fn new(
         cfg: EngineWorkerConfig,
+        launcher: Option<EngineLauncher>,
         active_helpers: Arc<AtomicUsize>,
         engine_pid: Arc<AtomicU32>,
         wake: Arc<WakePipe>,
@@ -473,6 +512,7 @@ impl EngineSupervisor {
     ) -> Self {
         Self {
             cfg,
+            launcher,
             live: None,
             active_helpers,
             engine_pid,
@@ -511,98 +551,181 @@ impl EngineSupervisor {
             .context("chmod 0700 twin run dir")?;
         let sock_path = run_dir.path().join("engine.sock");
 
-        let mut cmd = build_engine_command(&self.cfg, &sock_path);
+        let child_handle = if let Some(launcher) = self.launcher.as_mut() {
+            let env = build_engine_env(&self.cfg);
+            launcher.send_spawn(&self.cfg.engine_cmd, &self.cfg.model_dir, &sock_path, &env)?;
 
-        let mut child = cmd.spawn().with_context(|| {
-            format!(
-                "failed to spawn twin-engine {}",
-                self.cfg.engine_cmd.display()
-            )
-        })?;
-        let pid = child.id();
-        let prev = self.active_helpers.fetch_add(1, Ordering::AcqRel);
-        debug_assert_eq!(prev, 0, "helpers exceeded 1");
-        self.engine_pid.store(pid, Ordering::Release);
-
-        let mut stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow!("missing twin-engine stdout pipe"))?;
-        let stdout_fd = stdout.as_raw_fd();
-        let deadline = Instant::now() + READY_TIMEOUT;
-        let mut line_bytes = Vec::with_capacity(32);
-
-        let ready_res: Result<bool> = loop {
-            match poll_fd_or_cancel(
-                stdout_fd,
-                &self.wake,
-                canceled,
-                &self.shutting_down,
-                deadline,
-            ) {
-                Ok(PollResult::Canceled) => break Ok(false),
-                Ok(PollResult::TimedOut) => {
-                    break Err(anyhow!(
-                        "twin-engine timed out waiting for READY after {} s",
-                        READY_TIMEOUT.as_secs()
-                    ));
-                }
-                Ok(PollResult::Readable) => {
-                    let mut byte = [0u8; 1];
-                    match stdout.read(&mut byte) {
-                        Ok(0) => {
-                            let partial = String::from_utf8_lossy(&line_bytes);
+            let deadline = Instant::now() + READY_TIMEOUT;
+            let mut spawned_counted = false;
+            let ready_res: Result<bool> = loop {
+                if !launcher.has_buffered_line() {
+                    match poll_fd_or_cancel(
+                        launcher.stdout_fd(),
+                        &self.wake,
+                        canceled,
+                        &self.shutting_down,
+                        deadline,
+                    ) {
+                        Ok(PollResult::Canceled) => break Ok(false),
+                        Ok(PollResult::TimedOut) => {
                             break Err(anyhow!(
-                                "twin-engine exited before READY (got {:?})",
-                                partial.trim()
+                                "twin-engine timed out waiting for READY after {} s",
+                                READY_TIMEOUT.as_secs()
                             ));
                         }
-                        Ok(_) => {
-                            line_bytes.push(byte[0]);
-                            if byte[0] == b'\n' || line_bytes.len() >= 128 {
-                                let line = String::from_utf8_lossy(&line_bytes);
-                                if line.trim() == "READY" {
-                                    break Ok(true);
-                                }
-                                break Err(anyhow!(
-                                    "unexpected twin-engine readiness line: {:?}",
-                                    line.trim()
-                                ));
-                            }
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(e) => break Err(e).context("read twin-engine READY line"),
+                        Ok(PollResult::Readable) => {}
+                        Err(e) => break Err(e),
                     }
                 }
-                Err(e) => break Err(e),
+                match launcher.try_read_event_nonblocking() {
+                    Ok(None) => continue,
+                    Ok(Some(LauncherEvent::Spawned { pid })) => {
+                        if !spawned_counted {
+                            let prev = self.active_helpers.fetch_add(1, Ordering::AcqRel);
+                            debug_assert_eq!(prev, 0, "helpers exceeded 1");
+                            spawned_counted = true;
+                        }
+                        self.engine_pid.store(pid, Ordering::Release);
+                    }
+                    Ok(Some(LauncherEvent::Ready)) => break Ok(true),
+                    Ok(Some(LauncherEvent::Failed { error })) => break Err(anyhow!("{error}")),
+                    Ok(Some(LauncherEvent::Reaped)) => {
+                        break Err(anyhow!("twin-engine reaped unexpectedly during startup"));
+                    }
+                    Err(err) => break Err(err),
+                }
+            };
+
+            match ready_res {
+                Ok(false) => {
+                    let _ = launcher.reap_child_sync();
+                    self.engine_pid.store(0, Ordering::Release);
+                    if spawned_counted {
+                        self.active_helpers.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    let _ = fs::remove_file(&sock_path);
+                    return Ok(SpawnOutcome::Canceled);
+                }
+                Err(err) => {
+                    let _ = launcher.reap_child_sync();
+                    self.engine_pid.store(0, Ordering::Release);
+                    if spawned_counted {
+                        self.active_helpers.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    let _ = fs::remove_file(&sock_path);
+                    return Err(err);
+                }
+                Ok(true) => {
+                    if !spawned_counted {
+                        let prev = self.active_helpers.fetch_add(1, Ordering::AcqRel);
+                        debug_assert_eq!(prev, 0, "helpers exceeded 1");
+                    }
+                    LiveEngineChild::Launched
+                }
+            }
+        } else {
+            let mut cmd = build_engine_command(&self.cfg, &sock_path);
+
+            let mut child = cmd.spawn().with_context(|| {
+                format!(
+                    "failed to spawn twin-engine {}",
+                    self.cfg.engine_cmd.display()
+                )
+            })?;
+            let pid = child.id();
+            let prev = self.active_helpers.fetch_add(1, Ordering::AcqRel);
+            debug_assert_eq!(prev, 0, "helpers exceeded 1");
+            self.engine_pid.store(pid, Ordering::Release);
+
+            let mut stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| anyhow!("missing twin-engine stdout pipe"))?;
+            let stdout_fd = stdout.as_raw_fd();
+            let deadline = Instant::now() + READY_TIMEOUT;
+            let mut line_bytes = Vec::with_capacity(32);
+
+            let ready_res: Result<bool> = loop {
+                match poll_fd_or_cancel(
+                    stdout_fd,
+                    &self.wake,
+                    canceled,
+                    &self.shutting_down,
+                    deadline,
+                ) {
+                    Ok(PollResult::Canceled) => break Ok(false),
+                    Ok(PollResult::TimedOut) => {
+                        break Err(anyhow!(
+                            "twin-engine timed out waiting for READY after {} s",
+                            READY_TIMEOUT.as_secs()
+                        ));
+                    }
+                    Ok(PollResult::Readable) => {
+                        let mut byte = [0u8; 1];
+                        match stdout.read(&mut byte) {
+                            Ok(0) => {
+                                let partial = String::from_utf8_lossy(&line_bytes);
+                                break Err(anyhow!(
+                                    "twin-engine exited before READY (got {:?})",
+                                    partial.trim()
+                                ));
+                            }
+                            Ok(_) => {
+                                line_bytes.push(byte[0]);
+                                if byte[0] == b'\n' || line_bytes.len() >= 128 {
+                                    let line = String::from_utf8_lossy(&line_bytes);
+                                    if line.trim() == "READY" {
+                                        break Ok(true);
+                                    }
+                                    break Err(anyhow!(
+                                        "unexpected twin-engine readiness line: {:?}",
+                                        line.trim()
+                                    ));
+                                }
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e) => break Err(e).context("read twin-engine READY line"),
+                        }
+                    }
+                    Err(e) => break Err(e),
+                }
+            };
+
+            match ready_res {
+                Ok(false) => {
+                    // Canceled during cold load: confirmed killpg(SIGKILL) + wait().
+                    let _ = reap_child(&mut child);
+                    self.engine_pid.store(0, Ordering::Release);
+                    self.active_helpers.fetch_sub(1, Ordering::AcqRel);
+                    let _ = fs::remove_file(&sock_path);
+                    return Ok(SpawnOutcome::Canceled);
+                }
+                Err(err) => {
+                    let status = reap_child(&mut child);
+                    self.engine_pid.store(0, Ordering::Release);
+                    self.active_helpers.fetch_sub(1, Ordering::AcqRel);
+                    let _ = fs::remove_file(&sock_path);
+                    return Err(err.context(format!("exit={status:?}")));
+                }
+                Ok(true) => LiveEngineChild::Direct(child),
             }
         };
-
-        match ready_res {
-            Ok(false) => {
-                // Canceled during cold load: confirmed killpg(SIGKILL) + wait().
-                let _ = reap_child(&mut child);
-                self.engine_pid.store(0, Ordering::Release);
-                self.active_helpers.fetch_sub(1, Ordering::AcqRel);
-                let _ = fs::remove_file(&sock_path);
-                return Ok(SpawnOutcome::Canceled);
-            }
-            Err(err) => {
-                let status = reap_child(&mut child);
-                self.engine_pid.store(0, Ordering::Release);
-                self.active_helpers.fetch_sub(1, Ordering::AcqRel);
-                let _ = fs::remove_file(&sock_path);
-                return Err(err.context(format!("exit={status:?}")));
-            }
-            Ok(true) => {}
-        }
 
         let stream = match UnixStream::connect(&sock_path)
             .with_context(|| format!("connect UDS {}", sock_path.display()))
         {
             Ok(s) => s,
             Err(err) => {
-                let _ = reap_child(&mut child);
+                match child_handle {
+                    LiveEngineChild::Direct(mut child) => {
+                        let _ = reap_child(&mut child);
+                    }
+                    LiveEngineChild::Launched => {
+                        if let Some(launcher) = self.launcher.as_mut() {
+                            let _ = launcher.reap_child_sync();
+                        }
+                    }
+                }
                 self.engine_pid.store(0, Ordering::Release);
                 self.active_helpers.fetch_sub(1, Ordering::AcqRel);
                 let _ = fs::remove_file(&sock_path);
@@ -616,7 +739,7 @@ impl EngineSupervisor {
         self.live = Some(LiveEngine {
             _run_dir: run_dir,
             sock_path,
-            child,
+            child: child_handle,
             stream,
         });
         Ok(SpawnOutcome::Ready { load_ms })
@@ -629,16 +752,25 @@ impl EngineSupervisor {
         };
         let _ = write_frame(&mut live.stream, Op::Unload, 0, 0, &[]);
         let _ = live.stream.flush();
-        let deadline = Instant::now() + UNLOAD_GRACE;
-        loop {
-            match live.child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(10));
+        match &mut live.child {
+            LiveEngineChild::Direct(child) => {
+                let deadline = Instant::now() + UNLOAD_GRACE;
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => break,
+                        Ok(None) if Instant::now() < deadline => {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        _ => {
+                            let _ = reap_child(child);
+                            break;
+                        }
+                    }
                 }
-                _ => {
-                    let _ = reap_child(&mut live.child);
-                    break;
+            }
+            LiveEngineChild::Launched => {
+                if let Some(launcher) = self.launcher.as_mut() {
+                    let _ = launcher.wait_graceful_sync(UNLOAD_GRACE);
                 }
             }
         }
@@ -653,7 +785,16 @@ impl EngineSupervisor {
         let Some(mut live) = self.live.take() else {
             return false;
         };
-        let _ = reap_child(&mut live.child);
+        match &mut live.child {
+            LiveEngineChild::Direct(child) => {
+                let _ = reap_child(child);
+            }
+            LiveEngineChild::Launched => {
+                if let Some(launcher) = self.launcher.as_mut() {
+                    let _ = launcher.reap_child_sync();
+                }
+            }
+        }
         let _ = fs::remove_file(&live.sock_path);
         self.engine_pid.store(0, Ordering::Release);
         self.active_helpers.fetch_sub(1, Ordering::AcqRel);
@@ -738,6 +879,7 @@ impl Drop for EngineSupervisor {
 #[allow(clippy::too_many_arguments)]
 fn run_engine_worker(
     cfg: EngineWorkerConfig,
+    launcher: Option<EngineLauncher>,
     rx: mpsc::Receiver<EngineCmd>,
     wake: Arc<WakePipe>,
     shutting_down: Arc<AtomicBool>,
@@ -754,6 +896,7 @@ fn run_engine_worker(
     let mut clean_transcript = cfg.clean_transcript;
     let mut sup = EngineSupervisor::new(
         cfg,
+        launcher,
         active_helpers,
         engine_pid,
         wake,
@@ -1293,6 +1436,17 @@ mod tests {
         };
         let cmd = build_engine_command(&cfg, std::path::Path::new("/tmp/engine.sock"));
         assert_eq!(cmd.get_program(), "/usr/bin/sandbox-exec");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args.first().map(String::as_str), Some("-p"));
+        assert!(
+            args.get(1).is_some_and(
+                |p| p.contains("(deny network*)") && p.contains("(deny device-microphone)")
+            ),
+            "engine sandbox must deny both network and microphone: {args:?}"
+        );
 
         let envs: Vec<(String, Option<String>)> = cmd
             .get_envs()
