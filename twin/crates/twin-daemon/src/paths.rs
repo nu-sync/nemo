@@ -1,8 +1,8 @@
 //! Bundle/data path resolution for both side-by-side `Nemo Twin` and official `Nemo` modes.
 //!
 //! - In side-by-side Twin mode (`com.nemo.twin`), writable state lives in
-//!   `~/Library/Application Support/NemoTwin` while reading the pinned PR #65
-//!   `cf036bb` 4-bit checkpoint read-only from `~/Library/Application Support/Nemo/models/...`
+//!   `~/Library/Application Support/NemoTwin` while reading the pinned Cohere Transcribe 2
+//!   `48365bd` checkpoint read-only from `~/Library/Application Support/Nemo/models/...`
 //!   when already present.
 //! - In official Nemo mode (`computer.nemo.dictate`, auto-detected when packaged as
 //!   `Nemo.app` / executable `nemo` or requested with `--official`), writable state lives
@@ -20,7 +20,7 @@ pub const BUNDLE_ID: &str = "com.nemo.twin";
 pub const OFFICIAL_BUNDLE_ID: &str = "computer.nemo.dictate";
 pub const APP_NAME: &str = "Nemo Twin";
 pub const OFFICIAL_APP_NAME: &str = "Nemo";
-pub const DEFAULT_MODEL_REV: &str = "cf036bb858c3cfd47a2b82a5bf2ca760cfef6824";
+pub const DEFAULT_MODEL_REV: &str = "48365bd792a8542f8a833ee468c261106a9dc80d";
 
 /// Active bundle identity (side-by-side Twin vs promoted official Nemo).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,7 +133,7 @@ pub fn ensure_data_dir(dir: &Path) -> Result<PathBuf> {
     Ok(dir.to_path_buf())
 }
 
-/// Resolve the read-only shared PR #65 4-bit model directory.
+/// Resolve the read-only shared Cohere Transcribe 2 (2B) model directory.
 pub fn default_model_dir() -> Result<PathBuf> {
     if let Ok(explicit) = env::var("NEMO_TWIN_MODEL_DIR")
         && !explicit.trim().is_empty()
@@ -148,12 +148,12 @@ pub fn default_model_dir() -> Result<PathBuf> {
         return Ok(rev);
     }
     bail!(
-        "PR #65 4-bit model not found at {} (pass --model-dir or set NEMO_TWIN_MODEL_DIR)",
+        "Cohere Transcribe 2 (2B) model not found at {} (pass --model-dir or set NEMO_TWIN_MODEL_DIR)",
         rev.display()
     )
 }
 
-/// Resolve the model directory for `nemo-fast` without failing when unprovisioned:
+/// Resolve the model directory for `cohere-transcribe-2` without failing when unprovisioned:
 /// 1. Explicit CLI override or `NEMO_TWIN_MODEL_DIR`
 /// 2. Managed `<data_dir>/models/<revision>` if present
 /// 3. Shared read-only `~/Library/Application Support/Nemo/models/<revision>` if present
@@ -194,8 +194,7 @@ pub fn resolve_model_dir_for_profile(
     managed
 }
 
-/// Validate that the model directory contains required entry files for either
-/// Nemotron (`nemo_mlx/pipeline.py`) or Cohere Transcribe 2 (`cohere_asr_v2`).
+/// Validate that the model directory contains required Cohere Transcribe 2 (`cohere_asr_v2`) files.
 pub fn check_model_dir(dir: &Path) -> Result<()> {
     ensure!(
         dir.is_dir(),
@@ -208,31 +207,28 @@ pub fn check_model_dir(dir: &Path) -> Result<()> {
         "missing config.json in {}",
         dir.display()
     );
-    let is_cohere = fs::read_to_string(&config_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|v| {
-            v.get("model_type")
-                .and_then(|m| m.as_str())
-                .map(str::to_owned)
-        })
-        .is_some_and(|model_type| model_type == "cohere_asr_v2");
-    if is_cohere {
-        for required in [
-            "model.safetensors",
-            "tokenizer.json",
-            "processor_config.json",
-        ] {
-            ensure!(
-                dir.join(required).is_file(),
-                "missing {required} in {}",
-                dir.display()
-            );
-        }
-    } else {
+    let config_raw = fs::read_to_string(&config_path)
+        .with_context(|| format!("read {}", config_path.display()))?;
+    let config_json: serde_json::Value = serde_json::from_str(&config_raw)
+        .with_context(|| format!("parse {}", config_path.display()))?;
+    let model_type = config_json
+        .get("model_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    ensure!(
+        model_type == "cohere_asr_v2",
+        "unsupported model_type {:?} in {} (expected \"cohere_asr_v2\")",
+        model_type,
+        config_path.display()
+    );
+    for required in [
+        "model.safetensors",
+        "tokenizer.json",
+        "processor_config.json",
+    ] {
         ensure!(
-            dir.join("nemo_mlx/pipeline.py").is_file(),
-            "missing nemo_mlx/pipeline.py in {}",
+            dir.join(required).is_file(),
+            "missing {required} in {}",
             dir.display()
         );
     }
@@ -325,19 +321,12 @@ mod tests {
     }
 
     #[test]
-    fn check_model_dir_rejects_incomplete_store() {
+    fn check_model_dir_accepts_cohere_asr_v2_and_rejects_incomplete_or_wrong_type() {
         let tmp = tempfile::tempdir().unwrap();
         assert!(check_model_dir(tmp.path()).is_err());
         fs::write(tmp.path().join("config.json"), b"{}").unwrap();
         assert!(check_model_dir(tmp.path()).is_err());
-        fs::create_dir_all(tmp.path().join("nemo_mlx")).unwrap();
-        fs::write(tmp.path().join("nemo_mlx/pipeline.py"), b"# ok").unwrap();
-        assert!(check_model_dir(tmp.path()).is_ok());
-    }
 
-    #[test]
-    fn check_model_dir_accepts_cohere_asr_v2_and_rejects_incomplete_cohere() {
-        let tmp = tempfile::tempdir().unwrap();
         fs::write(
             tmp.path().join("config.json"),
             br#"{"model_type":"cohere_asr_v2"}"#,
@@ -352,9 +341,9 @@ mod tests {
     }
 
     #[test]
-    fn resolve_model_dir_for_profile_uses_pinned_revision_directory() {
+    fn resolve_model_dir_uses_pinned_cohere_revision_directory() {
         let tmp = tempfile::tempdir().unwrap();
-        let cohere = resolve_model_dir_for_profile(tmp.path(), "cohere-transcribe-2", None);
+        let cohere = resolve_model_dir(tmp.path(), None);
         assert!(
             cohere.ends_with("models/48365bd792a8542f8a833ee468c261106a9dc80d"),
             "unexpected path: {}",

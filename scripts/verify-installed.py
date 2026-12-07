@@ -250,17 +250,9 @@ def main():
         if not any(pid == daemon_pid and arguments.split(maxsplit=1)[:1] == [str(binary)]
                    for pid, _, _, arguments in rows):
             raise Inconclusive("Installed daemon exited or was replaced during verification")
-        if config.get("backend", "nemo-speech") == "mlx-audio":
-            if config.get("nemo_fast"):
-                if config.get("nemo_fast_runtime"):
-                    return [pid for pid, parent, _, arguments in rows
-                            if parent == daemon_pid and "nemo_fast.helper" in arguments]
-                helper = binary.parents[1] / "Resources/runtime/nemo-fast.py"
-            else:
-                runner = Path(config.get("mlx_runtime", runtime.parent / "mlx-runner.sh")).resolve()
-                helper = runner.parent / "mlx-serve.py"
+        if "engine_cmd" in config:
             return [pid for pid, parent, _, arguments in rows
-                    if parent == daemon_pid and str(helper) in arguments]
+                    if parent == daemon_pid and "twin-engine.py" in arguments]
         return [pid for pid, parent, _, arguments in rows
                 if parent == daemon_pid and arguments.split(maxsplit=1)[:1] == [str(runtime)]]
 
@@ -310,7 +302,7 @@ def main():
         if not args.roundtrip_only:
             assert config["idle_unload_seconds"] == 300, "Installed configuration must use a 300-second timeout"
         assert config["max_recording_seconds"] >= 90, "Test needs at least a 90-second capture limit"
-        runtime = Path(config["runtime"]).resolve()
+        runtime = Path(config.get("engine_cmd") or config["runtime"]).resolve()
         report["binary_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
         report["permissions"] = json.loads(control(args.data_dir, "permissions"))
         assert report["permissions"] == {"accessibility": True, "microphone": "authorized"}, \

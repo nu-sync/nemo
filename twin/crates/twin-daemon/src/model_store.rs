@@ -1,5 +1,5 @@
-//! Pinned speech model manifests (`nemo-fast`, `cohere-transcribe-2`), provisioning
-//! state, SHA-256 verification, and resumable HTTPS-allowlisted asset downloader.
+//! Pinned `cohere-transcribe-2` model manifest, provisioning state, SHA-256
+//! verification, and resumable HTTPS-allowlisted asset downloader.
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -20,8 +20,9 @@ use std::{
     time::Duration,
 };
 
-pub const PROFILE_NAME: &str = "nemo-fast";
-pub const COHERE_PROFILE_NAME: &str = "cohere-transcribe-2";
+pub const PROFILE_NAME: &str = "cohere-transcribe-2";
+pub const MODEL_LABEL: &str = "Cohere Transcribe 2 (2B)";
+pub const MODEL_STATUS_LABEL: &str = "Cohere Transcribe 2 (2B 48365bd)";
 
 /// Records that a profile's files failed their digest check, so the finding survives
 /// a restart without re-hashing multi-gigabyte tensors on every launch.
@@ -68,7 +69,7 @@ fn embedded_profiles() -> &'static BTreeMap<String, ModelManifest> {
     })
 }
 
-/// Look up an embedded model manifest by profile name (e.g. `"nemo-fast"`, `"cohere-transcribe-2"`).
+/// Look up an embedded model manifest by profile name (`"cohere-transcribe-2"`).
 pub fn manifest_for_profile(profile: &str) -> Result<&'static ModelManifest> {
     embedded_profiles().get(profile).with_context(|| {
         let known: Vec<&str> = embedded_profiles().keys().map(String::as_str).collect();
@@ -79,12 +80,13 @@ pub fn manifest_for_profile(profile: &str) -> Result<&'static ModelManifest> {
     })
 }
 
-/// Embedded `nemo-fast` model manifest extracted from `models/manifest.json`.
+/// Embedded `cohere-transcribe-2` model manifest extracted from `models/manifest.json`.
 pub fn manifest() -> &'static ModelManifest {
-    manifest_for_profile(PROFILE_NAME).expect("embedded manifest must define the nemo-fast profile")
+    manifest_for_profile(PROFILE_NAME)
+        .expect("embedded manifest must define the cohere-transcribe-2 profile")
 }
 
-/// Provisioning lifecycle of the pinned `nemo-fast` checkpoint.
+/// Provisioning lifecycle of the pinned `cohere-transcribe-2` checkpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ProfileState {
@@ -126,10 +128,10 @@ pub struct ModelStore {
 }
 
 impl ModelStore {
-    /// Store rooted at `<data_dir>/models/<revision>` for the embedded `nemo-fast` manifest.
+    /// Store rooted at `<data_dir>/models/<revision>` for the embedded `cohere-transcribe-2` manifest.
     pub fn at_data_dir(data_dir: &Path) -> Self {
         Self::for_profile(data_dir, PROFILE_NAME)
-            .expect("embedded manifest must define the nemo-fast profile")
+            .expect("embedded manifest must define the cohere-transcribe-2 profile")
     }
 
     /// Store rooted at `<data_dir>/models/<revision>` for a named manifest profile.
@@ -142,7 +144,7 @@ impl ModelStore {
         })
     }
 
-    /// Store rooted directly at `dir` for the embedded `nemo-fast` manifest.
+    /// Store rooted directly at `dir` for the embedded `cohere-transcribe-2` manifest.
     pub fn at_directory(dir: PathBuf) -> Self {
         Self {
             directory: dir,
@@ -635,32 +637,8 @@ mod tests {
     }
 
     #[test]
-    fn embedded_nemo_fast_manifest_pins_25_files_and_revision() {
-        let m = manifest();
-        assert_eq!(m.revision, "cf036bb858c3cfd47a2b82a5bf2ca760cfef6824");
-        assert_eq!(m.files.len(), 25);
-
-        let store = ModelStore::at_data_dir(Path::new("/tmp/nemo-twin-test"));
-        assert_eq!(
-            store.directory(),
-            Path::new("/tmp/nemo-twin-test/models/cf036bb858c3cfd47a2b82a5bf2ca760cfef6824")
-        );
-        assert!(store.total_bytes() > 19_000_000_000);
-
-        let head = m
-            .files
-            .iter()
-            .find(|a| a.name == "ending/model-ctc-bf16.safetensors")
-            .expect("pinned CTC head asset");
-        assert_eq!(
-            store.asset_url(head),
-            "https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-NVFP4/resolve/66c6adc4020179567074d0399cda2a4eeb2bb347/model-ctc-bf16.safetensors"
-        );
-    }
-
-    #[test]
     fn embedded_cohere_transcribe_2_manifest_pins_five_files_and_digests() {
-        let m = manifest_for_profile(COHERE_PROFILE_NAME).unwrap();
+        let m = manifest();
         assert_eq!(m.repository, "CohereLabs/cohere-transcribe-2.0");
         assert_eq!(m.revision, "48365bd792a8542f8a833ee468c261106a9dc80d");
         assert_eq!(m.revision.len(), 40);
@@ -678,13 +656,12 @@ mod tests {
             ]
         );
 
-        let store =
-            ModelStore::for_profile(Path::new("/tmp/nemo-twin-test"), COHERE_PROFILE_NAME).unwrap();
+        let store = ModelStore::at_data_dir(Path::new("/tmp/nemo-twin-test"));
         assert_eq!(
             store.directory(),
             Path::new("/tmp/nemo-twin-test/models/48365bd792a8542f8a833ee468c261106a9dc80d")
         );
-        assert!(store.total_bytes() > 4_290_000_000);
+        assert_eq!(store.total_bytes(), 4_296_643_625);
         for asset in &m.files {
             assert!(asset.bytes > 0, "asset {} must be non-empty", asset.name);
             assert_eq!(asset.sha256.len(), 64);
@@ -751,8 +728,8 @@ mod tests {
     fn python_asset_tampering_is_detected_even_when_length_matches() {
         let root = tempfile::tempdir().unwrap();
         let original = b"def decode(): return 1\n";
-        let store = fixture_store(root.path(), "nemo_mlx/pipeline.py", original, original);
-        let target = store.directory.join("nemo_mlx/pipeline.py");
+        let store = fixture_store(root.path(), "helper/decode.py", original, original);
+        let target = store.directory.join("helper/decode.py");
         fs::create_dir_all(target.parent().unwrap()).unwrap();
         fs::write(&target, original).unwrap();
         assert_eq!(store.state(), ProfileState::Present);

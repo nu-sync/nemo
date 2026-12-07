@@ -88,7 +88,6 @@ pub struct EngineWorkerConfig {
     pub remove_trailing_period: bool,
     pub paste_enabled: bool,
     pub clean_transcript: bool,
-    pub speech_profile: String,
 }
 
 #[derive(Debug)]
@@ -129,11 +128,9 @@ pub enum EngineCmd {
     SetRemoveTrailingPeriod(bool),
     /// Update Clean Mode (`FLAG_CLEAN_MODE`) at runtime with zero engine restart.
     SetCleanTranscript(bool),
-    /// Update telemetry speech profile label after model selection changes.
-    SetSpeechProfile(String),
     /// Update idle auto-unload timeout at runtime.
     SetIdleUnload(Duration),
-    /// Update model directory after Setup & Repair prepares weights or user switches model.
+    /// Update model directory after Setup & Repair prepares weights.
     SetModelDir(PathBuf),
     /// Explicitly unload engine and confirm reap.
     Unload,
@@ -755,11 +752,6 @@ fn run_engine_worker(
     let mut remove_trailing_period = cfg.remove_trailing_period;
     let mut paste_enabled = cfg.paste_enabled;
     let mut clean_transcript = cfg.clean_transcript;
-    let mut speech_profile = if cfg.speech_profile.is_empty() {
-        "nemo-twin-fast".to_owned()
-    } else {
-        cfg.speech_profile.clone()
-    };
     let mut sup = EngineSupervisor::new(
         cfg,
         active_helpers,
@@ -1044,7 +1036,7 @@ fn run_engine_worker(
                                     "delivery",
                                     serde_json::json!({
                                         "dictation": session_id,
-                                        "speech_profile": speech_profile,
+                                        "speech_profile": crate::model_store::PROFILE_NAME,
                                         "clean_transcript": clean_transcript,
                                         "success": delivered_ok,
                                         "reused_model": !freshly_spawned,
@@ -1072,7 +1064,7 @@ fn run_engine_worker(
                                     "dictation",
                                     serde_json::json!({
                                         "dictation": session_id,
-                                        "speech_profile": speech_profile,
+                                        "speech_profile": crate::model_store::PROFILE_NAME,
                                         "clean_transcript": clean_transcript,
                                         "outcome": if delivered_ok {
                                             "delivered"
@@ -1160,9 +1152,6 @@ fn run_engine_worker(
             }
             EngineCmd::SetCleanTranscript(enabled) => {
                 clean_transcript = enabled;
-            }
-            EngineCmd::SetSpeechProfile(profile) => {
-                speech_profile = profile;
             }
             EngineCmd::SetIdleUnload(timeout) => {
                 idle_unload = timeout;
@@ -1294,14 +1283,13 @@ mod tests {
     fn engine_command_clears_parent_env_and_applies_minimal_allowlist() {
         let cfg = EngineWorkerConfig {
             engine_cmd: PathBuf::from("/runtime/twin-engine"),
-            model_dir: PathBuf::from("/models/cf036bb"),
+            model_dir: PathBuf::from("/models/48365bd"),
             sandbox: true,
-            extra_env: vec![("NEMO_TWIN_MTP_K".into(), "2".into())],
+            extra_env: vec![("NEMO_COHERE_DECODER_Q8".into(), "1".into())],
             idle_unload: Duration::from_secs(300),
             remove_trailing_period: true,
             paste_enabled: true,
-            clean_transcript: false,
-            speech_profile: "nemo-twin-fast".into(),
+            clean_transcript: true,
         };
         let cmd = build_engine_command(&cfg, std::path::Path::new("/tmp/engine.sock"));
         assert_eq!(cmd.get_program(), "/usr/bin/sandbox-exec");
@@ -1326,7 +1314,7 @@ mod tests {
         );
         assert!(
             envs.iter()
-                .any(|(k, v)| k == "NEMO_TWIN_MTP_K" && v.as_deref() == Some("2")),
+                .any(|(k, v)| k == "NEMO_COHERE_DECODER_Q8" && v.as_deref() == Some("1")),
             "expected explicit extra_env, got {envs:?}"
         );
         // Must only contain allowlisted keys (+ explicit extra_env), never arbitrary parent vars.
@@ -1334,7 +1322,11 @@ mod tests {
             assert!(
                 matches!(
                     k.as_str(),
-                    "PATH" | "HOME" | "UV_CACHE_DIR" | "NEMO_TWIN_PYTHON" | "NEMO_TWIN_MTP_K"
+                    "PATH"
+                        | "HOME"
+                        | "UV_CACHE_DIR"
+                        | "NEMO_TWIN_PYTHON"
+                        | "NEMO_COHERE_DECODER_Q8"
                 ),
                 "unexpected env key leaked into helper command: {k}"
             );

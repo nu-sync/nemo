@@ -77,9 +77,10 @@ class StopWorkloadTests(unittest.TestCase):
     def test_capture_conversion_matches_what_nemo_sends(self):
         samples = array.array("h", [-32768, -2, -1, 0, 1, 2, 32767])
         self.assertEqual(list(workload.captured(samples)), [-32767, -1, 0, 0, 0, 1, 32766])
-        # `captured` mirrors these two expressions. If either changes, change it too.
-        self.assertIn("(sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16", (ROOT / "src/audio.rs").read_text())
-        self.assertIn("f32::from(*value) / 32_768.0", (ROOT / "src/replay.rs").read_text())
+        # Verify the active resampler scales PCM16 recordings by 32_768.0.
+        resample_src = (ROOT / "twin/crates/twin-audio/src/resample.rs").read_text()
+        self.assertIn("f64::from(s) / scale", resample_src)
+        self.assertIn("32_768.0", resample_src)
 
     def test_recording_replay_wav_starts_from_source_and_produces_the_manifest_capture(self):
         from unittest.mock import patch

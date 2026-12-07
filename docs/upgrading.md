@@ -41,8 +41,10 @@ The reset clears Accessibility for copies sharing Nemo’s bundle ID. It leaves 
 
 ## Check setup and try dictation
 
-Upgrades preserve compatible preferences and reuse existing 4-bit Nemotron weights automatically. If you upgraded from an earlier release that used a different model format, open **Setup & Repair** and choose **Prepare Model** to finish downloading the speech model.
+Upgrades preserve compatible preferences (such as microphone selection, sound pack, paste mode, and idle unload) and reuse existing Cohere Transcribe 2 weights automatically. **Clean transcript** is now enabled by default (`clean_transcript = true`) and can be switched back to verbatim anytime in **Settings**.
 
-The first recording can take longer while Nemo loads the model into memory. Once setup is complete, try two short dictations in a scratch document. Check that text appears after each Stop.
+If you upgraded from an earlier Nemotron 30B release, open **Setup & Repair** and choose **Prepare Model** (or run `cargo xtask download-model`) to download the pinned **4.3 GB** Cohere Transcribe 2 (2B) model. Once Cohere Transcribe 2 is verified, you can optionally reclaim ~19.5 GB of disk space by removing the retired Nemotron directory (`~/Library/Application Support/Nemo/models/cf036bb858c3cfd47a2b82a5bf2ca760cfef6824`).
+
+The first recording can take a second while Nemo loads the model into memory. Once setup is complete, try two short dictations in a scratch document. Check that text appears after each Stop.
 
 For signing options and installation details, see [Safe upgrades](development.md#safe-upgrades).

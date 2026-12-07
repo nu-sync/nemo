@@ -6,9 +6,11 @@ ignore every draft, pause mid-sentence, and stop without leaving a gap for
 Nemo to catch up.
 
 This is the intended behavior of interactive dictation on Mac. The streaming
-requirements apply to Nemo Fast, using NVIDIA Nemotron 3.5 Transcribe 30B-A4B.
-The 50 ms goal and quality criteria below are acceptance targets. Current
-results and known differences are documented in [Nemo Fast](nemo-fast.md).
+requirements apply to Nemo's streaming MLX engine (`twin/engine/`) running
+**Cohere Transcribe 2 (2B)**. The 50 ms goal and quality criteria below are
+acceptance targets. Current measurements and known tradeoffs are documented in
+[Cohere Transcribe 2 engine & benchmarks](cohere-transcribe-2-prototype.md) and
+the [next encoder-windowing optimization plan](next-optimization-encoder-windowing.md).
 See the [performance mapping](performance-mapping.md) to find the code behind
 each part of the interaction and decide where to improve it.
 
@@ -71,7 +73,7 @@ work left at Stop, even when the person never sees a word of the draft.
    Missing the speed target is preferable to silently dropping speech.
 
 Preview frequency, cache layout and verification algorithms can evolve.
-See the [current implementation](nemo-fast.md#what-happens-during-a-recording)
+See the [current Cohere Transcribe 2 implementation](cohere-transcribe-2-prototype.md#architecture)
 and [recording panel behavior](live-preview.md).
 
 ## Interruptions and recovery

@@ -32,10 +32,10 @@ use twin_daemon::{
     downloader::{self, Downloader},
     engine_worker::{EngineCmd, EngineEvent, EngineWorker, EngineWorkerConfig},
     hotkey::{HotkeyAction, RightOptionMonitor},
-    model_store::{ModelStore, ProfileState},
+    model_store::{MODEL_LABEL, MODEL_STATUS_LABEL, ModelStore, PROFILE_NAME, ProfileState},
     paths::{
         RuntimeIdentity, app_bundle_path, check_model_dir, default_data_dir_for,
-        default_engine_cmd, ensure_data_dir, resolve_model_dir_for_profile,
+        default_engine_cmd, ensure_data_dir, resolve_model_dir,
     },
     permissions::{self, MicrophonePrompt, MicrophoneStatus, PermissionsSnapshot},
     preferences::{
@@ -43,7 +43,7 @@ use twin_daemon::{
         render_preferences_preview_suite,
     },
     sandbox,
-    settings::{Settings, SoundPack, SpeechModel},
+    settings::{Settings, SoundPack},
     sounds::{Cue, SoundPlayer},
     startup,
     state::{Activity, CancelTarget, DaemonState},
@@ -74,13 +74,13 @@ struct Cli {
     #[arg(long, global = true)]
     model_dir: Option<PathBuf>,
 
-    /// Select speech model profile (`nemo-fast` or `cohere-transcribe-2`).
-    #[arg(long, alias = "profile", global = true)]
-    model_profile: Option<String>,
-
     /// Enable Clean Mode (`FLAG_CLEAN_MODE`) to remove filler words and repetitions.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, conflicts_with = "verbatim")]
     clean: bool,
+
+    /// Keep verbatim transcript (disable Clean Mode) for this invocation.
+    #[arg(long, global = true, conflicts_with = "clean")]
+    verbatim: bool,
 
     /// Override data directory.
     #[arg(long, global = true)]
@@ -122,14 +122,6 @@ struct Cli {
     /// Mirror structured JSON telemetry lines to stderr in addition to daemon.log.
     #[arg(long, global = true)]
     log_stderr: bool,
-
-    /// Disable custom Metal kernel fusions (ablation toggle).
-    #[arg(long, global = true)]
-    no_fusions: bool,
-
-    /// Override MTP decode speculation depth at Stop (1, 2, or 3).
-    #[arg(long, global = true)]
-    mtp_k: Option<u8>,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -174,8 +166,11 @@ enum Command {
     Setup,
     /// Open the preferences window for inspection.
     Menu,
-    /// Gracefully quit the running daemon.
-    Quit,
+    /// Gracefully quit the running daemon (with --if-idle, refuse if busy or downloading).
+    Quit {
+        #[arg(long)]
+        if_idle: bool,
+    },
     /// Print post-install readiness summary.
     UpgradeStatus {
         #[arg(long)]
@@ -190,7 +185,7 @@ enum Command {
         #[arg(required = true)]
         wavs: Vec<PathBuf>,
     },
-    /// Inspect, verify, or download the pinned 4-bit speech model.
+    /// Inspect, verify, or download the pinned Cohere Transcribe 2 (2B) speech model.
     Model {
         #[command(subcommand)]
         action: ModelCommand,
@@ -221,15 +216,10 @@ enum Command {
 enum ModelCommand {
     /// Print pinned model provisioning status.
     Status,
-    /// Verify SHA-256 digests of all pinned model files for the active profile.
+    /// Verify SHA-256 digests of all pinned model files.
     Verify,
     /// Download or resume missing/corrupt pinned model files inside the download sandbox.
     Download,
-    /// Persist active speech model profile (`nemo-fast` or `cohere-transcribe-2`) in settings.json.
-    Use {
-        /// Manifest profile name (`nemo-fast` or `cohere-transcribe-2`).
-        profile: String,
-    },
 }
 
 impl Cli {
@@ -245,14 +235,17 @@ impl Cli {
     }
 
     fn extra_env(&self) -> Vec<(String, String)> {
-        let mut extra = Vec::new();
-        if self.no_fusions {
-            extra.push(("NEMO_TWIN_FUSIONS".into(), "0".into()));
+        Vec::new()
+    }
+
+    fn effective_clean_transcript(&self, settings: &Settings) -> bool {
+        if self.verbatim {
+            false
+        } else if self.clean {
+            true
+        } else {
+            settings.clean_transcript
         }
-        if let Some(k) = self.mtp_k {
-            extra.push(("NEMO_TWIN_MTP_K".into(), k.to_string()));
-        }
-        extra
     }
 }
 
@@ -295,13 +288,6 @@ fn resolve_data_dir(cli: &Cli, identity: RuntimeIdentity) -> Result<PathBuf> {
     match &cli.data_dir {
         Some(p) => Ok(p.clone()),
         None => default_data_dir_for(identity),
-    }
-}
-
-fn resolve_speech_model(cli: &Cli, settings: &Settings) -> Result<SpeechModel> {
-    match cli.model_profile.as_deref() {
-        Some(raw) => SpeechModel::parse_profile(raw),
-        None => Ok(settings.speech_model),
     }
 }
 
@@ -379,7 +365,17 @@ fn main() -> Result<()> {
         Some(Command::Settings) => send_and_print(&cli, identity, "settings"),
         Some(Command::Setup) => send_and_print(&cli, identity, "setup"),
         Some(Command::Menu) => send_and_print(&cli, identity, "menu"),
-        Some(Command::Quit) => send_and_print(&cli, identity, "quit"),
+        Some(Command::Quit { if_idle: false }) => send_and_print(&cli, identity, "quit"),
+        Some(Command::Quit { if_idle: true }) => {
+            let data_dir = resolve_data_dir(&cli, identity)?;
+            let response = control::send(&data_dir, "quit-idle")?;
+            ensure!(
+                response == "accepted",
+                "Safe quit refused ({response}). Finish or cancel the current operation; quit older Nemo versions manually before upgrading"
+            );
+            println!("accepted");
+            Ok(())
+        }
         Some(Command::UpgradeStatus { deferred }) => {
             let data_dir = resolve_data_dir(&cli, identity)?;
             if *deferred {
@@ -396,17 +392,15 @@ fn main() -> Result<()> {
                 }
                 Err(_) => {
                     let perms = PermissionsSnapshot::current();
-                    let settings = Settings::load_from_dir(&data_dir).unwrap_or_default();
-                    let speech_model = resolve_speech_model(&cli, &settings)?;
-                    let profile = speech_model.profile_name();
-                    let model_dir =
-                        resolve_model_dir_for_profile(&data_dir, profile, cli.model_dir.clone());
-                    let model_ok = ModelStore::at_directory_for_profile(model_dir, profile)?
-                        .state()
-                        .is_usable();
+                    let model_dir = resolve_model_dir(&data_dir, cli.model_dir.clone());
+                    let model_ok = ModelStore::at_directory(model_dir).state().is_usable();
                     println!(
                         "{}: model={}, microphone={:?}, accessibility={}, model_ready={}",
-                        identity.app_name, profile, perms.microphone, perms.accessibility, model_ok
+                        identity.app_name,
+                        PROFILE_NAME,
+                        perms.microphone,
+                        perms.accessibility,
+                        model_ok
                     );
                     Ok(())
                 }
@@ -415,15 +409,8 @@ fn main() -> Result<()> {
         Some(Command::Config) => {
             let data_dir = resolve_data_dir(&cli, identity)?;
             let mut settings = Settings::load_from_dir(&data_dir).unwrap_or_default();
-            settings.speech_model = resolve_speech_model(&cli, &settings)?;
-            if cli.clean {
-                settings.clean_transcript = true;
-            }
-            let model_dir = resolve_model_dir_for_profile(
-                &data_dir,
-                settings.speech_model.profile_name(),
-                cli.model_dir.clone(),
-            );
+            settings.clean_transcript = cli.effective_clean_transcript(&settings);
+            let model_dir = resolve_model_dir(&data_dir, cli.model_dir.clone());
             let engine_cmd = match &cli.engine_cmd {
                 Some(p) => p.clone(),
                 None => default_engine_cmd()?,
@@ -434,12 +421,7 @@ fn main() -> Result<()> {
         Some(Command::Transcribe { json, wavs }) => {
             let data_dir = ensure_data_dir(&resolve_data_dir(&cli, identity)?)?;
             let settings = Settings::load_from_dir(&data_dir).unwrap_or_default();
-            let speech_model = resolve_speech_model(&cli, &settings)?;
-            let model_dir = resolve_model_dir_for_profile(
-                &data_dir,
-                speech_model.profile_name(),
-                cli.model_dir.clone(),
-            );
+            let model_dir = resolve_model_dir(&data_dir, cli.model_dir.clone());
             check_model_dir(&model_dir)?;
             let engine_cmd = match &cli.engine_cmd {
                 Some(p) => p.clone(),
@@ -454,7 +436,7 @@ fn main() -> Result<()> {
             } else {
                 settings.remove_trailing_period
             };
-            let clean_transcript = cli.clean || settings.clean_transcript;
+            let clean_transcript = cli.effective_clean_transcript(&settings);
             let cfg = TranscribeConfig {
                 engine_cmd,
                 model_dir,
@@ -497,31 +479,16 @@ fn send_and_print(cli: &Cli, identity: RuntimeIdentity, command: &str) -> Result
 
 fn run_model_command(cli: &Cli, identity: RuntimeIdentity, action: &ModelCommand) -> Result<()> {
     let data_dir = ensure_data_dir(&resolve_data_dir(cli, identity)?)?;
-    let mut settings = Settings::load_from_dir(&data_dir).unwrap_or_default();
-    if let ModelCommand::Use { profile } = action {
-        let model = SpeechModel::parse_profile(profile)?;
-        settings.speech_model = model;
-        settings.save_to_dir(&data_dir)?;
-        let _ = control::send(&data_dir, &format!("set-model {}", model.profile_name()));
-        println!(
-            "Selected speech model {} ({})",
-            model.label(),
-            model.profile_name()
-        );
-        return Ok(());
-    }
-    let speech_model = resolve_speech_model(cli, &settings)?;
-    let profile = speech_model.profile_name();
-    let model_dir = resolve_model_dir_for_profile(&data_dir, profile, cli.model_dir.clone());
-    let store = ModelStore::at_directory_for_profile(model_dir, profile)?;
+    let model_dir = resolve_model_dir(&data_dir, cli.model_dir.clone());
+    let store = ModelStore::at_directory(model_dir);
     match action {
         ModelCommand::Status => {
             let state = store.state();
             println!(
                 "{}",
                 serde_json::json!({
-                    "profile": profile,
-                    "label": speech_model.label(),
+                    "profile": PROFILE_NAME,
+                    "label": MODEL_LABEL,
                     "repository": store.manifest().repository,
                     "directory": store.directory().display().to_string(),
                     "revision": store.manifest().revision,
@@ -541,7 +508,7 @@ fn run_model_command(cli: &Cli, identity: RuntimeIdentity, action: &ModelCommand
             });
             let state = store.verify_state(&canceled)?;
             println!(
-                "Verified {profile} at {}: {state:?}",
+                "Verified {PROFILE_NAME} at {}: {state:?}",
                 store.directory().display()
             );
             ensure!(
@@ -560,16 +527,13 @@ fn run_model_command(cli: &Cli, identity: RuntimeIdentity, action: &ModelCommand
                 cancel_flag.store(true, Ordering::Release);
             });
             let mut helper = Downloader::spawn(&data_dir)?;
-            helper.download_profile(profile, &canceled)?;
+            helper.download(&canceled)?;
             println!(
-                "Model ({profile}) ready at {}",
-                ModelStore::for_profile(&data_dir, profile)?
-                    .directory()
-                    .display()
+                "Model ({PROFILE_NAME}) ready at {}",
+                ModelStore::at_data_dir(&data_dir).directory().display()
             );
             Ok(())
         }
-        ModelCommand::Use { .. } => unreachable!(),
     }
 }
 
@@ -579,10 +543,7 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
     let mut settings = Settings::load_from_dir(&data_dir).unwrap_or_default();
 
     // CLI flags override persisted settings for this session without mutating disk.
-    settings.speech_model = resolve_speech_model(&cli, &settings)?;
-    if cli.clean {
-        settings.clean_transcript = true;
-    }
+    settings.clean_transcript = cli.effective_clean_transcript(&settings);
     if cli.clipboard_only {
         settings.paste = false;
     }
@@ -599,18 +560,10 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
         settings.preload_model = true;
     }
 
-    let model_dir = resolve_model_dir_for_profile(
-        &data_dir,
-        settings.speech_model.profile_name(),
-        cli.model_dir.clone(),
-    );
-    let mut model_state = ModelStore::at_directory_for_profile(
-        model_dir.clone(),
-        settings.speech_model.profile_name(),
-    )?
-    .state();
-    // If an explicit --model-dir points to a minimal/mock directory with config.json + required
-    // weights/pipeline files, treat it as usable for isolated/mock runs.
+    let model_dir = resolve_model_dir(&data_dir, cli.model_dir.clone());
+    let mut model_state = ModelStore::at_directory(model_dir.clone()).state();
+    // If an explicit --model-dir points to a minimal/mock Cohere v2 directory,
+    // treat it as usable for isolated/mock runs.
     let explicit_model_usable = cli.model_dir.is_some() && check_model_dir(&model_dir).is_ok();
     let mut model_ready = model_state.is_usable() || explicit_model_usable;
 
@@ -654,7 +607,7 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
             "drafts_enabled": settings.show_live_draft,
             "idle_unload_secs": settings.idle_unload_secs,
             "preload": settings.preload_model,
-            "speech_model": settings.speech_model,
+            "speech_profile": PROFILE_NAME,
             "clean_transcript": settings.clean_transcript,
             "model_ready": model_ready,
         }),
@@ -706,7 +659,6 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
         remove_trailing_period: settings.remove_trailing_period,
         paste_enabled: settings.paste,
         clean_transcript: settings.clean_transcript,
-        speech_profile: settings.speech_model.telemetry_profile().to_owned(),
     };
 
     let engine_proxy = proxy.clone();
@@ -988,49 +940,6 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                                     }
                                 }
                             }
-                            PreferencesAction::SelectSpeechModel(model) => {
-                                if model != settings.speech_model {
-                                    if state.is_busy() {
-                                        settings_message =
-                                            "Finish or cancel dictation before switching speech model."
-                                                .into();
-                                    } else if downloading {
-                                        settings_message =
-                                            "Wait for or cancel the current model download before switching."
-                                                .into();
-                                    } else {
-                                        settings.speech_model = model;
-                                        if let Err(err) = settings.save_to_dir(&data_dir) {
-                                            settings_message = format!("Save failed: {err:#}");
-                                        }
-                                        let next_dir = resolve_model_dir_for_profile(
-                                            &data_dir,
-                                            model.profile_name(),
-                                            None,
-                                        );
-                                        model_state = ModelStore::at_directory_for_profile(
-                                            next_dir.clone(),
-                                            model.profile_name(),
-                                        )
-                                        .map(|s| s.state())
-                                        .unwrap_or(ProfileState::Unprovisioned {
-                                            missing: 1,
-                                            total: 1,
-                                        });
-                                        model_ready = model_state.is_usable();
-                                        engine_handle.send(EngineCmd::SetSpeechProfile(
-                                            model.telemetry_profile().to_owned(),
-                                        ));
-                                        engine_handle.send(EngineCmd::SetModelDir(next_dir));
-                                        if !model_ready {
-                                            settings_message = format!(
-                                                "{} is not downloaded yet — open Setup & Repair.",
-                                                model.label()
-                                            );
-                                        }
-                                    }
-                                }
-                            }
                             PreferencesAction::SelectMicrophone(mic) => {
                                 settings.microphone = mic;
                                 if let Err(err) = settings.save_to_dir(&data_dir) {
@@ -1155,7 +1064,6 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                                         let cancel_ref = Arc::clone(&download_cancel);
                                         let dl_proxy = proxy.clone();
                                         let dl_data_dir = data_dir.clone();
-                                        let dl_profile = settings.speech_model.profile_name();
                                         let dl_slot = Arc::clone(&reserved_downloader);
                                         thread::Builder::new()
                                             .name("twin-download-ui".into())
@@ -1165,15 +1073,10 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                                                 let prog_proxy = dl_proxy.clone();
                                                 let prog_dir = dl_data_dir.clone();
                                                 let poller = thread::spawn(move || {
-                                                    let Ok(store) =
-                                                        ModelStore::for_profile(&prog_dir, dl_profile)
-                                                    else {
-                                                        return;
-                                                    };
+                                                    let store = ModelStore::at_data_dir(&prog_dir);
                                                     let total = store.total_bytes().max(1);
                                                     while !prog_done.load(Ordering::Acquire) {
-                                                        let pct = ((store.downloaded_bytes()
-                                                            * 100)
+                                                        let pct = ((store.downloaded_bytes() * 100)
                                                             / total)
                                                             .min(99)
                                                             as u8;
@@ -1183,8 +1086,7 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                                                         thread::sleep(Duration::from_millis(500));
                                                     }
                                                 });
-                                                let res =
-                                                    helper.download_profile(dl_profile, &cancel_ref);
+                                                let res = helper.download(&cancel_ref);
                                                 done.store(true, Ordering::Release);
                                                 let _ = poller.join();
                                                 if !helper.retired()
@@ -1200,10 +1102,10 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                                             })
                                             .ok();
                                     } else {
-                                        status_note = Some(format!(
-                                            "Run `model download --profile {}` or reopen app to prepare model",
-                                            settings.speech_model.profile_name()
-                                        ));
+                                        status_note = Some(
+                                            "Run `nemo model download` or reopen app to prepare model"
+                                                .into(),
+                                        );
                                     }
                                 }
                             }
@@ -1249,14 +1151,18 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                             req.respond(identity_payload.clone());
                         }
                         ControlCommand::Status => {
-                            let label = match state.activity() {
-                                Activity::Idle if engine_loaded => "Model loaded",
-                                Activity::Idle if unloaded_status_hint => "Model unloaded",
-                                Activity::Idle => "Idle",
-                                Activity::Starting => "Opening microphone",
-                                Activity::Recording => "Recording",
-                                Activity::Transcribing => "Transcribing",
-                                Activity::Canceling => "Canceling",
+                            let label = if downloading {
+                                "Downloading model"
+                            } else {
+                                match state.activity() {
+                                    Activity::Idle if engine_loaded => "Model loaded",
+                                    Activity::Idle if unloaded_status_hint => "Model unloaded",
+                                    Activity::Idle => "Idle",
+                                    Activity::Starting => "Opening microphone",
+                                    Activity::Recording => "Recording",
+                                    Activity::Transcribing => "Transcribing",
+                                    Activity::Canceling => "Canceling",
+                                }
                             };
                             req.respond(label);
                         }
@@ -1415,34 +1321,12 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                             req.respond("quitting");
                             should_quit = true;
                         }
-                        ControlCommand::SetModel(model) => {
+                        ControlCommand::QuitIfIdle => {
                             if state.is_busy() || downloading {
-                                req.respond("ERR:busy");
+                                req.respond("busy");
                             } else {
-                                if model != settings.speech_model {
-                                    settings.speech_model = model;
-                                    let _ = settings.save_to_dir(&data_dir);
-                                    let next_dir = resolve_model_dir_for_profile(
-                                        &data_dir,
-                                        model.profile_name(),
-                                        None,
-                                    );
-                                    model_state = ModelStore::at_directory_for_profile(
-                                        next_dir.clone(),
-                                        model.profile_name(),
-                                    )
-                                    .map(|s| s.state())
-                                    .unwrap_or(ProfileState::Unprovisioned {
-                                        missing: 1,
-                                        total: 1,
-                                    });
-                                    model_ready = model_state.is_usable();
-                                    engine_handle.send(EngineCmd::SetSpeechProfile(
-                                        model.telemetry_profile().to_owned(),
-                                    ));
-                                    engine_handle.send(EngineCmd::SetModelDir(next_dir));
-                                }
-                                req.respond(model.profile_name());
+                                req.respond("accepted");
+                                should_quit = true;
                             }
                         }
                         ControlCommand::SetClean(clean) => {
@@ -1484,13 +1368,11 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                         match res {
                             Ok(()) => {
                                 download_progress = Some(100);
-                                let profile = settings.speech_model.profile_name();
-                                if let Ok(store) = ModelStore::for_profile(&data_dir, profile) {
-                                    let ready_dir = store.directory().to_path_buf();
-                                    model_state = store.state();
-                                    model_ready = model_state.is_usable();
-                                    engine_handle.send(EngineCmd::SetModelDir(ready_dir));
-                                }
+                                let store = ModelStore::at_data_dir(&data_dir);
+                                let ready_dir = store.directory().to_path_buf();
+                                model_state = store.state();
+                                model_ready = model_state.is_usable();
+                                engine_handle.send(EngineCmd::SetModelDir(ready_dir));
                                 status_note = None;
                             }
                             Err(err) => {
@@ -1668,7 +1550,6 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                     let setup_snap = build_setup_snapshot(
                         PermissionsSnapshot::current(),
                         mic_prompt,
-                        settings.speech_model,
                         model_ready,
                         model_state,
                         downloading,
@@ -1681,12 +1562,8 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                     let _ = prefs.apply_setup(&setup_snap);
                 }
                 if prefs.is_visible(Pane::Settings) {
-                    let settings_snap = build_settings_snapshot(
-                        &settings,
-                        model_ready,
-                        &inputs,
-                        &settings_message,
-                    );
+                    let settings_snap =
+                        build_settings_snapshot(&settings, &inputs, &settings_message);
                     let _ = prefs.apply_settings(&settings_snap);
                 }
             }
@@ -1777,7 +1654,6 @@ fn build_menu_snapshot(
 fn build_setup_snapshot(
     perms: PermissionsSnapshot,
     mic_prompt: MicrophonePrompt,
-    speech_model: SpeechModel,
     model_ready: bool,
     model_state: ProfileState,
     model_downloading: bool,
@@ -1800,30 +1676,23 @@ fn build_setup_snapshot(
     };
     let model_status_text = if model_downloading {
         match model_progress_fraction {
-            Some(pct) => format!("Downloading {}… {pct}%", speech_model.label()),
-            None => format!("Downloading {}…", speech_model.label()),
+            Some(pct) => format!("Downloading {MODEL_LABEL}… {pct}%"),
+            None => format!("Downloading {MODEL_LABEL}…"),
         }
     } else if model_ready {
-        format!("Ready — {}", speech_model.status_label())
+        format!("Ready — {MODEL_STATUS_LABEL}")
     } else {
         format!(
-            "{} — {}",
-            speech_model.label(),
+            "{MODEL_LABEL} — {}",
             model_state
                 .reason()
                 .unwrap_or_else(|| "Model weights need preparation".into())
         )
     };
     let engine_status_text = if engine_loaded {
-        format!(
-            "Warm — {} resident in Seatbelt sandbox",
-            speech_model.label()
-        )
+        format!("Warm — {MODEL_LABEL} resident in Seatbelt sandbox")
     } else {
-        format!(
-            "On demand — {} loads automatically in Seatbelt sandbox when recording",
-            speech_model.label()
-        )
+        format!("On demand — {MODEL_LABEL} loads automatically in Seatbelt sandbox when recording")
     };
     SetupSnapshot {
         microphone_authorized: perms.recording_allowed(),
@@ -1835,7 +1704,6 @@ fn build_setup_snapshot(
         model_ready,
         model_downloading,
         model_progress_fraction,
-        speech_model_label: speech_model.label().to_owned(),
         model_status_text,
         engine_status_text,
         test_recording,
@@ -1846,7 +1714,6 @@ fn build_setup_snapshot(
 
 fn build_settings_snapshot(
     settings: &Settings,
-    model_ready: bool,
     inputs: &Inputs,
     status_message: &str,
 ) -> SettingsSnapshot {
@@ -1858,17 +1725,8 @@ fn build_settings_snapshot(
         .iter()
         .map(|p| p.label().to_owned())
         .collect();
-    let speech_model_status = if model_ready {
-        format!("Ready · {}", settings.speech_model.status_label())
-    } else {
-        format!(
-            "Not downloaded · Open Setup & Repair to prepare {}",
-            settings.speech_model.label()
-        )
-    };
     SettingsSnapshot {
-        speech_model: settings.speech_model,
-        speech_model_status,
+        engine_label: MODEL_LABEL.to_owned(),
         inputs: inputs.clone(),
         selected_microphone: settings.microphone.clone(),
         paste_enabled: settings.paste,
@@ -1905,4 +1763,55 @@ fn trigger_cancel(
         }
     }
     target
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_quit_if_idle_and_clean_verbatim_flags() {
+        let quit_idle = Cli::try_parse_from(["nemo-twin-daemon", "quit", "--if-idle"]).unwrap();
+        assert!(matches!(
+            quit_idle.command,
+            Some(Command::Quit { if_idle: true })
+        ));
+
+        let quit_force = Cli::try_parse_from(["nemo-twin-daemon", "quit"]).unwrap();
+        assert!(matches!(
+            quit_force.command,
+            Some(Command::Quit { if_idle: false })
+        ));
+
+        let defaults = Settings::default();
+        assert!(defaults.clean_transcript);
+
+        let default_cli = Cli::try_parse_from(["nemo-twin-daemon", "config"]).unwrap();
+        assert!(default_cli.effective_clean_transcript(&defaults));
+
+        let verbatim_cli =
+            Cli::try_parse_from(["nemo-twin-daemon", "--verbatim", "config"]).unwrap();
+        assert!(!verbatim_cli.effective_clean_transcript(&defaults));
+
+        let clean_override = Settings {
+            clean_transcript: false,
+            ..Settings::default()
+        };
+        let clean_cli = Cli::try_parse_from(["nemo-twin-daemon", "--clean", "config"]).unwrap();
+        assert!(clean_cli.effective_clean_transcript(&clean_override));
+
+        assert!(Cli::try_parse_from(["nemo-twin-daemon", "--clean", "--verbatim"]).is_err());
+
+        let preview = Cli::try_parse_from([
+            "nemo-twin-daemon",
+            "preview-preferences",
+            "--output",
+            "/tmp/out",
+        ])
+        .unwrap();
+        assert!(matches!(
+            preview.command,
+            Some(Command::PreviewPreferences { ref output }) if output == Path::new("/tmp/out")
+        ));
+    }
 }

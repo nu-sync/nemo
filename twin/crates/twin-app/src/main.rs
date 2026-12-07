@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const DEFAULT_PROFILE: &str = "nemo-fast";
+const DEFAULT_PROFILE: &str = "cohere-transcribe-2";
 
 #[derive(Deserialize)]
 struct ManifestProfile {
@@ -29,7 +29,7 @@ struct RootManifest {
 }
 
 #[derive(Parser)]
-#[command(name = "nemo-twin", about = "Clean-room Nemo Digital Twin (v2) CLI")]
+#[command(name = "nemo-twin", about = "Nemo Cohere Transcribe 2 (2B) CLI")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -49,27 +49,21 @@ struct TranscribeArgs {
     /// Request push drafts during streaming replay.
     #[arg(long)]
     drafts: bool,
-    /// Request Clean Mode (`FLAG_CLEAN_MODE`) to remove fillers and repetitions on Cohere Transcribe 2.
-    #[arg(long)]
+    /// Enable Clean Mode (`FLAG_CLEAN_MODE`, default ON) to remove filler words and repetitions.
+    #[arg(long, conflicts_with = "verbatim")]
     clean: bool,
-    /// Path to prepared model directory (overrides --model-profile and default store).
+    /// Disable Clean Mode and emit verbatim transcripts (for exact WER benchmarks).
+    #[arg(long, conflicts_with = "clean")]
+    verbatim: bool,
+    /// Path to prepared Cohere Transcribe 2 (2B) model directory.
     #[arg(long)]
     model_dir: Option<PathBuf>,
-    /// Named manifest model profile (`nemo-fast` or `cohere-transcribe-2`).
-    #[arg(long, alias = "profile")]
-    model_profile: Option<String>,
     /// Path to twin-engine launcher script or binary.
     #[arg(long)]
     engine_cmd: Option<PathBuf>,
     /// Disable Seatbelt sandbox (for debugging only).
     #[arg(long)]
     no_sandbox: bool,
-    /// Disable custom Metal kernel fusions (ablation toggle).
-    #[arg(long)]
-    no_fusions: bool,
-    /// Override MTP decode speculation depth at Stop (1, 2, or 3).
-    #[arg(long)]
-    mtp_k: Option<u8>,
     /// Input mono PCM16 WAV files.
     #[arg(required = true)]
     files: Vec<PathBuf>,
@@ -77,7 +71,7 @@ struct TranscribeArgs {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Print executable identity JSON (parity with Nemo v1).
+    /// Print executable identity JSON.
     Identity,
     /// Transcribe WAV files using the UDS binary twin-engine (paced replay or whole-file).
     Transcribe(TranscribeArgs),
@@ -85,44 +79,28 @@ enum Commands {
     Replay(TranscribeArgs),
 }
 
-fn normalize_profile_name(raw: &str) -> Result<&'static str> {
-    match raw.trim() {
-        "nemo-fast" | "nemo_fast" => Ok("nemo-fast"),
-        "cohere-transcribe-2" | "cohere_transcribe_2" => Ok("cohere-transcribe-2"),
-        other => {
-            bail!("unknown model profile '{other}' (expected 'nemo-fast' or 'cohere-transcribe-2')")
-        }
-    }
-}
-
-fn embedded_profile(profile: &str) -> Result<ManifestProfile> {
+fn embedded_profile() -> Result<ManifestProfile> {
     let root: RootManifest = serde_json::from_str(include_str!("../../../../models/manifest.json"))
         .context("parse embedded models/manifest.json")?;
     root.profiles
         .into_iter()
-        .find(|(k, _)| k == profile)
+        .find(|(k, _)| k == DEFAULT_PROFILE)
         .map(|(_, v)| v)
-        .with_context(|| format!("profile '{profile}' not found in embedded models/manifest.json"))
+        .with_context(|| {
+            format!("profile '{DEFAULT_PROFILE}' not found in embedded models/manifest.json")
+        })
 }
 
-fn resolve_model_dir(
-    explicit_dir: Option<PathBuf>,
-    explicit_profile: Option<&str>,
-) -> Result<PathBuf> {
+fn resolve_model_dir(explicit_dir: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(path) = explicit_dir {
         return Ok(path);
     }
-    if explicit_profile.is_none()
-        && let Ok(explicit) = env::var("NEMO_TWIN_MODEL_DIR")
+    if let Ok(explicit) = env::var("NEMO_TWIN_MODEL_DIR")
         && !explicit.trim().is_empty()
     {
         return Ok(PathBuf::from(explicit));
     }
-    let profile_name = match explicit_profile {
-        Some(raw) => normalize_profile_name(raw)?,
-        None => DEFAULT_PROFILE,
-    };
-    let profile = embedded_profile(profile_name)?;
+    let profile = embedded_profile()?;
     let home = PathBuf::from(env::var("HOME").context("HOME is not set")?);
     let mut candidates = vec![
         home.join("Library/Application Support/Nemo/models")
@@ -154,7 +132,7 @@ fn resolve_model_dir(
         .collect::<Vec<_>>()
         .join(", ");
     bail!(
-        "model profile '{profile_name}' (rev {}) not found in [{searched}] (pass --model-dir)",
+        "model profile '{DEFAULT_PROFILE}' (rev {}) not found in [{searched}] (pass --model-dir)",
         profile.revision
     )
 }
@@ -207,7 +185,8 @@ fn main() -> Result<()> {
 
 fn run_transcribe(args: TranscribeArgs, force_replay: bool) -> Result<()> {
     let replay_recording = force_replay || args.replay_recording;
-    let model_dir = resolve_model_dir(args.model_dir, args.model_profile.as_deref())?;
+    let clean_mode = !args.verbatim;
+    let model_dir = resolve_model_dir(args.model_dir)?;
     check_model_dir(&model_dir)?;
     let engine_cmd = match args.engine_cmd {
         Some(p) => p,
@@ -218,19 +197,11 @@ fn run_transcribe(args: TranscribeArgs, force_replay: bool) -> Result<()> {
         sandbox::confine_local_only()?;
     }
 
-    let mut extra_env = Vec::new();
-    if args.no_fusions {
-        extra_env.push(("NEMO_TWIN_FUSIONS".into(), "0".into()));
-    }
-    if let Some(k) = args.mtp_k {
-        extra_env.push(("NEMO_TWIN_MTP_K".into(), k.to_string()));
-    }
-
     let cfg = EngineConfig {
         engine_cmd,
         model_dir,
         sandbox: !args.no_sandbox,
-        extra_env,
+        extra_env: Vec::new(),
     };
     let mut engine = Engine::spawn(&cfg)?;
     eprintln!(
@@ -240,16 +211,16 @@ fn run_transcribe(args: TranscribeArgs, force_replay: bool) -> Result<()> {
             "load_ms": engine.load_ms,
             "socket": engine.socket_path().display().to_string(),
             "sandbox": !args.no_sandbox,
-            "clean_mode": args.clean,
+            "clean_mode": clean_mode,
         })
     );
 
     let remove_period = !args.keep_period;
     for file in &args.files {
         let report = if replay_recording {
-            replay::transcribe_replay(file, &mut engine, remove_period, args.drafts, args.clean)?
+            replay::transcribe_replay(file, &mut engine, remove_period, args.drafts, clean_mode)?
         } else {
-            replay::transcribe_whole_file(file, &mut engine, remove_period, args.clean)?
+            replay::transcribe_whole_file(file, &mut engine, remove_period, clean_mode)?
         };
         eprintln!(
             "{}",
@@ -279,58 +250,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_parses_transcribe_and_replay_with_profile_and_clean_flags() {
-        let cli = Cli::try_parse_from([
-            "nemo-twin",
-            "transcribe",
-            "--profile",
-            "cohere-transcribe-2",
-            "--clean",
-            "--json",
-            "clip.wav",
-        ])
-        .unwrap();
+    fn cli_parses_transcribe_and_replay_with_clean_and_verbatim_flags() {
+        // Default is Clean Mode (verbatim = false)
+        let cli = Cli::try_parse_from(["nemo-twin", "transcribe", "--json", "clip.wav"]).unwrap();
         match cli.command {
             Commands::Transcribe(args) => {
-                assert_eq!(args.model_profile.as_deref(), Some("cohere-transcribe-2"));
-                assert!(args.clean);
+                assert!(!args.verbatim);
                 assert!(args.json);
                 assert!(!args.replay_recording);
             }
             _ => panic!("expected Transcribe"),
         }
 
-        let cli = Cli::try_parse_from([
-            "nemo-twin",
-            "replay",
-            "--model-profile",
-            "nemo-fast",
-            "--clean",
-            "--drafts",
-            "clip.wav",
-        ])
-        .unwrap();
+        let cli =
+            Cli::try_parse_from(["nemo-twin", "replay", "--verbatim", "--drafts", "clip.wav"])
+                .unwrap();
         match cli.command {
             Commands::Replay(args) => {
-                assert_eq!(args.model_profile.as_deref(), Some("nemo-fast"));
-                assert!(args.clean);
+                assert!(args.verbatim);
+                assert!(!args.clean);
                 assert!(args.drafts);
             }
             _ => panic!("expected Replay"),
         }
+
+        let cli = Cli::try_parse_from(["nemo-twin", "transcribe", "--clean", "clip.wav"]).unwrap();
+        match cli.command {
+            Commands::Transcribe(args) => {
+                assert!(args.clean);
+                assert!(!args.verbatim);
+            }
+            _ => panic!("expected Transcribe"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "nemo-twin",
+                "transcribe",
+                "--clean",
+                "--verbatim",
+                "clip.wav"
+            ])
+            .is_err()
+        );
     }
 
     #[test]
-    fn embedded_manifest_resolves_both_nemo_fast_and_cohere_profiles() {
-        let nemo = embedded_profile("nemo-fast").unwrap();
-        assert_eq!(nemo.revision, "cf036bb858c3cfd47a2b82a5bf2ca760cfef6824");
-        let cohere = embedded_profile("cohere-transcribe-2").unwrap();
+    fn embedded_manifest_resolves_cohere_profile() {
+        let cohere = embedded_profile().unwrap();
         assert_eq!(cohere.repository, "CohereLabs/cohere-transcribe-2.0");
         assert_eq!(cohere.revision, "48365bd792a8542f8a833ee468c261106a9dc80d");
-        assert_eq!(
-            normalize_profile_name("cohere_transcribe_2").unwrap(),
-            "cohere-transcribe-2"
-        );
-        assert!(normalize_profile_name("bogus").is_err());
     }
 }

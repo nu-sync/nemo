@@ -176,44 +176,39 @@ class ProtocolAndDispatchTests(unittest.TestCase):
             a.close()
             b.close()
 
-    def test_model_type_detection_and_auto_dispatch(self):
+    def test_model_type_detection_and_validation(self):
         with tempfile.TemporaryDirectory() as tmp:
             cohere_dir = Path(tmp) / "cohere"
             cohere_dir.mkdir()
             (cohere_dir / "config.json").write_text(
                 json.dumps({"model_type": "cohere_asr_v2"}), encoding="utf-8"
             )
-            nemo_dir = Path(tmp) / "nemo"
-            nemo_dir.mkdir()
-            (nemo_dir / "config.json").write_text(
-                json.dumps({"model_type": "nemotron_h"}), encoding="utf-8"
+            other_dir = Path(tmp) / "other"
+            other_dir.mkdir()
+            (other_dir / "config.json").write_text(
+                json.dumps({"model_type": "unsupported_model"}), encoding="utf-8"
             )
             empty_dir = Path(tmp) / "empty"
             empty_dir.mkdir()
 
             self.assertEqual(server.detect_model_type(cohere_dir), "cohere_asr_v2")
-            self.assertEqual(server.detect_model_type(nemo_dir), "nemotron_h")
+            self.assertEqual(server.detect_model_type(other_dir), "unsupported_model")
             self.assertEqual(server.detect_model_type(empty_dir), "")
 
             fake_cohere = object()
-            fake_nemo = object()
             mock_cohere_cls = mock.MagicMock(return_value=fake_cohere)
             fake_cohere_mod = types.ModuleType("twin_engine.cohere_scheduler")
             fake_cohere_mod.CohereTwinRuntime = mock_cohere_cls  # type: ignore[attr-defined]
-            with (
-                mock.patch.dict(
-                    sys.modules, {"twin_engine.cohere_scheduler": fake_cohere_mod}
-                ),
-                mock.patch.object(
-                    server, "TwinRuntime", return_value=fake_nemo
-                ) as mock_nemo_cls,
+            with mock.patch.dict(
+                sys.modules, {"twin_engine.cohere_scheduler": fake_cohere_mod}
             ):
                 self.assertIs(server.create_runtime(cohere_dir), fake_cohere)
                 mock_cohere_cls.assert_called_once_with(cohere_dir)
-                mock_nemo_cls.assert_not_called()
 
-                self.assertIs(server.create_runtime(nemo_dir), fake_nemo)
-                mock_nemo_cls.assert_called_once()
+                with self.assertRaisesRegex(ValueError, "cohere_asr_v2"):
+                    server.create_runtime(other_dir)
+                with self.assertRaisesRegex(ValueError, "cohere_asr_v2"):
+                    server.create_runtime(empty_dir)
 
     @unittest.skipUnless(HAS_MLX_DEPS, "requires mlx/numpy twin-engine environment")
     def test_helpers_language_chunks_and_silence_rules(self):

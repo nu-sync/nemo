@@ -35,7 +35,7 @@ def main():
     data = output / 'data'
     data.mkdir()
     (data / 'config.toml').write_text(config)
-    if tomllib.loads(config).get('backend') == 'mlx-audio':
+    if (source / 'models').is_dir():
         (data / 'models').symlink_to(source / 'models', target_is_directory=True)
     normal_env = {**os.environ, 'NEMO_DATA_DIR': str(source), 'NEMO_APP_PATH': str(app)}
     test_env = {**normal_env, 'NEMO_DATA_DIR': str(data)}

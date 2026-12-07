@@ -7,7 +7,8 @@
 
 use crate::{
     audio_devices::{Inputs, Microphone},
-    settings::{SoundPack, SpeechModel},
+    model_store::{MODEL_LABEL, MODEL_STATUS_LABEL},
+    settings::SoundPack,
     window_style::{
         CONTENT, Font, GUTTER, PANEL_TEXT_X, ROW_TEXT_X, Topic, WIDTH, background, card, frame,
         image, label, page_heading, panel_heading, row_detail, row_heading,
@@ -37,7 +38,7 @@ use tao::{
     window::{Window, WindowBuilder, WindowId},
 };
 
-const PANE_HEIGHT: f64 = 736.0;
+const PANE_HEIGHT: f64 = 720.0;
 const SETUP_Y_SHIFT: f64 = PANE_HEIGHT - 680.0;
 const CHROME_HEIGHT: f64 = 51.0;
 const PICKER_X: f64 = 222.0;
@@ -134,7 +135,6 @@ pub struct SetupSnapshot {
     pub model_ready: bool,
     pub model_downloading: bool,
     pub model_progress_fraction: Option<u8>,
-    pub speech_model_label: String,
     pub model_status_text: String,
     pub engine_status_text: String,
     pub test_recording: bool,
@@ -195,8 +195,7 @@ impl SetupSnapshot {
 /// Decoupled read-only snapshot rendered by the **Settings** pane.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettingsSnapshot {
-    pub speech_model: SpeechModel,
-    pub speech_model_status: String,
+    pub engine_label: String,
     pub inputs: Inputs,
     pub selected_microphone: Option<Microphone>,
     pub paste_enabled: bool,
@@ -216,7 +215,6 @@ pub struct SettingsSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PreferencesAction {
     SelectPane(Pane),
-    SelectSpeechModel(SpeechModel),
     SelectMicrophone(Option<Microphone>),
     TogglePaste(bool),
     ToggleRemoveTrailingPeriod(bool),
@@ -328,16 +326,6 @@ define_class!(
                     panes[pane as usize].setHidden(false);
                 }
                 (self.ivars().on_action)(PreferencesAction::SelectPane(pane));
-            }
-        }
-
-        #[unsafe(method(selectSpeechModel:))]
-        fn select_speech_model(&self, sender: &NSPopUpButton) {
-            let idx = sender.indexOfSelectedItem();
-            if idx >= 0
-                && let Some(&model) = SpeechModel::ALL.get(idx as usize)
-            {
-                (self.ivars().on_action)(PreferencesAction::SelectSpeechModel(model));
             }
         }
 
@@ -499,8 +487,7 @@ impl StepRow {
 }
 
 struct SettingsViews {
-    speech_model: Retained<NSPopUpButton>,
-    speech_model_status: Retained<NSTextField>,
+    engine_value: Retained<NSTextField>,
     microphone: Retained<NSPopUpButton>,
     input_status: Retained<NSTextField>,
     paste: Retained<NSButton>,
@@ -520,38 +507,34 @@ impl SettingsViews {
         let mtm = view.mtm();
         page_heading(view, "Dictation settings");
 
-        // Speech model row
+        // Speech engine row (single Cohere Transcribe 2 (2B) engine)
         row_heading(
             view,
-            616.0,
-            "Speech model",
+            602.0,
+            "Speech engine",
             Topic::Engine,
             PICKER_X - ROW_TEXT_X,
         );
-        let speech_model = NSPopUpButton::new(mtm);
-        speech_model.setFrame(frame(PICKER_X, 627.0, PICKER_WIDTH, 30.0));
-        speech_model.setAccessibilityLabel(Some(&NSString::from_str("Speech model")));
-        for model in SpeechModel::ALL {
-            speech_model.addItemWithTitle(&NSString::from_str(model.label()));
-        }
-        unsafe {
-            speech_model.setTarget(Some(target));
-            speech_model.setAction(Some(sel!(selectSpeechModel:)));
-        }
-        view.addSubview(&speech_model);
-        let speech_model_status =
-            row_detail(view, frame(ROW_TEXT_X, 598.0, CONTENT - 46.0, 18.0), "");
+        let engine_value = label(
+            view,
+            mtm,
+            "",
+            frame(PICKER_X, 616.0, PICKER_WIDTH, 22.0),
+            12.0,
+            Font::Medium,
+        );
+        engine_value.setTextColor(Some(&NSColor::secondaryLabelColor()));
 
         // Microphone row
         row_heading(
             view,
-            550.0,
+            548.0,
             "Microphone",
             Topic::Microphone,
             PICKER_X - ROW_TEXT_X,
         );
         let microphone = NSPopUpButton::new(mtm);
-        microphone.setFrame(frame(PICKER_X, 561.0, PICKER_WIDTH, 30.0));
+        microphone.setFrame(frame(PICKER_X, 559.0, PICKER_WIDTH, 30.0));
         microphone.setAccessibilityLabel(Some(&NSString::from_str("Preferred microphone")));
         unsafe {
             microphone.setTarget(Some(target));
@@ -560,7 +543,7 @@ impl SettingsViews {
         view.addSubview(&microphone);
         let input_status = row_detail(
             view,
-            frame(ROW_TEXT_X, 532.0, CONTENT - 46.0, 18.0),
+            frame(ROW_TEXT_X, 528.0, CONTENT - 46.0, 20.0),
             "Checking microphones…",
         );
 
@@ -614,7 +597,7 @@ impl SettingsViews {
         row_detail(
             view,
             frame(PANEL_TEXT_X, 344.0, PANEL_CONTROL_WIDTH, 24.0),
-            "Removes \"uh\"/\"um\" fillers and repetitions on Cohere Transcribe 2.",
+            "Removes \"uh\"/\"um\" fillers and repetitions automatically.",
         );
 
         // Sounds inset card
@@ -711,8 +694,7 @@ impl SettingsViews {
         status_message.setTextColor(Some(&NSColor::systemOrangeColor()));
 
         Self {
-            speech_model,
-            speech_model_status,
+            engine_value,
             microphone,
             input_status,
             paste,
@@ -729,14 +711,9 @@ impl SettingsViews {
     }
 
     fn render(&self, snapshot: &SettingsSnapshot, target: &PreferencesTarget) {
-        let model_idx = SpeechModel::ALL
-            .iter()
-            .position(|&m| m == snapshot.speech_model)
-            .unwrap_or(0);
-        self.speech_model.selectItemAtIndex(model_idx as isize);
-        let model_status_ns = NSString::from_str(&snapshot.speech_model_status);
-        self.speech_model_status.setStringValue(&model_status_ns);
-        self.speech_model_status.setToolTip(Some(&model_status_ns));
+        let engine_ns = NSString::from_str(&snapshot.engine_label);
+        self.engine_value.setStringValue(&engine_ns);
+        self.engine_value.setToolTip(Some(&engine_ns));
 
         // Update microphone picker only when device list or disconnected entry changes.
         let choices =
@@ -1125,20 +1102,17 @@ impl SetupViews {
             Some(RepairAction::DownloadModel) => (
                 "Prepare the speech model",
                 format!(
-                    "Download and verify the pinned {} speech weights before dictating.",
-                    snapshot.speech_model_label
+                    "Download and verify the pinned {MODEL_LABEL} speech weights before dictating."
                 ),
             ),
             Some(RepairAction::CancelDownload) => {
                 let msg = match snapshot.model_progress_fraction {
                     Some(pct) => format!(
-                        "Downloading {} weights ({pct}%)… Partial downloads are kept.",
-                        snapshot.speech_model_label
+                        "Downloading {MODEL_LABEL} weights ({pct}%)… Partial downloads are kept."
                     ),
-                    None => format!(
-                        "Downloading {} weights… Partial downloads are kept.",
-                        snapshot.speech_model_label
-                    ),
+                    None => {
+                        format!("Downloading {MODEL_LABEL} weights… Partial downloads are kept.")
+                    }
                 };
                 ("Preparing the speech model", msg)
             }
@@ -1450,14 +1424,13 @@ pub fn render_preferences_preview_suite<T>(
         default: Some(builtin_mic),
     };
     let settings_snap = SettingsSnapshot {
-        speech_model: SpeechModel::CohereTranscribe2,
-        speech_model_status: format!("Ready · {}", SpeechModel::CohereTranscribe2.status_label()),
+        engine_label: MODEL_LABEL.into(),
         inputs,
         selected_microphone: None,
         paste_enabled: true,
         remove_trailing_period: true,
         show_live_draft: true,
-        clean_transcript: false,
+        clean_transcript: true,
         sound_pack_index: 0,
         sound_pack_labels: SoundPack::ALL
             .iter()
@@ -1478,12 +1451,8 @@ pub fn render_preferences_preview_suite<T>(
         model_ready: true,
         model_downloading: false,
         model_progress_fraction: None,
-        speech_model_label: SpeechModel::CohereTranscribe2.label().into(),
-        model_status_text: format!("Ready — {}", SpeechModel::CohereTranscribe2.status_label()),
-        engine_status_text: format!(
-            "Warm — {} resident in Seatbelt sandbox",
-            SpeechModel::CohereTranscribe2.label()
-        ),
+        model_status_text: format!("Ready — {MODEL_STATUS_LABEL}"),
+        engine_status_text: format!("Warm — {MODEL_LABEL} resident in Seatbelt sandbox"),
         test_recording: false,
         test_transcript: String::new(),
         app_path_display: "~/Applications/Nemo.app".into(),
@@ -1520,9 +1489,8 @@ mod tests {
             model_ready: true,
             model_downloading: false,
             model_progress_fraction: None,
-            speech_model_label: SpeechModel::NemoFast.label().into(),
             model_status_text: "Ready".into(),
-            engine_status_text: "Nemo Twin Fast (4-bit cf036bb)".into(),
+            engine_status_text: MODEL_STATUS_LABEL.into(),
             test_recording: false,
             test_transcript: String::new(),
             app_path_display: "/Applications/Nemo.app".into(),
@@ -1565,7 +1533,6 @@ mod tests {
             model_ready: false,
             model_downloading: false,
             model_progress_fraction: None,
-            speech_model_label: SpeechModel::CohereTranscribe2.label().into(),
             model_status_text: "Not downloaded".into(),
             engine_status_text: "Idle".into(),
             test_recording: false,
@@ -1682,10 +1649,9 @@ mod tests {
     }
 
     #[test]
-    fn settings_snapshot_and_setup_snapshot_track_speech_model_and_clean_mode() {
+    fn settings_snapshot_tracks_cohere_engine_and_clean_mode() {
         let snap = SettingsSnapshot {
-            speech_model: SpeechModel::CohereTranscribe2,
-            speech_model_status: "Ready · Cohere Transcribe 2 (2B 48365bd)".into(),
+            engine_label: MODEL_LABEL.into(),
             inputs: Inputs::default(),
             selected_microphone: None,
             paste_enabled: true,
@@ -1700,17 +1666,11 @@ mod tests {
             keep_recent_recordings: false,
             status_message: String::new(),
         };
-        assert_eq!(snap.speech_model, SpeechModel::CohereTranscribe2);
+        assert_eq!(snap.engine_label, "Cohere Transcribe 2 (2B)");
         assert!(snap.clean_transcript);
-        assert_eq!(
-            PreferencesAction::SelectSpeechModel(SpeechModel::CohereTranscribe2),
-            PreferencesAction::SelectSpeechModel(snap.speech_model)
-        );
         assert_eq!(
             PreferencesAction::ToggleCleanTranscript(true),
             PreferencesAction::ToggleCleanTranscript(snap.clean_transcript)
         );
-        let setup = ready_setup();
-        assert_eq!(setup.speech_model_label, "Nemotron 3.5 Transcribe 30B");
     }
 }

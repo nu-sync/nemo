@@ -258,9 +258,15 @@ fn create_mock_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
 
     let model_dir = dir.path().join("model");
-    fs::create_dir_all(model_dir.join("nemo_mlx")).unwrap();
-    fs::write(model_dir.join("config.json"), b"{}").unwrap();
-    fs::write(model_dir.join("nemo_mlx/pipeline.py"), b"# mock").unwrap();
+    fs::create_dir_all(&model_dir).unwrap();
+    fs::write(
+        model_dir.join("config.json"),
+        br#"{"model_type":"cohere_asr_v2"}"#,
+    )
+    .unwrap();
+    fs::write(model_dir.join("model.safetensors"), b"mock-weights").unwrap();
+    fs::write(model_dir.join("tokenizer.json"), b"{}").unwrap();
+    fs::write(model_dir.join("processor_config.json"), b"{}").unwrap();
 
     (dir, script, model_dir)
 }
@@ -408,8 +414,7 @@ fn base_cfg(
         idle_unload,
         remove_trailing_period: true,
         paste_enabled: true,
-        clean_transcript: false,
-        speech_profile: "nemo-twin-fast".into(),
+        clean_transcript: true,
     }
 }
 
@@ -542,6 +547,17 @@ fn end_to_end_spsc_resample_uds_drafts_direct_worker_delivery_and_telemetry() {
         vec![Some("twin-engine-worker".to_owned())]
     );
 
+    // Clean shutdown reaps helper -> helpers == 0, and joins the worker thread so
+    // post-dispatch background telemetry has definitely been enqueued before flush.
+    let pid = ehandle.engine_pid().unwrap();
+    audio.shutdown();
+    engine.shutdown();
+    assert_eq!(ehandle.active_helpers(), 0);
+    assert!(
+        wait_until_dead(pid),
+        "engine child was not reaped on shutdown"
+    );
+
     // Verify background buffered telemetry flushed with 0600 perms and ZERO transcript leakage.
     telemetry.flush();
     let log_mode = fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
@@ -557,17 +573,10 @@ fn end_to_end_spsc_resample_uds_drafts_direct_worker_delivery_and_telemetry() {
     );
     assert!(log_text.contains("\"event\":\"delivery\""));
     assert!(log_text.contains("\"stop_to_dispatch_ms\""));
+    assert!(log_text.contains("\"speech_profile\":\"cohere-transcribe-2\""));
+    assert!(log_text.contains("\"clean_transcript\":true"));
 
-    // Clean shutdown reaps helper -> helpers == 0.
-    let pid = ehandle.engine_pid().unwrap();
-    audio.shutdown();
-    engine.shutdown();
     telemetry.shutdown();
-    assert_eq!(ehandle.active_helpers(), 0);
-    assert!(
-        wait_until_dead(pid),
-        "engine child was not reaped on shutdown"
-    );
 }
 
 #[test]
@@ -1435,7 +1444,6 @@ fn clean_mode_toggles_without_restart_and_model_switch_reaps_warm_helper() {
 
     // Switch model directory -> warm helper MUST be unloaded/reaped (`Fast.tla`: helpers <= 1).
     ehandle.send(EngineCmd::SetCleanTranscript(true));
-    ehandle.send(EngineCmd::SetSpeechProfile("cohere-transcribe-2".into()));
     ehandle.send(EngineCmd::SetModelDir(model_dir_b));
     assert!(matches!(
         ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),

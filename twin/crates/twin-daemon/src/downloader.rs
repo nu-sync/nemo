@@ -124,7 +124,7 @@ impl Downloader {
         Ok(())
     }
 
-    /// Run a download cycle for the default `nemo-fast` profile over the helper protocol.
+    /// Run a download cycle for the default `cohere-transcribe-2` profile over the helper protocol.
     pub fn download(&mut self, canceled: &AtomicBool) -> Result<()> {
         self.download_profile(PROFILE_NAME, canceled)
     }
@@ -374,11 +374,10 @@ mod tests {
     }
 
     #[test]
-    fn download_command_parser_accepts_default_and_cohere_profiles() {
-        assert_eq!(parse_download_command("download").unwrap(), "nemo-fast");
+    fn download_command_parser_accepts_default_and_cohere_profile() {
         assert_eq!(
-            parse_download_command("download nemo-fast").unwrap(),
-            "nemo-fast"
+            parse_download_command("download").unwrap(),
+            "cohere-transcribe-2"
         );
         assert_eq!(
             parse_download_command("download cohere-transcribe-2").unwrap(),

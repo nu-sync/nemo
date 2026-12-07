@@ -1,54 +1,62 @@
 use std::{
     io::{self, BufRead, Write},
+    process::{Command, Stdio},
     sync::atomic::AtomicBool,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use twin_daemon::delivery::{
+    DeliveryOutcome, DeliverySink, LastDictation, MacOsDeliverySink, can_post_events,
+    deliver_transcript, frontmost_app_name, is_accessibility_trusted,
 };
 
-#[allow(dead_code)]
-mod output {
-    include!(env!("NEMO_OUTPUT_SOURCE"));
-
-    pub fn baseline(text: &str) -> anyhow::Result<()> {
-        use std::io::Write;
-        let mut child = Command::new("/usr/bin/pbcopy")
-            .stdin(Stdio::piped())
-            .spawn()?;
-        child.stdin.take().unwrap().write_all(text.as_bytes())?;
-        anyhow::ensure!(child.wait()?.success(), "pbcopy failed");
-        thread::sleep(std::time::Duration::from_millis(100));
-        post_paste(true, &AtomicBool::new(false))
-    }
+fn baseline(text: &str, sink: &MacOsDeliverySink) -> anyhow::Result<()> {
+    let mut child = Command::new("/usr/bin/pbcopy")
+        .stdin(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().unwrap().write_all(text.as_bytes())?;
+    anyhow::ensure!(child.wait()?.success(), "pbcopy failed");
+    thread::sleep(Duration::from_millis(100));
+    sink.post_paste(&AtomicBool::new(false))?;
+    Ok(())
 }
 
 fn main() -> anyhow::Result<()> {
     anyhow::ensure!(
-        output::trusted() && output::can_post_events(),
+        is_accessibility_trusted() && can_post_events(),
         "Existing Accessibility permission required"
     );
+    let sink = MacOsDeliverySink;
+    let last_dictation = LastDictation::default();
     for line in io::stdin().lock().lines() {
         let line = line?;
         let (variant, text) = line
             .split_once('\t')
             .ok_or_else(|| anyhow::anyhow!("variant and fixture required"))?;
         anyhow::ensure!(
-            output::frontmost_app() == "Nemo Delivery Check",
+            frontmost_app_name() == "Nemo Delivery Check",
             "Scratch target lost foreground focus"
         );
         let unix_seconds = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
         let started = Instant::now();
         let canceled = AtomicBool::new(variant == "canceled");
-        let result = if variant == "baseline" {
-            output::baseline(text)
+        if variant == "baseline" {
+            baseline(text, &sink)?;
         } else {
-            output::deliver(text, variant != "copy", &canceled)
-        };
-        if variant == "canceled" {
-            anyhow::ensure!(
-                result.unwrap_err().to_string() == "Canceled",
-                "Cancellation was not honored"
-            );
-        } else {
-            result?;
+            let outcome = deliver_transcript(
+                text,
+                false,
+                variant != "copy",
+                &canceled,
+                &sink,
+                &last_dictation,
+            )?;
+            if variant == "canceled" {
+                anyhow::ensure!(
+                    outcome == DeliveryOutcome::CanceledBeforeCopy,
+                    "Cancellation was not honored: {outcome:?}"
+                );
+            }
         }
         println!(
             "{}",

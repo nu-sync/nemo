@@ -2,20 +2,14 @@
 
 ## Unreleased
 
-- Promote the new native macOS dictation daemon and streaming MLX engine (`twin/`) to the default `Nemo.app` built and installed by `cargo xtask`.
-- Update source installation and upgrade documentation for `cargo xtask setup`, `cargo xtask install`, and `cargo xtask upgrade`, and sync the locked `uv` runtime automatically during `cargo xtask install`.
-- Make [Nemo Fast](docs/nemo-fast.md) the preferred speech engine for new installs. It drafts locally while you speak and checks the complete recording at Stop.
-- Preserve existing selections. MLX Audio, Rust/Metal and the built-in engine remain available as deprecated options. No model is removed.
-
-- Show a native recording and transcription indicator above the Dock.
-- Build, package, install, and check Nemo through a Rust Cargo workspace and `cargo xtask`.
-- Share packaging and guarded installation between local development and Cargo bootstrap.
-- Report the running daemon's executable fingerprint for post-install confirmation.
-- Keep the model loaded, and the selected engine selected, after a dictation with no speech.
-- Keep the model loaded through a dictation longer than the idle timeout, and when canceling while audio is finishing or text is being pasted.
-- Canceling during the launch preload no longer makes Nemo fall back to the included engine.
-- Log events carry a timestamp, the app version and build, a dictation ID, and the reason for a failure; each dictation ends with one `dictation` event naming its outcome.
-- `scripts/telemetry-report.py` joins log events by dictation and summarizes outcomes, failure reasons and timings.
+- Switch Nemo exclusively to **Cohere Transcribe 2 (2B)** (`CohereLabs/cohere-transcribe-2.0`, Apache 2.0) on the streaming MLX engine (`twin/engine/`), cutting model download size from ~19.5 GB to **4.3 GB**, peak RAM by **74.5%** (`19.20 -> 4.89 GiB`, enabling 16 GB+ Macs), preview GPU work by **53.5%**, and LibriSpeech-150 WER from `2.40%` to `2.03%`.
+- Enable **Clean transcript** (`FLAG_CLEAN_MODE`) by default to remove `"uh"`/`"um"` fillers and repeated words, with zero-restart live toggling in Settings (`Clean transcript`) or via `set-clean on|off` / `--verbatim`.
+- Add `nemo quit --if-idle` safe-quit support to `twin-daemon` and offscreen `nemo preview-preferences` PNG rendering for Settings and Setup & Repair visual verification.
+- Remove the retired Nemotron 30B engine, legacy v1 `nemo-dictate` app (`src/`, `scripts/nemo_fast/`, `--legacy` flags), and legacy model manifest entries; bundle `Cohere-Transcribe-2-Apache-2.0.txt` in `Nemo.app`.
+- Document the next Stop-latency optimization ([cached left-prefix + trailing-overlap encoder windowing](docs/next-optimization-encoder-windowing.md)) alongside full M5 Max benchmarks ([Cohere Transcribe 2 engine & benchmarks](docs/cohere-transcribe-2-prototype.md)).
+- Promote the native macOS dictation daemon and streaming MLX engine (`twin/`) to the official `Nemo.app` built and installed by `cargo xtask`, syncing the locked `uv` runtime automatically during `cargo xtask install`.
+- Show a native recording and transcription indicator above the Dock with upward-growing live drafts.
+- Log structured JSON events (`daemon.log`) carrying timestamps, app build, dictation ID, speech profile, and timings without recording transcript text; summarize with `scripts/telemetry-report.py`.
 
 ## 0.2.0
 

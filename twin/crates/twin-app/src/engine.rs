@@ -288,31 +288,28 @@ pub fn check_model_dir(dir: &Path) -> Result<()> {
         "missing config.json in {}",
         dir.display()
     );
-    let is_cohere = fs::read_to_string(&config_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|v| {
-            v.get("model_type")
-                .and_then(|m| m.as_str())
-                .map(str::to_owned)
-        })
-        .is_some_and(|model_type| model_type == "cohere_asr_v2");
-    if is_cohere {
-        for required in [
-            "model.safetensors",
-            "tokenizer.json",
-            "processor_config.json",
-        ] {
-            ensure!(
-                dir.join(required).is_file(),
-                "missing {required} in {}",
-                dir.display()
-            );
-        }
-    } else {
+    let config_raw = fs::read_to_string(&config_path)
+        .with_context(|| format!("read {}", config_path.display()))?;
+    let config_json: serde_json::Value = serde_json::from_str(&config_raw)
+        .with_context(|| format!("parse {}", config_path.display()))?;
+    let model_type = config_json
+        .get("model_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    ensure!(
+        model_type == "cohere_asr_v2",
+        "unsupported model_type {:?} in {} (expected \"cohere_asr_v2\")",
+        model_type,
+        config_path.display()
+    );
+    for required in [
+        "model.safetensors",
+        "tokenizer.json",
+        "processor_config.json",
+    ] {
         ensure!(
-            dir.join("nemo_mlx/pipeline.py").is_file(),
-            "missing nemo_mlx/pipeline.py in {}",
+            dir.join(required).is_file(),
+            "missing {required} in {}",
             dir.display()
         );
     }
@@ -324,14 +321,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn check_model_dir_validates_both_nemotron_and_cohere_v2() {
+    fn check_model_dir_validates_cohere_v2_and_rejects_other_models() {
         let tmp = tempfile::tempdir().unwrap();
-        let nemo = tmp.path().join("nemo");
-        fs::create_dir_all(nemo.join("nemo_mlx")).unwrap();
-        fs::write(nemo.join("config.json"), b"{}").unwrap();
-        assert!(check_model_dir(&nemo).is_err());
-        fs::write(nemo.join("nemo_mlx/pipeline.py"), b"# ok").unwrap();
-        assert!(check_model_dir(&nemo).is_ok());
+        let invalid = tmp.path().join("other");
+        fs::create_dir_all(&invalid).unwrap();
+        fs::write(invalid.join("config.json"), b"{}").unwrap();
+        assert!(check_model_dir(&invalid).is_err());
 
         let cohere = tmp.path().join("cohere");
         fs::create_dir_all(&cohere).unwrap();
@@ -343,6 +338,7 @@ mod tests {
         assert!(check_model_dir(&cohere).is_err());
         fs::write(cohere.join("model.safetensors"), b"weights").unwrap();
         fs::write(cohere.join("tokenizer.json"), b"{}").unwrap();
+        assert!(check_model_dir(&cohere).is_err());
         fs::write(cohere.join("processor_config.json"), b"{}").unwrap();
         assert!(check_model_dir(&cohere).is_ok());
     }

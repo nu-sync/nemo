@@ -4,7 +4,7 @@
 //! Zero idle CPU wakeups: the accept thread sleeps in `poll(2)` on the non-blocking
 //! `UnixListener` plus a POSIX self-pipe awakened only on `Drop`.
 
-use crate::{settings::SpeechModel, state::Activity};
+use crate::state::Activity;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -65,7 +65,7 @@ pub enum ControlCommand {
     Setup,
     Menu,
     Quit,
-    SetModel(SpeechModel),
+    QuitIfIdle,
     SetClean(bool),
     UpgradeStatus { deferred: bool },
     Unknown(String),
@@ -97,10 +97,9 @@ impl ControlCommand {
             (Some("setup"), None, None) => Self::Setup,
             (Some("menu"), None, None) => Self::Menu,
             (Some("quit"), None, None) => Self::Quit,
-            (Some("set-model"), Some(profile), None) => match SpeechModel::parse_profile(profile) {
-                Ok(model) => Self::SetModel(model),
-                Err(_) => Self::Unknown(trimmed.to_owned()),
-            },
+            (Some("quit-idle"), None, None) | (Some("quit"), Some("--if-idle"), None) => {
+                Self::QuitIfIdle
+            }
             (Some("set-clean"), Some(flag), None) => match flag {
                 "on" | "true" | "1" => Self::SetClean(true),
                 "off" | "false" | "0" => Self::SetClean(false),
@@ -458,12 +457,12 @@ mod tests {
         assert_eq!(ControlCommand::parse("menu"), ControlCommand::Menu);
         assert_eq!(ControlCommand::parse("quit"), ControlCommand::Quit);
         assert_eq!(
-            ControlCommand::parse("set-model cohere-transcribe-2"),
-            ControlCommand::SetModel(SpeechModel::CohereTranscribe2)
+            ControlCommand::parse("quit-idle"),
+            ControlCommand::QuitIfIdle
         );
         assert_eq!(
-            ControlCommand::parse("set-model nemo-fast"),
-            ControlCommand::SetModel(SpeechModel::NemoFast)
+            ControlCommand::parse("quit --if-idle"),
+            ControlCommand::QuitIfIdle
         );
         assert_eq!(
             ControlCommand::parse("set-clean on"),
@@ -599,6 +598,8 @@ mod tests {
             "deferred-ok"
         );
         assert_eq!(send(tmp.path(), "start").unwrap(), "accepted");
+        assert_eq!(send(tmp.path(), "quit-idle").unwrap(), "accepted");
+        assert_eq!(send(tmp.path(), "quit --if-idle").unwrap(), "accepted");
         assert_eq!(send(tmp.path(), "nonsense").unwrap(), "unknown command");
 
         // Drop stops accept thread cleanly and removes control.sock, releasing the lock.

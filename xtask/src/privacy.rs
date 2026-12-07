@@ -186,7 +186,7 @@ mod tests {
             assert!(validate_path(Path::new(path)).is_err(), "{path}");
         }
         for path in [
-            "src/main.rs",
+            "twin/crates/twin-daemon/src/main.rs",
             "docs/performance.md",
             "assets/sounds/handy-marimba-start.wav",
             "assets/sounds/handy-marimba-stop.wav",

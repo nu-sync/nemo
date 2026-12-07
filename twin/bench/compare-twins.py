@@ -1,6 +1,6 @@
-"""Side-by-side A/B benchmark harness comparing Nemo v1 (installed Nemo.app) vs Nemo Twin (v2).
+"""Side-by-side A/B benchmark harness comparing an installed Nemo.app vs a candidate `nemo-twin` build.
 
-Both arms share the EXACT same read-only PR #65 4-bit model directory (`cf036bb`),
+Both arms share the EXACT same read-only Cohere Transcribe 2 (2B) model directory (`48365bd`),
 replay identical 48 kHz mono PCM16 WAV files at speaking pace in configurable arm orders
 (`v1-v2`, `v2-v1`, `abba` counterbalanced split, `rotated` 2-round, or `v2-only`), and report:
 - paired Stop-to-text p50/p95/p99 + paired bootstrap 95% CIs,
@@ -909,8 +909,7 @@ def run_v2_arm(
     cases: list[BenchCase],
     timeout: int,
     *,
-    no_fusions: bool = False,
-    mtp_k: int | None = None,
+    verbatim: bool = False,
     privacy_hash_only: bool = False,
     omit_raw_text: bool = False,
     run_tag: str = "v2",
@@ -925,10 +924,8 @@ def run_v2_arm(
         "--model-dir",
         str(model_rev_dir.resolve()),
     ]
-    if no_fusions:
-        cmd.append("--no-fusions")
-    if mtp_k is not None:
-        cmd.extend(["--mtp-k", str(mtp_k)])
+    if verbatim:
+        cmd.append("--verbatim")
     cmd.extend(str(c.path) for c in visits)
 
     replies, _stderr_text, energy, mem = _run_streaming_arm_process(
@@ -1339,7 +1336,7 @@ def main():
     )
     parser.add_argument(
         "--model-rev",
-        default="cf036bb858c3cfd47a2b82a5bf2ca760cfef6824",
+        default="48365bd792a8542f8a833ee468c261106a9dc80d",
     )
     parser.add_argument(
         "--suite",
@@ -1368,8 +1365,7 @@ def main():
         default="v1-v2",
     )
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--no-fusions", action="store_true")
-    parser.add_argument("--mtp-k", type=int, default=None)
+    parser.add_argument("--verbatim", action="store_true")
     parser.add_argument("--bootstrap-iters", type=int, default=10_000)
     args = parser.parse_args()
 
@@ -1444,8 +1440,7 @@ def main():
                 warmup,
                 block_cases,
                 t_out,
-                no_fusions=args.no_fusions,
-                mtp_k=args.mtp_k,
+                verbatim=args.verbatim,
                 privacy_hash_only=privacy_hash_only,
                 omit_raw_text=omit_raw_text,
                 run_tag=tag,

@@ -1,9 +1,0 @@
-#!/bin/sh
-# Keep this checkout's experimental settings and daemon socket separate from
-# the installed Nemo, including when invoking a CLI command from another folder.
-set -eu
-root=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
-export NEMO_APP_PATH="$root/dist/Nemo.app"
-export NEMO_DATA_DIR="$root/dist/nemo-fast-data"
-if [ "$#" -eq 0 ]; then set -- run; fi
-exec "$NEMO_APP_PATH/Contents/MacOS/nemo" "$@"

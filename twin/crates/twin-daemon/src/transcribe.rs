@@ -748,12 +748,12 @@ srv.close()
     fn transcribe_command_clears_env_and_applies_seatbelt() {
         let cfg = TranscribeConfig {
             engine_cmd: PathBuf::from("/runtime/twin-engine"),
-            model_dir: PathBuf::from("/models/cf036bb"),
+            model_dir: PathBuf::from("/models/48365bd"),
             data_dir: PathBuf::from("/tmp/data"),
             sandbox: true,
             remove_trailing_period: true,
-            clean_transcript: false,
-            extra_env: vec![("NEMO_TWIN_FUSIONS".into(), "0".into())],
+            clean_transcript: true,
+            extra_env: vec![("NEMO_COHERE_DECODER_Q8".into(), "1".into())],
         };
         let cmd = build_transcribe_command(&cfg, Path::new("/tmp/run/engine.sock"));
         assert_eq!(cmd.get_program(), "/usr/bin/sandbox-exec");
@@ -770,7 +770,11 @@ srv.close()
             assert!(
                 matches!(
                     k.as_str(),
-                    "PATH" | "HOME" | "UV_CACHE_DIR" | "NEMO_TWIN_PYTHON" | "NEMO_TWIN_FUSIONS"
+                    "PATH"
+                        | "HOME"
+                        | "UV_CACHE_DIR"
+                        | "NEMO_TWIN_PYTHON"
+                        | "NEMO_COHERE_DECODER_Q8"
                 ),
                 "unexpected env var leaked: {k}"
             );
