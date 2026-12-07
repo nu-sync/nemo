@@ -1,0 +1,1277 @@
+//! End-to-end mock-UDS integration tests for `twin-daemon` (Milestone 1).
+//!
+//! Exercises the real Rust binary protocol (`NTM2`), lock-free SPSC ring, 48->16 kHz
+//! Accelerate vDSP FIR resampler, persistent `AudioWorker`, persistent `EngineWorker`,
+//! fail-closed Seatbelt `sandbox-exec` confinement, direct-from-worker delivery,
+//! background buffered JSON telemetry, cancellation/reaping (`Fast.tla`), and idle
+//! auto-unload — using a lightweight stdlib Python mock UDS server (ZERO GPU/MLX!).
+
+use anyhow::Result;
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use twin_audio::spsc::Producer;
+use twin_daemon::{
+    audio_devices::Microphone,
+    capture::{AudioEvent, AudioWorker, CaptureBackend, LiveStream, rt_push_interleaved},
+    delivery::{DeliveryOutcome, DeliverySink, DryRunDeliverySink, LastDictation},
+    engine_worker::{EngineCmd, EngineEvent, EngineWorker, EngineWorkerConfig},
+    telemetry::Telemetry,
+};
+
+const MOCK_ENGINE_PY: &str = r#"#!/usr/bin/env python3
+import argparse
+import os
+import signal
+import socket
+import struct
+import sys
+import time
+import zlib
+
+MAGIC = b"NTM2"
+HEADER = struct.Struct("<4sBBHII")
+METRICS = struct.Struct("<7fIIBB2xII")
+
+OP_AUDIO_16K = 0x01
+OP_STOP_TAIL = 0x02
+OP_CANCEL = 0x03
+OP_DRAFT_EVENT = 0x04
+OP_FINAL_TEXT = 0x05
+OP_NEED_FULL = 0x06
+OP_FULL_AUDIO = 0x07
+OP_ACK = 0x08
+OP_ERROR = 0x09
+OP_UNLOAD = 0x0A
+OP_PING = 0x0B
+
+FLAG_WANT_DRAFT = 1 << 0
+
+
+def recv_exact(conn, n):
+    if n == 0:
+        return b""
+    buf = bytearray(n)
+    view = memoryview(buf)
+    got = 0
+    while got < n:
+        r = conn.recv_into(view[got:])
+        if r == 0:
+            if got == 0:
+                return None
+            raise EOFError("truncated frame")
+        got += r
+    return bytes(buf)
+
+
+def read_frame(conn):
+    hdr = recv_exact(conn, HEADER.size)
+    if hdr is None:
+        return None
+    magic, op, flags, _res, sid, plen = HEADER.unpack(hdr)
+    assert magic == MAGIC, f"bad magic {magic!r}"
+    payload = recv_exact(conn, plen)
+    if payload is None:
+        raise EOFError("truncated payload")
+    return op, flags, sid, payload
+
+
+def write_frame(conn, op, flags, sid, payload=b""):
+    hdr = HEADER.pack(MAGIC, op, flags, 0, sid, len(payload))
+    conn.sendall(hdr + payload)
+
+
+def encode_final(text, total_samples, streamed=1):
+    raw = text.encode("utf-8")
+    metrics = METRICS.pack(
+        1.2, 0.4, 3.1, 0.2, 4.9, 10.0, 128.0,
+        3, 1, 1, streamed, max(1, len(text.split())), total_samples,
+    )
+    return struct.pack("<I", len(raw)) + raw + metrics
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model-dir", required=True)
+    ap.add_argument("--socket", required=True)
+    args = ap.parse_args()
+
+    if os.environ.get("MOCK_HANG_READY") == "1":
+        # Stay blocked before READY so parent cancel must killpg + reap.
+        time.sleep(60)
+        return
+
+    net_status = "unprobed"
+    if os.environ.get("MOCK_PROBE_NET") == "1":
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(1.0)
+        try:
+            s.connect(("1.1.1.1", 443))
+            net_status = "net_allowed"
+        except PermissionError:
+            net_status = "net_denied"
+        except OSError as e:
+            net_status = f"net_err_{e.errno}"
+        finally:
+            s.close()
+
+    sock_path = args.socket
+    if os.path.exists(sock_path):
+        os.unlink(sock_path)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(sock_path)
+    os.chmod(sock_path, 0o600)
+    srv.listen(4)
+
+    stop_flag = False
+    def _on_sig(_s, _f):
+        nonlocal stop_flag
+        stop_flag = True
+        try:
+            srv.close()
+        except OSError:
+            pass
+    signal.signal(signal.SIGTERM, _on_sig)
+    signal.signal(signal.SIGINT, _on_sig)
+
+    sys.stdout.write("READY\n")
+    sys.stdout.flush()
+
+    force_need_full = os.environ.get("MOCK_FORCE_NEED_FULL") == "1"
+    final_delay = float(os.environ.get("MOCK_FINAL_DELAY_SECS", "0"))
+    final_text = os.environ.get("MOCK_FINAL_TEXT", "Move the review to Thursday at three.")
+    if os.environ.get("MOCK_PROBE_NET") == "1":
+        final_text = net_status
+    elif os.environ.get("MOCK_PROBE_ENV") == "1":
+        import shutil
+        leaked = "CARGO_MANIFEST_DIR" in os.environ
+        path_val = os.environ.get("PATH", "")
+        has_uv = shutil.which("uv") is not None
+        final_text = f"leaked={int(leaked)};uv={int(has_uv)};path={path_val}"
+
+    sessions = {}
+    need_full_sent = set()
+
+    try:
+        while not stop_flag:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                break
+            with conn:
+                while not stop_flag:
+                    frame = read_frame(conn)
+                    if frame is None:
+                        break
+                    op, flags, sid, payload = frame
+                    if op == OP_AUDIO_16K:
+                        (offset,) = struct.unpack_from("<Q", payload, 0)
+                        pcm_bytes = payload[8:]
+                        buf = sessions.setdefault(sid, bytearray())
+                        if offset * 4 == len(buf):
+                            buf.extend(pcm_bytes)
+                        if flags & FLAG_WANT_DRAFT:
+                            rev = len(buf) // 3200
+                            draft = f"Draft rev {rev}"
+                            write_frame(
+                                conn,
+                                OP_DRAFT_EVENT,
+                                0,
+                                sid,
+                                struct.pack("<I", rev) + draft.encode("utf-8"),
+                            )
+                    elif op == OP_STOP_TAIL:
+                        total, expected_crc = struct.unpack_from("<QI", payload, 0)
+                        tail_bytes = payload[12:]
+                        buf = sessions.get(sid, bytearray())
+                        buf.extend(tail_bytes)
+                        actual_crc = zlib.crc32(buf) & 0xFFFFFFFF
+                        if (force_need_full and sid not in need_full_sent) or len(buf) != total * 4 or actual_crc != expected_crc:
+                            need_full_sent.add(sid)
+                            write_frame(conn, OP_NEED_FULL, 0, sid)
+                        else:
+                            if final_delay > 0:
+                                time.sleep(final_delay)
+                            sessions.pop(sid, None)
+                            write_frame(conn, OP_FINAL_TEXT, 0, sid, encode_final(final_text, total, streamed=1))
+                    elif op == OP_FULL_AUDIO:
+                        total, expected_crc = struct.unpack_from("<QI", payload, 0)
+                        full_bytes = payload[12:]
+                        actual_crc = zlib.crc32(full_bytes) & 0xFFFFFFFF
+                        if len(full_bytes) != total * 4 or actual_crc != expected_crc:
+                            write_frame(conn, OP_ERROR, 0, sid, b"CRC mismatch on FullAudio")
+                        else:
+                            if final_delay > 0:
+                                time.sleep(final_delay)
+                            sessions.pop(sid, None)
+                            write_frame(conn, OP_FINAL_TEXT, 0, sid, encode_final(final_text, total, streamed=0))
+                    elif op == OP_CANCEL:
+                        sessions.pop(sid, None)
+                        write_frame(conn, OP_ACK, 0, sid)
+                    elif op == OP_PING:
+                        write_frame(conn, OP_ACK, 0, sid)
+                    elif op == OP_UNLOAD:
+                        write_frame(conn, OP_ACK, 0, sid)
+                        stop_flag = True
+                        break
+    finally:
+        try:
+            srv.close()
+        except OSError:
+            pass
+        if os.path.exists(sock_path):
+            try:
+                os.unlink(sock_path)
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    main()
+"#;
+
+fn create_mock_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("mock-engine.py");
+    fs::write(&script, MOCK_ENGINE_PY).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let model_dir = dir.path().join("model");
+    fs::create_dir_all(model_dir.join("nemo_mlx")).unwrap();
+    fs::write(model_dir.join("config.json"), b"{}").unwrap();
+    fs::write(model_dir.join("nemo_mlx/pipeline.py"), b"# mock").unwrap();
+
+    (dir, script, model_dir)
+}
+
+/// Synthetic lock-free capture backend pushing 48 kHz stereo audio through `rt_push_interleaved`
+/// into `twin_audio::spsc::Producer<f32>` just like CoreAudio `cpal`.
+struct SyntheticCapture {
+    sample_rate: u32,
+    channels: usize,
+    amplitude: f32,
+    total_frames: usize,
+    chunk_frames: usize,
+    chunk_interval: Duration,
+}
+
+impl CaptureBackend for SyntheticCapture {
+    fn open(
+        &self,
+        _selected: Option<&Microphone>,
+        producer: Producer<f32>,
+        active: Arc<AtomicBool>,
+        dropped: Arc<AtomicU64>,
+        _stream_error: Arc<AtomicBool>,
+    ) -> Result<LiveStream> {
+        let stop_feeder = Arc::new(AtomicBool::new(false));
+        let stop_feeder_bg = Arc::clone(&stop_feeder);
+        let sr = self.sample_rate;
+        let ch = self.channels;
+        let amp = self.amplitude;
+        let total = self.total_frames;
+        let chunk = self.chunk_frames;
+        let interval = self.chunk_interval;
+
+        let handle = thread::spawn(move || {
+            let mut pushed = 0usize;
+            let mut buf = vec![0.0f32; chunk * ch];
+            while pushed < total && !stop_feeder_bg.load(Ordering::Acquire) {
+                let n = (total - pushed).min(chunk);
+                for i in 0..n {
+                    let t = (pushed + i) as f32 / sr as f32;
+                    let sample = amp * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+                    for c in 0..ch {
+                        buf[i * ch + c] = sample;
+                    }
+                }
+                rt_push_interleaved(&buf[..n * ch], ch, &active, &producer, &dropped);
+                pushed += n;
+                if !interval.is_zero() {
+                    thread::sleep(interval);
+                }
+            }
+        });
+
+        struct FeederGuard {
+            stop: Arc<AtomicBool>,
+            handle: Option<thread::JoinHandle<()>>,
+        }
+        impl Drop for FeederGuard {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+
+        Ok(LiveStream {
+            sample_rate: sr,
+            microphone: Microphone {
+                id: "CoreAudio:mock-mic".into(),
+                name: "Mock Mic".into(),
+            },
+            _guard: Box::new(FeederGuard {
+                stop: stop_feeder,
+                handle: Some(handle),
+            }),
+        })
+    }
+}
+
+/// Delivery sink wrapper that also records WHICH thread performed clipboard & paste dispatch,
+/// proving direct-from-worker execution (zero AppKit runloop bounce, zero ephemeral spawns).
+struct ThreadRecordingSink {
+    inner: DryRunDeliverySink,
+    copy_threads: Mutex<Vec<Option<String>>>,
+    paste_threads: Mutex<Vec<Option<String>>>,
+}
+
+impl ThreadRecordingSink {
+    fn new(trusted: bool) -> Self {
+        Self {
+            inner: DryRunDeliverySink::new(trusted),
+            copy_threads: Mutex::new(Vec::new()),
+            paste_threads: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl DeliverySink for ThreadRecordingSink {
+    fn copy_to_clipboard(&self, text: &str) -> Result<()> {
+        self.copy_threads
+            .lock()
+            .unwrap()
+            .push(thread::current().name().map(str::to_owned));
+        self.inner.copy_to_clipboard(text)
+    }
+
+    fn can_paste(&self) -> bool {
+        self.inner.can_paste()
+    }
+
+    fn post_paste(&self, canceled: &AtomicBool) -> Result<bool> {
+        self.paste_threads
+            .lock()
+            .unwrap()
+            .push(thread::current().name().map(str::to_owned));
+        self.inner.post_paste(canceled)
+    }
+}
+
+fn wait_until_dead(pid: u32) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+fn base_cfg(
+    script: &Path,
+    model_dir: &Path,
+    sandbox: bool,
+    extra_env: Vec<(String, String)>,
+    idle_unload: Duration,
+) -> EngineWorkerConfig {
+    EngineWorkerConfig {
+        engine_cmd: script.to_path_buf(),
+        model_dir: model_dir.to_path_buf(),
+        sandbox,
+        extra_env,
+        idle_unload,
+        remove_trailing_period: true,
+        paste_enabled: true,
+    }
+}
+
+#[test]
+fn end_to_end_spsc_resample_uds_drafts_direct_worker_delivery_and_telemetry() {
+    let (_tmp, script, model_dir) = create_mock_fixture();
+    let log_path = _tmp.path().join("NemoTwin/daemon.log");
+    let telemetry = Telemetry::start(Some(&log_path), false, Some("abc123456789".into())).unwrap();
+
+    let sink = Arc::new(ThreadRecordingSink::new(true));
+    let last = LastDictation::default();
+    let (ev_tx, ev_rx) = mpsc::channel::<EngineEvent>();
+    let (aev_tx, aev_rx) = mpsc::channel::<AudioEvent>();
+
+    let mut engine = EngineWorker::spawn(
+        base_cfg(&script, &model_dir, true, vec![], Duration::from_secs(60)),
+        Arc::clone(&sink) as Arc<dyn DeliverySink>,
+        last.clone(),
+        telemetry.clone(),
+        Arc::new(move |ev| {
+            let _ = ev_tx.send(ev);
+        }),
+    )
+    .unwrap();
+    let ehandle = engine.handle();
+
+    // 0.35 s @ 48 kHz stereo -> enough for multiple 50 ms AUDIO_16K deltas + drafts.
+    let capture = Arc::new(SyntheticCapture {
+        sample_rate: 48_000,
+        channels: 2,
+        amplitude: 0.4,
+        total_frames: 48_000 * 35 / 100,
+        chunk_frames: 960, // 20 ms
+        chunk_interval: Duration::from_millis(12),
+    });
+
+    let mut audio = AudioWorker::spawn(
+        capture,
+        ehandle.clone(),
+        telemetry.clone(),
+        Arc::new(move |ev| {
+            let _ = aev_tx.send(ev);
+        }),
+    )
+    .unwrap();
+
+    let canceled = Arc::new(AtomicBool::new(false));
+    audio.start(1, None, true, Arc::clone(&canceled));
+
+    match aev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+        AudioEvent::Started {
+            session_id,
+            sample_rate,
+            ..
+        } => {
+            assert_eq!(session_id, 1);
+            assert_eq!(sample_rate, 48_000);
+        }
+        other => panic!("expected AudioEvent::Started, got {other:?}"),
+    }
+
+    // Let SPSC stream several 50 ms deltas + drafts before pressing Stop.
+    thread::sleep(Duration::from_millis(260));
+    audio.stop(1, Instant::now());
+
+    let mut saw_draft = false;
+    let mut delivered = None;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match ev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            EngineEvent::Draft {
+                session_id, text, ..
+            } => {
+                assert_eq!(session_id, 1);
+                assert!(text.starts_with("Draft rev "));
+                saw_draft = true;
+            }
+            EngineEvent::Delivered {
+                session_id,
+                outcome,
+                stop_to_dispatch_ms,
+                metrics,
+                ..
+            } => {
+                assert_eq!(session_id, 1);
+                assert_eq!(outcome, DeliveryOutcome::Pasted);
+                assert!(stop_to_dispatch_ms >= 0.0);
+                assert_eq!(metrics.streamed, 1);
+                delivered = Some(outcome);
+                break;
+            }
+            EngineEvent::Loaded { .. } => {}
+            other => panic!("unexpected engine event: {other:?}"),
+        }
+    }
+
+    assert!(delivered.is_some(), "did not receive EngineEvent::Delivered");
+    assert!(saw_draft, "expected live DraftEvent during streaming");
+    assert_eq!(ehandle.active_helpers(), 1, "helpers must equal 1 while warm");
+
+    // Verify exact formatted final text was copied & pasted ONCE (drafts NEVER pasted!).
+    assert_eq!(
+        sink.inner.copied(),
+        vec!["Move the review to Thursday at three"]
+    );
+    assert_eq!(
+        sink.inner.pasted(),
+        vec!["Move the review to Thursday at three"]
+    );
+    assert_eq!(
+        last.get().as_deref(),
+        Some("Move the review to Thursday at three")
+    );
+
+    // Verify ZERO AppKit runloop bounce & ZERO ephemeral thread spawn: delivery ran directly
+    // on the persistent `twin-engine-worker` thread!
+    assert_eq!(
+        *sink.copy_threads.lock().unwrap(),
+        vec![Some("twin-engine-worker".to_owned())]
+    );
+    assert_eq!(
+        *sink.paste_threads.lock().unwrap(),
+        vec![Some("twin-engine-worker".to_owned())]
+    );
+
+    // Verify background buffered telemetry flushed with 0600 perms and ZERO transcript leakage.
+    telemetry.flush();
+    let log_mode = fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(log_mode, 0o600);
+    let log_text = fs::read_to_string(&log_path).unwrap();
+    assert!(!log_text.contains("Thursday"), "transcript leaked into telemetry!");
+    assert!(!log_text.contains("Draft rev"), "draft leaked into telemetry!");
+    assert!(log_text.contains("\"event\":\"delivery\""));
+    assert!(log_text.contains("\"stop_to_dispatch_ms\""));
+
+    // Clean shutdown reaps helper -> helpers == 0.
+    let pid = ehandle.engine_pid().unwrap();
+    audio.shutdown();
+    engine.shutdown();
+    telemetry.shutdown();
+    assert_eq!(ehandle.active_helpers(), 0);
+    assert!(wait_until_dead(pid), "engine child was not reaped on shutdown");
+}
+
+#[test]
+fn need_full_crc_recovery_end_to_end() {
+    let (_tmp, script, model_dir) = create_mock_fixture();
+    let sink = Arc::new(DryRunDeliverySink::new(true));
+    let last = LastDictation::default();
+    let (ev_tx, ev_rx) = mpsc::channel();
+    let (aev_tx, aev_rx) = mpsc::channel();
+
+    let mut engine = EngineWorker::spawn(
+        base_cfg(
+            &script,
+            &model_dir,
+            false,
+            vec![
+                ("MOCK_FORCE_NEED_FULL".into(), "1".into()),
+                ("MOCK_FINAL_TEXT".into(), "Recovered full audio.".into()),
+            ],
+            Duration::from_secs(60),
+        ),
+        Arc::clone(&sink) as Arc<dyn DeliverySink>,
+        last.clone(),
+        Telemetry::noop(),
+        Arc::new(move |ev| {
+            let _ = ev_tx.send(ev);
+        }),
+    )
+    .unwrap();
+
+    let capture = Arc::new(SyntheticCapture {
+        sample_rate: 48_000,
+        channels: 1,
+        amplitude: 0.3,
+        total_frames: 48_000 / 4,
+        chunk_frames: 960,
+        chunk_interval: Duration::from_millis(5),
+    });
+    let mut audio = AudioWorker::spawn(
+        capture,
+        engine.handle(),
+        Telemetry::noop(),
+        Arc::new(move |ev| {
+            let _ = aev_tx.send(ev);
+        }),
+    )
+    .unwrap();
+
+    audio.start(1, None, false, Arc::new(AtomicBool::new(false)));
+    assert!(matches!(
+        aev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        AudioEvent::Started { .. }
+    ));
+    thread::sleep(Duration::from_millis(120));
+    audio.stop(1, Instant::now());
+
+    loop {
+        match ev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            EngineEvent::Delivered {
+                outcome, metrics, ..
+            } => {
+                assert_eq!(outcome, DeliveryOutcome::Pasted);
+                assert_eq!(metrics.streamed, 0, "FullAudio fallback expected");
+                break;
+            }
+            EngineEvent::Loaded { .. } => {}
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    assert_eq!(sink.pasted(), vec!["Recovered full audio"]);
+    audio.shutdown();
+    engine.shutdown();
+}
+
+#[test]
+fn silence_recording_never_touches_clipboard_or_last_dictation() {
+    let (_tmp, script, model_dir) = create_mock_fixture();
+    let sink = Arc::new(DryRunDeliverySink::new(true));
+    let last = LastDictation::default();
+    last.set("Earlier note");
+    let (aev_tx, aev_rx) = mpsc::channel();
+
+    let mut engine = EngineWorker::spawn(
+        base_cfg(&script, &model_dir, false, vec![], Duration::from_secs(60)),
+        Arc::clone(&sink) as Arc<dyn DeliverySink>,
+        last.clone(),
+        Telemetry::noop(),
+        Arc::new(|_| {}),
+    )
+    .unwrap();
+
+    // Amplitude 1e-5 is strictly below SILENCE_FLOOR (1e-3).
+    let capture = Arc::new(SyntheticCapture {
+        sample_rate: 48_000,
+        channels: 1,
+        amplitude: 1e-5,
+        total_frames: 48_000 / 4,
+        chunk_frames: 960,
+        chunk_interval: Duration::from_millis(5),
+    });
+    let mut audio = AudioWorker::spawn(
+        capture,
+        engine.handle(),
+        Telemetry::noop(),
+        Arc::new(move |ev| {
+            let _ = aev_tx.send(ev);
+        }),
+    )
+    .unwrap();
+
+    audio.start(1, None, false, Arc::new(AtomicBool::new(false)));
+    assert!(matches!(
+        aev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        AudioEvent::Started { .. }
+    ));
+    thread::sleep(Duration::from_millis(80));
+    audio.stop(1, Instant::now());
+
+    assert!(matches!(
+        aev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        AudioEvent::FinishedSilence { session_id: 1, .. }
+    ));
+    assert!(sink.copied().is_empty());
+    assert!(sink.pasted().is_empty());
+    assert_eq!(last.get().as_deref(), Some("Earlier note"));
+
+    audio.shutdown();
+    engine.shutdown();
+}
+
+#[test]
+fn empty_final_text_never_touches_clipboard_or_paste() {
+    let (_tmp, script, model_dir) = create_mock_fixture();
+    let sink = Arc::new(DryRunDeliverySink::new(true));
+    let last = LastDictation::default();
+    let (ev_tx, ev_rx) = mpsc::channel();
+    let (aev_tx, aev_rx) = mpsc::channel();
+
+    let mut engine = EngineWorker::spawn(
+        base_cfg(
+            &script,
+            &model_dir,
+            false,
+            vec![("MOCK_FINAL_TEXT".into(), "   ".into())],
+            Duration::from_secs(60),
+        ),
+        Arc::clone(&sink) as Arc<dyn DeliverySink>,
+        last.clone(),
+        Telemetry::noop(),
+        Arc::new(move |ev| {
+            let _ = ev_tx.send(ev);
+        }),
+    )
+    .unwrap();
+
+    let capture = Arc::new(SyntheticCapture {
+        sample_rate: 48_000,
+        channels: 1,
+        amplitude: 0.3,
+        total_frames: 48_000 / 5,
+        chunk_frames: 960,
+        chunk_interval: Duration::from_millis(5),
+    });
+    let mut audio = AudioWorker::spawn(
+        capture,
+        engine.handle(),
+        Telemetry::noop(),
+        Arc::new(move |ev| {
+            let _ = aev_tx.send(ev);
+        }),
+    )
+    .unwrap();
+
+    audio.start(1, None, false, Arc::new(AtomicBool::new(false)));
+    assert!(matches!(
+        aev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        AudioEvent::Started { .. }
+    ));
+    thread::sleep(Duration::from_millis(100));
+    audio.stop(1, Instant::now());
+
+    loop {
+        match ev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            EngineEvent::Delivered { outcome, .. } => {
+                assert_eq!(outcome, DeliveryOutcome::Empty);
+                break;
+            }
+            EngineEvent::Loaded { .. } => {}
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    assert!(sink.copied().is_empty());
+    assert!(sink.pasted().is_empty());
+    assert!(!last.is_available());
+
+    audio.shutdown();
+    engine.shutdown();
+}
+
+#[test]
+fn cancel_during_recording_retains_warm_engine_and_only_delivers_next_session() {
+    let (_tmp, script, model_dir) = create_mock_fixture();
+    let sink = Arc::new(DryRunDeliverySink::new(true));
+    let last = LastDictation::default();
+    let (ev_tx, ev_rx) = mpsc::channel();
+    let (aev_tx, aev_rx) = mpsc::channel();
+
+    let mut engine = EngineWorker::spawn(
+        base_cfg(
+            &script,
+            &model_dir,
+            false,
+            vec![("MOCK_FINAL_TEXT".into(), "Second recording wins.".into())],
+            Duration::from_secs(60),
+        ),
+        Arc::clone(&sink) as Arc<dyn DeliverySink>,
+        last.clone(),
+        Telemetry::noop(),
+        Arc::new(move |ev| {
+            let _ = ev_tx.send(ev);
+        }),
+    )
+    .unwrap();
+    let ehandle = engine.handle();
+
+    // Pre-warm engine so we can assert the exact same PID survives recording cancel.
+    ehandle.send(EngineCmd::Prepare {
+        session_id: None,
+        canceled: Arc::new(AtomicBool::new(false)),
+    });
+    assert!(matches!(
+        ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        EngineEvent::Loaded { .. }
+    ));
+    let warm_pid = ehandle.engine_pid().unwrap();
+
+    let capture = Arc::new(SyntheticCapture {
+        sample_rate: 48_000,
+        channels: 1,
+        amplitude: 0.4,
+        total_frames: 48_000,
+        chunk_frames: 960,
+        chunk_interval: Duration::from_millis(10),
+    });
+    let mut audio = AudioWorker::spawn(
+        capture,
+        ehandle.clone(),
+        Telemetry::noop(),
+        Arc::new(move |ev| {
+            let _ = aev_tx.send(ev);
+        }),
+    )
+    .unwrap();
+
+    // Session 1: start, stream briefly, then cancel.
+    let c1 = Arc::new(AtomicBool::new(false));
+    audio.start(1, None, true, Arc::clone(&c1));
+    assert!(matches!(
+        aev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        AudioEvent::Started { session_id: 1, .. }
+    ));
+    thread::sleep(Duration::from_millis(120));
+    c1.store(true, Ordering::Release);
+    ehandle.wake_cancel();
+    audio.cancel(1);
+
+    assert!(matches!(
+        aev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        AudioEvent::Canceled { session_id: 1 }
+    ));
+    loop {
+        match ev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            EngineEvent::SessionCanceled {
+                session_id: 1,
+                engine_reaped,
+            } => {
+                assert!(!engine_reaped, "warm engine should stay loaded on recording cancel");
+                break;
+            }
+            EngineEvent::Draft { .. } => {}
+            other => panic!("unexpected event during cancel: {other:?}"),
+        }
+    }
+    assert_eq!(ehandle.active_helpers(), 1);
+    assert_eq!(ehandle.engine_pid(), Some(warm_pid));
+    assert!(sink.copied().is_empty());
+    assert!(sink.pasted().is_empty());
+
+    // Session 2: complete normally on the same warm engine.
+    let c2 = Arc::new(AtomicBool::new(false));
+    audio.start(2, None, false, c2);
+    assert!(matches!(
+        aev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        AudioEvent::Started { session_id: 2, .. }
+    ));
+    thread::sleep(Duration::from_millis(120));
+    audio.stop(2, Instant::now());
+
+    loop {
+        match ev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            EngineEvent::Delivered {
+                session_id: 2,
+                outcome,
+                ..
+            } => {
+                assert_eq!(outcome, DeliveryOutcome::Pasted);
+                break;
+            }
+            EngineEvent::Draft { .. } => {}
+            other => panic!("unexpected event in session 2: {other:?}"),
+        }
+    }
+    assert_eq!(ehandle.engine_pid(), Some(warm_pid));
+    assert_eq!(sink.pasted(), vec!["Second recording wins"]);
+
+    audio.shutdown();
+    engine.shutdown();
+}
+
+#[test]
+fn cancel_during_slow_stop_tail_reaps_helper_immediately_and_vetoes_paste() {
+    let (_tmp, script, model_dir) = create_mock_fixture();
+    let sink = Arc::new(DryRunDeliverySink::new(true));
+    let last = LastDictation::default();
+    let (ev_tx, ev_rx) = mpsc::channel();
+    let (aev_tx, aev_rx) = mpsc::channel();
+
+    let mut engine = EngineWorker::spawn(
+        base_cfg(
+            &script,
+            &model_dir,
+            false,
+            vec![("MOCK_FINAL_DELAY_SECS".into(), "15".into())],
+            Duration::from_secs(60),
+        ),
+        Arc::clone(&sink) as Arc<dyn DeliverySink>,
+        last.clone(),
+        Telemetry::noop(),
+        Arc::new(move |ev| {
+            let _ = ev_tx.send(ev);
+        }),
+    )
+    .unwrap();
+    let ehandle = engine.handle();
+
+    let capture = Arc::new(SyntheticCapture {
+        sample_rate: 48_000,
+        channels: 1,
+        amplitude: 0.4,
+        total_frames: 48_000 / 5,
+        chunk_frames: 960,
+        chunk_interval: Duration::from_millis(5),
+    });
+    let mut audio = AudioWorker::spawn(
+        capture,
+        ehandle.clone(),
+        Telemetry::noop(),
+        Arc::new(move |ev| {
+            let _ = aev_tx.send(ev);
+        }),
+    )
+    .unwrap();
+
+    let canceled = Arc::new(AtomicBool::new(false));
+    audio.start(1, None, false, Arc::clone(&canceled));
+    assert!(matches!(
+        aev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        AudioEvent::Started { .. }
+    ));
+    thread::sleep(Duration::from_millis(120));
+    audio.stop(1, Instant::now());
+
+    // Wait for engine to be loaded and blocked inside slow STOP_TAIL.
+    assert!(matches!(
+        ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        EngineEvent::Loaded { .. }
+    ));
+    let pid = ehandle.engine_pid().unwrap();
+    assert_eq!(ehandle.active_helpers(), 1);
+    thread::sleep(Duration::from_millis(80));
+
+    // Trigger Escape cancel during Transcribing -> must wake instantly & reap!
+    let cancel_started = Instant::now();
+    canceled.store(true, Ordering::Release);
+    ehandle.wake_cancel();
+    ehandle.send(EngineCmd::CancelSession { session_id: 1 });
+
+    match ev_rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+        EngineEvent::SessionCanceled {
+            session_id: 1,
+            engine_reaped,
+        } => {
+            assert!(engine_reaped, "in-flight StopTail cancel must reap engine");
+        }
+        other => panic!("expected SessionCanceled, got {other:?}"),
+    }
+    let cancel_ms = cancel_started.elapsed().as_millis();
+    assert!(
+        cancel_ms < 1000,
+        "cancel waited too long ({cancel_ms} ms); self-pipe wakeup failed"
+    );
+    assert_eq!(ehandle.active_helpers(), 0, "Fast.tla NoPrematureIdle violated");
+    assert!(wait_until_dead(pid), "reaped helper PID still alive");
+    assert!(sink.copied().is_empty(), "NoCanceledPaste violated (copied)");
+    assert!(sink.pasted().is_empty(), "NoCanceledPaste violated (pasted)");
+
+    audio.shutdown();
+    engine.shutdown();
+}
+
+#[test]
+fn cancel_during_cold_load_kills_and_reaps_child_immediately() {
+    let (_tmp, script, model_dir) = create_mock_fixture();
+    let sink = Arc::new(DryRunDeliverySink::new(true));
+    let (ev_tx, ev_rx) = mpsc::channel();
+
+    let mut engine = EngineWorker::spawn(
+        base_cfg(
+            &script,
+            &model_dir,
+            false,
+            vec![("MOCK_HANG_READY".into(), "1".into())],
+            Duration::from_secs(60),
+        ),
+        sink,
+        LastDictation::default(),
+        Telemetry::noop(),
+        Arc::new(move |ev| {
+            let _ = ev_tx.send(ev);
+        }),
+    )
+    .unwrap();
+    let ehandle = engine.handle();
+
+    let canceled = Arc::new(AtomicBool::new(false));
+    ehandle.send(EngineCmd::Prepare {
+        session_id: Some(7),
+        canceled: Arc::clone(&canceled),
+    });
+
+    // Wait until child has spawned and holds the single helper slot.
+    let wait_deadline = Instant::now() + Duration::from_secs(3);
+    let pid = loop {
+        if let Some(p) = ehandle.engine_pid() {
+            break p;
+        }
+        assert!(Instant::now() < wait_deadline, "child never spawned");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(ehandle.active_helpers(), 1);
+
+    let cancel_started = Instant::now();
+    canceled.store(true, Ordering::Release);
+    ehandle.wake_cancel();
+
+    match ev_rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+        EngineEvent::SessionCanceled {
+            session_id: 7,
+            engine_reaped,
+        } => {
+            assert!(engine_reaped);
+        }
+        other => panic!("expected SessionCanceled on cold load cancel, got {other:?}"),
+    }
+    assert!(cancel_started.elapsed() < Duration::from_secs(1));
+    assert_eq!(ehandle.active_helpers(), 0);
+    assert!(wait_until_dead(pid), "cold-load child PID was not reaped");
+
+    engine.shutdown();
+}
+
+#[test]
+fn idle_auto_unload_reaps_and_subsequent_dictation_respawns_cleanly() {
+    let (_tmp, script, model_dir) = create_mock_fixture();
+    let sink = Arc::new(DryRunDeliverySink::new(true));
+    let (ev_tx, ev_rx) = mpsc::channel();
+
+    let mut engine = EngineWorker::spawn(
+        base_cfg(
+            &script,
+            &model_dir,
+            false,
+            vec![("MOCK_FINAL_TEXT".into(), "Back after idle unload.".into())],
+            Duration::from_millis(250),
+        ),
+        Arc::clone(&sink) as Arc<dyn DeliverySink>,
+        LastDictation::default(),
+        Telemetry::noop(),
+        Arc::new(move |ev| {
+            let _ = ev_tx.send(ev);
+        }),
+    )
+    .unwrap();
+    let ehandle = engine.handle();
+
+    ehandle.send(EngineCmd::Prepare {
+        session_id: None,
+        canceled: Arc::new(AtomicBool::new(false)),
+    });
+    assert!(matches!(
+        ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        EngineEvent::Loaded { .. }
+    ));
+    let pid1 = ehandle.engine_pid().unwrap();
+    assert_eq!(ehandle.active_helpers(), 1);
+
+    // Wait for automatic idle unload timer to fire.
+    assert!(matches!(
+        ev_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+        EngineEvent::Unloaded { reason: "idle" }
+    ));
+    assert_eq!(ehandle.active_helpers(), 0);
+    assert!(wait_until_dead(pid1), "idle-unloaded child not reaped");
+
+    // Next session respawns a brand new single helper and succeeds cleanly.
+    let pcm = vec![0.2f32; 3200];
+    let mut crc = twin_protocol::Crc32::new();
+    crc.update_f32(&pcm);
+    ehandle.send(EngineCmd::StopTail {
+        session_id: 2,
+        total_samples: pcm.len() as u64,
+        crc32: crc.finalize(),
+        tail: pcm.clone(),
+        full_16k: pcm,
+        canceled: Arc::new(AtomicBool::new(false)),
+        stopped_at: Instant::now(),
+        audio_finalize_ms: 0.2,
+        audio_seconds: 0.2,
+        dropped_frames: 0,
+    });
+
+    assert!(matches!(
+        ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        EngineEvent::Loaded { .. }
+    ));
+    let pid2 = ehandle.engine_pid().unwrap();
+    assert_ne!(pid1, pid2);
+    assert_eq!(ehandle.active_helpers(), 1);
+
+    assert!(matches!(
+        ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        EngineEvent::Delivered {
+            session_id: 2,
+            outcome: DeliveryOutcome::Pasted,
+            ..
+        }
+    ));
+    assert_eq!(sink.pasted(), vec!["Back after idle unload"]);
+
+    engine.shutdown();
+    assert_eq!(ehandle.active_helpers(), 0);
+}
+
+#[test]
+fn seatbelt_sandbox_denies_external_network_while_allowing_uds() {
+    let (_tmp, script, model_dir) = create_mock_fixture();
+    let sink = Arc::new(DryRunDeliverySink::new(true));
+    let (ev_tx, ev_rx) = mpsc::channel();
+
+    let mut engine = EngineWorker::spawn(
+        base_cfg(
+            &script,
+            &model_dir,
+            true, // Real fail-closed Seatbelt `sandbox-exec -p LOCAL_ONLY_PROFILE`!
+            vec![("MOCK_PROBE_NET".into(), "1".into())],
+            Duration::from_secs(60),
+        ),
+        Arc::clone(&sink) as Arc<dyn DeliverySink>,
+        LastDictation::default(),
+        Telemetry::noop(),
+        Arc::new(move |ev| {
+            let _ = ev_tx.send(ev);
+        }),
+    )
+    .unwrap();
+    let ehandle = engine.handle();
+
+    let pcm = vec![0.25f32; 1600];
+    let mut crc = twin_protocol::Crc32::new();
+    crc.update_f32(&pcm);
+    ehandle.send(EngineCmd::StopTail {
+        session_id: 1,
+        total_samples: pcm.len() as u64,
+        crc32: crc.finalize(),
+        tail: pcm.clone(),
+        full_16k: pcm,
+        canceled: Arc::new(AtomicBool::new(false)),
+        stopped_at: Instant::now(),
+        audio_finalize_ms: 0.1,
+        audio_seconds: 0.1,
+        dropped_frames: 0,
+    });
+
+    loop {
+        match ev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            EngineEvent::Delivered { outcome, .. } => {
+                assert_eq!(outcome, DeliveryOutcome::Pasted);
+                break;
+            }
+            EngineEvent::Loaded { .. } => {}
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    assert_eq!(
+        sink.pasted(),
+        vec!["net_denied"],
+        "Seatbelt sandbox must deny external TCP with EPERM while allowing UDS"
+    );
+
+    engine.shutdown();
+}
+
+#[test]
+fn shutdown_during_cold_preload_interrupts_and_reaps_immediately() {
+    let (_tmp, script, model_dir) = create_mock_fixture();
+    let sink = Arc::new(DryRunDeliverySink::new(true));
+
+    let mut engine = EngineWorker::spawn(
+        base_cfg(
+            &script,
+            &model_dir,
+            false,
+            vec![("MOCK_HANG_READY".into(), "1".into())],
+            Duration::from_secs(60),
+        ),
+        sink,
+        LastDictation::default(),
+        Telemetry::noop(),
+        Arc::new(|_| {}),
+    )
+    .unwrap();
+    let ehandle = engine.handle();
+
+    // Uncancellable background preload (session_id: None) interrupted by daemon shutdown.
+    ehandle.send(EngineCmd::Prepare {
+        session_id: None,
+        canceled: Arc::new(AtomicBool::new(false)),
+    });
+
+    let wait_deadline = Instant::now() + Duration::from_secs(3);
+    let pid = loop {
+        if let Some(p) = ehandle.engine_pid() {
+            break p;
+        }
+        assert!(Instant::now() < wait_deadline, "child never spawned");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(ehandle.active_helpers(), 1);
+
+    let t0 = Instant::now();
+    engine.shutdown();
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "shutdown hung waiting for cold preload READY"
+    );
+    assert_eq!(ehandle.active_helpers(), 0);
+    assert!(wait_until_dead(pid), "cold-preload child not reaped on shutdown");
+}
+
+#[test]
+fn spawned_engine_child_never_inherits_parent_env_and_gets_fixed_path() {
+    // Sanity check: Cargo always sets CARGO_MANIFEST_DIR in this parent test process.
+    assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+
+    let (_tmp, script, model_dir) = create_mock_fixture();
+    let sink = Arc::new(DryRunDeliverySink::new(true));
+    let (ev_tx, ev_rx) = mpsc::channel();
+
+    let mut engine = EngineWorker::spawn(
+        base_cfg(
+            &script,
+            &model_dir,
+            true,
+            vec![("MOCK_PROBE_ENV".into(), "1".into())],
+            Duration::from_secs(60),
+        ),
+        Arc::clone(&sink) as Arc<dyn DeliverySink>,
+        LastDictation::default(),
+        Telemetry::noop(),
+        Arc::new(move |ev| {
+            let _ = ev_tx.send(ev);
+        }),
+    )
+    .unwrap();
+    let ehandle = engine.handle();
+
+    let pcm = vec![0.25f32; 1600];
+    let mut crc = twin_protocol::Crc32::new();
+    crc.update_f32(&pcm);
+    ehandle.send(EngineCmd::StopTail {
+        session_id: 1,
+        total_samples: pcm.len() as u64,
+        crc32: crc.finalize(),
+        tail: pcm.clone(),
+        full_16k: pcm,
+        canceled: Arc::new(AtomicBool::new(false)),
+        stopped_at: Instant::now(),
+        audio_finalize_ms: 0.1,
+        audio_seconds: 0.1,
+        dropped_frames: 0,
+    });
+
+    loop {
+        match ev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            EngineEvent::Delivered { outcome, .. } => {
+                assert_eq!(outcome, DeliveryOutcome::Pasted);
+                break;
+            }
+            EngineEvent::Loaded { .. } => {}
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    let expected_path =
+        twin_daemon::engine_worker::helper_path_for_home(std::env::var_os("HOME").as_deref())
+            .to_string_lossy()
+            .into_owned();
+    let expected = format!("leaked=0;uv=1;path={expected_path}");
+    assert_eq!(sink.pasted(), vec![expected]);
+
+    engine.shutdown();
+}
+
+#[test]
+fn cli_identity_outputs_isolated_twin_bundle_json() {
+    let bin = env!("CARGO_BIN_EXE_nemo-twin-daemon");
+    let out = Command::new(bin)
+        .arg("--identity")
+        .output()
+        .expect("run nemo-twin-daemon --identity");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["bundle_id"], "com.nemo.twin");
+    assert_eq!(json["app"], "Nemo Twin");
+    assert_eq!(json["twin_daemon"], true);
+    assert!(json["sha256"].as_str().unwrap().len() == 64);
+}

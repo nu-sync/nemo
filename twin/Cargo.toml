@@ -3,6 +3,7 @@ members = [
     "crates/twin-protocol",
     "crates/twin-audio",
     "crates/twin-app",
+    "crates/twin-daemon",
 ]
 resolver = "3"
 

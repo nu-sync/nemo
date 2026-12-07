@@ -1,0 +1,70 @@
+[package]
+name = "twin-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "twin_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nemo-twin-daemon"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+block2 = "0.6"
+clap = { version = "4", features = ["derive"] }
+cpal = "0.17"
+ctrlc = { version = "3.5.2", features = ["termination"] }
+dispatch2 = "0.3"
+libc = "0.2"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "NSAccessibility",
+    "NSAccessibilityProtocols",
+    "NSApplication",
+    "NSBezierPath",
+    "NSButton",
+    "NSButtonCell",
+    "NSCell",
+    "NSColor",
+    "NSControl",
+    "NSEvent",
+    "NSFont",
+    "NSGraphics",
+    "NSPanel",
+    "NSPasteboard",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSText",
+    "NSTextField",
+    "NSView",
+    "NSWindow",
+    "NSWorkspace",
+    "block2",
+    "objc2-core-foundation",
+] }
+objc2-core-audio = { version = "0.3", default-features = false, features = [
+    "AudioHardware",
+    "block2",
+    "dispatch2",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "CFArray",
+    "CFString",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "NSGeometry",
+    "NSObject",
+    "NSString",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tao = "0.37"
+tempfile = "3"
+tray-icon = "0.26"
+twin-audio = { path = "../twin-audio" }
+twin-protocol = { path = "../twin-protocol" }
