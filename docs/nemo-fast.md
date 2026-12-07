@@ -1,9 +1,11 @@
-# Nemo Fast
+# Nemo Fast (Retired — Historical Reference)
 
-Nemo Fast is Nemo’s built-in streaming speech engine. The Rust app
+> **Archived:** Nemo has cut over exclusively to **Cohere Transcribe 2 (2B)** (`CohereLabs/cohere-transcribe-2.0`, Apache 2.0) on the streaming MLX engine (`twin/engine/`), retiring NVIDIA Nemotron 3.5 Transcribe 30B-A4B and the legacy `nemo-fast` / v1 stack. See [Cohere Transcribe 2 Engine & Benchmarks](cohere-transcribe-2-prototype.md) for current architecture, benchmarks, and usage, and [Next Optimization: Encoder Windowing](next-optimization-encoder-windowing.md) for the planned Stop-latency optimization. This document is preserved as historical evidence and to keep existing links valid.
+
+Nemo Fast was Nemo’s earlier streaming speech engine built around 4-bit Nemotron 30B. The Rust app
 handles the shortcut, microphone, permissions and delivery. The bundled
-[Python engine](../twin/engine) runs offline inside a Seatbelt sandbox, owns
-the 4-bit Nemotron model and computes live drafts while you speak. The app
+[Python engine](../twin/engine) runs offline inside a Seatbelt sandbox and
+computes live drafts while you speak. The app
 bundle contains its source, launcher and locked dependencies manifest.
 `cargo xtask setup` prepares the interpreter, dependencies, model assets and
 `~/Applications/Nemo.app`.
@@ -115,9 +117,9 @@ flowchart TD
     H --> I
 ```
 
-The [rolling runtime](../scripts/nemo_fast/rolling.py) owns the draft and
-decides when to reuse it. Only the two expert matrix multiplications change
-inside [expert scoring](../scripts/nemo_fast/projection.py). An empty
+The retired rolling runtime (`scripts/nemo_fast/rolling.py`) owned the draft and
+decided when to reuse it. Only the two expert matrix multiplications changed
+inside expert scoring (`scripts/nemo_fast/projection.py`). An empty
 weight bank keeps streaming active and delegates those multiplications to
 MLX. The runtime reserves `None` for unavailable streaming. Preserve this
 distinction when adding accelerators or handling failures.
@@ -240,8 +242,8 @@ The [manifest](../models/manifest.json) pins Nemo's 4-bit expert package of
 Nemotron 3.5 Transcribe 30B-A4B and NVIDIA's timestamp head. The two sources
 have separate revisions. The package is the Divergent Labs conversion with
 its three-bit experts replaced by four-bit experts decoded from NVIDIA's
-NVFP4 release. [convert-nemo-fast-4bit.py](../scripts/convert-nemo-fast-4bit.py)
-rebuilds it from both pinned sources and compares the result with the
+NVFP4 release. `scripts/convert-nemo-fast-4bit.py`
+rebuilt it from both pinned sources and compared the result with the
 manifest. On 150 LibriSpeech dev clips of 5–15 seconds it made 90 word errors
 in each of two streamed runs, against 95 and 96 for the three-bit experts.
 The engine peaked at 19 GB instead of 26 GB. [Expert precision](expert-precision.md) records
@@ -249,7 +251,7 @@ what was ruled out and the precision experiments that remain open. Setup checks 
 verify the checkpoint Python sources, including same-size changes. The timestamp
 head lives under `ending/` so MLX cannot load it as a main model shard.
 
-The [launcher](../scripts/nemo-fast.sh) uses the locked Python 3.12
+The retired launcher (`scripts/nemo-fast.sh`) used the locked Python 3.12
 environment and runs the helper as a supervised child. Inference has the
 same local network restrictions as the other engines. The authenticated
 loopback protocol uses recording IDs and frame offsets. Capture and Stop

@@ -45,7 +45,7 @@ def main():
     target = probe = None
     samples = []
     report = {"status": "running", "samples": samples,
-              "output_sha256": hashlib.sha256((ROOT / "src/output.rs").read_bytes()).hexdigest(),
+              "output_sha256": hashlib.sha256((ROOT / "twin/crates/twin-daemon/src/delivery.rs").read_bytes()).hexdigest(),
               "method": "alternating pairs; actual NSTextView insertion receipts; same paste keystroke code; no inference",
               "timing_note": "Insertion uses same-host wall clocks, not pixel rendering; dispatch uses Rust Instant.",
               "baseline": "recreated prior pbcopy + 100ms wait, using unchanged paste event dispatch"}
@@ -60,21 +60,20 @@ def main():
                 "CFBundleName": "Nemo Delivery Check", "CFBundlePackageType": "APPL"}))
             subprocess.run(["xcrun", "swiftc", str(ROOT / "scripts/verification/PasteTarget.swift"),
                             "-o", str(executable)], check=True)
-            dependencies = tomllib.loads((ROOT / "Cargo.toml").read_text())["dependencies"]
-            names = ["anyhow", "objc2", "objc2-app-kit", "objc2-foundation", "serde_json"]
-            manifest = '[package]\nname="nemo-delivery-probe"\nversion="0.0.0"\nedition="2024"\n[dependencies]\n'
-            for name in names:
-                value = dependencies[name]
-                if isinstance(value, str):
-                    manifest += f'{name} = {json.dumps(value)}\n'
-                else:
-                    fields = [f'{key} = {json.dumps(val)}' for key, val in value.items()]
-                    manifest += f'{name} = {{' + ', '.join(fields) + '}\n'
-            manifest += '\n[[bin]]\nname="probe"\npath=' + json.dumps(str(ROOT / 'scripts/verification/delivery-probe.rs')) + '\n'
+            manifest = (
+                '[package]\nname="nemo-delivery-probe"\nversion="0.0.0"\nedition="2024"\n'
+                '[dependencies]\n'
+                'anyhow = "1"\n'
+                'serde_json = "1"\n'
+                f'twin-daemon = {{ path = {json.dumps(str(ROOT / "twin/crates/twin-daemon"))} }}\n'
+                '\n[[bin]]\nname="probe"\npath='
+                + json.dumps(str(ROOT / 'scripts/verification/delivery-probe.rs'))
+                + '\n'
+            )
             (work / "Cargo.toml").write_text(manifest)
-            env = {**os.environ, "NEMO_OUTPUT_SOURCE": str(ROOT / "src/output.rs")}
+            shutil.copyfile(ROOT / "twin/Cargo.lock", work / "Cargo.lock")
             subprocess.run(["cargo", "build", "--release", "--offline", "--manifest-path", str(work / "Cargo.toml")],
-                           env=env, check=True)
+                           check=True)
             shutil.copyfile(work / "Cargo.lock", destination / "probe.Cargo.lock")
             receipts = destination / "paste-events.jsonl"
             target = subprocess.Popen([str(executable), str(receipts)])

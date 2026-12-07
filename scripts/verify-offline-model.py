@@ -79,17 +79,20 @@ def source_mutation_check(output):
             target = scratch / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / name, target)
-        main = scratch / 'src/main.rs'
+        main = scratch / 'twin/crates/twin-daemon/src/main.rs'
         before = main.read_text()
-        prefix, body = before.split('fn run(mut config: Config)', 1)
-        assert '    network::local_only()?;' in body
-        body = body.replace('    network::local_only()?;', '    let _ = network::local_only();', 1)
-        main.write_text(prefix + 'fn run(mut config: Config)' + body)
+        assert 'sandbox::confine_local_only()?;' in before
+        mutated = before.replace(
+            'sandbox::confine_local_only()?;',
+            'let _ = sandbox::confine_local_only();',
+            1,
+        )
+        main.write_text(mutated)
         try:
             check_sources(scratch)
         except RuntimeError as error:
             (output / 'source-mutation.txt').write_text(
-                'Scratch Rust change: ignored the result of network::local_only() in run.\n'
+                'Scratch Rust change: ignored the result of sandbox::confine_local_only() in twin-daemon.\n'
                 f'Drift gate rejected it: {error}\n'
                 'This is source-drift detection, not automatic Rust-to-TLA refinement.\n')
         else:

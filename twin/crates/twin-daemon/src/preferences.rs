@@ -7,25 +7,28 @@
 
 use crate::{
     audio_devices::{Inputs, Microphone},
+    model_store::{MODEL_LABEL, MODEL_STATUS_LABEL},
+    settings::SoundPack,
     window_style::{
         CONTENT, Font, GUTTER, PANEL_TEXT_X, ROW_TEXT_X, Topic, WIDTH, background, card, frame,
         image, label, page_heading, panel_heading, row_detail, row_heading,
     },
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
 };
 use objc2_app_kit::{
-    NSAccessibility, NSAutoresizingMaskOptions as Resize, NSBox, NSBoxType, NSButton, NSColor,
-    NSImage, NSImageView, NSPopUpButton, NSProgressIndicator, NSProgressIndicatorStyle,
-    NSSegmentDistribution, NSSegmentStyle, NSSegmentSwitchTracking, NSSegmentedControl,
-    NSTextField, NSView, NSWindowCollectionBehavior,
+    NSAccessibility, NSAutoresizingMaskOptions as Resize, NSBitmapImageFileType, NSBox, NSBoxType,
+    NSButton, NSColor, NSImage, NSImageView, NSPopUpButton, NSProgressIndicator,
+    NSProgressIndicatorStyle, NSSegmentDistribution, NSSegmentStyle, NSSegmentSwitchTracking,
+    NSSegmentedControl, NSTextField, NSView, NSWindowCollectionBehavior,
 };
-use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString};
+use objc2_foundation::{NSArray, NSDictionary, NSObject, NSObjectProtocol, NSString};
 use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
+    path::{Path, PathBuf},
     rc::Rc,
 };
 use tao::{
@@ -35,7 +38,8 @@ use tao::{
     window::{Window, WindowBuilder, WindowId},
 };
 
-const PANE_HEIGHT: f64 = 680.0;
+const PANE_HEIGHT: f64 = 720.0;
+const SETUP_Y_SHIFT: f64 = PANE_HEIGHT - 680.0;
 const CHROME_HEIGHT: f64 = 51.0;
 const PICKER_X: f64 = 222.0;
 const PICKER_WIDTH: f64 = WIDTH - GUTTER - PICKER_X;
@@ -197,6 +201,7 @@ pub struct SettingsSnapshot {
     pub paste_enabled: bool,
     pub remove_trailing_period: bool,
     pub show_live_draft: bool,
+    pub clean_transcript: bool,
     pub sound_pack_index: usize,
     pub sound_pack_labels: Vec<String>,
     pub idle_unload_secs: u64,
@@ -214,6 +219,7 @@ pub enum PreferencesAction {
     TogglePaste(bool),
     ToggleRemoveTrailingPeriod(bool),
     ToggleShowLiveDraft(bool),
+    ToggleCleanTranscript(bool),
     SelectSoundPack(usize),
     /// `0` = start cue, `1` = stop cue, `2` = complete cue.
     PreviewSound(u8),
@@ -352,6 +358,13 @@ define_class!(
             (self.ivars().on_action)(PreferencesAction::ToggleShowLiveDraft(sender.state() == 1));
         }
 
+        #[unsafe(method(toggleCleanTranscript:))]
+        fn toggle_clean_transcript(&self, sender: &NSButton) {
+            (self.ivars().on_action)(PreferencesAction::ToggleCleanTranscript(
+                sender.state() == 1,
+            ));
+        }
+
         #[unsafe(method(selectSoundPack:))]
         fn select_sound_pack(&self, sender: &NSPopUpButton) {
             let idx = sender.indexOfSelectedItem();
@@ -480,6 +493,7 @@ struct SettingsViews {
     paste: Retained<NSButton>,
     remove_trailing_period: Retained<NSButton>,
     show_live_draft: Retained<NSButton>,
+    clean_transcript: Retained<NSButton>,
     sound_pack: Retained<NSPopUpButton>,
     sound_pack_labels: RefCell<Vec<String>>,
     idle_unload: Retained<NSPopUpButton>,
@@ -493,10 +507,10 @@ impl SettingsViews {
         let mtm = view.mtm();
         page_heading(view, "Dictation settings");
 
-        // Speech engine row
+        // Speech engine row (single Cohere Transcribe 2 (2B) engine)
         row_heading(
             view,
-            560.0,
+            602.0,
             "Speech engine",
             Topic::Engine,
             PICKER_X - ROW_TEXT_X,
@@ -505,7 +519,7 @@ impl SettingsViews {
             view,
             mtm,
             "",
-            frame(PICKER_X, 574.0, PICKER_WIDTH, 22.0),
+            frame(PICKER_X, 616.0, PICKER_WIDTH, 22.0),
             12.0,
             Font::Medium,
         );
@@ -514,13 +528,13 @@ impl SettingsViews {
         // Microphone row
         row_heading(
             view,
-            502.0,
+            548.0,
             "Microphone",
             Topic::Microphone,
             PICKER_X - ROW_TEXT_X,
         );
         let microphone = NSPopUpButton::new(mtm);
-        microphone.setFrame(frame(PICKER_X, 513.0, PICKER_WIDTH, 30.0));
+        microphone.setFrame(frame(PICKER_X, 559.0, PICKER_WIDTH, 30.0));
         microphone.setAccessibilityLabel(Some(&NSString::from_str("Preferred microphone")));
         unsafe {
             microphone.setTarget(Some(target));
@@ -529,13 +543,13 @@ impl SettingsViews {
         view.addSubview(&microphone);
         let input_status = row_detail(
             view,
-            frame(ROW_TEXT_X, 482.0, CONTENT - 46.0, 22.0),
+            frame(ROW_TEXT_X, 528.0, CONTENT - 46.0, 20.0),
             "Checking microphones…",
         );
 
         // Delivery & formatting inset card
-        card(view, mtm, frame(GUTTER, 336.0, CONTENT, 134.0));
-        panel_heading(view, 436.0, "Delivery & formatting", Topic::Delivery);
+        card(view, mtm, frame(GUTTER, 336.0, CONTENT, 182.0));
+        panel_heading(view, 484.0, "Delivery & formatting", Topic::Delivery);
         let paste = unsafe {
             NSButton::checkboxWithTitle_target_action(
                 &NSString::from_str("Auto-paste into active app"),
@@ -544,7 +558,7 @@ impl SettingsViews {
                 mtm,
             )
         };
-        paste.setFrame(frame(PANEL_TEXT_X, 404.0, PANEL_CONTROL_WIDTH, 24.0));
+        paste.setFrame(frame(PANEL_TEXT_X, 452.0, PANEL_CONTROL_WIDTH, 24.0));
         view.addSubview(&paste);
 
         let remove_trailing_period = unsafe {
@@ -555,7 +569,7 @@ impl SettingsViews {
                 mtm,
             )
         };
-        remove_trailing_period.setFrame(frame(PANEL_TEXT_X, 376.0, PANEL_CONTROL_WIDTH, 24.0));
+        remove_trailing_period.setFrame(frame(PANEL_TEXT_X, 424.0, PANEL_CONTROL_WIDTH, 24.0));
         view.addSubview(&remove_trailing_period);
 
         let show_live_draft = unsafe {
@@ -566,8 +580,25 @@ impl SettingsViews {
                 mtm,
             )
         };
-        show_live_draft.setFrame(frame(PANEL_TEXT_X, 348.0, PANEL_CONTROL_WIDTH, 24.0));
+        show_live_draft.setFrame(frame(PANEL_TEXT_X, 396.0, PANEL_CONTROL_WIDTH, 24.0));
         view.addSubview(&show_live_draft);
+
+        let clean_transcript = unsafe {
+            NSButton::checkboxWithTitle_target_action(
+                &NSString::from_str("Clean transcript"),
+                Some(target),
+                Some(sel!(toggleCleanTranscript:)),
+                mtm,
+            )
+        };
+        clean_transcript.setFrame(frame(PANEL_TEXT_X, 368.0, PANEL_CONTROL_WIDTH, 24.0));
+        clean_transcript.setAccessibilityLabel(Some(&NSString::from_str("Clean transcript")));
+        view.addSubview(&clean_transcript);
+        row_detail(
+            view,
+            frame(PANEL_TEXT_X, 344.0, PANEL_CONTROL_WIDTH, 24.0),
+            "Removes \"uh\"/\"um\" fillers and repetitions automatically.",
+        );
 
         // Sounds inset card
         card(view, mtm, frame(GUTTER, 192.0, CONTENT, 132.0));
@@ -669,6 +700,7 @@ impl SettingsViews {
             paste,
             remove_trailing_period,
             show_live_draft,
+            clean_transcript,
             sound_pack,
             sound_pack_labels: RefCell::new(Vec::new()),
             idle_unload,
@@ -722,6 +754,8 @@ impl SettingsViews {
             .setState(isize::from(snapshot.remove_trailing_period));
         self.show_live_draft
             .setState(isize::from(snapshot.show_live_draft));
+        self.clean_transcript
+            .setState(isize::from(snapshot.clean_transcript));
 
         // Update sound pack list only when labels change.
         if *self.sound_pack_labels.borrow() != snapshot.sound_pack_labels {
@@ -790,7 +824,7 @@ impl SetupViews {
             view,
             mtm,
             "0 of 3 required steps complete",
-            frame(PANEL_TEXT_X, 608.0, CONTENT - 52.0, 20.0),
+            frame(PANEL_TEXT_X, 608.0 + SETUP_Y_SHIFT, CONTENT - 52.0, 20.0),
             13.0,
             Font::Medium,
         );
@@ -799,25 +833,51 @@ impl SetupViews {
         let setup_progress = progress_bar(
             view,
             mtm,
-            frame(GUTTER, 588.0, CONTENT, 10.0),
+            frame(GUTTER, 588.0 + SETUP_Y_SHIFT, CONTENT, 10.0),
             "Setup progress",
         );
 
         let steps = [
-            StepRow::new(view, mtm, 528.0, "Microphone", Topic::Microphone),
-            StepRow::new(view, mtm, 478.0, "Shortcut & paste", Topic::Shortcut),
-            StepRow::new(view, mtm, 428.0, "Speech model", Topic::Engine),
+            StepRow::new(
+                view,
+                mtm,
+                528.0 + SETUP_Y_SHIFT,
+                "Microphone",
+                Topic::Microphone,
+            ),
+            StepRow::new(
+                view,
+                mtm,
+                478.0 + SETUP_Y_SHIFT,
+                "Shortcut & paste",
+                Topic::Shortcut,
+            ),
+            StepRow::new(
+                view,
+                mtm,
+                428.0 + SETUP_Y_SHIFT,
+                "Speech model",
+                Topic::Engine,
+            ),
         ];
 
-        let engine_status = row_detail(view, frame(ROW_TEXT_X, 402.0, CONTENT - 46.0, 18.0), "");
+        let engine_status = row_detail(
+            view,
+            frame(ROW_TEXT_X, 402.0 + SETUP_Y_SHIFT, CONTENT - 46.0, 18.0),
+            "",
+        );
 
         // Repair & App Helpers inset card
-        card(view, mtm, frame(GUTTER, 224.0, CONTENT, 168.0));
+        card(
+            view,
+            mtm,
+            frame(GUTTER, 224.0 + SETUP_Y_SHIFT, CONTENT, 168.0),
+        );
         let repair_title = label(
             view,
             mtm,
             "Checking setup…",
-            frame(GUTTER + 18.0, 358.0, CONTENT - 36.0, 22.0),
+            frame(GUTTER + 18.0, 358.0 + SETUP_Y_SHIFT, CONTENT - 36.0, 22.0),
             15.0,
             Font::Heading,
         );
@@ -825,7 +885,7 @@ impl SetupViews {
             view,
             mtm,
             "",
-            frame(GUTTER + 18.0, 318.0, CONTENT - 36.0, 36.0),
+            frame(GUTTER + 18.0, 318.0 + SETUP_Y_SHIFT, CONTENT - 36.0, 36.0),
             12.0,
             Font::Body,
         );
@@ -834,12 +894,16 @@ impl SetupViews {
         let download_progress = progress_bar(
             view,
             mtm,
-            frame(GUTTER + 18.0, 302.0, CONTENT - 36.0, 12.0),
+            frame(GUTTER + 18.0, 302.0 + SETUP_Y_SHIFT, CONTENT - 36.0, 12.0),
             "Model download progress",
         );
         download_progress.setHidden(true);
 
-        let app_path_label = row_detail(view, frame(GUTTER + 18.0, 274.0, 214.0, 22.0), "");
+        let app_path_label = row_detail(
+            view,
+            frame(GUTTER + 18.0, 274.0 + SETUP_Y_SHIFT, 214.0, 22.0),
+            "",
+        );
 
         let repair_button = unsafe {
             NSButton::buttonWithTitle_target_action(
@@ -849,7 +913,12 @@ impl SetupViews {
                 mtm,
             )
         };
-        repair_button.setFrame(frame(WIDTH - GUTTER - 18.0 - 200.0, 270.0, 200.0, 30.0));
+        repair_button.setFrame(frame(
+            WIDTH - GUTTER - 18.0 - 200.0,
+            270.0 + SETUP_Y_SHIFT,
+            200.0,
+            30.0,
+        ));
         view.addSubview(&repair_button);
 
         let reveal_btn = unsafe {
@@ -860,7 +929,7 @@ impl SetupViews {
                 mtm,
             )
         };
-        reveal_btn.setFrame(frame(46.0, 236.0, 118.0, 26.0));
+        reveal_btn.setFrame(frame(46.0, 236.0 + SETUP_Y_SHIFT, 118.0, 26.0));
         view.addSubview(&reveal_btn);
 
         let copy_path_btn = unsafe {
@@ -871,7 +940,7 @@ impl SetupViews {
                 mtm,
             )
         };
-        copy_path_btn.setFrame(frame(172.0, 236.0, 126.0, 26.0));
+        copy_path_btn.setFrame(frame(172.0, 236.0 + SETUP_Y_SHIFT, 126.0, 26.0));
         view.addSubview(&copy_path_btn);
 
         let reset_btn = unsafe {
@@ -882,17 +951,26 @@ impl SetupViews {
                 mtm,
             )
         };
-        reset_btn.setFrame(frame(306.0, 236.0, 168.0, 26.0));
+        reset_btn.setFrame(frame(306.0, 236.0 + SETUP_Y_SHIFT, 168.0, 26.0));
         view.addSubview(&reset_btn);
 
         // Optional Dictation Test inset card
-        card(view, mtm, frame(GUTTER, 20.0, CONTENT, 188.0));
-        panel_heading(view, 174.0, "Test dictation", Topic::Test);
+        card(
+            view,
+            mtm,
+            frame(GUTTER, 20.0 + SETUP_Y_SHIFT, CONTENT, 188.0),
+        );
+        panel_heading(view, 174.0 + SETUP_Y_SHIFT, "Test dictation", Topic::Test);
         let optional = label(
             view,
             mtm,
             "Optional",
-            frame(WIDTH - GUTTER - 18.0 - 60.0, 174.0, 60.0, 20.0),
+            frame(
+                WIDTH - GUTTER - 18.0 - 60.0,
+                174.0 + SETUP_Y_SHIFT,
+                60.0,
+                20.0,
+            ),
             12.0,
             Font::Medium,
         );
@@ -902,14 +980,15 @@ impl SetupViews {
             view,
             mtm,
             "Available when all required steps are complete.",
-            frame(GUTTER + 18.0, 136.0, CONTENT - 36.0, 32.0),
+            frame(GUTTER + 18.0, 136.0 + SETUP_Y_SHIFT, CONTENT - 36.0, 32.0),
             12.0,
             Font::Body,
         );
         test_guidance.setTextColor(Some(&NSColor::secondaryLabelColor()));
 
         // Labeled green Start and red Stop buttons per nemo-design-system conventions.
-        let start_fill = colored_button_fill(view, mtm, frame(46.0, 98.0, 110.0, 28.0));
+        let start_fill =
+            colored_button_fill(view, mtm, frame(46.0, 98.0 + SETUP_Y_SHIFT, 110.0, 28.0));
         let start_button = unsafe {
             NSButton::buttonWithTitle_target_action(
                 &NSString::from_str("Start"),
@@ -918,13 +997,14 @@ impl SetupViews {
                 mtm,
             )
         };
-        start_button.setFrame(frame(46.0, 98.0, 110.0, 28.0));
+        start_button.setFrame(frame(46.0, 98.0 + SETUP_Y_SHIFT, 110.0, 28.0));
         start_button.setBordered(false);
         start_button.setContentTintColor(Some(&NSColor::whiteColor()));
         start_button.setAccessibilityLabel(Some(&NSString::from_str("Start dictation test")));
         view.addSubview(&start_button);
 
-        let stop_fill = colored_button_fill(view, mtm, frame(166.0, 98.0, 110.0, 28.0));
+        let stop_fill =
+            colored_button_fill(view, mtm, frame(166.0, 98.0 + SETUP_Y_SHIFT, 110.0, 28.0));
         let stop_button = unsafe {
             NSButton::buttonWithTitle_target_action(
                 &NSString::from_str("Stop"),
@@ -933,14 +1013,14 @@ impl SetupViews {
                 mtm,
             )
         };
-        stop_button.setFrame(frame(166.0, 98.0, 110.0, 28.0));
+        stop_button.setFrame(frame(166.0, 98.0 + SETUP_Y_SHIFT, 110.0, 28.0));
         stop_button.setBordered(false);
         stop_button.setContentTintColor(Some(&NSColor::whiteColor()));
         stop_button.setAccessibilityLabel(Some(&NSString::from_str("Stop dictation test")));
         view.addSubview(&stop_button);
 
         let test_transcript = NSTextField::new(mtm);
-        test_transcript.setFrame(frame(46.0, 34.0, CONTENT - 36.0, 52.0));
+        test_transcript.setFrame(frame(46.0, 34.0 + SETUP_Y_SHIFT, CONTENT - 36.0, 52.0));
         test_transcript.setEditable(true);
         test_transcript.setBezeled(true);
         test_transcript.setDrawsBackground(true);
@@ -1021,13 +1101,18 @@ impl SetupViews {
             ),
             Some(RepairAction::DownloadModel) => (
                 "Prepare the speech model",
-                "Download and verify the pinned Nemotron speech weights before dictating."
-                    .to_owned(),
+                format!(
+                    "Download and verify the pinned {MODEL_LABEL} speech weights before dictating."
+                ),
             ),
             Some(RepairAction::CancelDownload) => {
                 let msg = match snapshot.model_progress_fraction {
-                    Some(pct) => format!("Downloading speech weights ({pct}%)… Partial downloads are kept."),
-                    None => "Downloading speech weights… Partial downloads are kept.".to_owned(),
+                    Some(pct) => format!(
+                        "Downloading {MODEL_LABEL} weights ({pct}%)… Partial downloads are kept."
+                    ),
+                    None => {
+                        format!("Downloading {MODEL_LABEL} weights… Partial downloads are kept.")
+                    }
                 };
                 ("Preparing the speech model", msg)
             }
@@ -1293,6 +1378,101 @@ impl PreferencesWindow {
         *self.last_settings.borrow_mut() = Some(snapshot.clone());
         true
     }
+
+    /// Capture the rendered Preferences window content view directly to an opaque PNG file.
+    pub fn snapshot_png(&self, path: &Path) -> Result<()> {
+        let view = unsafe { &*self.window.ns_view().cast::<NSView>() };
+        if let Some(native) = view.window() {
+            native.setOpaque(true);
+            native.setBackgroundColor(Some(&NSColor::windowBackgroundColor()));
+        }
+        view.layoutSubtreeIfNeeded();
+        view.display();
+        let bounds = view.bounds();
+        let bitmap = view
+            .bitmapImageRepForCachingDisplayInRect(bounds)
+            .context("create preferences bitmap image rep")?;
+        view.cacheDisplayInRect_toBitmapImageRep(bounds, &bitmap);
+        let png = unsafe {
+            bitmap.representationUsingType_properties(
+                NSBitmapImageFileType::PNG,
+                &NSDictionary::new(),
+            )
+        }
+        .context("encode preferences PNG")?;
+        std::fs::write(path, png.to_vec())?;
+        Ok(())
+    }
+}
+
+/// Render offscreen PNG snapshots of the native **Settings** and **Setup & Repair** panes
+/// configured for Cohere Transcribe 2 (2B) without touching any live daemon or requiring
+/// Screen Recording permission.
+pub fn render_preferences_preview_suite<T>(
+    event_loop: &EventLoopWindowTarget<T>,
+    output_dir: &Path,
+) -> Result<Vec<PathBuf>> {
+    std::fs::create_dir_all(output_dir)?;
+    let prefs = PreferencesWindow::new(event_loop, |_| {})?;
+
+    let builtin_mic = Microphone {
+        id: "coreaudio:BuiltInMicrophoneDevice".into(),
+        name: "MacBook Pro Microphone".into(),
+    };
+    let inputs = Inputs {
+        devices: vec![builtin_mic.clone()],
+        default: Some(builtin_mic),
+    };
+    let settings_snap = SettingsSnapshot {
+        engine_label: MODEL_LABEL.into(),
+        inputs,
+        selected_microphone: None,
+        paste_enabled: true,
+        remove_trailing_period: true,
+        show_live_draft: true,
+        clean_transcript: true,
+        sound_pack_index: 0,
+        sound_pack_labels: SoundPack::ALL
+            .iter()
+            .map(|p| p.label().to_owned())
+            .collect(),
+        idle_unload_secs: 300,
+        launch_on_startup: true,
+        launch_on_startup_available: true,
+        keep_recent_recordings: false,
+        status_message: String::new(),
+    };
+    let setup_snap = SetupSnapshot {
+        microphone_authorized: true,
+        microphone_status_text: "Authorized".into(),
+        microphone_can_request: false,
+        accessibility_trusted: true,
+        accessibility_status_text: "Authorized (Right Option hotkey & auto-paste enabled)".into(),
+        model_ready: true,
+        model_downloading: false,
+        model_progress_fraction: None,
+        model_status_text: format!("Ready — {MODEL_STATUS_LABEL}"),
+        engine_status_text: format!("Warm — {MODEL_LABEL} resident in Seatbelt sandbox"),
+        test_recording: false,
+        test_transcript: String::new(),
+        app_path_display: "~/Applications/Nemo.app".into(),
+    };
+
+    let mut outputs = Vec::with_capacity(2);
+
+    prefs.select(Pane::Settings);
+    prefs.apply_settings(&settings_snap);
+    let settings_path = output_dir.join("settings-cohere-2b.png");
+    prefs.snapshot_png(&settings_path)?;
+    outputs.push(settings_path);
+
+    prefs.select(Pane::Setup);
+    prefs.apply_setup(&setup_snap);
+    let setup_path = output_dir.join("setup-cohere-2b.png");
+    prefs.snapshot_png(&setup_path)?;
+    outputs.push(setup_path);
+
+    Ok(outputs)
 }
 
 #[cfg(test)]
@@ -1310,7 +1490,7 @@ mod tests {
             model_downloading: false,
             model_progress_fraction: None,
             model_status_text: "Ready".into(),
-            engine_status_text: "Nemo Twin Fast (4-bit cf036bb)".into(),
+            engine_status_text: MODEL_STATUS_LABEL.into(),
             test_recording: false,
             test_transcript: String::new(),
             app_path_display: "/Applications/Nemo.app".into(),
@@ -1466,5 +1646,31 @@ mod tests {
         assert_eq!(idle_unload_index(45), 1); // 60 s ("1 min")
         assert_eq!(idle_unload_index(250), 2); // 300 s ("5 min")
         assert_eq!(idle_unload_index(1200), 3); // 900 s ("15 min")
+    }
+
+    #[test]
+    fn settings_snapshot_tracks_cohere_engine_and_clean_mode() {
+        let snap = SettingsSnapshot {
+            engine_label: MODEL_LABEL.into(),
+            inputs: Inputs::default(),
+            selected_microphone: None,
+            paste_enabled: true,
+            remove_trailing_period: true,
+            show_live_draft: true,
+            clean_transcript: true,
+            sound_pack_index: 0,
+            sound_pack_labels: vec!["Handy Marimba".into()],
+            idle_unload_secs: 300,
+            launch_on_startup: false,
+            launch_on_startup_available: false,
+            keep_recent_recordings: false,
+            status_message: String::new(),
+        };
+        assert_eq!(snap.engine_label, "Cohere Transcribe 2 (2B)");
+        assert!(snap.clean_transcript);
+        assert_eq!(
+            PreferencesAction::ToggleCleanTranscript(true),
+            PreferencesAction::ToggleCleanTranscript(snap.clean_transcript)
+        );
     }
 }

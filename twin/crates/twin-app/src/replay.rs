@@ -34,6 +34,7 @@ pub fn transcribe_replay(
     engine: &mut Engine,
     remove_trailing_period: bool,
     want_draft: bool,
+    clean_mode: bool,
 ) -> Result<ReplayReport> {
     let (pcm, sample_rate) = read_mono_pcm16(path)?;
     let audio_seconds = pcm.len() as f64 / f64::from(sample_rate);
@@ -70,7 +71,13 @@ pub fn transcribe_replay(
         // Stream 50 ms deltas while recording is open (strictly before Stop boundary).
         if end < pcm.len() && full_16k.len().saturating_sub(sent_offset) >= stream_stride_16k {
             let delta = &full_16k[sent_offset..];
-            engine.send_chunk(session_id, sent_offset as u64, delta, want_draft)?;
+            engine.send_chunk(
+                session_id,
+                sent_offset as u64,
+                delta,
+                want_draft,
+                clean_mode,
+            )?;
             sent_offset = full_16k.len();
         }
     }
@@ -110,6 +117,7 @@ pub fn transcribe_replay(
         crc.finalize(),
         tail,
         &full_16k,
+        clean_mode,
     )?;
     let ipc_and_engine_ms = ipc_start.elapsed().as_secs_f64() * 1000.0;
     let formatted = format_transcript(&reply.text, remove_trailing_period).to_owned();
@@ -139,6 +147,7 @@ pub fn transcribe_whole_file(
     path: &Path,
     engine: &mut Engine,
     remove_trailing_period: bool,
+    clean_mode: bool,
 ) -> Result<ReplayReport> {
     let (pcm, sample_rate) = read_mono_pcm16(path)?;
     let audio_seconds = pcm.len() as f64 / f64::from(sample_rate);
@@ -156,7 +165,7 @@ pub fn transcribe_whole_file(
     let rust_finalize_ms = stopped.elapsed().as_secs_f64() * 1000.0;
 
     let ipc_start = Instant::now();
-    let reply = engine.transcribe_whole(session_id, &full_16k)?;
+    let reply = engine.transcribe_whole(session_id, &full_16k, clean_mode)?;
     let ipc_and_engine_ms = ipc_start.elapsed().as_secs_f64() * 1000.0;
     let formatted = format_transcript(&reply.text, remove_trailing_period).to_owned();
     let stop_to_text_ms = stopped.elapsed().as_secs_f64() * 1000.0;

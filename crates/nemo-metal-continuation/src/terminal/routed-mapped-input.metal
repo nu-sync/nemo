@@ -1,1 +1,0 @@
-../../../nemo-metal-verifier/src/routed-mapped-input.metal

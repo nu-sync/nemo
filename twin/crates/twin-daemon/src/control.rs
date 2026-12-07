@@ -65,6 +65,8 @@ pub enum ControlCommand {
     Setup,
     Menu,
     Quit,
+    QuitIfIdle,
+    SetClean(bool),
     UpgradeStatus { deferred: bool },
     Unknown(String),
 }
@@ -95,6 +97,14 @@ impl ControlCommand {
             (Some("setup"), None, None) => Self::Setup,
             (Some("menu"), None, None) => Self::Menu,
             (Some("quit"), None, None) => Self::Quit,
+            (Some("quit-idle"), None, None) | (Some("quit"), Some("--if-idle"), None) => {
+                Self::QuitIfIdle
+            }
+            (Some("set-clean"), Some(flag), None) => match flag {
+                "on" | "true" | "1" => Self::SetClean(true),
+                "off" | "false" | "0" => Self::SetClean(false),
+                _ => Self::Unknown(trimmed.to_owned()),
+            },
             (Some("upgrade-status"), None, None) => Self::UpgradeStatus { deferred: false },
             (Some("upgrade-status"), Some("--deferred"), None) => {
                 Self::UpgradeStatus { deferred: true }
@@ -447,6 +457,22 @@ mod tests {
         assert_eq!(ControlCommand::parse("menu"), ControlCommand::Menu);
         assert_eq!(ControlCommand::parse("quit"), ControlCommand::Quit);
         assert_eq!(
+            ControlCommand::parse("quit-idle"),
+            ControlCommand::QuitIfIdle
+        );
+        assert_eq!(
+            ControlCommand::parse("quit --if-idle"),
+            ControlCommand::QuitIfIdle
+        );
+        assert_eq!(
+            ControlCommand::parse("set-clean on"),
+            ControlCommand::SetClean(true)
+        );
+        assert_eq!(
+            ControlCommand::parse("set-clean off"),
+            ControlCommand::SetClean(false)
+        );
+        assert_eq!(
             ControlCommand::parse("upgrade-status"),
             ControlCommand::UpgradeStatus { deferred: false }
         );
@@ -572,6 +598,8 @@ mod tests {
             "deferred-ok"
         );
         assert_eq!(send(tmp.path(), "start").unwrap(), "accepted");
+        assert_eq!(send(tmp.path(), "quit-idle").unwrap(), "accepted");
+        assert_eq!(send(tmp.path(), "quit --if-idle").unwrap(), "accepted");
         assert_eq!(send(tmp.path(), "nonsense").unwrap(), "unknown command");
 
         // Drop stops accept thread cleanly and removes control.sock, releasing the lock.

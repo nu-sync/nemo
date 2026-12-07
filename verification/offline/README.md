@@ -145,7 +145,7 @@ scratch=$(mktemp -d)
 cp verification/offline/Offline.tla "$scratch/Offline.tla"
 cp verification/offline/Offline.cfg "$scratch/Offline.cfg"
 printf '\nINVARIANTS DownloadHasLiveOwner UsableModelHasNoDownloadAuthority\n' >> "$scratch/Offline.cfg"
-sh /Users/wcygan/.agents/skills/statechart/scripts/statechart \
+sh "$HOME/.agents/skills/statechart/scripts/statechart" \
   "$scratch/Offline.tla" --config "$scratch/Offline.cfg" \
   --view "$PWD/verification/offline/chart-view.mjs" --out "$scratch/chart"
 # Review the report before replacing the checked-in projection.

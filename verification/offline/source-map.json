@@ -1,37 +1,32 @@
 {
-  "src/main.rs": {
-    "sha256": "726a413667f1f04db3727370b79100614f48d97aa393f06f1d86feb0ad585a93",
-    "symbols": "run; Job::Download; recording worker",
+  "twin/crates/twin-daemon/src/main.rs": {
+    "sha256": "766696c45ca347dc5b62dc015a8d4a777e7c6e59fd6b1b2a365099b70b59808d",
+    "symbols": "run; Downloader; recording worker",
     "mapping": "ChooseStartup, LockSuccess/Failure, BeginDownload, DropDownloadHelper, ReapDownloadHelper, Record"
   },
-  "src/download.rs": {
-    "sha256": "98a6cd48e338e040f8527e6a2cb098137266b3dd63a1c5b87c3a49ff4517eec4",
-    "symbols": "Downloader::spawn/download/drop; worker",
+  "twin/crates/twin-daemon/src/downloader.rs": {
+    "sha256": "ef6d0ae4e52e625002eb9d58eff69a46ef476a5f7da6f44b975db4a198efee20",
+    "symbols": "Downloader::spawn/download/retire/drop; worker",
     "mapping": "HelperReady, CancelPublishedResult, DropDownloadHelper, ReapDownloadHelper, ParentWatchdog, HelperKilled; fixed pipe has no audio parameter"
   },
-  "src/backend.rs": {
-    "sha256": "c74175bd327d8d455fbd09ede071b97f6ea1957325c0fd418fc58d96e7099b58",
-    "symbols": "Process::start/stop_confirmed; ProcessState::retire; Backend::load/transcribe; sandboxed Engine commands",
+  "twin/crates/twin-daemon/src/engine_worker.rs": {
+    "sha256": "92fb14114506d1fb187c927881f182b5c6fe09039a82d03be501bedf39ecbd2c",
+    "symbols": "EngineWorker::spawn/shutdown; build_engine_command; spawn_engine",
     "mapping": "Infer, InferenceExits; one confined inference owner"
   },
-  "src/network.rs": {
-    "sha256": "01e058ce936ec59f2722e52f5fb7e15a33333ae958a2ca06b9b540fa2fe06040",
-    "symbols": "local_only, apply, download_only, inference_command",
+  "twin/crates/twin-daemon/src/sandbox.rs": {
+    "sha256": "dcb6d4aaa6f621663a6bcc2b4d83cdcef877c9f7b96143555819b57bcf9d18b9",
+    "symbols": "confine_local_only, confine_download_only, confine_with_profile",
     "mapping": "LockSuccess/Failure, HelperReadsAudio, Infer; helper process-exec denied; OS enforcement assumed"
   },
-  "scripts/local-only.sb": {
+  "twin/local-only.sb": {
     "sha256": "512e7ebd7073697166eb7adc1b9820515ff59a3d91a3500318998c428cfec52e",
     "symbols": "embedded sandbox profile",
     "mapping": "confined means no direct external IP connections; loopback/Unix sockets excluded"
   },
-  "src/model.rs": {
-    "sha256": "6631da7fdfb5290419df3103039a4b1472f47bf6f3e98798dfa5798cd066bade",
-    "symbols": "Store::state/download; publish/verify_file",
-    "mapping": "StartTransfer, TransferCompletes, CancelCompletes, VerifySuccess/Failure; helper owns HTTP, cached profile readiness differs from full verification"
-  },
-  "src/engines.rs": {
-    "symbols": "Engines::demote",
-    "mapping": "InferenceExits before replacement Infer; the alternate shares the process slot",
-    "sha256": "f7d9fe530ed0123c1ff9b06691e3d2d3d34dbba1cde765e38094f0cd0d1046fa"
+  "twin/crates/twin-daemon/src/model_store.rs": {
+    "sha256": "61d2df714f5f0f038831b687cf1ce9220b5f99a8248cbd803835a36620ce30ff",
+    "symbols": "ModelStore::state/download/verify/verify_state; allowed_download_url",
+    "mapping": "StartTransfer, TransferCompletes, CancelCompletes, VerifySuccess/Failure; helper owns HTTP, cached readiness checks pinned sizes and sha256"
   }
 }

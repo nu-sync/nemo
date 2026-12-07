@@ -21,12 +21,9 @@ pub const ENGINE_FILES: &[&str] = &[
     "twin-engine.py",
     "twin-engine.py.lock",
     "twin_engine/__init__.py",
-    "twin_engine/acoustic.py",
-    "twin_engine/ctc.py",
-    "twin_engine/kernels.py",
+    "twin_engine/cohere_scheduler.py",
+    "twin_engine/cohere_v2.py",
     "twin_engine/protocol.py",
-    "twin_engine/scheduler.py",
-    "twin_engine/scoring.py",
     "twin_engine/server.py",
 ];
 
@@ -171,14 +168,11 @@ pub fn bundle_inputs(repo_root: &Path) -> Result<String> {
     for name in [
         "LICENSE",
         "assets/sounds/Handy-MIT.txt",
+        "models/Cohere-Transcribe-2-Apache-2.0.txt",
         "models/manifest.json",
         "scripts/entitlements.plist",
     ] {
         files.insert(name, repo_root.join(name));
-    }
-    let model_license = repo_root.join("models/LICENSE");
-    if model_license.is_file() {
-        files.insert("models/LICENSE", model_license);
     }
     let mut digest = Sha256::new();
     for (name, path) in files {
@@ -444,15 +438,14 @@ pub fn build_bundle(options: &PackageOptions) -> Result<PathBuf> {
     for (source_rel, dest_name) in [
         ("LICENSE", "Nemo-MIT.txt"),
         ("assets/sounds/Handy-MIT.txt", "Handy-MIT.txt"),
+        (
+            "models/Cohere-Transcribe-2-Apache-2.0.txt",
+            "Cohere-Transcribe-2-Apache-2.0.txt",
+        ),
     ] {
         let source = options.repo_root.join(source_rel);
         fs::copy(&source, licenses_dir.join(dest_name))
             .with_context(|| format!("Cannot bundle license {}", source.display()))?;
-    }
-    let model_license = options.repo_root.join("models/LICENSE");
-    if model_license.is_file() {
-        fs::copy(&model_license, licenses_dir.join("Model-OpenMDW-1.1.txt"))
-            .with_context(|| format!("Cannot bundle model license {}", model_license.display()))?;
     }
     let manifest_source = options.repo_root.join("models/manifest.json");
     fs::copy(&manifest_source, resources_dir.join("model-manifest.json"))
@@ -591,7 +584,7 @@ mod tests {
     }
 
     impl Fixture {
-        fn new(include_model_license: bool) -> Self {
+        fn new() -> Self {
             let tmp = tempfile::tempdir().unwrap();
             let repo_root = tmp.path().join("repo");
             let twin_root = repo_root.join("twin");
@@ -599,15 +592,19 @@ mod tests {
             for (rel, bytes) in [
                 ("LICENSE", &b"MIT License\n"[..]),
                 ("assets/sounds/Handy-MIT.txt", b"Handy MIT License\n"),
-                ("models/manifest.json", b"{\"model\":\"nemotron-3.5\"}\n"),
+                (
+                    "models/Cohere-Transcribe-2-Apache-2.0.txt",
+                    b"Apache License 2.0\n",
+                ),
+                (
+                    "models/manifest.json",
+                    b"{\"model\":\"cohere-transcribe-2\"}\n",
+                ),
                 ("scripts/entitlements.plist", TEST_ENTITLEMENTS),
             ] {
                 let path = repo_root.join(rel);
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 fs::write(path, bytes).unwrap();
-            }
-            if include_model_license {
-                fs::write(repo_root.join("models/LICENSE"), b"OpenMDW-1.1\n").unwrap();
             }
 
             fs::create_dir_all(&twin_root).unwrap();
@@ -652,7 +649,7 @@ mod tests {
 
     #[test]
     fn packages_twin_bundle_checks_receipt_and_rejects_tampering() {
-        let fx = Fixture::new(true);
+        let fx = Fixture::new();
         let expected_bin_sha = sha256(&fx.binary).unwrap();
         let expected_engine_sha = engine_sha256(&fx.twin_root).unwrap();
         let expected_inputs_sha = bundle_inputs(&fx.repo_root).unwrap();
@@ -743,7 +740,12 @@ mod tests {
         let licenses_dir = output.join("Contents/Resources/licenses");
         assert!(licenses_dir.join("Nemo-MIT.txt").is_file());
         assert!(licenses_dir.join("Handy-MIT.txt").is_file());
-        assert!(licenses_dir.join("Model-OpenMDW-1.1.txt").is_file());
+        assert!(
+            licenses_dir
+                .join("Cohere-Transcribe-2-Apache-2.0.txt")
+                .is_file()
+        );
+        assert!(!licenses_dir.join("Model-OpenMDW-1.1.txt").exists());
         assert!(
             output
                 .join("Contents/Resources/model-manifest.json")
@@ -763,9 +765,9 @@ mod tests {
         assert_eq!(receipt.bundle_id, "com.nemo.twin");
 
         // Editing an engine file changes engine_sha256
-        let scheduler = fx.twin_root.join("engine/twin_engine/scheduler.py");
+        let scheduler = fx.twin_root.join("engine/twin_engine/cohere_scheduler.py");
         let original_scheduler = fs::read(&scheduler).unwrap();
-        fs::write(&scheduler, b"# edited scheduler\n").unwrap();
+        fs::write(&scheduler, b"# edited cohere scheduler\n").unwrap();
         assert_ne!(receipt.engine_sha256, engine_sha256(&fx.twin_root).unwrap());
         fs::write(&scheduler, original_scheduler).unwrap();
 
@@ -798,7 +800,7 @@ mod tests {
 
     #[test]
     fn packages_official_bundle_checks_receipt_and_rejects_tampering() {
-        let fx = Fixture::new(false);
+        let fx = Fixture::new();
         let expected_bin_sha = sha256(&fx.binary).unwrap();
         let expected_engine_sha = engine_sha256(&fx.twin_root).unwrap();
         let expected_inputs_sha = bundle_inputs(&fx.repo_root).unwrap();
@@ -856,7 +858,12 @@ mod tests {
             0
         );
 
-        // Optional Model-OpenMDW-1.1.txt omitted cleanly when absent from source
+        // Bundled licenses include Apache-2.0 for Cohere Transcribe 2 and omit legacy OpenMDW
+        assert!(
+            output
+                .join("Contents/Resources/licenses/Cohere-Transcribe-2-Apache-2.0.txt")
+                .is_file()
+        );
         assert!(
             !output
                 .join("Contents/Resources/licenses/Model-OpenMDW-1.1.txt")
@@ -902,7 +909,7 @@ mod tests {
 
     #[test]
     fn safety_checks_reject_invalid_extension_symlinks_and_live_apps() {
-        let fx = Fixture::new(true);
+        let fx = Fixture::new();
 
         // Non-.app output rejected
         let err = build_bundle(&PackageOptions {
@@ -963,7 +970,7 @@ mod tests {
 
     #[test]
     fn repackaging_replaces_existing_staged_bundle_cleanly() {
-        let fx = Fixture::new(true);
+        let fx = Fixture::new();
         let dest = fx.out("NemoTwin.app");
 
         build_bundle(&PackageOptions {
@@ -998,7 +1005,7 @@ mod tests {
 
     #[test]
     fn verify_bundle_fails_when_engine_runner_loses_execute_bit() {
-        let fx = Fixture::new(true);
+        let fx = Fixture::new();
         let output = build_bundle(&PackageOptions {
             repo_root: fx.repo_root.clone(),
             twin_root: fx.twin_root.clone(),
@@ -1019,11 +1026,18 @@ mod tests {
     #[test]
     fn engine_files_list_matches_repository_twin_engine_directory() {
         let twin_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let repo_root = twin_root.join("..");
         if twin_root.join("engine").is_dir() {
             assert!(
                 twin_root.join(SANDBOX_PROFILE).is_file(),
                 "missing {}",
                 twin_root.join(SANDBOX_PROFILE).display()
+            );
+            assert!(
+                repo_root
+                    .join("models/Cohere-Transcribe-2-Apache-2.0.txt")
+                    .is_file(),
+                "missing bundled Apache-2.0 license for Cohere Transcribe 2"
             );
             for &name in ENGINE_FILES {
                 let path = twin_root.join("engine").join(name);

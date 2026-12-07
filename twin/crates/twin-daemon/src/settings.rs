@@ -48,6 +48,7 @@ impl SoundPack {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub clean_transcript: bool,
     pub microphone: Option<Microphone>,
     pub paste: bool,
     pub remove_trailing_period: bool,
@@ -61,6 +62,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            clean_transcript: true,
             microphone: None,
             paste: true,
             remove_trailing_period: true,
@@ -73,9 +75,10 @@ impl Default for Settings {
     }
 }
 
-/// Lenient projection of v1 `config.toml` keys; unknown v1 keys are ignored.
+/// Lenient projection of v1 `config.toml` keys; unknown legacy keys are ignored.
 #[derive(Debug, Default, Deserialize)]
 struct LegacyConfigToml {
+    clean_transcript: Option<bool>,
     microphone: Option<Microphone>,
     paste: Option<bool>,
     remove_trailing_period: Option<bool>,
@@ -90,6 +93,8 @@ struct LegacyConfigToml {
 
 #[derive(Serialize)]
 struct ConfigTomlSummary<'a> {
+    model_profile: &'static str,
+    clean_transcript: bool,
     model_dir: String,
     engine_cmd: String,
     paste: bool,
@@ -141,6 +146,9 @@ impl Settings {
 
     fn from_legacy(legacy: LegacyConfigToml) -> Self {
         let mut settings = Self::default();
+        if let Some(clean_transcript) = legacy.clean_transcript {
+            settings.clean_transcript = clean_transcript;
+        }
         if let Some(microphone) = legacy.microphone {
             settings.microphone = Some(microphone);
         }
@@ -216,6 +224,8 @@ impl Settings {
     /// Render a clean TOML summary for the `config` CLI subcommand.
     pub fn to_config_toml(&self, model_dir: &Path, engine_cmd: &Path) -> String {
         let summary = ConfigTomlSummary {
+            model_profile: crate::model_store::PROFILE_NAME,
+            clean_transcript: self.clean_transcript,
             model_dir: model_dir.to_string_lossy().into_owned(),
             engine_cmd: engine_cmd.to_string_lossy().into_owned(),
             paste: self.paste,
@@ -238,6 +248,7 @@ mod tests {
     #[test]
     fn default_values_match_spec() {
         let settings = Settings::default();
+        assert!(settings.clean_transcript);
         assert_eq!(settings.microphone, None);
         assert!(settings.paste);
         assert!(settings.remove_trailing_period);
@@ -246,6 +257,21 @@ mod tests {
         assert!(!settings.preload_model);
         assert_eq!(settings.sound_pack, SoundPack::HandyMarimba);
         assert!(!settings.keep_recent_recordings);
+    }
+
+    #[test]
+    fn legacy_settings_json_ignores_unknown_speech_model_and_defaults_clean_on() {
+        let legacy: Settings =
+            serde_json::from_str(r#"{"speech_model": "nemo_fast", "paste": false}"#).unwrap();
+        assert!(legacy.clean_transcript);
+        assert!(!legacy.paste);
+
+        let verbatim: Settings = serde_json::from_str(
+            r#"{"speech_model": "cohere_transcribe_2", "clean_transcript": false}"#,
+        )
+        .unwrap();
+        assert!(!verbatim.clean_transcript);
+        assert!(verbatim.paste);
     }
 
     #[test]
@@ -286,6 +312,7 @@ mod tests {
     fn atomic_save_sets_0600_and_roundtrips_json() {
         let dir = tempfile::tempdir().unwrap();
         let settings = Settings {
+            clean_transcript: false,
             microphone: Some(Microphone {
                 id: "coreaudio:BuiltInMicrophoneDevice".into(),
                 name: "MacBook Pro Microphone".into(),
@@ -347,6 +374,7 @@ opacity_percent = 90
         assert_eq!(
             loaded,
             Settings {
+                clean_transcript: true,
                 microphone: Some(Microphone {
                     id: "coreaudio:USB-Mic".into(),
                     name: "Studio USB Mic".into(),
@@ -386,6 +414,7 @@ opacity_percent = 90
     #[test]
     fn to_config_toml_emits_parseable_summary() {
         let settings = Settings {
+            clean_transcript: true,
             microphone: Some(Microphone {
                 id: "coreaudio:mic-1".into(),
                 name: "Desk Mic".into(),
@@ -395,13 +424,18 @@ opacity_percent = 90
             ..Settings::default()
         };
         let rendered = settings.to_config_toml(
-            Path::new("/Users/test/models/cf036bb"),
+            Path::new("/Users/test/models/48365bd"),
             Path::new("/Users/test/twin/engine/run-engine.sh"),
         );
         let parsed: toml::Value = toml::from_str(&rendered).expect("valid TOML output");
         assert_eq!(
+            parsed["model_profile"].as_str(),
+            Some("cohere-transcribe-2")
+        );
+        assert_eq!(parsed["clean_transcript"].as_bool(), Some(true));
+        assert_eq!(
             parsed["model_dir"].as_str(),
-            Some("/Users/test/models/cf036bb")
+            Some("/Users/test/models/48365bd")
         );
         assert_eq!(
             parsed["engine_cmd"].as_str(),

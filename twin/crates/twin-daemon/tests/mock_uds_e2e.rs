@@ -56,6 +56,7 @@ OP_UNLOAD = 0x0A
 OP_PING = 0x0B
 
 FLAG_WANT_DRAFT = 1 << 0
+FLAG_CLEAN_MODE = 1 << 1
 
 
 def recv_exact(conn, n):
@@ -160,6 +161,7 @@ def main():
         final_text = f"leaked={int(leaked)};uv={int(has_uv)};path={path_val}"
 
     sessions = {}
+    session_clean = {}
     need_full_sent = set()
 
     try:
@@ -180,6 +182,7 @@ def main():
                         buf = sessions.setdefault(sid, bytearray())
                         if offset * 4 == len(buf):
                             buf.extend(pcm_bytes)
+                        session_clean[sid] = bool(flags & FLAG_CLEAN_MODE)
                         if flags & FLAG_WANT_DRAFT:
                             rev = len(buf) // 3200
                             draft = f"Draft rev {rev}"
@@ -202,8 +205,12 @@ def main():
                         else:
                             if final_delay > 0:
                                 time.sleep(final_delay)
+                            audio_clean = session_clean.pop(sid, False)
                             sessions.pop(sid, None)
-                            write_frame(conn, OP_FINAL_TEXT, 0, sid, encode_final(final_text, total, streamed=1))
+                            out = final_text
+                            if os.environ.get("MOCK_ECHO_CLEAN") == "1":
+                                out = f"model={os.path.basename(args.model_dir)};audio={int(audio_clean)};stop={int(bool(flags & FLAG_CLEAN_MODE))}"
+                            write_frame(conn, OP_FINAL_TEXT, 0, sid, encode_final(out, total, streamed=1))
                     elif op == OP_FULL_AUDIO:
                         total, expected_crc = struct.unpack_from("<QI", payload, 0)
                         full_bytes = payload[12:]
@@ -213,8 +220,12 @@ def main():
                         else:
                             if final_delay > 0:
                                 time.sleep(final_delay)
+                            session_clean.pop(sid, None)
                             sessions.pop(sid, None)
-                            write_frame(conn, OP_FINAL_TEXT, 0, sid, encode_final(final_text, total, streamed=0))
+                            out = final_text
+                            if os.environ.get("MOCK_ECHO_CLEAN") == "1":
+                                out = f"model={os.path.basename(args.model_dir)};full={int(bool(flags & FLAG_CLEAN_MODE))}"
+                            write_frame(conn, OP_FINAL_TEXT, 0, sid, encode_final(out, total, streamed=0))
                     elif op == OP_CANCEL:
                         sessions.pop(sid, None)
                         write_frame(conn, OP_ACK, 0, sid)
@@ -247,9 +258,15 @@ fn create_mock_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
 
     let model_dir = dir.path().join("model");
-    fs::create_dir_all(model_dir.join("nemo_mlx")).unwrap();
-    fs::write(model_dir.join("config.json"), b"{}").unwrap();
-    fs::write(model_dir.join("nemo_mlx/pipeline.py"), b"# mock").unwrap();
+    fs::create_dir_all(&model_dir).unwrap();
+    fs::write(
+        model_dir.join("config.json"),
+        br#"{"model_type":"cohere_asr_v2"}"#,
+    )
+    .unwrap();
+    fs::write(model_dir.join("model.safetensors"), b"mock-weights").unwrap();
+    fs::write(model_dir.join("tokenizer.json"), b"{}").unwrap();
+    fs::write(model_dir.join("processor_config.json"), b"{}").unwrap();
 
     (dir, script, model_dir)
 }
@@ -397,6 +414,7 @@ fn base_cfg(
         idle_unload,
         remove_trailing_period: true,
         paste_enabled: true,
+        clean_transcript: true,
     }
 }
 
@@ -529,6 +547,17 @@ fn end_to_end_spsc_resample_uds_drafts_direct_worker_delivery_and_telemetry() {
         vec![Some("twin-engine-worker".to_owned())]
     );
 
+    // Clean shutdown reaps helper -> helpers == 0, and joins the worker thread so
+    // post-dispatch background telemetry has definitely been enqueued before flush.
+    let pid = ehandle.engine_pid().unwrap();
+    audio.shutdown();
+    engine.shutdown();
+    assert_eq!(ehandle.active_helpers(), 0);
+    assert!(
+        wait_until_dead(pid),
+        "engine child was not reaped on shutdown"
+    );
+
     // Verify background buffered telemetry flushed with 0600 perms and ZERO transcript leakage.
     telemetry.flush();
     let log_mode = fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
@@ -544,17 +573,10 @@ fn end_to_end_spsc_resample_uds_drafts_direct_worker_delivery_and_telemetry() {
     );
     assert!(log_text.contains("\"event\":\"delivery\""));
     assert!(log_text.contains("\"stop_to_dispatch_ms\""));
+    assert!(log_text.contains("\"speech_profile\":\"cohere-transcribe-2\""));
+    assert!(log_text.contains("\"clean_transcript\":true"));
 
-    // Clean shutdown reaps helper -> helpers == 0.
-    let pid = ehandle.engine_pid().unwrap();
-    audio.shutdown();
-    engine.shutdown();
     telemetry.shutdown();
-    assert_eq!(ehandle.active_helpers(), 0);
-    assert!(
-        wait_until_dead(pid),
-        "engine child was not reaped on shutdown"
-    );
 }
 
 #[test]
@@ -1310,4 +1332,161 @@ fn cli_identity_outputs_isolated_twin_bundle_json() {
     assert_eq!(json["app"], "Nemo Twin");
     assert_eq!(json["twin_daemon"], true);
     assert!(json["sha256"].as_str().unwrap().len() == 64);
+}
+
+#[test]
+fn clean_mode_toggles_without_restart_and_model_switch_reaps_warm_helper() {
+    let (_tmp, script, model_dir_a) = create_mock_fixture();
+    let model_dir_b = _tmp.path().join("cohere-transcribe-2");
+    fs::create_dir_all(&model_dir_b).unwrap();
+    fs::write(
+        model_dir_b.join("config.json"),
+        br#"{"model_type":"cohere_asr_v2"}"#,
+    )
+    .unwrap();
+
+    let sink = Arc::new(DryRunDeliverySink::new(true));
+    let (ev_tx, ev_rx) = mpsc::channel();
+
+    let mut cfg = base_cfg(
+        &script,
+        &model_dir_a,
+        false,
+        vec![("MOCK_ECHO_CLEAN".into(), "1".into())],
+        Duration::from_secs(60),
+    );
+    cfg.clean_transcript = true;
+
+    let mut engine = EngineWorker::spawn(
+        cfg,
+        Arc::clone(&sink) as Arc<dyn DeliverySink>,
+        LastDictation::default(),
+        Telemetry::noop(),
+        Arc::new(move |ev| {
+            let _ = ev_tx.send(ev);
+        }),
+    )
+    .unwrap();
+    let ehandle = engine.handle();
+
+    // Warm helper on model A first so AudioChunk + StopTail run on warm socket.
+    ehandle.send(EngineCmd::Prepare {
+        session_id: None,
+        canceled: Arc::new(AtomicBool::new(false)),
+    });
+    assert!(matches!(
+        ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        EngineEvent::Loaded { .. }
+    ));
+    let pid_a = ehandle.engine_pid().unwrap();
+
+    // Session 1: clean_transcript = true -> FLAG_CLEAN_MODE set on Audio16k & StopTail.
+    let pcm = vec![0.25f32; 1600];
+    let mut crc = twin_protocol::Crc32::new();
+    crc.update_f32(&pcm);
+    let digest = crc.finalize();
+    let canceled = Arc::new(AtomicBool::new(false));
+    ehandle.send(EngineCmd::AudioChunk {
+        session_id: 1,
+        sample_offset: 0,
+        samples: pcm[..800].to_vec(),
+        want_draft: false,
+        canceled: Arc::clone(&canceled),
+    });
+    ehandle.send(EngineCmd::StopTail {
+        session_id: 1,
+        total_samples: pcm.len() as u64,
+        crc32: digest,
+        tail: pcm[800..].to_vec(),
+        full_16k: pcm.clone(),
+        canceled: Arc::clone(&canceled),
+        stopped_at: Instant::now(),
+        audio_finalize_ms: 0.1,
+        audio_seconds: 0.1,
+        dropped_frames: 0,
+    });
+    assert!(matches!(
+        ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        EngineEvent::Delivered { session_id: 1, .. }
+    ));
+    assert_eq!(ehandle.engine_pid(), Some(pid_a));
+
+    // Toggle Clean Mode off live -> ZERO engine restart (exact same PID!).
+    ehandle.send(EngineCmd::SetCleanTranscript(false));
+    ehandle.send(EngineCmd::AudioChunk {
+        session_id: 2,
+        sample_offset: 0,
+        samples: pcm[..800].to_vec(),
+        want_draft: false,
+        canceled: Arc::clone(&canceled),
+    });
+    ehandle.send(EngineCmd::StopTail {
+        session_id: 2,
+        total_samples: pcm.len() as u64,
+        crc32: digest,
+        tail: pcm[800..].to_vec(),
+        full_16k: pcm.clone(),
+        canceled: Arc::clone(&canceled),
+        stopped_at: Instant::now(),
+        audio_finalize_ms: 0.1,
+        audio_seconds: 0.1,
+        dropped_frames: 0,
+    });
+    assert!(matches!(
+        ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        EngineEvent::Delivered { session_id: 2, .. }
+    ));
+    assert_eq!(
+        ehandle.engine_pid(),
+        Some(pid_a),
+        "toggling Clean Mode must NOT restart the warm engine"
+    );
+
+    // Switch model directory -> warm helper MUST be unloaded/reaped (`Fast.tla`: helpers <= 1).
+    ehandle.send(EngineCmd::SetCleanTranscript(true));
+    ehandle.send(EngineCmd::SetModelDir(model_dir_b));
+    assert!(matches!(
+        ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        EngineEvent::Unloaded {
+            reason: "model_change"
+        }
+    ));
+    assert_eq!(ehandle.active_helpers(), 0);
+    assert!(wait_until_dead(pid_a), "old helper PID must be reaped");
+
+    // Session 3 spawns fresh helper against model B and passes FLAG_CLEAN_MODE on FullAudio.
+    ehandle.send(EngineCmd::StopTail {
+        session_id: 3,
+        total_samples: pcm.len() as u64,
+        crc32: digest,
+        tail: pcm.clone(),
+        full_16k: pcm,
+        canceled,
+        stopped_at: Instant::now(),
+        audio_finalize_ms: 0.1,
+        audio_seconds: 0.1,
+        dropped_frames: 0,
+    });
+    assert!(matches!(
+        ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        EngineEvent::Loaded { .. }
+    ));
+    let pid_b = ehandle.engine_pid().unwrap();
+    assert_ne!(pid_a, pid_b);
+    assert_eq!(ehandle.active_helpers(), 1);
+    assert!(matches!(
+        ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        EngineEvent::Delivered { session_id: 3, .. }
+    ));
+
+    assert_eq!(
+        sink.pasted(),
+        vec![
+            "model=model;audio=1;stop=1",
+            "model=model;audio=0;stop=0",
+            "model=cohere-transcribe-2;full=1",
+        ]
+    );
+    engine.shutdown();
+    assert_eq!(ehandle.active_helpers(), 0);
 }

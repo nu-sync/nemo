@@ -32,8 +32,8 @@ use std::{
 use tempfile::TempDir;
 use twin_audio::{resample::StreamingResampler, wav::read_mono_pcm16};
 use twin_protocol::{
-    Crc32, FinalMetrics, Op, decode_final_text, encode_audio_chunk, encode_stop_tail, read_frame,
-    write_frame,
+    Crc32, FLAG_CLEAN_MODE, FinalMetrics, Op, decode_final_text, encode_audio_chunk,
+    encode_stop_tail, read_frame, write_frame,
 };
 
 const READY_TIMEOUT: Duration = Duration::from_secs(120);
@@ -51,6 +51,7 @@ pub struct TranscribeConfig {
     pub data_dir: PathBuf,
     pub sandbox: bool,
     pub remove_trailing_period: bool,
+    pub clean_transcript: bool,
     pub extra_env: Vec<(String, String)>,
 }
 
@@ -134,7 +135,7 @@ pub fn transcribe_wavs(
     for (idx, (samples_16k, audio_seconds)) in prepared.into_iter().enumerate() {
         let session_id = (idx as u32).saturating_add(1);
         let started = Instant::now();
-        match session.transcribe_samples(session_id, &samples_16k) {
+        match session.transcribe_samples(session_id, &samples_16k, cfg.clean_transcript) {
             Ok((raw_text, metrics)) => {
                 let transcribe_ms = started.elapsed().as_secs_f64() * 1000.0;
                 let formatted = format_transcript(&raw_text, cfg.remove_trailing_period).to_owned();
@@ -356,6 +357,7 @@ impl TranscribeEngine {
         &mut self,
         session_id: u32,
         full_16k: &[f32],
+        clean_transcript: bool,
     ) -> Result<(String, FinalMetrics)> {
         let stream = self
             .stream
@@ -365,20 +367,21 @@ impl TranscribeEngine {
         let mut crc = Crc32::new();
         crc.update_f32(full_16k);
         let expected_crc = crc.finalize();
+        let flags = if clean_transcript { FLAG_CLEAN_MODE } else { 0 };
 
         // Stream 16 kHz chunks via `Op::Audio16k`, reserving the final tail for `Op::StopTail`.
         let mut offset = 0usize;
         while offset + STREAM_CHUNK_SAMPLES < full_16k.len() {
             let end = offset + STREAM_CHUNK_SAMPLES;
             let payload = encode_audio_chunk(offset as u64, &full_16k[offset..end]);
-            write_frame(stream, Op::Audio16k, 0, session_id, &payload)?;
+            write_frame(stream, Op::Audio16k, flags, session_id, &payload)?;
             offset = end;
         }
         let tail = &full_16k[offset..];
         let stop_payload = encode_stop_tail(full_16k.len() as u64, expected_crc, tail);
         {
             let mut writer = BufWriter::new(&mut *stream);
-            write_frame(&mut writer, Op::StopTail, 0, session_id, &stop_payload)?;
+            write_frame(&mut writer, Op::StopTail, flags, session_id, &stop_payload)?;
             writer.flush()?;
         }
 
@@ -392,7 +395,7 @@ impl TranscribeEngine {
                 Op::NeedFull => {
                     let full_payload =
                         encode_stop_tail(full_16k.len() as u64, expected_crc, full_16k);
-                    write_frame(stream, Op::FullAudio, 0, session_id, &full_payload)?;
+                    write_frame(stream, Op::FullAudio, flags, session_id, &full_payload)?;
                     stream.flush()?;
                 }
                 Op::FinalText => {
@@ -596,17 +599,19 @@ conn, _ = srv.accept()
 with conn:
     buf = bytearray()
     chunks_seen = 0
+    seen_audio_clean = False
     force_need_full = {need_full_py}
     while True:
         frame = read_frame(conn)
         if frame is None:
             break
-        op, _flags, sid, payload = frame
+        op, flags, sid, payload = frame
         if op == 0x01:  # AUDIO_16K
             (offset,) = struct.unpack_from("<Q", payload, 0)
             assert offset == len(buf) // 4, (offset, len(buf) // 4)
             buf.extend(payload[8:])
             chunks_seen += 1
+            seen_audio_clean = bool(flags & 0x02)
         elif op == 0x02:  # STOP_TAIL
             total, expected_crc = struct.unpack_from("<QI", payload, 0)
             tail = payload[12:]
@@ -618,7 +623,10 @@ with conn:
                 force_need_full = False
                 write_frame(conn, 0x06, sid)  # NEED_FULL
             else:
-                text = {transcript:?}.encode("utf-8")
+                out_text = {transcript:?}
+                if os.environ.get("MOCK_ECHO_CLEAN") == "1":
+                    out_text = f"audio={{int(seen_audio_clean)}};stop={{int(bool(flags & 0x02))}}"
+                text = out_text.encode("utf-8")
                 metrics = METRICS.pack(1.5, 0.4, 2.1, 0.2, 4.2, 0.0, 128.0, chunks_seen, 1, 1, 1, 4, total)
                 write_frame(conn, 0x05, sid, struct.pack("<I", len(text)) + text + metrics)
         elif op == 0x07:  # FULL_AUDIO
@@ -626,7 +634,10 @@ with conn:
             full = payload[12:]
             assert len(full) // 4 == total
             assert (zlib.crc32(full) & 0xFFFFFFFF) == expected_crc
-            text = {transcript:?}.encode("utf-8")
+            out_text = {transcript:?}
+            if os.environ.get("MOCK_ECHO_CLEAN") == "1":
+                out_text = f"full={{int(bool(flags & 0x02))}}"
+            text = out_text.encode("utf-8")
             metrics = METRICS.pack(2.0, 0.5, 3.0, 0.0, 5.5, 0.0, 128.0, 0, 0, 0, 0, 4, total)
             write_frame(conn, 0x05, sid, struct.pack("<I", len(text)) + text + metrics)
         elif op == 0x0A:  # UNLOAD
@@ -658,6 +669,7 @@ srv.close()
             data_dir: data_dir.clone(),
             sandbox: true,
             remove_trailing_period: true,
+            clean_transcript: false,
             extra_env: vec![],
         };
 
@@ -722,6 +734,7 @@ srv.close()
             data_dir,
             sandbox: false,
             remove_trailing_period: false,
+            clean_transcript: false,
             extra_env: vec![],
         };
 
@@ -735,11 +748,12 @@ srv.close()
     fn transcribe_command_clears_env_and_applies_seatbelt() {
         let cfg = TranscribeConfig {
             engine_cmd: PathBuf::from("/runtime/twin-engine"),
-            model_dir: PathBuf::from("/models/cf036bb"),
+            model_dir: PathBuf::from("/models/48365bd"),
             data_dir: PathBuf::from("/tmp/data"),
             sandbox: true,
             remove_trailing_period: true,
-            extra_env: vec![("NEMO_TWIN_FUSIONS".into(), "0".into())],
+            clean_transcript: true,
+            extra_env: vec![("NEMO_COHERE_DECODER_Q8".into(), "1".into())],
         };
         let cmd = build_transcribe_command(&cfg, Path::new("/tmp/run/engine.sock"));
         assert_eq!(cmd.get_program(), "/usr/bin/sandbox-exec");
@@ -756,10 +770,58 @@ srv.close()
             assert!(
                 matches!(
                     k.as_str(),
-                    "PATH" | "HOME" | "UV_CACHE_DIR" | "NEMO_TWIN_PYTHON" | "NEMO_TWIN_FUSIONS"
+                    "PATH"
+                        | "HOME"
+                        | "UV_CACHE_DIR"
+                        | "NEMO_TWIN_PYTHON"
+                        | "NEMO_COHERE_DECODER_Q8"
                 ),
                 "unexpected env var leaked: {k}"
             );
         }
+    }
+
+    #[test]
+    fn transcribe_wav_passes_clean_mode_flag_on_stream_and_full_audio() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wav_path = tmp.path().join("clean.wav");
+        let engine_stream = tmp.path().join("mock-clean-stream.py");
+        let engine_full = tmp.path().join("mock-clean-full.py");
+        let model_dir = tmp.path().join("model");
+        fs::create_dir_all(&model_dir).unwrap();
+
+        write_test_wav_16k(&wav_path, 20_000);
+        write_mock_engine_script(&engine_stream, "ignored", false);
+        write_mock_engine_script(&engine_full, "ignored", true);
+
+        let stream_res = transcribe_wav(
+            &wav_path,
+            &TranscribeConfig {
+                engine_cmd: engine_stream,
+                model_dir: model_dir.clone(),
+                data_dir: tmp.path().join("data1"),
+                sandbox: false,
+                remove_trailing_period: false,
+                clean_transcript: true,
+                extra_env: vec![("MOCK_ECHO_CLEAN".into(), "1".into())],
+            },
+        )
+        .unwrap();
+        assert_eq!(stream_res.text, "audio=1;stop=1");
+
+        let full_res = transcribe_wav(
+            &wav_path,
+            &TranscribeConfig {
+                engine_cmd: engine_full,
+                model_dir,
+                data_dir: tmp.path().join("data2"),
+                sandbox: false,
+                remove_trailing_period: false,
+                clean_transcript: true,
+                extra_env: vec![("MOCK_ECHO_CLEAN".into(), "1".into())],
+            },
+        )
+        .unwrap();
+        assert_eq!(full_res.text, "full=1");
     }
 }

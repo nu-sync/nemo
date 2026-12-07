@@ -28,9 +28,13 @@ def main():
         run('/usr/bin/ditto', args.app.resolve(), app)
         run('/usr/bin/codesign', '--verify', '--deep', '--strict', app)
         binary = app / 'Contents/MacOS/nemo'
-        runtime = app / 'Contents/Resources/runtime'
+        engine_dir = app / 'Contents/Resources/engine'
+        assert (engine_dir / 'run-engine.sh').is_file(), f'Missing engine launcher in {engine_dir}'
+        assert (app / 'Contents/Resources/licenses/Cohere-Transcribe-2-Apache-2.0.txt').is_file(), (
+            'Missing Cohere Transcribe 2 Apache-2.0 license in bundle'
+        )
         checked = 0
-        for file in [binary, *runtime.iterdir()]:
+        for file in [binary]:
             if not file.is_file():
                 continue
             dependencies = run('/usr/bin/otool', '-L', file).splitlines()[1:]
@@ -53,17 +57,14 @@ def main():
             return run(binary, *arguments, env=env, cwd=root)
 
         config = cli('config')
-        expected_runtime = runtime / 'nemo-speech'
-        assert 'runtime = ' + json.dumps(str(expected_runtime)) in config, config
+        expected_engine = engine_dir / 'run-engine.sh'
+        assert 'engine_cmd = ' + json.dumps(str(expected_engine)) in config, config
         model = Path(cli('model', 'path'))
         assert model.is_relative_to(root / 'data/models'), model
         print(f'Relocated bundle: signature and {checked} Mach-O dependency lists verified')
-        print('Fresh defaults: bundled runtime and model storage outside the checkout')
+        print('Fresh defaults: bundled engine launcher and model storage outside the checkout')
         if args.audio:
-            config = re.sub(r'^model = .*$', 'model = ' + json.dumps(str(args.model.resolve())), config, flags=re.MULTILINE)
-            (root / 'data').mkdir(exist_ok=True)
-            (root / 'data/config.toml').write_text(config + '\n')
-            transcript = cli('transcribe', args.audio.resolve())
+            transcript = cli('transcribe', '--model-dir', args.model.resolve(), args.audio.resolve())
             if args.expected is not None:
                 assert transcript == args.expected, f'Unexpected transcript: {transcript!r}'
             print('Transcript:', transcript, flush=True)

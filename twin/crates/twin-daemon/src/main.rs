@@ -32,13 +32,16 @@ use twin_daemon::{
     downloader::{self, Downloader},
     engine_worker::{EngineCmd, EngineEvent, EngineWorker, EngineWorkerConfig},
     hotkey::{HotkeyAction, RightOptionMonitor},
-    model_store::{ModelStore, ProfileState},
+    model_store::{MODEL_LABEL, MODEL_STATUS_LABEL, ModelStore, PROFILE_NAME, ProfileState},
     paths::{
         RuntimeIdentity, app_bundle_path, check_model_dir, default_data_dir_for,
         default_engine_cmd, ensure_data_dir, resolve_model_dir,
     },
     permissions::{self, MicrophonePrompt, MicrophoneStatus, PermissionsSnapshot},
-    preferences::{Pane, PreferencesAction, PreferencesWindow, SettingsSnapshot, SetupSnapshot},
+    preferences::{
+        Pane, PreferencesAction, PreferencesWindow, SettingsSnapshot, SetupSnapshot,
+        render_preferences_preview_suite,
+    },
     sandbox,
     settings::{Settings, SoundPack},
     sounds::{Cue, SoundPlayer},
@@ -70,6 +73,14 @@ struct Cli {
     /// Override prepared model directory.
     #[arg(long, global = true)]
     model_dir: Option<PathBuf>,
+
+    /// Enable Clean Mode (`FLAG_CLEAN_MODE`) to remove filler words and repetitions.
+    #[arg(long, global = true, conflicts_with = "verbatim")]
+    clean: bool,
+
+    /// Keep verbatim transcript (disable Clean Mode) for this invocation.
+    #[arg(long, global = true, conflicts_with = "clean")]
+    verbatim: bool,
 
     /// Override data directory.
     #[arg(long, global = true)]
@@ -111,14 +122,6 @@ struct Cli {
     /// Mirror structured JSON telemetry lines to stderr in addition to daemon.log.
     #[arg(long, global = true)]
     log_stderr: bool,
-
-    /// Disable custom Metal kernel fusions (ablation toggle).
-    #[arg(long, global = true)]
-    no_fusions: bool,
-
-    /// Override MTP decode speculation depth at Stop (1, 2, or 3).
-    #[arg(long, global = true)]
-    mtp_k: Option<u8>,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -163,8 +166,11 @@ enum Command {
     Setup,
     /// Open the preferences window for inspection.
     Menu,
-    /// Gracefully quit the running daemon.
-    Quit,
+    /// Gracefully quit the running daemon (with --if-idle, refuse if busy or downloading).
+    Quit {
+        #[arg(long)]
+        if_idle: bool,
+    },
     /// Print post-install readiness summary.
     UpgradeStatus {
         #[arg(long)]
@@ -179,7 +185,7 @@ enum Command {
         #[arg(required = true)]
         wavs: Vec<PathBuf>,
     },
-    /// Inspect, verify, or download the pinned 4-bit speech model.
+    /// Inspect, verify, or download the pinned Cohere Transcribe 2 (2B) speech model.
     Model {
         #[command(subcommand)]
         action: ModelCommand,
@@ -198,13 +204,19 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Render offscreen PNG snapshots of the Settings and Setup & Repair panes for visual verification.
+    #[command(hide = true)]
+    PreviewPreferences {
+        #[arg(long)]
+        output: PathBuf,
+    },
 }
 
 #[derive(Subcommand, Debug)]
 enum ModelCommand {
     /// Print pinned model provisioning status.
     Status,
-    /// Verify SHA-256 digests of all 25 pinned model files.
+    /// Verify SHA-256 digests of all pinned model files.
     Verify,
     /// Download or resume missing/corrupt pinned model files inside the download sandbox.
     Download,
@@ -223,14 +235,17 @@ impl Cli {
     }
 
     fn extra_env(&self) -> Vec<(String, String)> {
-        let mut extra = Vec::new();
-        if self.no_fusions {
-            extra.push(("NEMO_TWIN_FUSIONS".into(), "0".into()));
+        Vec::new()
+    }
+
+    fn effective_clean_transcript(&self, settings: &Settings) -> bool {
+        if self.verbatim {
+            false
+        } else if self.clean {
+            true
+        } else {
+            settings.clean_transcript
         }
-        if let Some(k) = self.mtp_k {
-            extra.push(("NEMO_TWIN_MTP_K".into(), k.to_string()));
-        }
-        extra
     }
 }
 
@@ -350,7 +365,17 @@ fn main() -> Result<()> {
         Some(Command::Settings) => send_and_print(&cli, identity, "settings"),
         Some(Command::Setup) => send_and_print(&cli, identity, "setup"),
         Some(Command::Menu) => send_and_print(&cli, identity, "menu"),
-        Some(Command::Quit) => send_and_print(&cli, identity, "quit"),
+        Some(Command::Quit { if_idle: false }) => send_and_print(&cli, identity, "quit"),
+        Some(Command::Quit { if_idle: true }) => {
+            let data_dir = resolve_data_dir(&cli, identity)?;
+            let response = control::send(&data_dir, "quit-idle")?;
+            ensure!(
+                response == "accepted",
+                "Safe quit refused ({response}). Finish or cancel the current operation; quit older Nemo versions manually before upgrading"
+            );
+            println!("accepted");
+            Ok(())
+        }
         Some(Command::UpgradeStatus { deferred }) => {
             let data_dir = resolve_data_dir(&cli, identity)?;
             if *deferred {
@@ -370,8 +395,12 @@ fn main() -> Result<()> {
                     let model_dir = resolve_model_dir(&data_dir, cli.model_dir.clone());
                     let model_ok = ModelStore::at_directory(model_dir).state().is_usable();
                     println!(
-                        "{}: microphone={:?}, accessibility={}, model_ready={}",
-                        identity.app_name, perms.microphone, perms.accessibility, model_ok
+                        "{}: model={}, microphone={:?}, accessibility={}, model_ready={}",
+                        identity.app_name,
+                        PROFILE_NAME,
+                        perms.microphone,
+                        perms.accessibility,
+                        model_ok
                     );
                     Ok(())
                 }
@@ -379,7 +408,8 @@ fn main() -> Result<()> {
         }
         Some(Command::Config) => {
             let data_dir = resolve_data_dir(&cli, identity)?;
-            let settings = Settings::load_from_dir(&data_dir).unwrap_or_default();
+            let mut settings = Settings::load_from_dir(&data_dir).unwrap_or_default();
+            settings.clean_transcript = cli.effective_clean_transcript(&settings);
             let model_dir = resolve_model_dir(&data_dir, cli.model_dir.clone());
             let engine_cmd = match &cli.engine_cmd {
                 Some(p) => p.clone(),
@@ -406,12 +436,14 @@ fn main() -> Result<()> {
             } else {
                 settings.remove_trailing_period
             };
+            let clean_transcript = cli.effective_clean_transcript(&settings);
             let cfg = TranscribeConfig {
                 engine_cmd,
                 model_dir,
                 data_dir,
                 sandbox: sandbox_enabled,
                 remove_trailing_period: remove_period,
+                clean_transcript,
                 extra_env: cli.extra_env(),
             };
             let results = transcribe_wavs(wavs, &cfg)?;
@@ -431,6 +463,7 @@ fn main() -> Result<()> {
         Some(Command::Model { action }) => run_model_command(&cli, identity, action),
         Some(Command::DownloadWorker { .. }) => unreachable!(),
         Some(Command::PreviewOverlay { output }) => run_preview_overlay(output),
+        Some(Command::PreviewPreferences { output }) => run_preview_preferences(output),
     }
 }
 
@@ -454,6 +487,9 @@ fn run_model_command(cli: &Cli, identity: RuntimeIdentity, action: &ModelCommand
             println!(
                 "{}",
                 serde_json::json!({
+                    "profile": PROFILE_NAME,
+                    "label": MODEL_LABEL,
+                    "repository": store.manifest().repository,
                     "directory": store.directory().display().to_string(),
                     "revision": store.manifest().revision,
                     "usable": state.is_usable(),
@@ -471,7 +507,10 @@ fn run_model_command(cli: &Cli, identity: RuntimeIdentity, action: &ModelCommand
                 cancel_flag.store(true, Ordering::Release);
             });
             let state = store.verify_state(&canceled)?;
-            println!("Verified {}: {state:?}", store.directory().display());
+            println!(
+                "Verified {PROFILE_NAME} at {}: {state:?}",
+                store.directory().display()
+            );
             ensure!(
                 state.is_usable(),
                 "{}",
@@ -490,7 +529,7 @@ fn run_model_command(cli: &Cli, identity: RuntimeIdentity, action: &ModelCommand
             let mut helper = Downloader::spawn(&data_dir)?;
             helper.download(&canceled)?;
             println!(
-                "Model ready at {}",
+                "Model ({PROFILE_NAME}) ready at {}",
                 ModelStore::at_data_dir(&data_dir).directory().display()
             );
             Ok(())
@@ -504,6 +543,7 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
     let mut settings = Settings::load_from_dir(&data_dir).unwrap_or_default();
 
     // CLI flags override persisted settings for this session without mutating disk.
+    settings.clean_transcript = cli.effective_clean_transcript(&settings);
     if cli.clipboard_only {
         settings.paste = false;
     }
@@ -522,7 +562,7 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
 
     let model_dir = resolve_model_dir(&data_dir, cli.model_dir.clone());
     let mut model_state = ModelStore::at_directory(model_dir.clone()).state();
-    // If an explicit --model-dir points to a minimal/mock directory with config.json + pipeline.py,
+    // If an explicit --model-dir points to a minimal/mock Cohere v2 directory,
     // treat it as usable for isolated/mock runs.
     let explicit_model_usable = cli.model_dir.is_some() && check_model_dir(&model_dir).is_ok();
     let mut model_ready = model_state.is_usable() || explicit_model_usable;
@@ -567,6 +607,8 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
             "drafts_enabled": settings.show_live_draft,
             "idle_unload_secs": settings.idle_unload_secs,
             "preload": settings.preload_model,
+            "speech_profile": PROFILE_NAME,
+            "clean_transcript": settings.clean_transcript,
             "model_ready": model_ready,
         }),
     );
@@ -616,6 +658,7 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
         idle_unload: Duration::from_secs(settings.idle_unload_secs),
         remove_trailing_period: settings.remove_trailing_period,
         paste_enabled: settings.paste,
+        clean_transcript: settings.clean_transcript,
     };
 
     let engine_proxy = proxy.clone();
@@ -923,6 +966,13 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                                     settings_message = format!("Save failed: {err:#}");
                                 }
                             }
+                            PreferencesAction::ToggleCleanTranscript(clean) => {
+                                settings.clean_transcript = clean;
+                                engine_handle.send(EngineCmd::SetCleanTranscript(clean));
+                                if let Err(err) = settings.save_to_dir(&data_dir) {
+                                    settings_message = format!("Save failed: {err:#}");
+                                }
+                            }
                             PreferencesAction::SelectSoundPack(idx) => {
                                 if let Some(&pack) = SoundPack::ALL.get(idx) {
                                     settings.sound_pack = pack;
@@ -1026,8 +1076,7 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                                                     let store = ModelStore::at_data_dir(&prog_dir);
                                                     let total = store.total_bytes().max(1);
                                                     while !prog_done.load(Ordering::Acquire) {
-                                                        let pct = ((store.downloaded_bytes()
-                                                            * 100)
+                                                        let pct = ((store.downloaded_bytes() * 100)
                                                             / total)
                                                             .min(99)
                                                             as u8;
@@ -1054,7 +1103,7 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                                             .ok();
                                     } else {
                                         status_note = Some(
-                                            "Run `model download` or reopen app to prepare model"
+                                            "Run `nemo model download` or reopen app to prepare model"
                                                 .into(),
                                         );
                                     }
@@ -1102,14 +1151,18 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                             req.respond(identity_payload.clone());
                         }
                         ControlCommand::Status => {
-                            let label = match state.activity() {
-                                Activity::Idle if engine_loaded => "Model loaded",
-                                Activity::Idle if unloaded_status_hint => "Model unloaded",
-                                Activity::Idle => "Idle",
-                                Activity::Starting => "Opening microphone",
-                                Activity::Recording => "Recording",
-                                Activity::Transcribing => "Transcribing",
-                                Activity::Canceling => "Canceling",
+                            let label = if downloading {
+                                "Downloading model"
+                            } else {
+                                match state.activity() {
+                                    Activity::Idle if engine_loaded => "Model loaded",
+                                    Activity::Idle if unloaded_status_hint => "Model unloaded",
+                                    Activity::Idle => "Idle",
+                                    Activity::Starting => "Opening microphone",
+                                    Activity::Recording => "Recording",
+                                    Activity::Transcribing => "Transcribing",
+                                    Activity::Canceling => "Canceling",
+                                }
                             };
                             req.respond(label);
                         }
@@ -1268,6 +1321,20 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                             req.respond("quitting");
                             should_quit = true;
                         }
+                        ControlCommand::QuitIfIdle => {
+                            if state.is_busy() || downloading {
+                                req.respond("busy");
+                            } else {
+                                req.respond("accepted");
+                                should_quit = true;
+                            }
+                        }
+                        ControlCommand::SetClean(clean) => {
+                            settings.clean_transcript = clean;
+                            engine_handle.send(EngineCmd::SetCleanTranscript(clean));
+                            let _ = settings.save_to_dir(&data_dir);
+                            req.respond(if clean { "clean" } else { "verbatim" });
+                        }
                         ControlCommand::Unknown(_) => {
                             req.respond("unknown command");
                         }
@@ -1301,10 +1368,9 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                         match res {
                             Ok(()) => {
                                 download_progress = Some(100);
-                                let ready_dir = ModelStore::at_data_dir(&data_dir)
-                                    .directory()
-                                    .to_path_buf();
-                                model_state = ModelStore::at_directory(ready_dir.clone()).state();
+                                let store = ModelStore::at_data_dir(&data_dir);
+                                let ready_dir = store.directory().to_path_buf();
+                                model_state = store.state();
                                 model_ready = model_state.is_usable();
                                 engine_handle.send(EngineCmd::SetModelDir(ready_dir));
                                 status_note = None;
@@ -1496,11 +1562,8 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                     let _ = prefs.apply_setup(&setup_snap);
                 }
                 if prefs.is_visible(Pane::Settings) {
-                    let settings_snap = build_settings_snapshot(
-                        &settings,
-                        &inputs,
-                        &settings_message,
-                    );
+                    let settings_snap =
+                        build_settings_snapshot(&settings, &inputs, &settings_message);
                     let _ = prefs.apply_settings(&settings_snap);
                 }
             }
@@ -1533,6 +1596,17 @@ fn run_preview_overlay(output_dir: &Path) -> Result<()> {
     let mtm =
         MainThreadMarker::new().context("overlay preview must run on the macOS main thread")?;
     let paths = render_overlay_preview_suite(output_dir, mtm)?;
+    for path in paths {
+        println!("{}", path.display());
+    }
+    drop(event_loop);
+    Ok(())
+}
+
+fn run_preview_preferences(output_dir: &Path) -> Result<()> {
+    let mut event_loop = EventLoopBuilder::<()>::with_user_event().build();
+    event_loop.set_activation_policy(ActivationPolicy::Accessory);
+    let paths = render_preferences_preview_suite(&event_loop, output_dir)?;
     for path in paths {
         println!("{}", path.display());
     }
@@ -1602,20 +1676,23 @@ fn build_setup_snapshot(
     };
     let model_status_text = if model_downloading {
         match model_progress_fraction {
-            Some(pct) => format!("Downloading 4-bit model… {pct}%"),
-            None => "Downloading 4-bit model…".into(),
+            Some(pct) => format!("Downloading {MODEL_LABEL}… {pct}%"),
+            None => format!("Downloading {MODEL_LABEL}…"),
         }
     } else if model_ready {
-        "Ready — Nemotron 3.5 Transcribe 30B-A4B (4-bit cf036bb)".into()
+        format!("Ready — {MODEL_STATUS_LABEL}")
     } else {
-        model_state
-            .reason()
-            .unwrap_or_else(|| "Model weights need preparation".into())
+        format!(
+            "{MODEL_LABEL} — {}",
+            model_state
+                .reason()
+                .unwrap_or_else(|| "Model weights need preparation".into())
+        )
     };
     let engine_status_text = if engine_loaded {
-        "Warm — Stage-1 MLX engine resident in Seatbelt sandbox".into()
+        format!("Warm — {MODEL_LABEL} resident in Seatbelt sandbox")
     } else {
-        "On demand — loads automatically in Seatbelt sandbox when recording".into()
+        format!("On demand — {MODEL_LABEL} loads automatically in Seatbelt sandbox when recording")
     };
     SetupSnapshot {
         microphone_authorized: perms.recording_allowed(),
@@ -1649,12 +1726,13 @@ fn build_settings_snapshot(
         .map(|p| p.label().to_owned())
         .collect();
     SettingsSnapshot {
-        engine_label: "Nemo Twin Fast (4-bit cf036bb)".into(),
+        engine_label: MODEL_LABEL.to_owned(),
         inputs: inputs.clone(),
         selected_microphone: settings.microphone.clone(),
         paste_enabled: settings.paste,
         remove_trailing_period: settings.remove_trailing_period,
         show_live_draft: settings.show_live_draft,
+        clean_transcript: settings.clean_transcript,
         sound_pack_index,
         sound_pack_labels,
         idle_unload_secs: settings.idle_unload_secs,
@@ -1685,4 +1763,55 @@ fn trigger_cancel(
         }
     }
     target
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_quit_if_idle_and_clean_verbatim_flags() {
+        let quit_idle = Cli::try_parse_from(["nemo-twin-daemon", "quit", "--if-idle"]).unwrap();
+        assert!(matches!(
+            quit_idle.command,
+            Some(Command::Quit { if_idle: true })
+        ));
+
+        let quit_force = Cli::try_parse_from(["nemo-twin-daemon", "quit"]).unwrap();
+        assert!(matches!(
+            quit_force.command,
+            Some(Command::Quit { if_idle: false })
+        ));
+
+        let defaults = Settings::default();
+        assert!(defaults.clean_transcript);
+
+        let default_cli = Cli::try_parse_from(["nemo-twin-daemon", "config"]).unwrap();
+        assert!(default_cli.effective_clean_transcript(&defaults));
+
+        let verbatim_cli =
+            Cli::try_parse_from(["nemo-twin-daemon", "--verbatim", "config"]).unwrap();
+        assert!(!verbatim_cli.effective_clean_transcript(&defaults));
+
+        let clean_override = Settings {
+            clean_transcript: false,
+            ..Settings::default()
+        };
+        let clean_cli = Cli::try_parse_from(["nemo-twin-daemon", "--clean", "config"]).unwrap();
+        assert!(clean_cli.effective_clean_transcript(&clean_override));
+
+        assert!(Cli::try_parse_from(["nemo-twin-daemon", "--clean", "--verbatim"]).is_err());
+
+        let preview = Cli::try_parse_from([
+            "nemo-twin-daemon",
+            "preview-preferences",
+            "--output",
+            "/tmp/out",
+        ])
+        .unwrap();
+        assert!(matches!(
+            preview.command,
+            Some(Command::PreviewPreferences { ref output }) if output == Path::new("/tmp/out")
+        ));
+    }
 }

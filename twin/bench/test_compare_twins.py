@@ -54,7 +54,7 @@ for i, f in enumerate(files):
     sys.stderr.write(json.dumps({{
         "event": "transcription",
         "success": True,
-        "runtime_profile": "nemo-fast",
+        "runtime_profile": "cohere-transcribe-2",
         "reused_model": True,
         "nemo_fast_mode": "streamed",
         "nemo_fast_decision": "words",
@@ -223,7 +223,7 @@ class TestCompareTwins(unittest.TestCase):
             write_silent_wav(secret_dir / "private_meeting_secret_name_2.wav")
 
             models_dir = root / "models"
-            (models_dir / "cf036bb").mkdir(parents=True)
+            (models_dir / "48365bd").mkdir(parents=True)
             secret_text = "MY_PRIVATE_SECRET_TRANSCRIPT_XYZ"
             mock_v1 = make_mock_v1_app(root, secret_text, stop_ms=26.0)
             mock_v2 = make_mock_v2_bin(root, secret_text, stop_ms=14.0)
@@ -241,7 +241,7 @@ class TestCompareTwins(unittest.TestCase):
                     "--models-dir",
                     str(models_dir),
                     "--model-rev",
-                    "cf036bb",
+                    "48365bd",
                     "--retained",
                     str(secret_dir),
                     "--order",
@@ -289,7 +289,7 @@ class TestCompareTwins(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="test-abba-cli-") as tmp:
             root = Path(tmp)
             models_dir = root / "models"
-            (models_dir / "cf036bb").mkdir(parents=True)
+            (models_dir / "48365bd").mkdir(parents=True)
             mock_v1 = make_mock_v1_app(root, "hello world.", stop_ms=22.0)
             mock_v2 = make_mock_v2_bin(root, "hello world.", stop_ms=13.0)
             out_json = root / "abba.json"
@@ -306,7 +306,7 @@ class TestCompareTwins(unittest.TestCase):
                     "--models-dir",
                     str(models_dir),
                     "--model-rev",
-                    "cf036bb",
+                    "48365bd",
                     "--suite",
                     "quick",
                     "--order",
