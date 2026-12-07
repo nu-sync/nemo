@@ -17,17 +17,34 @@ from pathlib import Path
 
 from speech_corpus import distribution
 
+DELIVERY_BOUNDARIES = (
+    "stop_to_worker_return_ms", "stop_to_worker_publish_ms", "stop_to_callback_entry_ms",
+    "stop_to_transcript_accept_ms", "stop_to_delivery_start_ms", "stop_to_formatted_text_ms",
+    "stop_to_cue_start_ms", "stop_to_cue_return_ms", "stop_to_cue_callback_exit_ms",
+    "stop_to_cue_request_ms", "stop_to_cue_request_return_ms",
+)
+DELIVERY_INTERVALS = {
+    "handoff_ms": ("stop_to_worker_return_ms", "stop_to_delivery_start_ms"),
+    "worker_to_publish_ms": ("stop_to_worker_return_ms", "stop_to_worker_publish_ms"),
+    "publish_to_callback_ms": ("stop_to_worker_publish_ms", "stop_to_callback_entry_ms"),
+    "callback_to_accept_ms": ("stop_to_callback_entry_ms", "stop_to_transcript_accept_ms"),
+    "delivery_start_ms": ("stop_to_transcript_accept_ms", "stop_to_delivery_start_ms"),
+    "stop_cue_ms": ("stop_to_cue_start_ms", "stop_to_cue_return_ms"),
+    "stop_cue_enqueue_ms": ("stop_to_cue_request_ms", "stop_to_cue_request_return_ms"),
+}
+DELIVERY_TIMINGS = (*DELIVERY_BOUNDARIES, *DELIVERY_INTERVALS, "handoff_cue_overlap_ms")
 # Step event -> the fields a dictation row takes from it.
 STEP_FIELDS = {
     "capture_start": ("microphone_start_ms",),
     "audio_finalized": ("finalization_ms", "trailing_quiet_ms"),
     "inference_started": ("stop_to_inference_ms",),
-    "transcription": ("audio_seconds", "request_ms", "reused_model", "engine", "preview_tokens", "runtime_profile"),
+    "transcription": ("audio_seconds", "request_ms", "reused_model", "engine", "preview_tokens", "runtime_profile",
+                      "nemo_fast_mode", "nemo_fast_decision", "pending_ms"),
     "backend_demoted": ("failed_profile", "fallback_profile"),
-    "delivery": ("delivery_ms", "stop_to_dispatch_ms"),
+    "delivery": ("delivery_target",),
 }
 TIMINGS = ("microphone_start_ms", "finalization_ms", "stop_to_inference_ms", "load_wait_ms", "request_ms",
-           "stop_to_dispatch_ms", "duration_ms", "trailing_quiet_ms")
+           "stop_to_dispatch_ms", "stop_to_formatted_text_ms", "duration_ms", "trailing_quiet_ms")
 # Recording lengths at which older builds asked for a preview (PREVIEW_SECONDS in src/audio.rs then).
 # Those builds did not record which preview hinted a recording. The log tells the two apart only by
 # whether the build logged preview_tokens: the schedule changed in the commit that added the field.
@@ -40,7 +57,8 @@ GAP_SECONDS = (0, 1, 2, 3, 4)
 # its hint covers. Where the gap is derived from a schedule, it has also outlived the GPU residency
 # that preview left (about 2 s, docs/performance.md).
 LATE_SECONDS = 2
-SCOPE = ("stop_to_dispatch_ms is stop to paste dispatch, NOT visible insertion; timings cover delivered dictations only; "
+SCOPE = ("stop_to_dispatch_ms ends at delivery completion. A successful frontmost_app delivery confirms "
+         "paste dispatch. Visible insertion requires observation. Timings cover delivered dictations only; "
          "ts is UTC; a cold dictation is one a model load belongs to, and it waited_for_load when that load ended "
          "after Stop; load_wait_ms is stop_to_inference_ms minus finalization_ms; trailing_quiet_ms is how long the "
          "recording was quiet before Stop, on builds that record it")
@@ -52,11 +70,12 @@ PREVIEW_GAP = ("seconds_past_preview runs from a recording's last preview to its
                "2/4/8/12/18/24 s for rows that log preview_tokens and 3/6/12/24 s for rows that do not. A derived "
                "gap is too long for a build that previews every second without logging preview_seconds; "
                "preview_tokens counts hint tokens offered at Stop, not tokens the engine kept")
-TAIL_STEPS = ("finalization_ms", "load_wait_ms", "request_ms", "delivery_ms")
+TAIL_STEPS = ("finalization_ms", "load_wait_ms", "request_ms", "handoff_ms", "delivery_ms")
 TAIL_FIELDS = ("dictation", "ts", "build", "audio_seconds", "stop_to_dispatch_ms", *TAIL_STEPS, "cold",
-               "preview_tokens", "seconds_past_preview", "gap_source")
+               "preview_tokens", "seconds_past_preview", "gap_source", "runtime_profile", "nemo_fast_decision",
+               "delivery_target", *DELIVERY_TIMINGS)
 COMPARISON_SCOPE = ("Delivered recordings of 5–15 seconds inclusive, by engine and model readiness. "
-                    "Stop-to-dispatch ends at the paste keystroke. Timings are in milliseconds. "
+                    "Only automatic_paste counts successful frontmost dispatches. Timings are in milliseconds. "
                     "A cold dictation has an associated model load. "
                     "Load wait is the interval from audio finalization to inference start.")
 
@@ -129,6 +148,25 @@ def seconds_past_preview(row):
     return None if covered is None else round(row["audio_seconds"] - covered, 3)
 
 
+def add_delivery_timings(row, event):
+    # Derive only from timestamps carried together by this delivery.
+    boundaries = {}
+    for field in (*DELIVERY_BOUNDARIES, "delivery_ms", "stop_to_dispatch_ms"):
+        ms = event.get(field)
+        if type(ms) in (int, float) and 0 <= ms <= sys.float_info.max:
+            boundaries[field] = ms
+    row.update(boundaries)
+    for field, (start, end) in DELIVERY_INTERVALS.items():
+        if start in boundaries and end in boundaries and boundaries[end] >= boundaries[start]:
+            row[field] = round(boundaries[end] - boundaries[start], 3)
+    worker = boundaries.get("stop_to_worker_return_ms")
+    callback = boundaries.get("stop_to_callback_entry_ms")
+    cue_start = boundaries.get("stop_to_cue_start_ms")
+    cue_end = boundaries.get("stop_to_cue_return_ms")
+    if None not in (worker, callback, cue_start, cue_end) and worker <= callback and cue_start <= cue_end:
+        row["handoff_cue_overlap_ms"] = round(max(0, min(callback, cue_end) - max(worker, cue_start)), 3)
+
+
 def dictation_rows(events):
     """One row per dictation ID, in log order. `outcome` is None until the closing event."""
     rows = {}
@@ -153,6 +191,9 @@ def dictation_rows(events):
                 row["model_load_profile"] = runtime_profile
         elif kind in STEP_FIELDS:
             row.update({key: event[key] for key in STEP_FIELDS[kind] if event.get(key) is not None})
+            if kind == "delivery":
+                row["delivery_success"] = event.get("success")
+                add_delivery_timings(row, event)
             if kind == "audio_finalized" and "preview_seconds" in event:
                 # Kept when null too: that is a build saying no preview hinted the recording.
                 row["preview_seconds"] = event["preview_seconds"]
@@ -262,10 +303,14 @@ def previews(rows, _events):
 def tail_label(row):
     """One likely cause, read from the slowest step: a wait for the load, or what the request lacked."""
     slowest = max(TAIL_STEPS, key=lambda step: row.get(step) or 0)
+    if slowest == "handoff_ms":
+        return "worker handoff"
     if slowest == "load_wait_ms" and row["cold"]:
         return "cold start"
     if slowest != "request_ms" or "audio_seconds" not in row:
         return "unexplained"
+    if row.get("nemo_fast_decision"):
+        return "Fast " + row["nemo_fast_decision"]
     if row["audio_seconds"] >= LENGTH_SECONDS[-1]:
         return "long recording"
     if row["seconds_past_preview"] is None or row.get("preview_tokens") == 0:
@@ -287,6 +332,21 @@ def tail(rows, _events):
     }
 
 
+def automatic_paste(rows):
+    dispatches = [row for row in rows
+                  if row.get("delivery_target") == "frontmost_app" and row.get("delivery_success") is True
+                  and "stop_to_dispatch_ms" in row]
+    times = [row["stop_to_dispatch_ms"] for row in dispatches]
+    misses = sum(ms > 50 for ms in times)
+    return {
+        "stop_to_dispatch_ms": distribution(times),
+        "stop_to_formatted_text_ms": distribution([row["stop_to_formatted_text_ms"] for row in dispatches
+                                                  if "stop_to_formatted_text_ms" in row]),
+        "over_50_ms": misses,
+        "share_over_50_ms": misses / len(times) if times else None,
+    }
+
+
 def comparison(rows, _events):
     """Aggregate the field workload without free-form errors or per-dictation details."""
     cohorts = {}
@@ -303,9 +363,11 @@ def comparison(rows, _events):
             **{
                 label: {
                     "delivered": len(cohort),
+                    "delivery_targets": dict(Counter(row.get("delivery_target", "unknown") for row in cohort)),
+                    "automatic_paste": automatic_paste(cohort),
                     "timings": {
                         field: distribution([row[field] for row in cohort if field in row])
-                        for field in ("stop_to_dispatch_ms", *TAIL_STEPS)
+                        for field in dict.fromkeys(("stop_to_dispatch_ms", *TAIL_STEPS, *DELIVERY_TIMINGS))
                     },
                 }
                 for label, cohort in (("all", typical), ("warm", warm), ("cold", cold))

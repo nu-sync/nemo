@@ -411,6 +411,70 @@ class TelemetryReportTests(unittest.TestCase):
         self.assertNotIn(at(30_000), json.dumps(report))
         self.assertNotIn(str(DAY + 30_000), json.dumps(report))
 
+    def test_delivery_boundaries_split_the_handoff_and_count_only_automatic_paste(self):
+        timings = dict(stop_to_worker_return_ms=18, stop_to_worker_publish_ms=19,
+                       stop_to_callback_entry_ms=80,
+                       stop_to_transcript_accept_ms=86, stop_to_delivery_start_ms=90,
+                       stop_to_formatted_text_ms=90.1, stop_to_cue_start_ms=5,
+                       stop_to_cue_return_ms=75, stop_to_cue_callback_exit_ms=78)
+        log = []
+        for start, target, success in (
+            (0, "frontmost_app", True),
+            (10_000, "clipboard", True),
+            (20_000, "field", True),
+            (30_000, "frontmost_app", False),
+            (40_000, None, True),
+        ):
+            dictation = spoken(start, 5, 18, nemo_fast_decision="words")
+            if target is not None:
+                dictation[-2] = event("delivery", at(start + 5192), DAY + start,
+                                      delivery_target=target, success=success, delivery_ms=2,
+                                      stop_to_dispatch_ms=92, **timings)
+            if not success:
+                dictation[-1] = event("dictation", at(start + 5192), DAY + start,
+                                      outcome="failed", phase="delivery")
+            log.extend(dictation)
+
+        events, _ = telemetry.stamped_events(log)
+        automatic, _, _, _, historical = telemetry.dictation_rows(events)
+        self.assertEqual(automatic["nemo_fast_decision"], "words")
+        for field, value in {
+            "handoff_ms": 72, "worker_to_publish_ms": 1, "publish_to_callback_ms": 61,
+            "callback_to_accept_ms": 6,
+            "delivery_start_ms": 4, "stop_cue_ms": 70, "handoff_cue_overlap_ms": 57,
+        }.items():
+            self.assertEqual(automatic[field], value)
+        self.assertNotIn("handoff_ms", historical)
+        self.assertNotIn("delivery_target", historical)
+        group = telemetry.report(log, "build", view=telemetry.comparison)["groups"]["aaa"]["mlx-audio"]["warm"]
+        self.assertEqual(group["delivery_targets"], dict(frontmost_app=1, clipboard=1, field=1, unknown=1))
+        paste = group["automatic_paste"]
+        self.assertEqual(paste["stop_to_dispatch_ms"]["n"], 1)
+        self.assertEqual(paste["stop_to_formatted_text_ms"]["p50"], 90.1)
+        self.assertEqual(paste["over_50_ms"], 1)
+        self.assertEqual(paste["share_over_50_ms"], 1)
+
+    def test_async_cue_submission_is_separate_from_synchronous_play(self):
+        row = {}
+        telemetry.add_delivery_timings(row, {
+            "stop_to_worker_return_ms": 3, "stop_to_callback_entry_ms": 8,
+            "stop_to_cue_request_ms": 4, "stop_to_cue_request_return_ms": 4.1,
+            "stop_to_cue_callback_exit_ms": 6,
+        })
+        self.assertEqual(row["stop_cue_enqueue_ms"], 0.1)
+        self.assertNotIn("stop_cue_ms", row)
+        self.assertNotIn("handoff_cue_overlap_ms", row)
+
+    def test_missing_or_malformed_delivery_boundaries_are_ignored(self):
+        row = {}
+        telemetry.add_delivery_timings(row, {
+            "stop_to_worker_return_ms": 18, "stop_to_worker_publish_ms": None,
+            "stop_to_callback_entry_ms": "80", "stop_to_delivery_start_ms": float("nan"),
+            "stop_to_formatted_text_ms": -1, "stop_to_cue_start_ms": False,
+            "delivery_ms": float("inf"), "stop_to_dispatch_ms": "92",
+        })
+        self.assertEqual(row, {"stop_to_worker_return_ms": 18})
+
     def test_command_line_prints_each_view_and_says_where_the_preview_gap_comes_from(self):
         def run(*flags):
             output, errors = io.StringIO(), io.StringIO()

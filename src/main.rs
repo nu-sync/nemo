@@ -278,9 +278,34 @@ enum Job {
 enum Outcome {
     ModelLoaded,
     ModelDownloaded,
-    Transcript(String, Instant),
+    Transcript(String, TranscriptTiming),
     DeliveryFinished(String, Result<()>),
 }
+
+struct TranscriptTiming {
+    stopped: Instant,
+    worker_returned: Instant,
+    worker_publishing: Instant,
+}
+
+impl TranscriptTiming {
+    fn new(stopped: Instant) -> Self {
+        let worker_returned = Instant::now();
+        Self {
+            stopped,
+            worker_returned,
+            worker_publishing: worker_returned,
+        }
+    }
+}
+
+struct StopCueTiming {
+    id: u64,
+    requested: Instant,
+    enqueued: Instant,
+    callback_exiting: Instant,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WorkKind {
     Warm,
@@ -1045,7 +1070,7 @@ fn worker(
         match received {
             Ok(job) => {
                 wait = idle_timeout;
-                let (id, result) = match job {
+                let (id, mut result) = match job {
                     Job::DuringRecording(session, work) => {
                         if let Some(recording) = session.upgrade() {
                             backend.recording_work(&recording, work);
@@ -1098,9 +1123,9 @@ fn worker(
                         );
                         (
                             id,
-                            backend
-                                .transcribe(wav, &canceled, &hint)
-                                .map(|text| Outcome::Transcript(text, stopped)),
+                            backend.transcribe(wav, &canceled, &hint).map(|text| {
+                                Outcome::Transcript(text, TranscriptTiming::new(stopped))
+                            }),
                         )
                     }
                 };
@@ -1111,6 +1136,9 @@ fn worker(
                     "worker_completed",
                     serde_json::json!({"job":id, "success":result.is_ok()}),
                 );
+                if let Ok(Outcome::Transcript(_, timing)) = &mut result {
+                    timing.worker_publishing = Instant::now();
+                }
                 if !report(Event::Finished(id, result)) {
                     break;
                 }
@@ -1549,6 +1577,7 @@ fn run(mut config: Config) -> Result<()> {
     replay_capture.set_automatic(config.keep_recent_recordings);
     let mut last_dictation = None;
     let mut copy_after_delivery = false;
+    let mut stop_cue = None;
     let remember = move |last: &mut Option<String>, text: String| {
         if remember_dictation(last, text) {
             copy_last_item.set_enabled(true);
@@ -1757,6 +1786,8 @@ fn run(mut config: Config) -> Result<()> {
         None => {}
     }
     event_loop.run(move |event, _, flow| {
+        let callback_entered = Instant::now();
+        let mut cue_request = None;
         let _keep_alive = (&server, &hotkeys);
         if let State::Canceling { warn_at, .. } = &mut state
             && warn_at.is_some_and(|at| Instant::now() >= at)
@@ -2229,7 +2260,7 @@ fn run(mut config: Config) -> Result<()> {
                                 };
                                 set_status("Recording");
                                 telemetry::advance_dictation(telemetry::Phase::Recording);
-                                sounds.play(config.sound_pack, sounds::Cue::Start);
+                                sounds.play_recording(config.sound_pack, sounds::Cue::Start, canceled);
                             }
                             Err(error) => {
                                 canceled.store(true, Ordering::Release);
@@ -2260,9 +2291,11 @@ fn run(mut config: Config) -> Result<()> {
                             Ok((wav, hint)) => {
                                 let canceled = state.audio_finalized(id).unwrap();
                                 replay_capture.finalized(&wav);
-                                let _ = jobs.send(Job::Transcribe(id, wav, canceled, stopped, hint));
+                                let _ = jobs.send(Job::Transcribe(id, wav, canceled.clone(), stopped, hint));
                                 telemetry::advance_dictation(telemetry::Phase::Transcription);
-                                sounds.play(config.sound_pack, sounds::Cue::Stop);
+                                let requested = Instant::now();
+                                sounds.play_recording(config.sound_pack, sounds::Cue::Stop, canceled);
+                                cue_request = Some((id, requested, Instant::now()));
                             }
                             Err(error) => {
                                 sounds.play(config.sound_pack, sounds::Cue::Stop);
@@ -2313,7 +2346,10 @@ fn run(mut config: Config) -> Result<()> {
                 {
                     let canceled = canceled.clone();
                     match result {
-                            Ok(Outcome::Transcript(mut transcript, stopped)) => {
+                            Ok(Outcome::Transcript(mut transcript, transcript_timing)) => {
+                                let accepted = Instant::now();
+                                let cue = stop_cue.take().filter(|cue: &StopCueTiming| cue.id == id);
+                                let TranscriptTiming { stopped, worker_returned, worker_publishing } = transcript_timing;
                                 state = State::Working { id, canceled: canceled.clone(), kind: WorkKind::Deliver };
                                 telemetry::advance_dictation(telemetry::Phase::Delivery);
                                 let proxy = recording_proxy.clone();
@@ -2327,6 +2363,7 @@ fn run(mut config: Config) -> Result<()> {
                                 let deliver = move |test: Option<&setup::Setup>| {
                                     let started = Instant::now();
                                     let text = output::format_transcript(&transcript, remove_period);
+                                    let formatted = Instant::now();
                                     let result = output::deliver(text, target == setup::DeliveryTarget::FrontmostApp, &canceled)
                                         .and_then(|()| {
                                             if let Some(test) = test {
@@ -2334,10 +2371,25 @@ fn run(mut config: Config) -> Result<()> {
                                             }
                                             Ok(())
                                         });
-                                    telemetry::emit_result("delivery", &result, serde_json::json!({
-                                        "delivery_ms": started.elapsed().as_secs_f64() * 1000.0,
-                                        "stop_to_dispatch_ms": stopped.elapsed().as_secs_f64() * 1000.0,
-                                    }));
+                                    let completed = Instant::now();
+                                    let from_stop = |instant: Instant| instant.duration_since(stopped).as_secs_f64() * 1000.0;
+                                    let mut timing = serde_json::json!({
+                                        "delivery_target": target,
+                                        "stop_to_worker_return_ms": from_stop(worker_returned),
+                                        "stop_to_worker_publish_ms": from_stop(worker_publishing),
+                                        "stop_to_callback_entry_ms": from_stop(callback_entered),
+                                        "stop_to_transcript_accept_ms": from_stop(accepted),
+                                        "stop_to_delivery_start_ms": from_stop(started),
+                                        "stop_to_formatted_text_ms": from_stop(formatted),
+                                        "delivery_ms": completed.duration_since(started).as_secs_f64() * 1000.0,
+                                        "stop_to_dispatch_ms": from_stop(completed),
+                                    });
+                                    if let Some(cue) = cue {
+                                        timing["stop_to_cue_request_ms"] = from_stop(cue.requested).into();
+                                        timing["stop_to_cue_request_return_ms"] = from_stop(cue.enqueued).into();
+                                        timing["stop_to_cue_callback_exit_ms"] = from_stop(cue.callback_exiting).into();
+                                    }
+                                    telemetry::emit_result("delivery", &result, timing);
                                     transcript.truncate(text.len());
                                     let _ = proxy.send_event(Event::Finished(id, Ok(Outcome::DeliveryFinished(transcript, result))));
                                 };
@@ -2430,6 +2482,9 @@ fn run(mut config: Config) -> Result<()> {
         let frame = animate_indicator(&state, config.theme);
         *flow = ControlFlow::WaitUntil(frame.map_or(deadline, |frame| frame.min(deadline)));
         let Some(action) = action else {
+            if let Some((id, requested, enqueued)) = cue_request {
+                stop_cue = Some(StopCueTiming { id, requested, enqueued, callback_exiting: Instant::now() });
+            }
             return;
         };
         match action.as_str() {
@@ -2704,7 +2759,10 @@ mod indicator_tests {
             canceled: Arc::new(AtomicBool::new(false)),
             kind: WorkKind::FinalizeAudio,
         };
-        let transcript = Ok(Outcome::Transcript("hello".into(), Instant::now()));
+        let transcript = Ok(Outcome::Transcript(
+            "hello".into(),
+            TranscriptTiming::new(Instant::now()),
+        ));
         assert!(!state.accepts_result(4, &transcript));
         state.audio_finalized(4).unwrap();
         assert!(!state.accepts_result(3, &transcript));
@@ -2775,9 +2833,13 @@ mod indicator_tests {
             assert!(!state.finish_cancellation(42, first));
             assert!(!state.finish_cancellation(41, last));
             assert!(state.busy());
-            assert!(
-                !state.accepts_result(42, &Ok(Outcome::Transcript("late".into(), Instant::now())))
-            );
+            assert!(!state.accepts_result(
+                42,
+                &Ok(Outcome::Transcript(
+                    "late".into(),
+                    TranscriptTiming::new(Instant::now())
+                ))
+            ));
             assert!(state.finish_cancellation(42, last));
             assert!(!state.busy());
         }
@@ -3150,7 +3212,10 @@ mod worker_tests {
             "Transcript delivered"
         );
         assert_eq!(
-            canceled_status(&Ok(Outcome::Transcript("hi".into(), Instant::now()))),
+            canceled_status(&Ok(Outcome::Transcript(
+                "hi".into(),
+                TranscriptTiming::new(Instant::now())
+            ))),
             "Canceled"
         );
         assert_eq!(

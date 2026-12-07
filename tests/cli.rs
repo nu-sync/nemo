@@ -247,7 +247,7 @@ fn fresh_configuration_works_outside_the_checkout() {
     assert_eq!(
         String::from_utf8(path.stdout).unwrap().trim(),
         root.path()
-            .join("data/models/40d4c323933d0a324ed9ab3f2112942903c7c1d5")
+            .join("data/models/cf036bb858c3cfd47a2b82a5bf2ca760cfef6824")
             .to_str()
             .unwrap()
     );

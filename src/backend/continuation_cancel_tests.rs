@@ -1,5 +1,7 @@
 use super::*;
-use crate::{CancelAction, Completion, Event, Job, Outcome, State, WorkKind, engines};
+use crate::{
+    CancelAction, Completion, Event, Job, Outcome, State, TranscriptTiming, WorkKind, engines,
+};
 use std::{io::Write, path::Path, sync::mpsc};
 
 fn wait_for<T>(mut observation: impl FnMut() -> Option<T>) -> T {
@@ -212,7 +214,7 @@ fn canceled_continuation_does_not_deliver_a_late_reply_or_reuse_its_request() {
     assert!(!process.loaded());
     let stale = Ok(Outcome::Transcript(
         "stale transcript".into(),
-        Instant::now(),
+        TranscriptTiming::new(Instant::now()),
     ));
     assert!(!state.accepts_result(first_id, &stale));
     release_old.send(()).unwrap();
@@ -237,11 +239,12 @@ fn canceled_continuation_does_not_deliver_a_late_reply_or_reuse_its_request() {
     };
     assert!(!state.accepts_result(first_id, &stale));
     assert!(!state.finish_cancellation(first_id, Completion::Worker));
+    let stopped = Instant::now();
     jobs.send(Job::Transcribe(
         second_id,
         fake::wav(),
         second,
-        Instant::now(),
+        stopped,
         crate::audio::RecordingHint {
             tokens: vec![31],
             ..Default::default()
@@ -257,7 +260,13 @@ fn canceled_continuation_does_not_deliver_a_late_reply_or_reuse_its_request() {
     };
     assert_eq!(id, second_id);
     assert!(state.accepts_result(id, &result));
-    assert!(matches!(result, Ok(Outcome::Transcript(text, _)) if text == "fresh transcript"));
+    let Ok(Outcome::Transcript(text, timing)) = result else {
+        panic!("expected the fresh transcript");
+    };
+    assert_eq!(text, "fresh transcript");
+    assert_eq!(timing.stopped, stopped);
+    assert!(timing.worker_returned >= stopped);
+    assert!(timing.worker_publishing >= timing.worker_returned);
     new_server.join().unwrap();
     drop(jobs);
     background.join().unwrap();

@@ -1,8 +1,19 @@
 use anyhow::{Context, Result};
-use objc2::{AllocAnyThread, rc::Retained};
+use objc2::{
+    AllocAnyThread,
+    rc::{Retained, autoreleasepool},
+};
 use objc2_app_kit::NSSound;
 use objc2_foundation::{NSData, NSString};
 use serde::{Deserialize, Serialize};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,7 +43,7 @@ impl SoundPack {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cue {
     Start,
     Stop,
@@ -73,15 +84,103 @@ impl Cues {
     }
 }
 
+struct Request {
+    pack: SoundPack,
+    cue: Cue,
+    canceled: Option<Arc<AtomicBool>>,
+}
+
 pub struct Player {
+    requests: mpsc::Sender<Request>,
+    closing: Arc<AtomicBool>,
+}
+
+impl Player {
+    pub fn new() -> Result<Self> {
+        Self::spawn(|| {
+            let bank = SoundBank::new()?;
+            Ok(move |pack, cue| bank.play(pack, cue))
+        })
+    }
+
+    fn spawn<P>(initialize: impl FnOnce() -> Result<P> + Send + 'static) -> Result<Self>
+    where
+        P: FnMut(SoundPack, Cue) + 'static,
+    {
+        // Construct, use and release all NSSounds on their worker thread.
+        let (requests, pending) = mpsc::channel::<Request>();
+        let (initialized, ready) = mpsc::sync_channel(0);
+        let closing = Arc::new(AtomicBool::new(false));
+        let worker_closing = closing.clone();
+        let worker = thread::Builder::new()
+            .name("nemo-sounds".into())
+            .spawn(move || {
+                autoreleasepool(|_| {
+                    let mut play = match initialize() {
+                        Ok(play) => play,
+                        Err(error) => {
+                            let _ = initialized.send(Err(error));
+                            return;
+                        }
+                    };
+                    if initialized.send(Ok(())).is_err() {
+                        return;
+                    }
+                    for request in pending {
+                        if worker_closing.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if request
+                            .canceled
+                            .is_some_and(|canceled| canceled.load(Ordering::Acquire))
+                        {
+                            continue;
+                        }
+                        autoreleasepool(|_| play(request.pack, request.cue));
+                    }
+                });
+            })
+            .context("Cannot start sound worker")?;
+        ready
+            .recv()
+            .context("Sound worker stopped during startup")??;
+        // An audio driver can stall inside a cue. Never wait for the worker on quit.
+        drop(worker);
+        Ok(Self { requests, closing })
+    }
+
+    pub fn play(&self, pack: SoundPack, cue: Cue) {
+        let _ = self.requests.send(Request {
+            pack,
+            cue,
+            canceled: None,
+        });
+    }
+
+    pub fn play_recording(&self, pack: SoundPack, cue: Cue, canceled: Arc<AtomicBool>) {
+        let _ = self.requests.send(Request {
+            pack,
+            cue,
+            canceled: Some(canceled),
+        });
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.closing.store(true, Ordering::Release);
+    }
+}
+
+struct SoundBank {
     marimba: Cues,
     macos: Option<Cues>,
     minimal: Cues,
     chime: Cues,
 }
 
-impl Player {
-    pub fn new() -> Result<Self> {
+impl SoundBank {
+    fn new() -> Result<Self> {
         let marimba = Cues::bundled(
             include_bytes!("../assets/sounds/handy-marimba-start.wav"),
             include_bytes!("../assets/sounds/handy-marimba-stop.wav"),
@@ -127,13 +226,17 @@ impl Player {
         })
     }
 
-    pub fn play(&self, pack: SoundPack, cue: Cue) {
+    fn stop(&self) {
         for cues in [&self.marimba, &self.minimal, &self.chime]
             .into_iter()
             .chain(self.macos.iter())
         {
             cues.stop();
         }
+    }
+
+    fn play(&self, pack: SoundPack, cue: Cue) {
+        self.stop();
         if !self.cues(pack).sound(cue).play() {
             eprintln!("Could not play {} sound", pack.label());
         }
@@ -149,6 +252,12 @@ impl Player {
     }
 }
 
+impl Drop for SoundBank {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,9 +266,132 @@ mod tests {
     static SOUND_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
+    fn queued_cues_preserve_order_while_playback_is_blocked() {
+        let deadline = std::time::Duration::from_secs(3);
+        let (handled, calls) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let player = Player::spawn(move || {
+            Ok(move |pack, cue| {
+                handled.send((pack, cue)).unwrap();
+                if cue == Cue::Start {
+                    blocked.recv_timeout(deadline).unwrap();
+                }
+            })
+        })
+        .unwrap();
+
+        player.play(SoundPack::Chime, Cue::Start);
+        assert_eq!(
+            calls.recv_timeout(deadline).unwrap(),
+            (SoundPack::Chime, Cue::Start)
+        );
+        player.play(SoundPack::Minimal, Cue::Stop);
+        player.play(SoundPack::MacosRecording, Cue::Complete);
+        assert_eq!(calls.try_recv(), Err(mpsc::TryRecvError::Empty));
+        release.send(()).unwrap();
+        assert_eq!(
+            calls.recv_timeout(deadline).unwrap(),
+            (SoundPack::Minimal, Cue::Stop)
+        );
+        assert_eq!(
+            calls.recv_timeout(deadline).unwrap(),
+            (SoundPack::MacosRecording, Cue::Complete)
+        );
+        drop(player);
+        assert_eq!(
+            calls.recv_timeout(deadline),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn shutdown_returns_while_playing_and_discards_pending_cues() {
+        let deadline = std::time::Duration::from_secs(3);
+        let (handled, calls) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let player = Player::spawn(move || {
+            Ok(move |_, cue| {
+                handled.send(cue).unwrap();
+                if cue == Cue::Start {
+                    blocked.recv_timeout(deadline).unwrap();
+                }
+            })
+        })
+        .unwrap();
+
+        player.play(SoundPack::Chime, Cue::Start);
+        assert_eq!(calls.recv_timeout(deadline).unwrap(), Cue::Start);
+        player.play(SoundPack::Chime, Cue::Stop);
+        let (dropped, close_result) = mpsc::channel();
+        let shutdown = thread::spawn(move || {
+            drop(player);
+            dropped.send(()).unwrap();
+        });
+
+        close_result.recv_timeout(deadline).unwrap();
+        release.send(()).unwrap();
+        shutdown.join().unwrap();
+        assert_eq!(
+            calls.recv_timeout(deadline),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn canceled_recording_cues_do_not_delay_the_next_recording_or_audition() {
+        let deadline = std::time::Duration::from_secs(3);
+        let (handled, calls) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let player = Player::spawn(move || {
+            Ok(move |pack, cue| {
+                handled.send((pack, cue)).unwrap();
+                if cue == Cue::Complete {
+                    blocked.recv_timeout(deadline).unwrap();
+                }
+            })
+        })
+        .unwrap();
+        player.play(SoundPack::Chime, Cue::Complete);
+        assert_eq!(
+            calls.recv_timeout(deadline).unwrap(),
+            (SoundPack::Chime, Cue::Complete)
+        );
+
+        let canceled = Arc::new(AtomicBool::new(false));
+        player.play_recording(SoundPack::HandyMarimba, Cue::Start, canceled.clone());
+        player.play_recording(SoundPack::HandyMarimba, Cue::Stop, canceled.clone());
+        canceled.store(true, Ordering::Release);
+        player.play_recording(
+            SoundPack::Minimal,
+            Cue::Start,
+            Arc::new(AtomicBool::new(false)),
+        );
+        player.play(SoundPack::MacosRecording, Cue::Stop);
+
+        release.send(()).unwrap();
+        assert_eq!(
+            calls.recv_timeout(deadline).unwrap(),
+            (SoundPack::Minimal, Cue::Start)
+        );
+        assert_eq!(
+            calls.recv_timeout(deadline).unwrap(),
+            (SoundPack::MacosRecording, Cue::Stop)
+        );
+    }
+
+    #[test]
+    fn sound_worker_returns_initialization_errors() {
+        let Err(error) = Player::spawn::<fn(SoundPack, Cue)>(|| anyhow::bail!("decode failed"))
+        else {
+            panic!("expected initialization failure");
+        };
+        assert_eq!(error.to_string(), "decode failed");
+    }
+
+    #[test]
     fn bundled_marimba_decodes_with_the_expected_recording_cues() {
         let _guard = SOUND_TEST.lock().unwrap();
-        let player = Player::new().unwrap();
+        let player = SoundBank::new().unwrap();
         assert!((player.marimba.start.duration() - 0.580).abs() < 0.005);
         assert!((player.marimba.stop.duration() - 0.788).abs() < 0.005);
     }
@@ -167,7 +399,7 @@ mod tests {
     #[test]
     fn bundled_packs_decode_all_three_auditioned_cues() {
         let _guard = SOUND_TEST.lock().unwrap();
-        let player = Player::new().unwrap();
+        let player = SoundBank::new().unwrap();
         for (pack, durations) in [
             (SoundPack::HandyMarimba, [0.580, 0.788, 0.520]),
             (SoundPack::Minimal, [0.170, 0.170, 0.210]),
@@ -185,7 +417,7 @@ mod tests {
     #[test]
     fn unavailable_macos_pack_falls_back_for_every_cue() {
         let _guard = SOUND_TEST.lock().unwrap();
-        let mut player = Player::new().unwrap();
+        let mut player = SoundBank::new().unwrap();
         player.macos = None;
         for cue in [Cue::Start, Cue::Stop, Cue::Complete] {
             assert!(std::ptr::eq(
