@@ -40,3 +40,72 @@ pub mod telemetry;
 pub mod transcribe;
 pub mod ui;
 pub mod window_style;
+
+/// Request Apple Silicon Performance-core (`QOS_CLASS_USER_INTERACTIVE`) scheduling for
+/// Stop-to-paste latency-critical worker threads (`twin-audio-worker`, `twin-engine-worker`).
+#[cfg(target_os = "macos")]
+pub fn set_thread_qos_user_interactive() {
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(
+            qos_class: u32,
+            relative_priority: libc::c_int,
+        ) -> libc::c_int;
+    }
+    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+    unsafe {
+        let _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_thread_qos_user_interactive() {}
+
+/// Request Efficiency-core (`QOS_CLASS_UTILITY`) scheduling for non-critical background
+/// writers (`twin-telemetry`) so disk logging never contends with P-core latency paths.
+#[cfg(target_os = "macos")]
+pub fn set_thread_qos_utility() {
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(
+            qos_class: u32,
+            relative_priority: libc::c_int,
+        ) -> libc::c_int;
+    }
+    const QOS_CLASS_UTILITY: u32 = 0x11;
+    unsafe {
+        let _ = pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_thread_qos_utility() {}
+
+/// Scale macOS `AF_UNIX` socket buffers above the 8 KiB kernel default (`256 KiB` send/recv)
+/// and suppress `SIGPIPE` so `StopTail`/`FullAudio` frames never ping-pong across 8 KiB chunks.
+pub fn tune_uds_socket(fd: std::os::fd::RawFd) {
+    const BUF_BYTES: libc::c_int = 256 * 1024;
+    let one: libc::c_int = 1;
+    unsafe {
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            (&BUF_BYTES as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&BUF_BYTES as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        #[cfg(target_os = "macos")]
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_NOSIGPIPE,
+            (&one as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}

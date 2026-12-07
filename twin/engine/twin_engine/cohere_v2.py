@@ -37,8 +37,11 @@ from mlx_audio.lm.models.cache import KVCache
 from mlx_audio.stt.models.cohere_asr.audio import CohereAudioFrontend
 from mlx_audio.stt.models.cohere_asr.config import PreprocessorConfig
 
+from . import cohere_kernels
+
 SAMPLE_RATE = 16_000
 DEFAULT_CACHE_LIMIT_MB = 512
+DEFAULT_PREVIEW_SYNC_STRIDE = 6
 CHUNK_SECONDS = 35
 CHUNK_SEARCH_SECONDS = 5
 CHUNK_SEARCH_WINDOW_SAMPLES = 1600
@@ -80,6 +83,95 @@ def resolve_decoder_q8(value: bool | None = None) -> bool:
     if value is not None:
         return bool(value)
     return os.environ.get("NEMO_COHERE_DECODER_Q8", "1").strip() != "0"
+
+
+def resolve_encoder_quant(value: str | None = None) -> str:
+    """Resolve effective encoder quantization mode (`auto` -> `w8a8` on M5 NAX, `bf16` fallback)."""
+    return cohere_kernels.resolve_encoder_quant(value)
+
+
+def resolve_load_alignment_heads(value: bool | None = None) -> bool:
+    """Resolve whether to load unused FP32 alignment heads (~85 MB)."""
+    if value is not None:
+        return bool(value)
+    return os.environ.get("NEMO_COHERE_LOAD_ALIGNMENT_HEADS", "0").strip() == "1"
+
+
+def _configure_metal_memory(
+    *,
+    cache_limit_mb: int = DEFAULT_CACHE_LIMIT_MB,
+    wired_limit_mb: int | None = None,
+    encoder_quant: str = "bf16",
+) -> int:
+    """Configure MLX Metal cache limit and bounded wired residency limit.
+
+    `MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS` only keeps model weights wired when
+    `mx.set_wired_limit()` is non-zero. To avoid over-pinning on 16–24 GB Macs or
+    unbounded wiring on 128 GB Macs, `"auto"` bounds wiring to actual model +
+    cache working set plus safe headroom, strictly below `max_recommended_working_set_size`.
+    """
+    if cache_limit_mb > 0:
+        mx.set_cache_limit(cache_limit_mb * 1024 * 1024)
+
+    if not mx.metal.is_available() or not hasattr(mx, "set_wired_limit"):
+        return 0
+
+    try:
+        info = mx.device_info()
+        max_rec = int(info.get("max_recommended_working_set_size", 0))
+        mem_total = int(info.get("memory_size", 0))
+    except Exception:
+        return 0
+    if max_rec <= 0:
+        return 0
+
+    raw_env = os.environ.get("NEMO_COHERE_WIRED_LIMIT_MB", "auto").strip().lower()
+    if wired_limit_mb is not None:
+        req_bytes = int(wired_limit_mb) * 1024 * 1024
+    elif raw_env in ("0", "off", "false", "none"):
+        req_bytes = 0
+    elif raw_env == "max":
+        req_bytes = max_rec
+    elif raw_env and raw_env != "auto":
+        try:
+            req_bytes = int(raw_env) * 1024 * 1024
+        except ValueError:
+            req_bytes = -1
+    else:
+        req_bytes = -1
+
+    if req_bytes < 0:
+        # Estimated resident model + runtime footprint by encoder precision, plus cache + headroom.
+        model_est_mb = {
+            "bf16": 4600,
+            "w8": 2600,
+            "w8a8": 2600,
+            "mixed": 1950,
+            "mixed_a8": 1950,
+            "w4_g64": 1800,
+            "w4": 1750,
+        }.get(encoder_quant, 4600)
+        headroom_mb = max(cache_limit_mb, 512) + 768
+        target_bytes = (model_est_mb + headroom_mb) * 1024 * 1024
+        # Never request more than 75% of system recommended working set or 50% of total RAM.
+        safe_cap = int(max_rec * 0.75)
+        if mem_total > 0:
+            safe_cap = min(safe_cap, int(mem_total * 0.50))
+        req_bytes = min(target_bytes, max(safe_cap, 2 * 1024 * 1024 * 1024))
+
+    if req_bytes <= 0:
+        try:
+            mx.set_wired_limit(0)
+        except Exception:
+            pass
+        return 0
+
+    clamped = min(req_bytes, max_rec)
+    try:
+        mx.set_wired_limit(clamped)
+        return clamped
+    except Exception:
+        return 0
 
 
 def _is_cjk_text(text: str) -> bool:
@@ -187,6 +279,37 @@ _BN_SILU_FN = mx.compile(
 )
 
 
+def _quantize_encoder_weight(
+    weight: mx.array, mode: str
+) -> tuple[mx.array, mx.array, int, int, bool]:
+    """Quantize an encoder linear weight for hardware-native M5 NAX execution."""
+    if mode == "w8":
+        q, s = cohere_kernels.quantize_sym_int8_per_channel(weight)
+        return q, s, 8, 0, False
+    if mode == "w8a8":
+        q, s = cohere_kernels.quantize_sym_int8_per_channel(weight)
+        return q, s, 8, 0, True
+    if mode == "w4":
+        q, s = cohere_kernels.quantize_sym_int4_per_channel(weight)
+        return q, s, 4, 0, False
+    if mode == "w4a8":
+        q, s = cohere_kernels.quantize_sym_int4_per_channel(weight)
+        return q, s, 4, 0, True
+    if mode == "w4_g64":
+        q, s = cohere_kernels.quantize_sym_int4_g64(weight)
+        return q, s, 4, 64, False
+    raise ValueError(f"Unsupported weight quantization mode: {mode!r}")
+
+
+def _can_nax_quantize_shape(weight: mx.array) -> bool:
+    return (
+        weight.ndim == 2
+        and weight.dtype == mx.bfloat16
+        and weight.shape[0] % 32 == 0
+        and weight.shape[1] % 64 == 0
+    )
+
+
 class FeedForward(nn.Module):
     def __init__(self, c):
         super().__init__()
@@ -197,11 +320,20 @@ class FeedForward(nn.Module):
         self._fused = False
         self._gate_up_w: mx.array | None = None
         self._gate_up_b: mx.array | None = None
+        self._nax_quant = False
+        self._q_gu_w: mx.array | None = None
+        self._q_gu_s: mx.array | None = None
+        self._q_dn_w: mx.array | None = None
+        self._q_dn_s: mx.array | None = None
+        self._q_dn_b: mx.array | None = None
+        self._q_bits: int = 16
+        self._q_group_size: int = 0
+        self._q_act_i8: bool = False
 
-    def fuse(self) -> None:
+    def fuse(self, *, quant_mode: str = "bf16") -> None:
         if self._fused or not isinstance(self.gate_proj, nn.Linear):
             return
-        self._gate_up_w = mx.concatenate(
+        gate_up_w = mx.concatenate(
             [self.gate_proj.weight, self.up_proj.weight], axis=0
         )
         if "bias" in self.gate_proj and "bias" in self.up_proj:
@@ -210,9 +342,95 @@ class FeedForward(nn.Module):
             )
         del self.gate_proj
         del self.up_proj
+
+        ffn_mode = (
+            "w4"
+            if quant_mode == "mixed"
+            else ("w4a8" if quant_mode == "mixed_a8" else quant_mode)
+        )
+        if (
+            ffn_mode != "bf16"
+            and cohere_kernels.has_nax_support()
+            and isinstance(self.down_proj, nn.Linear)
+            and _can_nax_quantize_shape(gate_up_w)
+            and _can_nax_quantize_shape(self.down_proj.weight)
+            and (gate_up_w.shape[0] // 2) % 32 == 0
+        ):
+            self._q_gu_w, self._q_gu_s, bits, gs, act_i8 = _quantize_encoder_weight(
+                gate_up_w, ffn_mode
+            )
+            # `down_proj` is small-N bandwidth-bound and takes BF16 SwiGLU output directly.
+            dn_mode = "w4" if ffn_mode == "w4a8" else ("w8" if ffn_mode == "w8a8" else ffn_mode)
+            self._q_dn_w, self._q_dn_s, _, _, _ = _quantize_encoder_weight(
+                self.down_proj.weight, dn_mode
+            )
+            self._q_dn_b = self.down_proj.bias if "bias" in self.down_proj else None
+            self._q_bits = bits
+            self._q_group_size = gs
+            self._q_act_i8 = act_i8
+            self._nax_quant = True
+            del self.down_proj
+        else:
+            self._gate_up_w = gate_up_w
         self._fused = True
 
+    def forward_residual(
+        self,
+        x_norm: mx.array,
+        residual: mx.array,
+        *,
+        residual_scale: float = 0.5,
+        x_scale: mx.array | None = None,
+        out_shape_prefix: tuple[int, ...] | None = None,
+    ) -> mx.array:
+        if self._nax_quant:
+            h = cohere_kernels.nax_quant_swiglu(
+                x_norm,
+                self._q_gu_w,
+                self._q_gu_s,
+                self._gate_up_b,
+                bits=self._q_bits,
+                group_size=self._q_group_size,
+                act_i8=self._q_act_i8,
+                x_scale=x_scale,
+                out_shape_prefix=out_shape_prefix,
+            )
+            return cohere_kernels.nax_quant_linear(
+                h,
+                self._q_dn_w,
+                self._q_dn_s,
+                bits=self._q_bits,
+                group_size=self._q_group_size,
+                act_i8=self._q_act_i8 and (h.shape[1] >= 64),
+                bias=self._q_dn_b,
+                residual=residual,
+                residual_scale=residual_scale,
+            )
+        y = self(x_norm)
+        if abs(residual_scale - 0.5) < 1e-6:
+            return _RES_HALF_FN(residual, y)
+        return residual + residual_scale * y
+
     def __call__(self, x: mx.array) -> mx.array:
+        if self._nax_quant:
+            h = cohere_kernels.nax_quant_swiglu(
+                x,
+                self._q_gu_w,
+                self._q_gu_s,
+                self._gate_up_b,
+                bits=self._q_bits,
+                group_size=self._q_group_size,
+                act_i8=self._q_act_i8,
+            )
+            return cohere_kernels.nax_quant_linear(
+                h,
+                self._q_dn_w,
+                self._q_dn_s,
+                bits=self._q_bits,
+                group_size=self._q_group_size,
+                act_i8=self._q_act_i8 and (h.shape[-2] >= 64 if h.ndim >= 2 else False),
+                bias=self._q_dn_b,
+            )
         if self._fused:
             if self._gate_up_b is not None:
                 gu = mx.addmm(self._gate_up_b, x, self._gate_up_w.T)
@@ -246,18 +464,30 @@ class Attention(nn.Module):
         )
         self.q_norm = nn.RMSNorm(self.head_dim, eps=c.rms_norm_eps)
         self.k_norm = nn.RMSNorm(self.head_dim, eps=c.rms_norm_eps)
+        self._rms_norm_eps = float(c.rms_norm_eps)
+        self._rope_base = float(c.rope_parameters["rope_theta"]) if not cross else 10000.0
         if not cross:
             self.rope = nn.RoPE(
                 self.head_dim,
                 traditional=False,
-                base=c.rope_parameters["rope_theta"],
+                base=self._rope_base,
             )
         self._fused = False
         self._qkv_w: mx.array | None = None
         self._q_dim = self.heads * self.head_dim
         self._kv_dim = self.kv_heads * self.head_dim
+        self._rope_inv_freq: mx.array | None = None
+        self._nax_quant = False
+        self._q_qkv_w: mx.array | None = None
+        self._q_qkv_s: mx.array | None = None
+        self._q_o_w: mx.array | None = None
+        self._q_o_s: mx.array | None = None
+        self._q_o_b: mx.array | None = None
+        self._q_bits: int = 16
+        self._q_group_size: int = 0
+        self._q_act_i8: bool = False
 
-    def fuse(self) -> None:
+    def fuse(self, *, quant_mode: str = "bf16") -> None:
         if (
             self._fused
             or not self.encoder
@@ -266,33 +496,126 @@ class Attention(nn.Module):
             or "bias" in self.q_proj
         ):
             return
-        self._qkv_w = mx.concatenate(
+        qkv_w = mx.concatenate(
             [self.q_proj.weight, self.k_proj.weight, self.v_proj.weight], axis=0
         )
         del self.q_proj
         del self.k_proj
         del self.v_proj
+        self._rope_inv_freq = (
+            self._rope_base
+            ** (-2.0 * mx.arange(0, self.head_dim // 2, dtype=mx.float32) / self.head_dim)
+        ).astype(mx.float32)
+
+        attn_mode = (
+            "w8"
+            if quant_mode == "mixed"
+            else ("w8a8" if quant_mode == "mixed_a8" else quant_mode)
+        )
+        if (
+            attn_mode != "bf16"
+            and cohere_kernels.has_nax_support()
+            and isinstance(self.o_proj, nn.Linear)
+            and _can_nax_quantize_shape(qkv_w)
+            and _can_nax_quantize_shape(self.o_proj.weight)
+        ):
+            self._q_qkv_w, self._q_qkv_s, bits, gs, act_i8 = _quantize_encoder_weight(
+                qkv_w, attn_mode
+            )
+            o_mode = "w8" if attn_mode == "w8a8" else attn_mode
+            self._q_o_w, self._q_o_s, _, _, _ = _quantize_encoder_weight(
+                self.o_proj.weight, o_mode
+            )
+            self._q_o_b = self.o_proj.bias if "bias" in self.o_proj else None
+            self._q_bits = bits
+            self._q_group_size = gs
+            self._q_act_i8 = act_i8
+            self._nax_quant = True
+            del self.o_proj
+        else:
+            self._qkv_w = qkv_w
         self._fused = True
 
-    def __call__(self, x: mx.array, mask=None, cache=None, memory=None) -> mx.array:
-        b, t, _ = x.shape
+    def __call__(
+        self,
+        x: mx.array,
+        mask=None,
+        cache=None,
+        memory=None,
+        *,
+        residual: mx.array | None = None,
+        rope_offset: int = 0,
+        x_scale: mx.array | None = None,
+        out_shape_prefix: tuple[int, ...] | None = None,
+        use_metal: bool | None = None,
+    ) -> mx.array:
+        if x_scale is not None and out_shape_prefix is not None:
+            b, t = out_shape_prefix
+        else:
+            b, t, _ = x.shape
         if self._fused:
-            qkv = x @ self._qkv_w.T
-            qd = self._q_dim
-            kvd = self._kv_dim
-            q = self.q_norm(
-                qkv[..., :qd].reshape(b, t, self.heads, self.head_dim)
-            ).transpose(0, 2, 1, 3)
-            k = self.k_norm(
-                qkv[..., qd : qd + kvd].reshape(b, t, self.kv_heads, self.head_dim)
-            ).transpose(0, 2, 1, 3)
-            v = qkv[..., qd + kvd :].reshape(b, t, self.kv_heads, self.head_dim).transpose(
-                0, 2, 1, 3
+            if self._nax_quant:
+                qkv = cohere_kernels.nax_quant_linear(
+                    x,
+                    self._q_qkv_w,
+                    self._q_qkv_s,
+                    bits=self._q_bits,
+                    group_size=self._q_group_size,
+                    act_i8=self._q_act_i8,
+                    x_scale=x_scale,
+                    out_shape_prefix=out_shape_prefix,
+                )
+            else:
+                qkv = x @ self._qkv_w.T
+            fused_qkv = (
+                cohere_kernels.fused_qkv_norm_rope(
+                    qkv,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    self._rope_inv_freq,
+                    heads=self.heads,
+                    head_dim=self.head_dim,
+                    eps=self._rms_norm_eps,
+                    rope_offset=rope_offset,
+                    use_metal=use_metal,
+                )
+                if self._rope_inv_freq is not None and self.heads == self.kv_heads
+                else None
             )
-            q = self.rope(q)
-            k = self.rope(k)
+            if fused_qkv is not None:
+                q, k, v = fused_qkv
+            else:
+                qd = self._q_dim
+                kvd = self._kv_dim
+                q = self.q_norm(
+                    qkv[..., :qd].reshape(b, t, self.heads, self.head_dim)
+                ).transpose(0, 2, 1, 3)
+                k = self.k_norm(
+                    qkv[..., qd : qd + kvd].reshape(b, t, self.kv_heads, self.head_dim)
+                ).transpose(0, 2, 1, 3)
+                v = (
+                    qkv[..., qd + kvd :]
+                    .reshape(b, t, self.kv_heads, self.head_dim)
+                    .transpose(0, 2, 1, 3)
+                )
+                q = self.rope(q, offset=rope_offset)
+                k = self.rope(k, offset=rope_offset)
             y = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask)
-            return self.o_proj(y.transpose(0, 2, 1, 3).reshape(b, t, -1))
+            y_flat = y.transpose(0, 2, 1, 3).reshape(b, t, -1)
+            if self._nax_quant:
+                return cohere_kernels.nax_quant_linear(
+                    y_flat,
+                    self._q_o_w,
+                    self._q_o_s,
+                    bits=self._q_bits,
+                    group_size=self._q_group_size,
+                    act_i8=False,
+                    bias=self._q_o_b,
+                    residual=residual,
+                    residual_scale=1.0,
+                )
+            out = self.o_proj(y_flat)
+            return residual + out if residual is not None else out
         q = self.q_norm(
             self.q_proj(x).reshape(b, t, self.heads, self.head_dim)
         ).transpose(0, 2, 1, 3)
@@ -318,7 +641,8 @@ class Attention(nn.Module):
             if kv is not None:
                 k, v = kv.update_and_fetch(k, v)
         y = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask)
-        return self.o_proj(y.transpose(0, 2, 1, 3).reshape(b, t, -1))
+        out = self.o_proj(y.transpose(0, 2, 1, 3).reshape(b, t, -1))
+        return residual + out if residual is not None else out
 
 
 class Convolution(nn.Module):
@@ -339,17 +663,27 @@ class Convolution(nn.Module):
         self._pw2_w: mx.array | None = None
         self._pw2_b: mx.array | None = None
         self._dw_w: mx.array | None = None
+        self._dw_w_kd: mx.array | None = None
         self._bn_scale: mx.array | None = None
         self._bn_bias: mx.array | None = None
+        self._nax_quant = False
+        self._q_pw1_w: mx.array | None = None
+        self._q_pw1_s: mx.array | None = None
+        self._q_pw2_w: mx.array | None = None
+        self._q_pw2_s: mx.array | None = None
+        self._q_bits: int = 16
+        self._q_group_size: int = 0
+        self._q_act_i8: bool = False
 
-    def fuse(self) -> None:
+    def fuse(self, *, quant_mode: str = "bf16") -> None:
         if self._fused:
             return
-        self._pw1_w = self.pointwise_conv1.weight[:, 0, :]
+        pw1_w = self.pointwise_conv1.weight[:, 0, :]
         self._pw1_b = self.pointwise_conv1.bias if "bias" in self.pointwise_conv1 else None
-        self._pw2_w = self.pointwise_conv2.weight[:, 0, :]
+        pw2_w = self.pointwise_conv2.weight[:, 0, :]
         self._pw2_b = self.pointwise_conv2.bias if "bias" in self.pointwise_conv2 else None
         self._dw_w = self.depthwise_conv.weight
+        self._dw_w_kd = mx.contiguous(self._dw_w[:, :, 0].T)
         bn = self.norm
         inv_std = mx.rsqrt(bn.running_var.astype(mx.float32) + bn.eps)
         scale = bn.weight.astype(mx.float32) * inv_std
@@ -362,31 +696,108 @@ class Convolution(nn.Module):
         del self.pointwise_conv2
         del self.depthwise_conv
         del self.norm
+
+        conv_mode = (
+            "w8"
+            if quant_mode == "mixed"
+            else ("w8a8" if quant_mode == "mixed_a8" else quant_mode)
+        )
+        if (
+            conv_mode != "bf16"
+            and cohere_kernels.has_nax_support()
+            and _can_nax_quantize_shape(pw1_w)
+            and _can_nax_quantize_shape(pw2_w)
+        ):
+            self._q_pw1_w, self._q_pw1_s, bits, gs, act_i8 = _quantize_encoder_weight(
+                pw1_w, conv_mode
+            )
+            pw2_mode = "w8" if conv_mode == "w8a8" else conv_mode
+            self._q_pw2_w, self._q_pw2_s, _, _, _ = _quantize_encoder_weight(
+                pw2_w, pw2_mode
+            )
+            self._q_bits = bits
+            self._q_group_size = gs
+            self._q_act_i8 = act_i8
+            self._nax_quant = True
+        else:
+            self._pw1_w = pw1_w
+            self._pw2_w = pw2_w
         self._fused = True
 
     def __call__(
-        self, x: mx.array, valid: mx.array, valid_f: mx.array | None = None
+        self,
+        x: mx.array,
+        valid: mx.array,
+        valid_f: mx.array | None = None,
+        *,
+        lengths: mx.array | None = None,
+        residual: mx.array | None = None,
+        x_scale: mx.array | None = None,
+        out_shape_prefix: tuple[int, ...] | None = None,
+        use_metal: bool | None = None,
     ) -> mx.array:
         if self._fused:
             d = self.hidden_size
-            ab = (
-                mx.addmm(self._pw1_b, x, self._pw1_w.T)
-                if self._pw1_b is not None
-                else x @ self._pw1_w.T
+            if self._nax_quant:
+                ab = cohere_kernels.nax_quant_linear(
+                    x,
+                    self._q_pw1_w,
+                    self._q_pw1_s,
+                    bits=self._q_bits,
+                    group_size=self._q_group_size,
+                    act_i8=self._q_act_i8,
+                    x_scale=x_scale,
+                    out_shape_prefix=out_shape_prefix,
+                    bias=self._pw1_b,
+                )
+            else:
+                ab = (
+                    mx.addmm(self._pw1_b, x, self._pw1_w.T)
+                    if self._pw1_b is not None
+                    else x @ self._pw1_w.T
+                )
+            fused_conv = (
+                cohere_kernels.fused_glu_dwconv1d_bn_silu(
+                    ab,
+                    self._dw_w_kd,
+                    self._bn_scale,
+                    self._bn_bias,
+                    lengths,
+                    use_metal=use_metal,
+                )
+                if lengths is not None and self._dw_w_kd is not None
+                else None
             )
-            mask = valid_f if valid_f is not None else valid[:, :, None].astype(ab.dtype)
-            x = _GLU_MASK_FN(ab[..., :d], ab[..., d:], mask)
-            x = mx.conv1d(x, self._dw_w, stride=1, padding=self.padding, groups=d)
-            x = _BN_SILU_FN(x, self._bn_scale, self._bn_bias)
-            return (
+            if fused_conv is not None:
+                x = fused_conv
+            else:
+                mask = valid_f if valid_f is not None else valid[:, :, None].astype(ab.dtype)
+                x = _GLU_MASK_FN(ab[..., :d], ab[..., d:], mask)
+                x = mx.conv1d(x, self._dw_w, stride=1, padding=self.padding, groups=d)
+                x = _BN_SILU_FN(x, self._bn_scale, self._bn_bias)
+            if self._nax_quant:
+                return cohere_kernels.nax_quant_linear(
+                    x,
+                    self._q_pw2_w,
+                    self._q_pw2_s,
+                    bits=self._q_bits,
+                    group_size=self._q_group_size,
+                    act_i8=False,
+                    bias=self._pw2_b,
+                    residual=residual,
+                    residual_scale=1.0,
+                )
+            out = (
                 mx.addmm(self._pw2_b, x, self._pw2_w.T)
                 if self._pw2_b is not None
                 else x @ self._pw2_w.T
             )
+            return residual + out if residual is not None else out
         a, b = mx.split(self.pointwise_conv1(x), 2, axis=-1)
         x = a * mx.sigmoid(b)
         x = x * valid[:, :, None].astype(x.dtype)
-        return self.pointwise_conv2(nn.silu(self.norm(self.depthwise_conv(x))))
+        out = self.pointwise_conv2(nn.silu(self.norm(self.depthwise_conv(x))))
+        return residual + out if residual is not None else out
 
 
 class Subsampler(nn.Module):
@@ -409,10 +820,19 @@ class Subsampler(nn.Module):
             )
         self.linear = nn.Linear(d * (c.num_mel_bins // s**count), c.hidden_size)
 
-    def __call__(self, x: mx.array, lengths: mx.array) -> tuple[mx.array, mx.array]:
-        x = x * (mx.arange(x.shape[1])[None, :] < lengths[:, None])[:, :, None].astype(
-            x.dtype
-        )
+    def __call__(
+        self,
+        x: mx.array,
+        lengths: mx.array,
+        *,
+        valid_len_int: int | None = None,
+    ) -> tuple[mx.array, mx.array, int | None]:
+        single = x.shape[0] == 1 and valid_len_int is not None
+        cur_len = valid_len_int if single else None
+        if not single or cur_len < x.shape[1]:
+            x = x * (mx.arange(x.shape[1])[None, :] < lengths[:, None])[:, :, None].astype(
+                x.dtype
+            )
         x = x[:, :, :, None]
         for layer in self.layers:
             x = layer(x)
@@ -420,11 +840,14 @@ class Subsampler(nn.Module):
                 stride = layer.stride[0]
                 if stride != 1:
                     lengths = (lengths - 1) // stride + 1
-                valid = mx.arange(x.shape[1])[None, :] < lengths[:, None]
-                x = x * valid[:, :, None, None].astype(x.dtype)
+                    if single and cur_len is not None:
+                        cur_len = (cur_len - 1) // stride + 1
+                if not single or (cur_len is not None and cur_len < x.shape[1]):
+                    valid = mx.arange(x.shape[1])[None, :] < lengths[:, None]
+                    x = x * valid[:, :, None, None].astype(x.dtype)
         # Match PyTorch's channel-major flattening within each time step.
         x = x.transpose(0, 1, 3, 2).reshape(x.shape[0], x.shape[1], -1)
-        return self.linear(x), lengths
+        return self.linear(x), lengths, cur_len
 
 
 class EncoderLayer(nn.Module):
@@ -434,6 +857,8 @@ class EncoderLayer(nn.Module):
         self.feed_forward2 = FeedForward(c)
         self.self_attn = Attention(c, encoder=True)
         self.conv = Convolution(c)
+        self._norm_eps = float(c.rms_norm_eps)
+        self._fused_rmsnorm_i8 = False
         for name in (
             "norm_feed_forward1",
             "norm_feed_forward2",
@@ -442,23 +867,84 @@ class EncoderLayer(nn.Module):
         ):
             setattr(self, name, nn.RMSNorm(c.hidden_size, eps=c.rms_norm_eps))
 
-    def fuse(self) -> None:
-        self.feed_forward1.fuse()
-        self.feed_forward2.fuse()
-        self.self_attn.fuse()
-        self.conv.fuse()
+    def fuse(self, *, quant_mode: str = "bf16") -> None:
+        self.feed_forward1.fuse(quant_mode=quant_mode)
+        self.feed_forward2.fuse(quant_mode=quant_mode)
+        self.self_attn.fuse(quant_mode=quant_mode)
+        self.conv.fuse(quant_mode=quant_mode)
+        self._fused_rmsnorm_i8 = (
+            self.feed_forward1._q_act_i8
+            and self.self_attn._q_act_i8
+            and self.conv._q_act_i8
+            and self.feed_forward2._q_act_i8
+        )
 
     def __call__(
         self,
         x: mx.array,
         valid: mx.array,
-        attn_mask: mx.array,
-        valid_f: mx.array,
+        attn_mask: mx.array | None,
+        valid_f: mx.array | None,
+        lengths: mx.array | None = None,
+        *,
+        use_metal: bool | None = None,
     ) -> mx.array:
-        x = _RES_HALF_FN(x, self.feed_forward1(self.norm_feed_forward1(x)))
-        x = x + self.self_attn(self.norm_self_att(x), attn_mask)
-        x = x + self.conv(self.norm_conv(x), valid, valid_f)
-        return _RES_HALF_FN(x, self.feed_forward2(self.norm_feed_forward2(x)))
+        if self._fused_rmsnorm_i8 and x.dtype == mx.bfloat16:
+            prefix = x.shape[:-1]
+            eps = self._norm_eps
+            h_q, h_s = cohere_kernels.fused_rms_norm_i8(
+                x, self.norm_feed_forward1.weight, eps=eps
+            )
+            x = self.feed_forward1.forward_residual(
+                h_q, x, residual_scale=0.5, x_scale=h_s, out_shape_prefix=prefix
+            )
+            h_q, h_s = cohere_kernels.fused_rms_norm_i8(
+                x, self.norm_self_att.weight, eps=eps
+            )
+            x = self.self_attn(
+                h_q,
+                attn_mask,
+                residual=x,
+                x_scale=h_s,
+                out_shape_prefix=prefix,
+                use_metal=use_metal,
+            )
+            h_q, h_s = cohere_kernels.fused_rms_norm_i8(
+                x, self.norm_conv.weight, eps=eps
+            )
+            x = self.conv(
+                h_q,
+                valid,
+                valid_f,
+                lengths=lengths,
+                residual=x,
+                x_scale=h_s,
+                out_shape_prefix=prefix,
+                use_metal=use_metal,
+            )
+            h_q, h_s = cohere_kernels.fused_rms_norm_i8(
+                x, self.norm_feed_forward2.weight, eps=eps
+            )
+            return self.feed_forward2.forward_residual(
+                h_q, x, residual_scale=0.5, x_scale=h_s, out_shape_prefix=prefix
+            )
+        x = self.feed_forward1.forward_residual(
+            self.norm_feed_forward1(x), x, residual_scale=0.5
+        )
+        x = self.self_attn(
+            self.norm_self_att(x), attn_mask, residual=x, use_metal=use_metal
+        )
+        x = self.conv(
+            self.norm_conv(x),
+            valid,
+            valid_f,
+            lengths=lengths,
+            residual=x,
+            use_metal=use_metal,
+        )
+        return self.feed_forward2.forward_residual(
+            self.norm_feed_forward2(x), x, residual_scale=0.5
+        )
 
 
 class Encoder(nn.Module):
@@ -467,27 +953,55 @@ class Encoder(nn.Module):
         self.subsampler = Subsampler(c)
         self.layers = [EncoderLayer(c) for _ in range(c.num_hidden_layers)]
         self.out_norm = nn.RMSNorm(c.hidden_size, eps=c.rms_norm_eps)
+        self.quant_mode: str = "bf16"
 
-    def fuse(self) -> None:
+    def fuse(self, *, quant_mode: str = "bf16") -> None:
+        eff_mode = resolve_encoder_quant(quant_mode)
         arrays: list[mx.array] = []
         for layer in self.layers:
-            layer.fuse()
+            layer.fuse(quant_mode=eff_mode)
             for arr in (
                 layer.feed_forward1._gate_up_w,
                 layer.feed_forward1._gate_up_b,
+                layer.feed_forward1._q_gu_w,
+                layer.feed_forward1._q_gu_s,
+                layer.feed_forward1._q_dn_w,
+                layer.feed_forward1._q_dn_s,
+                layer.feed_forward1._q_dn_b,
                 layer.feed_forward2._gate_up_w,
                 layer.feed_forward2._gate_up_b,
+                layer.feed_forward2._q_gu_w,
+                layer.feed_forward2._q_gu_s,
+                layer.feed_forward2._q_dn_w,
+                layer.feed_forward2._q_dn_s,
+                layer.feed_forward2._q_dn_b,
                 layer.self_attn._qkv_w,
+                layer.self_attn._rope_inv_freq,
+                layer.self_attn._q_qkv_w,
+                layer.self_attn._q_qkv_s,
+                layer.self_attn._q_o_w,
+                layer.self_attn._q_o_s,
+                layer.self_attn._q_o_b,
                 layer.conv._pw1_w,
                 layer.conv._pw1_b,
                 layer.conv._pw2_w,
                 layer.conv._pw2_b,
                 layer.conv._dw_w,
+                layer.conv._dw_w_kd,
                 layer.conv._bn_scale,
                 layer.conv._bn_bias,
+                layer.conv._q_pw1_w,
+                layer.conv._q_pw1_s,
+                layer.conv._q_pw2_w,
+                layer.conv._q_pw2_s,
             ):
                 if arr is not None:
                     arrays.append(arr)
+        self.quant_mode = (
+            eff_mode
+            if self.layers and self.layers[0].feed_forward1._nax_quant
+            else "bf16"
+        )
         if arrays:
             mx.eval(*arrays)
 
@@ -497,29 +1011,58 @@ class Encoder(nn.Module):
         lengths: mx.array,
         capture: Sequence[int] = (),
         check: Callable[..., None] | None = None,
+        *,
+        sync_stride: int | None = None,
+        valid_len_int: int | None = None,
     ) -> tuple[mx.array, mx.array, dict[int, mx.array]]:
         if check is not None:
             check()
-        x, lengths = self.subsampler(features, lengths)
-        valid = mx.arange(x.shape[1])[None, :] < lengths[:, None]
-        attn_mask = valid[:, None, None, :]
-        valid_f = valid[:, :, None].astype(x.dtype)
+        x, lengths, out_valid_len = self.subsampler(
+            features, lengths, valid_len_int=valid_len_int
+        )
+        t_len = x.shape[1]
+        all_valid = (
+            x.shape[0] == 1
+            and out_valid_len is not None
+            and out_valid_len >= t_len
+        )
+        valid = (
+            mx.ones((1, t_len), dtype=mx.bool_)
+            if all_valid
+            else (mx.arange(t_len)[None, :] < lengths[:, None])
+        )
+        attn_mask = None if all_valid else valid[:, None, None, :]
+        use_metal = cohere_kernels.has_metal_support()
+        # Only materialize `valid_f` when falling back to stock MLX conv1d.
+        use_metal_dwconv = (
+            use_metal
+            and x.dtype == mx.bfloat16
+            and bool(self.layers)
+            and self.layers[0].conv._fused
+        )
+        valid_f = None if use_metal_dwconv else valid[:, :, None].astype(x.dtype)
         states: dict[int, mx.array] = {}
         n_layers = len(self.layers)
         # Single-graph execution on Stop (`check is None`); cooperative checkpoints
-        # every 12 layers during background previews to cap Stop preemption wait.
-        sync_stride = max(12, n_layers // 4) if n_layers >= 24 else n_layers
+        # every `sync_stride` layers during background previews to cap Stop preemption wait.
+        if sync_stride is not None and sync_stride > 0:
+            eff_stride = int(sync_stride)
+        else:
+            eff_stride = DEFAULT_PREVIEW_SYNC_STRIDE if n_layers >= 24 else n_layers
         for i, layer in enumerate(self.layers):
-            x = layer(x, valid, attn_mask, valid_f)
+            x = layer(x, valid, attn_mask, valid_f, lengths=lengths, use_metal=use_metal)
             if i in capture:
                 states[i] = x
             if check is not None:
                 step = i + 1
-                if step < n_layers and step % sync_stride == 0:
+                if step < n_layers and step % eff_stride == 0:
                     check(x, sync=True)
                 elif step % 4 == 0:
                     check()
         return self.out_norm(x), valid, states
+
+
+from . import cohere_decoder
 
 
 class DecoderLayer(nn.Module):
@@ -542,15 +1085,52 @@ class DecoderLayer(nn.Module):
 class Decoder(nn.Module):
     def __init__(self, c):
         super().__init__()
+        self._config = c
         self.embed_tokens = nn.Embedding(c.vocab_size, c.hidden_size)
         self.layers = [DecoderLayer(c) for _ in range(c.num_hidden_layers)]
         self.norm = nn.RMSNorm(c.hidden_size, eps=c.rms_norm_eps)
         self.proj = nn.Linear(c.encoder_hidden_size, c.hidden_size, bias=False)
+        self._optimized: cohere_decoder.OptimizedDecoderBackend | None = None
+        self.decoder_mode: str = "bf16_unfused"
+
+    def optimize(
+        self,
+        *,
+        quantize: bool = True,
+        mode: str | None = None,
+        tokenizer=None,
+    ) -> bool:
+        """Fuse decoder projections and apply optional M5 NAX-INT8 / Q8 quantization.
+
+        Keeps `self.proj` in BF16 so encoder bridge projection stays NAX-accelerated.
+        Returns True if weights were quantized (INT8/Q8), False for pure BF16.
+        """
+        if self._optimized is not None:
+            return self.decoder_mode in ("nax_i8", "q8")
+        resolved = cohere_decoder.resolve_decoder_mode(quantize, mode=mode)
+        backend = cohere_decoder.OptimizedDecoderBackend(
+            self, self._config, resolved, tokenizer=tokenizer
+        )
+        # Drop superseded unfused weights so RAM footprint shrinks immediately.
+        del self.embed_tokens
+        del self.layers
+        del self.norm
+        self._optimized = backend
+        self.decoder_mode = resolved
+        mx.eval(backend.parameters())
+        return resolved in ("nax_i8", "q8")
 
     def __call__(self, ids: mx.array, memory: mx.array, valid: mx.array, cache) -> mx.array:
+        if self._optimized is not None:
+            h = self._optimized.forward_hidden(ids, memory, valid, cache)
+            return mx.fast.rms_norm(h, self._optimized.norm_w, self._optimized.eps)
         x = self.embed_tokens(ids)
         mask = "causal" if ids.shape[1] > 1 else None
-        cross_mask = valid[:, None, None, :]
+        cross_mask = (
+            None
+            if cohere_decoder._all_valid_fast(valid)
+            else valid[:, None, None, :]
+        )
         for layer, state in zip(self.layers, cache):
             x = layer(x, memory, mask, cross_mask, state)
         return self.norm(x)
@@ -596,12 +1176,18 @@ class WordBoundaryHead(nn.Module):
 class CohereAsrV2Model(nn.Module):
     """MLX implementation of Cohere Transcribe 2 (`cohere_asr_v2`)."""
 
-    def __init__(self, config: ModelConfig | dict):
+    def __init__(
+        self,
+        config: ModelConfig | dict,
+        *,
+        load_alignment_heads: bool | None = None,
+    ):
         super().__init__()
         self.config = (
             ModelConfig.from_dict(config) if isinstance(config, dict) else config
         )
         c = self.config
+        self._load_alignment_heads = resolve_load_alignment_heads(load_alignment_heads)
         self.model = {
             "encoder": Encoder(SimpleNamespace(**c.encoder_config)),
             "decoder": Decoder(SimpleNamespace(**c.decoder_config)),
@@ -610,26 +1196,31 @@ class CohereAsrV2Model(nn.Module):
             self.proj_out = nn.Linear(
                 c.decoder_config["hidden_size"], c.vocab_size, bias=False
             )
-        if c.word_timestamp_layer is not None:
+        if self._load_alignment_heads and c.word_timestamp_layer is not None:
             self.word_timestamp_head = [None] * c.word_timestamp_layer + [
                 nn.Conv1d(
                     c.encoder_config["hidden_size"], c.word_timestamp_vocab_size, 1
                 )
             ]
-        if c.word_boundary_layer is not None:
+        if self._load_alignment_heads and c.word_boundary_layer is not None:
             self.word_boundary_head = WordBoundaryHead(c)
         self._frontend = CohereAudioFrontend(PreprocessorConfig())
+        self._stft_window_cached: mx.array = self._frontend._stft_window()
+        mx.eval(self._stft_window_cached)
         self._tokenizer: Tokenizer | None = None
         self._prompt_cache: dict[tuple[str, str], tuple[int, ...]] = {}
         self.decoder_quantized: bool = False
         self.encoder_fused: bool = False
+        self.encoder_quant_mode: str = "bf16"
+        self.wired_limit_bytes: int = 0
 
-    def fuse_encoder(self) -> None:
-        """Apply exact in-place encoder weight fusions (QKV, Gate+Up, 1x1 GEMM, eval BN)."""
+    def fuse_encoder(self, *, quant_mode: str = "bf16") -> None:
+        """Apply in-place encoder fusions and optional M5 NAX weight quantization."""
         if self.encoder_fused:
             return
-        self.model["encoder"].fuse()
+        self.model["encoder"].fuse(quant_mode=quant_mode)
         self.encoder_fused = True
+        self.encoder_quant_mode = self.model["encoder"].quant_mode
 
     @property
     def sample_rate(self) -> int:
@@ -681,10 +1272,14 @@ class CohereAsrV2Model(nn.Module):
                 ):
                     key = key.replace(f".{src}.", f".{dst}.")
             elif key.startswith("aux_ctc.heads."):
+                if not self._load_alignment_heads:
+                    continue
                 key = re.sub(
                     r"aux_ctc\.heads\.(\d+)\.net\.1\.", r"word_timestamp_head.\1.", key
                 )
             elif key.startswith("aux_ctc.boundary_head."):
+                if not self._load_alignment_heads:
+                    continue
                 key = key.replace("aux_ctc.boundary_head.", "word_boundary_head.")
                 for src, dst in (
                     ("enc_proj", "encoder_projection"),
@@ -718,9 +1313,13 @@ class CohereAsrV2Model(nn.Module):
         return model
 
     def make_cache(self) -> list[dict]:
-        return [
-            {"self": KVCache(), "cross": None} for _ in self.model["decoder"].layers
-        ]
+        decoder = self.model["decoder"]
+        n_layers = (
+            decoder._optimized.n_layers
+            if decoder._optimized is not None
+            else len(decoder.layers)
+        )
+        return cohere_decoder.make_cache(n_layers)
 
     def prompt_tokens(
         self, language: str = "en", transcript_mode: str = "verbatim"
@@ -761,11 +1360,64 @@ class CohereAsrV2Model(nn.Module):
     def _encoder_dtype(self) -> mx.Dtype:
         return self.model["encoder"].subsampler.layers[0].weight.dtype
 
+    def _extract_features_fast(self, waveform: mx.array) -> tuple[mx.array, mx.array, int]:
+        """Exact single-utterance log-mel frontend reusing cached STFT window."""
+        fe = self._frontend
+        cfg = fe.config
+        if waveform.ndim != 1:
+            features, lengths = fe([waveform])
+            return features, lengths, int(lengths[0].item())
+
+        x = waveform
+        if cfg.dither > 0:
+            key = mx.random.key(x.shape[0])
+            noise = mx.random.normal(shape=x.shape, key=key, dtype=mx.float32)
+            x = x + cfg.dither * noise
+        if cfg.preemph > 0 and x.shape[0] > 1:
+            x = mx.concatenate([x[:1], x[1:] - cfg.preemph * x[:-1]], axis=0)
+
+        n_fft = cfg.n_fft
+        hop = cfg.hop_length
+        half_fft = n_fft // 2
+        x_pad = mx.pad(x, [(half_fft, half_fft)])
+        num_frames = 1 + (x_pad.shape[0] - n_fft) // hop
+        frames = mx.as_strided(x_pad, shape=(num_frames, n_fft), strides=(hop, 1))
+        spec = mx.fft.rfft(frames * self._stft_window_cached)
+        power = mx.square(mx.abs(spec)).astype(mx.float32)
+        mel = fe.fb @ power.T
+        if cfg.log:
+            mel = mx.log(mel + cfg.log_zero_guard_value)
+
+        seq_len = min(max(waveform.shape[0] // hop, 0), mel.shape[1])
+        if cfg.normalize == "per_feature" and seq_len > 0:
+            valid = mel[:, :seq_len]
+            mean = mx.mean(valid, axis=1, keepdims=True)
+            if seq_len > 1:
+                var = mx.sum((valid - mean) ** 2, axis=1, keepdims=True) / (seq_len - 1)
+            else:
+                var = mx.zeros_like(mean)
+            mel = (mel - mean) / (mx.sqrt(var) + 1e-5)
+
+        if seq_len < mel.shape[1]:
+            valid_mask = mx.arange(mel.shape[1])[None, :] < seq_len
+            mel = mx.where(valid_mask, mel, cfg.pad_value)
+
+        mel = mel.T
+        if cfg.pad_to > 0 and mel.shape[0] % cfg.pad_to != 0:
+            pad_frames = cfg.pad_to - (mel.shape[0] % cfg.pad_to)
+            mel = mx.pad(
+                mel,
+                ((0, pad_frames), (0, 0)),
+                constant_values=cfg.pad_value,
+            )
+        return mel[None, :, :], mx.array([seq_len], dtype=mx.int32), seq_len
+
     def encode(
         self,
         audio_16k: np.ndarray | mx.array,
         *,
         check: Callable[..., None] | None = None,
+        sync_stride: int | None = None,
     ) -> tuple[mx.array, mx.array]:
         """Run log-mel frontend + 48L FastConformer encoder + decoder bridge projection."""
         if check is not None:
@@ -781,18 +1433,40 @@ class CohereAsrV2Model(nn.Module):
                 mx.zeros((1, 0, hidden), dtype=self._encoder_dtype()),
                 mx.zeros((1, 0), dtype=mx.bool_),
             )
-        features, lengths = self._frontend([waveform])
+        features, lengths, seq_len_int = self._extract_features_fast(waveform)
         features = features.astype(self._encoder_dtype())
-        encoded, valid, _ = self.model["encoder"](features, lengths, check=check)
+        encoded, valid, _ = self.model["encoder"](
+            features,
+            lengths,
+            check=check,
+            sync_stride=sync_stride,
+            valid_len_int=seq_len_int,
+        )
         memory = self.model["decoder"].proj(encoded)
         mx.eval(memory, valid)
         return memory, valid
 
     def decode(
-        self, ids: mx.array, memory: mx.array, valid: mx.array, cache: list[dict]
+        self,
+        ids: mx.array,
+        memory: mx.array,
+        valid: mx.array,
+        cache: list[dict],
+        *,
+        start_pos: int = 0,
     ) -> mx.array:
         decoder = self.model["decoder"]
+        if decoder._optimized is not None:
+            h = decoder._optimized.forward_hidden(ids, memory, valid, cache)
+            return decoder._optimized.project_logits(
+                h,
+                self.config.tie_word_embeddings,
+                None if self.config.tie_word_embeddings else self.proj_out,
+                start_pos=start_pos,
+            )
         x = decoder(ids, memory, valid, cache)
+        if start_pos != 0:
+            x = x[:, start_pos:]
         return (
             decoder.embed_tokens.as_linear(x)
             if self.config.tie_word_embeddings
@@ -811,6 +1485,22 @@ class CohereAsrV2Model(nn.Module):
         check: Callable[..., None] | None = None,
     ) -> list[int]:
         """Async-pipelined greedy decode starting from `seed_tok_id` (not yet in KV cache)."""
+        decoder = self.model["decoder"]
+        if decoder._optimized is not None:
+            accepted, _ = decoder._optimized.step_greedy_loop(
+                accepted,
+                seed_tok_id,
+                remaining,
+                memory,
+                valid,
+                cache,
+                eos_id=self.config.eos_token_id,
+                tie_word_embeddings=self.config.tie_word_embeddings,
+                proj_out=None if self.config.tie_word_embeddings else self.proj_out,
+                all_valid=cohere_decoder._all_valid_fast(valid),
+                check=check,
+            )
+            return accepted
         if remaining <= 0:
             return accepted
         eos_id = self.config.eos_token_id
@@ -844,6 +1534,17 @@ class CohereAsrV2Model(nn.Module):
         check: Callable[..., None] | None = None,
     ) -> list[int]:
         """Async-pipelined greedy decoding from scratch."""
+        decoder = self.model["decoder"]
+        if decoder._optimized is not None:
+            return cohere_decoder.decode_greedy_optimized(
+                self,
+                decoder._optimized,
+                memory,
+                valid,
+                prompt_ids,
+                max_tokens=max_tokens,
+                check=check,
+            )
         if memory.shape[1] == 0:
             return []
         budget = self._token_budget(prompt_ids, max_tokens)
@@ -854,7 +1555,7 @@ class CohereAsrV2Model(nn.Module):
         eos_id = self.config.eos_token_id
         cache = self.make_cache()
         ids = mx.array([list(prompt_ids)], dtype=mx.int32)
-        logits = self.decode(ids, memory, valid, cache)
+        logits = self.decode(ids, memory, valid, cache, start_pos=-1)
         next_tok = mx.argmax(logits[:, -1], axis=-1)
         mx.async_eval(next_tok)
         tokens: list[int] = []
@@ -888,8 +1589,21 @@ class CohereAsrV2Model(nn.Module):
         Runs a single causal forward pass through the 8-layer decoder over
         `prompt_ids + draft_token_ids`, retains the longest exact matching prefix KV cache
         (trimming divergent draft positions while preserving cross-attention KV cache),
-        and greedily decodes only from the first mismatched or trailing position.
+        and repairs mid-sentence suffix edits via mathematically exact parallel re-verification
+        before greedily decoding any remaining tail tokens.
         """
+        decoder = self.model["decoder"]
+        if decoder._optimized is not None:
+            return cohere_decoder.verify_and_continue_optimized(
+                self,
+                decoder._optimized,
+                memory,
+                valid,
+                prompt_ids,
+                draft_token_ids,
+                max_tokens=max_tokens,
+                check=check,
+            )
         if memory.shape[1] == 0:
             return []
         budget = self._token_budget(prompt_ids, max_tokens)
@@ -910,9 +1624,10 @@ class CohereAsrV2Model(nn.Module):
 
         cache = self.make_cache()
         full_ids = mx.array([prompt + draft], dtype=mx.int32)
-        logits = self.decode(full_ids, memory, valid, cache)
-        # Position (prompt_len - 1 + i) predicts token i for i in 0..draft_len.
-        preds = mx.argmax(logits[0, prompt_len - 1 :], axis=-1).tolist()
+        logits = self.decode(full_ids, memory, valid, cache, start_pos=prompt_len - 1)
+        preds = mx.argmax(logits[0], axis=-1).tolist()
+        if check is not None:
+            check()
 
         matched = 0
         while (
@@ -930,7 +1645,6 @@ class CohereAsrV2Model(nn.Module):
             accepted.append(next_tok_id)
             if len(accepted) >= budget:
                 return accepted
-            # Trim divergent draft positions [prompt_len + matched .. prompt_len + draft_len - 1].
             trim_n = draft_len - matched
             for layer_cache in cache:
                 layer_cache["self"].trim(trim_n)
@@ -970,17 +1684,25 @@ def load_model(
     *,
     decoder_q8: bool | None = None,
     fuse_encoder: bool = True,
+    encoder_quant: str | None = None,
+    load_alignment_heads: bool | None = None,
     cache_limit_mb: int = DEFAULT_CACHE_LIMIT_MB,
+    wired_limit_mb: int | None = None,
 ) -> CohereAsrV2Model:
-    """Load Cohere Transcribe 2 with strict weight checking and optional 8-bit decoder quant."""
+    """Load Cohere Transcribe 2 with strict weight checking, wired residency, and optional quant."""
     model_path = Path(model_path)
-    if cache_limit_mb > 0:
-        mx.set_cache_limit(cache_limit_mb * 1024 * 1024)
+    eff_encoder_quant = resolve_encoder_quant(encoder_quant) if fuse_encoder else "bf16"
+    wired_bytes = _configure_metal_memory(
+        cache_limit_mb=cache_limit_mb,
+        wired_limit_mb=wired_limit_mb,
+        encoder_quant=eff_encoder_quant,
+    )
 
     cfg = ModelConfig.from_dict(
         json.loads((model_path / "config.json").read_text(encoding="utf-8"))
     )
-    model = CohereAsrV2Model(cfg)
+    model = CohereAsrV2Model(cfg, load_alignment_heads=load_alignment_heads)
+    model.wired_limit_bytes = wired_bytes
     raw_weights = load_source_weights(model_path)
     weights = model.sanitize(raw_weights)
     del raw_weights
@@ -990,14 +1712,14 @@ def load_model(
     model.eval()
 
     if fuse_encoder:
-        model.fuse_encoder()
+        model.fuse_encoder(quant_mode=eff_encoder_quant)
 
     mx.eval(model.parameters())
 
-    if resolve_decoder_q8(decoder_q8):
-        nn.quantize(model.model["decoder"], group_size=64, bits=8)
-        mx.eval(model.model["decoder"].parameters())
-        model.decoder_quantized = True
+    model.decoder_quantized = model.model["decoder"].optimize(
+        quantize=resolve_decoder_q8(decoder_q8),
+        tokenizer=model._tokenizer,
+    )
 
     mx.clear_cache()
     return model

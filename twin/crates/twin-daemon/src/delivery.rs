@@ -14,9 +14,12 @@ use crate::format::format_transcript;
 use anyhow::{Result, bail, ensure};
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
 use objc2_foundation::NSString;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+    },
+    time::Instant,
 };
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -40,6 +43,15 @@ unsafe extern "C" {
 const KEYCODE_ANSI_V: u16 = 9;
 const CG_EVENT_FLAG_COMMAND: u64 = 1 << 20;
 const CG_HID_EVENT_TAP: u32 = 0;
+
+/// Process-wide cached `CGPreflightPostEventAccess()` trust state so the Stop-to-paste
+/// critical path avoids synchronous `tccd` Mach IPC round-trips (0.3–80 ms) while still
+/// checking `AXIsProcessTrusted()` (~0.5 µs) live on every paste and refreshing on `Prepare`.
+/// `0` = unchecked, `1` = untrusted, `2` = trusted.
+const TRUST_UNKNOWN: u8 = 0;
+const TRUST_DENIED: u8 = 1;
+const TRUST_GRANTED: u8 = 2;
+static POST_EVENTS_TRUST_CACHE: AtomicU8 = AtomicU8::new(TRUST_UNKNOWN);
 
 /// Check macOS Accessibility trust.
 pub fn is_accessibility_trusted() -> bool {
@@ -125,6 +137,11 @@ impl DeliveryOutcome {
 /// integration tests can exercise the exact delivery path without touching the real
 /// clipboard or keyboard stream.
 pub trait DeliverySink: Send + Sync {
+    /// Optional one-time startup warm-up executed off the Stop-to-paste critical path
+    /// (must NEVER modify the user's clipboard or emit synthetic keyboard events).
+    fn warm(&self) {}
+    /// Optional off-critical-path refresh of OS paste authorization (called at dictation Start).
+    fn refresh_paste_trust(&self) {}
     fn copy_to_clipboard(&self, text: &str) -> Result<()>;
     fn can_paste(&self) -> bool;
     /// Post `Cmd+V` only if `!canceled.load(Ordering::Acquire)` right before commit.
@@ -136,6 +153,40 @@ pub trait DeliverySink: Send + Sync {
 pub struct MacOsDeliverySink;
 
 impl DeliverySink for MacOsDeliverySink {
+    fn warm(&self) {
+        objc2::rc::autoreleasepool(|_| {
+            // 1. Touch `generalPasteboard().changeCount()` read-only to establish the `pboard`
+            //    XPC connection without ever reading or mutating clipboard contents.
+            let _ = NSPasteboard::generalPasteboard().changeCount();
+            // 2. Warm AppKit's pasteboard writer + UTType cache on an isolated throwaway
+            //    private pasteboard so Dictation #1 avoids the ~1.5 ms first-write cold penalty.
+            let scratch = NSPasteboard::pasteboardWithUniqueName();
+            scratch.clearContents();
+            let empty = NSString::from_str("");
+            let _ = scratch.setString_forType(&empty, unsafe { NSPasteboardTypeString });
+            unsafe {
+                let _: () = objc2::msg_send![&*scratch, releaseGlobally];
+            }
+        });
+        // 3. Warm CoreGraphics keyboard event creation (without posting any event).
+        unsafe {
+            let ev = CGEventCreateKeyboardEvent(std::ptr::null(), KEYCODE_ANSI_V, true);
+            if !ev.is_null() {
+                CFRelease(ev);
+            }
+        }
+        // 4. Populate `CGPreflightPostEventAccess()` cache off the Stop critical path.
+        self.refresh_paste_trust();
+    }
+
+    fn refresh_paste_trust(&self) {
+        let trusted = is_accessibility_trusted() && can_post_events();
+        POST_EVENTS_TRUST_CACHE.store(
+            if trusted { TRUST_GRANTED } else { TRUST_DENIED },
+            Ordering::Release,
+        );
+    }
+
     fn copy_to_clipboard(&self, text: &str) -> Result<()> {
         objc2::rc::autoreleasepool(|_| {
             let ns_text = NSString::from_str(text);
@@ -150,7 +201,22 @@ impl DeliverySink for MacOsDeliverySink {
     }
 
     fn can_paste(&self) -> bool {
-        is_accessibility_trusted() && can_post_events()
+        // `AXIsProcessTrusted()` is cached in-process by macOS (~0.5 µs).
+        if !is_accessibility_trusted() {
+            POST_EVENTS_TRUST_CACHE.store(TRUST_DENIED, Ordering::Release);
+            return false;
+        }
+        // Avoid synchronous `tccd` XPC (`CGPreflightPostEventAccess()`, 0.3–80 ms) on the
+        // Stop-to-paste hot path once trust has been verified during warm-up / `Prepare`.
+        if POST_EVENTS_TRUST_CACHE.load(Ordering::Acquire) == TRUST_GRANTED {
+            return true;
+        }
+        let granted = can_post_events();
+        POST_EVENTS_TRUST_CACHE.store(
+            if granted { TRUST_GRANTED } else { TRUST_DENIED },
+            Ordering::Release,
+        );
+        granted
     }
 
     fn post_paste(&self, canceled: &AtomicBool) -> Result<bool> {
@@ -236,6 +302,83 @@ impl DeliverySink for DryRunDeliverySink {
     }
 }
 
+/// Per-stage timing breakdown for clipboard copy vs synthetic paste dispatch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeliveryReport {
+    pub outcome: DeliveryOutcome,
+    pub clipboard_ms: f64,
+    pub paste_ms: f64,
+}
+
+/// Format and deliver a finalized transcript directly from the worker thread, returning
+/// both the outcome and separated clipboard vs `CGEventPost` timings.
+pub fn deliver_transcript_timed(
+    raw_text: &str,
+    remove_trailing_period: bool,
+    paste: bool,
+    canceled: &AtomicBool,
+    sink: &dyn DeliverySink,
+    last_dictation: &LastDictation,
+) -> Result<DeliveryReport> {
+    let trimmed = raw_text.trim();
+    let formatted = format_transcript(trimmed, remove_trailing_period);
+    if formatted.trim().is_empty() {
+        return Ok(DeliveryReport {
+            outcome: DeliveryOutcome::Empty,
+            clipboard_ms: 0.0,
+            paste_ms: 0.0,
+        });
+    }
+
+    if canceled.load(Ordering::Acquire) {
+        return Ok(DeliveryReport {
+            outcome: DeliveryOutcome::CanceledBeforeCopy,
+            clipboard_ms: 0.0,
+            paste_ms: 0.0,
+        });
+    }
+
+    let copy_started = Instant::now();
+    sink.copy_to_clipboard(formatted)?;
+    let clipboard_ms = copy_started.elapsed().as_secs_f64() * 1000.0;
+    last_dictation.set(formatted);
+
+    if !paste {
+        return Ok(DeliveryReport {
+            outcome: DeliveryOutcome::CopiedOnly,
+            clipboard_ms,
+            paste_ms: 0.0,
+        });
+    }
+    if canceled.load(Ordering::Acquire) {
+        return Ok(DeliveryReport {
+            outcome: DeliveryOutcome::CanceledBeforePaste,
+            clipboard_ms,
+            paste_ms: 0.0,
+        });
+    }
+    let paste_started = Instant::now();
+    if !sink.can_paste() {
+        return Ok(DeliveryReport {
+            outcome: DeliveryOutcome::CopiedAccessibilityMissing,
+            clipboard_ms,
+            paste_ms: paste_started.elapsed().as_secs_f64() * 1000.0,
+        });
+    }
+
+    let posted = sink.post_paste(canceled)?;
+    let paste_ms = paste_started.elapsed().as_secs_f64() * 1000.0;
+    Ok(DeliveryReport {
+        outcome: if posted {
+            DeliveryOutcome::Pasted
+        } else {
+            DeliveryOutcome::CanceledBeforePaste
+        },
+        clipboard_ms,
+        paste_ms,
+    })
+}
+
 /// Format and deliver a finalized transcript directly from the worker thread.
 pub fn deliver_transcript(
     raw_text: &str,
@@ -245,34 +388,15 @@ pub fn deliver_transcript(
     sink: &dyn DeliverySink,
     last_dictation: &LastDictation,
 ) -> Result<DeliveryOutcome> {
-    let trimmed = raw_text.trim();
-    let formatted = format_transcript(trimmed, remove_trailing_period);
-    if formatted.trim().is_empty() {
-        return Ok(DeliveryOutcome::Empty);
-    }
-
-    if canceled.load(Ordering::Acquire) {
-        return Ok(DeliveryOutcome::CanceledBeforeCopy);
-    }
-
-    sink.copy_to_clipboard(formatted)?;
-    last_dictation.set(formatted);
-
-    if !paste {
-        return Ok(DeliveryOutcome::CopiedOnly);
-    }
-    if canceled.load(Ordering::Acquire) {
-        return Ok(DeliveryOutcome::CanceledBeforePaste);
-    }
-    if !sink.can_paste() {
-        return Ok(DeliveryOutcome::CopiedAccessibilityMissing);
-    }
-
-    if sink.post_paste(canceled)? {
-        Ok(DeliveryOutcome::Pasted)
-    } else {
-        Ok(DeliveryOutcome::CanceledBeforePaste)
-    }
+    deliver_transcript_timed(
+        raw_text,
+        remove_trailing_period,
+        paste,
+        canceled,
+        sink,
+        last_dictation,
+    )
+    .map(|report| report.outcome)
 }
 
 /// Copy the most recent remembered dictation to clipboard without pasting.

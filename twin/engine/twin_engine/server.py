@@ -92,63 +92,68 @@ def serve(model_dir: Path, sock_path: Path) -> None:
                     except OSError:
                         pass
 
-            with conn:
-                while not stop_flag.is_set():
-                    try:
-                        frame = read_frame(conn)
-                    except Exception as exc:
-                        print(f"twin UDS read error: {exc}", file=sys.stderr, flush=True)
-                        break
-                    if frame is None:
-                        break
-                    op, flags, sid, payload = frame
-                    clean_mode = bool(flags & FLAG_CLEAN_MODE)
-                    try:
-                        if op == Op.AUDIO_16K:
-                            offset, f32_view = decode_audio_chunk(payload)
-                            runtime.push_audio(
-                                sid,
-                                offset,
-                                f32_view,
-                                bool(flags & FLAG_WANT_DRAFT),
-                                push_draft,
-                                clean_mode=clean_mode,
-                            )
-                        elif op == Op.STOP_TAIL:
-                            total, crc, tail = decode_stop_tail(payload)
-                            text, metrics = runtime.finish_tail(
-                                sid, total, crc, tail, clean_mode=clean_mode
-                            )
-                            with send_lock:
-                                if text is None or metrics is None:
-                                    write_frame(conn, Op.NEED_FULL, 0, sid)
-                                else:
-                                    write_frame(conn, Op.FINAL_TEXT, 0, sid, encode_final_text(text, metrics))
-                        elif op == Op.FULL_AUDIO:
-                            total, crc, full = decode_stop_tail(payload)
-                            text, metrics = runtime.finish_full(
-                                sid, total, crc, full, clean_mode=clean_mode
-                            )
-                            with send_lock:
-                                write_frame(conn, Op.FINAL_TEXT, 0, sid, encode_final_text(text, metrics))
-                        elif op == Op.CANCEL:
-                            runtime.cancel(sid)
-                            with send_lock:
-                                write_frame(conn, Op.ACK, 0, sid)
-                        elif op == Op.PING:
-                            with send_lock:
-                                write_frame(conn, Op.ACK, 0, sid)
-                        elif op == Op.UNLOAD:
-                            with send_lock:
-                                write_frame(conn, Op.ACK, 0, sid)
-                            stop_flag.set()
+            try:
+                with conn:
+                    while not stop_flag.is_set():
+                        try:
+                            frame = read_frame(conn)
+                        except Exception as exc:
+                            print(f"twin UDS read error: {exc}", file=sys.stderr, flush=True)
                             break
-                        else:
+                        if frame is None:
+                            break
+                        op, flags, sid, payload = frame
+                        clean_mode = bool(flags & FLAG_CLEAN_MODE)
+                        try:
+                            if op == Op.AUDIO_16K:
+                                offset, f32_view = decode_audio_chunk(payload)
+                                runtime.push_audio(
+                                    sid,
+                                    offset,
+                                    f32_view,
+                                    bool(flags & FLAG_WANT_DRAFT),
+                                    push_draft,
+                                    clean_mode=clean_mode,
+                                )
+                            elif op == Op.STOP_TAIL:
+                                total, crc, tail = decode_stop_tail(payload)
+                                text, metrics = runtime.finish_tail(
+                                    sid, total, crc, tail, clean_mode=clean_mode
+                                )
+                                with send_lock:
+                                    if text is None or metrics is None:
+                                        write_frame(conn, Op.NEED_FULL, 0, sid)
+                                    else:
+                                        write_frame(conn, Op.FINAL_TEXT, 0, sid, encode_final_text(text, metrics))
+                            elif op == Op.FULL_AUDIO:
+                                total, crc, full = decode_stop_tail(payload)
+                                text, metrics = runtime.finish_full(
+                                    sid, total, crc, full, clean_mode=clean_mode
+                                )
+                                with send_lock:
+                                    write_frame(conn, Op.FINAL_TEXT, 0, sid, encode_final_text(text, metrics))
+                            elif op == Op.CANCEL:
+                                runtime.cancel(sid)
+                                with send_lock:
+                                    write_frame(conn, Op.ACK, 0, sid)
+                            elif op == Op.PING:
+                                with send_lock:
+                                    write_frame(conn, Op.ACK, 0, sid)
+                            elif op == Op.UNLOAD:
+                                with send_lock:
+                                    write_frame(conn, Op.ACK, 0, sid)
+                                stop_flag.set()
+                                break
+                            else:
+                                with send_lock:
+                                    write_frame(conn, Op.ERROR, 0, sid, f"unsupported op {op}".encode())
+                        except Exception as exc:
                             with send_lock:
-                                write_frame(conn, Op.ERROR, 0, sid, f"unsupported op {op}".encode())
-                    except Exception as exc:
-                        with send_lock:
-                            write_frame(conn, Op.ERROR, 0, sid, f"{type(exc).__name__}: {exc}".encode())
+                                write_frame(conn, Op.ERROR, 0, sid, f"{type(exc).__name__}: {exc}".encode())
+            finally:
+                cancel_all = getattr(runtime, "cancel_all", None)
+                if callable(cancel_all):
+                    cancel_all()
     finally:
         try:
             srv.close()

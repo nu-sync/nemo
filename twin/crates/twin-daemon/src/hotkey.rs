@@ -255,10 +255,12 @@ fn handle_flags_event(
     let keycode = event.keyCode();
     let flags = event.modifierFlags().bits() as u64;
     let (action, desired) = state.borrow_mut().sm.on_flags_changed(keycode, flags);
-    sync_aux_monitors(state, on_action, desired);
+    // Dispatch Stop/Start/Cancel BEFORE swapping global WindowServer NSEvent monitors so
+    // monitor teardown/re-registration IPC never adds invisible pre-`stopped_at` latency.
     if let Some(act) = action {
         on_action(act);
     }
+    sync_aux_monitors(state, on_action, desired);
 }
 
 fn handle_aux_event(
@@ -277,10 +279,10 @@ fn handle_aux_event(
         }
         _ => return,
     };
-    sync_aux_monitors(state, on_action, desired);
     if let Some(act) = action {
         on_action(act);
     }
+    sync_aux_monitors(state, on_action, desired);
 }
 
 fn sync_aux_monitors(

@@ -7,12 +7,12 @@
   "twin/crates/twin-daemon/src/capture.rs": {
     "symbols": "rt_push_interleaved; LiveStream::new/close; CoreAudioCapture::open; AudioWorker::start/stop/cancel/shutdown; run_audio_worker; finalize_session",
     "mapping": "AudioStartCanceledBeforeOpen, AudioOpenStream, AudioStartFailed, AudioAutoFinalize, AudioFinalizeSendStopTail, AudioCloseAfterStopTail, AudioTerminateSilenceOrError, AudioCancelClose, RtAudioCallback, Shutdown; Dekker SeqCst cancel fence; #![forbid(unsafe_code)]",
-    "sha256": "105b95ea0f54d97a01a006f2d9d5294d8208c8d0d1528d67e59fbb3a1e9a6301"
+    "sha256": "1875fde0f4d341ec9d6e885429c0345f6cac82c0895364b59989f3fef2b78022"
   },
   "twin/crates/twin-daemon/src/main.rs": {
     "symbols": "HotkeyAction::Toggle; MenuAction::Toggle; PreferencesAction::StartTest; ControlCommand::Start; trigger_cancel; DaemonEvent::Audio/Engine; should_quit",
     "mapping": "Only explicit user triggers call begin_start() and forward RecordingPermit to AudioWorker; Stop/Cancel synchronously close active_gate",
-    "sha256": "49f8d307c4c43ff008ef9131f793d0309c31a402338e5dd64afff6bfe0855a89"
+    "sha256": "6dedb7cdfc65cbd9e90efd564e4a837d1a34eb3e5eaa3de1c6131fa928387dd1"
   },
   "twin/crates/twin-daemon/src/sandbox.rs": {
     "symbols": "ENGINE_LOCAL_ONLY_PROFILE; confine_engine_local_only; confine_download_only",
@@ -27,12 +27,12 @@
   "twin/crates/twin-daemon/src/engine_worker.rs": {
     "symbols": "build_engine_command",
     "mapping": "Launches twin-engine fail-closed under /usr/bin/sandbox-exec -p ENGINE_LOCAL_ONLY_PROFILE",
-    "sha256": "7d80f2badc32c08072db5d025ba604806807a67fe0cd5ce3af6d9cff9fdc9b05"
+    "sha256": "67534fe1b6e29f3074853bc80fd327dc6b3c121c72b95d2f8f093c7fb11c1888"
   },
   "twin/crates/twin-daemon/src/transcribe.rs": {
     "symbols": "build_transcribe_command",
     "mapping": "Launches CLI twin-engine fail-closed under /usr/bin/sandbox-exec -p ENGINE_LOCAL_ONLY_PROFILE",
-    "sha256": "7e69ababf4674fd9df09189babeca7be390ccedcc41c093b73b04d4de1270805"
+    "sha256": "22f0ad8a0e008d0cb71747e2bd155920cf4e998ed3983ef8f1ba0e26d3b8eba2"
   },
   "twin/crates/twin-daemon/src/audio_devices.rs": {
     "symbols": "Inputs::current; DeviceChangeListener::register",

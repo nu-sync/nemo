@@ -21,6 +21,8 @@ pub const ENGINE_FILES: &[&str] = &[
     "twin-engine.py",
     "twin-engine.py.lock",
     "twin_engine/__init__.py",
+    "twin_engine/cohere_decoder.py",
+    "twin_engine/cohere_kernels.py",
     "twin_engine/cohere_scheduler.py",
     "twin_engine/cohere_v2.py",
     "twin_engine/protocol.py",

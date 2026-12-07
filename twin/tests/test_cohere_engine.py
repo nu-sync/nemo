@@ -22,13 +22,16 @@ sys.path.insert(0, str(TWIN_ROOT / "engine"))
 from twin_engine import protocol, server
 
 try:
+    import mlx.core as mx
     import numpy as np
 
-    from twin_engine import cohere_scheduler, cohere_v2
+    from twin_engine import cohere_decoder, cohere_scheduler, cohere_v2
 
     HAS_MLX_DEPS = True
 except ImportError:
+    mx = None  # type: ignore[assignment]
     np = None  # type: ignore[assignment]
+    cohere_decoder = None  # type: ignore[assignment]
     cohere_scheduler = None  # type: ignore[assignment]
     cohere_v2 = None  # type: ignore[assignment]
     HAS_MLX_DEPS = False
@@ -305,6 +308,237 @@ class ProtocolAndDispatchTests(unittest.TestCase):
             )
         )
 
+    @unittest.skipUnless(HAS_MLX_DEPS, "requires mlx/numpy twin-engine environment")
+    def test_decoder_mode_resolution_and_non_m5_fallback(self):
+        assert cohere_decoder is not None
+        with mock.patch.object(cohere_decoder, "supports_m5_nax", return_value=True):
+            self.assertEqual(cohere_decoder.resolve_decoder_mode(True, mode="auto"), "nax_i8")
+            self.assertEqual(cohere_decoder.resolve_decoder_mode(False, mode="auto"), "bf16")
+            self.assertEqual(cohere_decoder.resolve_decoder_mode(True, mode="bf16"), "bf16")
+            self.assertEqual(cohere_decoder.resolve_decoder_mode(True, mode="q8"), "q8")
+        # M1-M4 Macs without MPP NAX must cleanly fall back without crashing.
+        with mock.patch.object(cohere_decoder, "supports_m5_nax", return_value=False):
+            self.assertEqual(cohere_decoder.resolve_decoder_mode(True, mode="auto"), "q8")
+            self.assertEqual(cohere_decoder.resolve_decoder_mode(False, mode="auto"), "bf16")
+            self.assertEqual(cohere_decoder.resolve_decoder_mode(True, mode="nax_i8"), "q8")
+            self.assertEqual(cohere_decoder.resolve_decoder_mode(False, mode="nax_i8"), "bf16")
+        with self.assertRaises(ValueError):
+            cohere_decoder.resolve_decoder_mode(True, mode="invalid_mode")
+
+    @unittest.skipUnless(HAS_MLX_DEPS, "requires mlx/numpy twin-engine environment")
+    def test_speculative_suffix_proposal_rules_and_guards(self):
+        assert cohere_decoder is not None
+
+        class _FakeTok:
+            def __init__(self, vocab: dict[str, int]):
+                self._vocab = vocab
+
+            def get_vocab(self) -> dict[str, int]:
+                return dict(self._vocab)
+
+        vocab = {
+            ",": 10,
+            ".": 11,
+            "?": 12,
+            "\u2581that": 20,
+            "\u2581That": 21,
+            "\u2581i": 22,
+            "\u2581I": 23,
+            "\u2581and": 30,
+            "\u2581uh": 31,
+            "\u2581was": 32,
+            "\u2581great": 33,
+            "\u2581really": 34,
+            "\u2581good": 35,
+            "\u2581today": 36,
+            "\u2581the": 37,
+            "\u2581store": 38,
+            "\u2581window": 39,
+            "\u2581meet": 40,
+            "\u2581ends": 41,
+        }
+        tables = cohere_decoder.TokenizerEditTables(_FakeTok(vocab))
+        self.assertIn(11, tables.sent_end_ids)
+        self.assertIn(10, tables.punct_ids)
+        self.assertNotIn(10, tables.sent_end_ids)
+        self.assertEqual(tables.lower_to_cap[20], 21)
+        self.assertEqual(tables.cap_to_lower[21], 20)
+
+        # 1. Comma deletion (`010s-garden` pattern): [',', '▁and', '▁was', '▁great', '.'] -> '▁and'
+        self.assertEqual(
+            cohere_decoder.propose_high_confidence_suffix(30, [10, 30, 32, 33, 11], 0, tables),
+            ([32, 33, 11], 2),
+        )
+        # 2. Clean-mode filler deletion: [',', '▁uh', ',', '▁really', '▁good', '▁today', '.'] -> '▁really'
+        self.assertEqual(
+            cohere_decoder.propose_high_confidence_suffix(
+                34, [10, 31, 10, 34, 35, 36, 11], 0, tables
+            ),
+            ([35, 36, 11], 4),
+        )
+        # 3. Punctuation + capitalization flip: `, that` -> `. That` and `. That` -> `, that`
+        self.assertEqual(
+            cohere_decoder.propose_high_confidence_suffix(11, [10, 20, 32, 33, 11], 0, tables),
+            ([21, 32, 33, 11], 1),
+        )
+        self.assertEqual(
+            cohere_decoder.propose_high_confidence_suffix(10, [11, 21, 32, 33, 11], 0, tables),
+            ([20, 32, 33, 11], 1),
+        )
+        # Pronoun "I" stays capitalized across `, I` <-> `. I`!
+        self.assertEqual(
+            cohere_decoder.propose_high_confidence_suffix(11, [10, 23, 32, 33, 11], 0, tables),
+            ([23, 32, 33, 11], 1),
+        )
+        self.assertEqual(
+            cohere_decoder.propose_high_confidence_suffix(10, [11, 23, 32, 33, 11], 0, tables),
+            ([23, 32, 33, 11], 1),
+        )
+        # 4. Period deletion + case flip: `. That was great.` -> `▁that`
+        self.assertEqual(
+            cohere_decoder.propose_high_confidence_suffix(20, [11, 21, 32, 33, 11], 0, tables),
+            ([32, 33, 11], 2),
+        )
+        # 5. Punctuation insertion before a word: `that was great.` -> `,` or `.`
+        self.assertEqual(
+            cohere_decoder.propose_high_confidence_suffix(10, [20, 32, 33, 11], 0, tables),
+            ([20, 32, 33, 11], 0),
+        )
+        self.assertEqual(
+            cohere_decoder.propose_high_confidence_suffix(11, [20, 32, 33, 11], 0, tables),
+            ([21, 32, 33, 11], 0),
+        )
+        # 6. Distant repeated stopword (`▁the` 7 tokens later) MUST NOT false-jump.
+        distant = [39, 11, 32, 33, 34, 35, 36, 37, 40, 41, 11]
+        self.assertIsNone(
+            cohere_decoder.propose_high_confidence_suffix(37, distant, 0, tables)
+        )
+        # 7. Short suffix (<3 tokens remaining) skips repair.
+        self.assertIsNone(
+            cohere_decoder.propose_high_confidence_suffix(11, [10, 20, 32], 0, tables)
+        )
+
+    @unittest.skipUnless(HAS_MLX_DEPS, "requires mlx/numpy twin-engine environment")
+    def test_fast_kv_cache_zero_copy_prefill_trim_and_growth(self):
+        assert cohere_decoder is not None and mx is not None
+        with mx.stream(mx.cpu):
+            kv = cohere_decoder.FastKVCache()
+            self.assertTrue(kv.empty())
+            k0 = mx.ones((1, 4, 10, 128), dtype=mx.bfloat16)
+            v0 = mx.full((1, 4, 10, 128), 2.0, dtype=mx.bfloat16)
+            rk, rv = kv.update_and_fetch(k0, v0)
+            self.assertIs(rk, k0)
+            self.assertIs(rv, v0)
+            self.assertEqual(kv.size(), 10)
+
+            # Trim to 6 and overwrite 4 tokens inside existing slab (no reallocation).
+            self.assertEqual(kv.trim(4), 4)
+            self.assertEqual(kv.size(), 6)
+            k1 = mx.full((1, 4, 4, 128), 3.0, dtype=mx.bfloat16)
+            v1 = mx.full((1, 4, 4, 128), 4.0, dtype=mx.bfloat16)
+            rk1, rv1 = kv.update_and_fetch(k1, v1)
+            mx.eval(rk1, rv1)
+            self.assertEqual(rk1.shape, (1, 4, 10, 128))
+            self.assertEqual(float(rk1[0, 0, 5, 0].item()), 1.0)
+            self.assertEqual(float(rk1[0, 0, 6, 0].item()), 3.0)
+
+            # Appending 1 more token grows slab by step (256) cleanly.
+            k2 = mx.full((1, 4, 1, 128), 5.0, dtype=mx.bfloat16)
+            v2 = mx.full((1, 4, 1, 128), 6.0, dtype=mx.bfloat16)
+            rk2, rv2 = kv.update_and_fetch(k2, v2)
+            mx.eval(rk2, rv2)
+            self.assertEqual(rk2.shape, (1, 4, 11, 128))
+            self.assertEqual(float(rk2[0, 0, 10, 0].item()), 5.0)
+            self.assertGreater(kv.nbytes, 0)
+
+    @unittest.skipUnless(HAS_MLX_DEPS, "requires mlx/numpy twin-engine environment")
+    def test_synthetic_decoder_verify_and_repair_parity_on_cpu(self):
+        assert cohere_v2 is not None and cohere_decoder is not None and mx is not None
+        prev_dev = mx.default_device()
+        mx.set_default_device(mx.cpu)
+        try:
+            cfg = cohere_v2.ModelConfig(
+                encoder_config={
+                    "hidden_size": 64,
+                    "num_hidden_layers": 1,
+                    "num_attention_heads": 2,
+                    "intermediate_size": 128,
+                    "attention_bias": False,
+                    "mlp_bias": True,
+                    "rms_norm_eps": 1e-6,
+                    "rope_parameters": {"rope_theta": 10000.0},
+                    "convolution_bias": True,
+                    "conv_kernel_size": 3,
+                    "subsampling_factor": 4,
+                    "subsampling_conv_channels": 16,
+                    "subsampling_conv_kernel_size": 3,
+                    "subsampling_conv_stride": 2,
+                    "num_mel_bins": 16,
+                },
+                decoder_config={
+                    "vocab_size": 64,
+                    "hidden_size": 64,
+                    "num_hidden_layers": 2,
+                    "num_attention_heads": 2,
+                    "num_key_value_heads": 2,
+                    "head_dim": 32,
+                    "intermediate_size": 128,
+                    "rms_norm_eps": 1e-6,
+                    "rope_parameters": {"rope_theta": 10000.0},
+                    "attention_bias": False,
+                    "mlp_bias": False,
+                    "max_position_embeddings": 128,
+                    "encoder_hidden_size": 64,
+                },
+                vocab_size=64,
+                tie_word_embeddings=True,
+                eos_token_id=3,
+                decoder_start_token_id=4,
+            )
+
+            class _FakeTok:
+                def get_vocab(self):
+                    return {",": 10, ".": 11, "\u2581that": 20, "\u2581That": 21}
+
+            mx.random.seed(123)
+            for mode_arg in ("bf16", "q8"):
+                m = cohere_v2.CohereAsrV2Model(cfg)
+                params = [
+                    (k, v.astype(mx.bfloat16))
+                    for k, v in cohere_v2.tree_flatten(m.parameters())
+                ]
+                m.load_weights(params)
+                m.model["decoder"].optimize(
+                    quantize=(mode_arg == "q8"), mode=mode_arg, tokenizer=_FakeTok()
+                )
+                mx.eval(m.parameters())
+                mem = mx.random.normal((1, 20, 64), dtype=mx.bfloat16)
+                val = mx.ones((1, 20), dtype=mx.bool_)
+                mx.eval(mem, val)
+                prompt = [4, 5, 6, 7]
+                ref = m.decode_greedy(mem, val, prompt, max_tokens=20)
+                self.assertGreaterEqual(len(ref), 10)
+                for draft in (
+                    [],
+                    list(ref),
+                    list(ref[:-4]),
+                    list(ref[:4]) + [(ref[4] + 9) % 60 + 4] + list(ref[5:]),
+                    list(ref[:4]) + [10] + list(ref[4:]),
+                    list(ref[:4]) + list(ref[5:]),
+                    list(ref[:3]) + [55] + list(ref[4:10]) + [56] + list(ref[11:]),
+                    [15 + (i * 7) % 40 for i in range(len(ref))],
+                ):
+                    self.assertEqual(
+                        m.verify_and_continue(mem, val, prompt, draft, max_tokens=20),
+                        ref,
+                    )
+                    self.assertEqual(
+                        m.verify_and_continue(mem, val, prompt, draft, max_tokens=6),
+                        ref[:6],
+                    )
+        finally:
+            mx.set_default_device(prev_dev)
+
 
 @unittest.skipUnless(
     HAS_MLX_DEPS and (DEFAULT_COHERE_SNAPSHOT / "model.safetensors").is_file(),
@@ -327,6 +561,33 @@ class CohereEngineIntegrationTests(unittest.TestCase):
         self.assertTrue(self.runtime.model.encoder_fused)
         self.assertTrue(self.warm_info["decoder_q8"])
         self.assertTrue(self.warm_info["encoder_fused"])
+        self.assertGreater(self.runtime.wired_limit_bytes, 0)
+        self.assertEqual(
+            self.runtime.wired_limit_bytes, self.runtime.model.wired_limit_bytes
+        )
+
+    def test_trailing_invalid_encoder_frame_matches_decoder_all_valid_contract(self):
+        assert self.runtime.model is not None and cohere_decoder is not None
+        model = self.runtime.model
+        prompt = model.prompt_tokens("en", "verbatim")
+        # 160 samples/mel-frame: 480 frames (% 8 == 0) has a trailing invalid subsampled frame;
+        # 481 frames (% 8 == 1) is all-valid.
+        wav_mod0 = self.wav_005s[: 480 * 160]
+        wav_mod1 = self.wav_005s[: 481 * 160]
+
+        def run_checks():
+            mem0, val0 = model.encode(wav_mod0)
+            self.assertFalse(cohere_decoder._all_valid_fast(val0))
+            self.assertFalse(bool(val0[0, -1].item()))
+            ref0 = model.decode_greedy(mem0, val0, prompt)
+            self.assertEqual(model.verify_and_continue(mem0, val0, prompt, ref0[:-3]), ref0)
+
+            mem1, val1 = model.encode(wav_mod1)
+            self.assertTrue(cohere_decoder._all_valid_fast(val1))
+            ref1 = model.decode_greedy(mem1, val1, prompt)
+            self.assertEqual(model.verify_and_continue(mem1, val1, prompt, ref1[:-3]), ref1)
+
+        self.runtime.executor.submit(run_checks).result()
 
     def test_verify_and_continue_exact_token_parity(self):
         assert self.runtime.model is not None
@@ -362,6 +623,89 @@ class CohereEngineIntegrationTests(unittest.TestCase):
                 # 7. Budget cap strictly respected
                 capped = model.verify_and_continue(mem, val, prompt, ref, max_tokens=6)
                 self.assertEqual(capped, ref[:6])
+
+        self.runtime.executor.submit(run_checks).result()
+
+    def test_speculative_suffix_repair_edit_scenarios_masked_and_preemption(self):
+        assert self.runtime.model is not None and mx is not None and cohere_decoder is not None
+        assert cohere_scheduler is not None
+        model = self.runtime.model
+        tok = model._tokenizer
+        assert tok is not None
+        prompt = model.prompt_tokens("en", "verbatim")
+        comma_id = tok.encode(",", add_special_tokens=False).ids[0]
+        period_id = tok.encode(".", add_special_tokens=False).ids[0]
+        uh_ids = tok.encode(", uh,", add_special_tokens=False).ids
+        tables = cohere_decoder.TokenizerEditTables(tok)
+
+        def run_checks():
+            for wav in (self.wav_005s, self.wav_010s):
+                mem, val = model.encode(wav)
+                ref = model.decode_greedy(mem, val, prompt)
+
+                # 1. Comma deletion (real 010s-garden streaming rewind pattern)
+                d_comma_del = list(ref[:5]) + [comma_id] + list(ref[5:])
+                self.assertEqual(model.verify_and_continue(mem, val, prompt, d_comma_del), ref)
+
+                # 2. Clean-mode filler deletion (`, uh,`)
+                d_filler = list(ref[:5]) + uh_ids + list(ref[5:])
+                self.assertEqual(model.verify_and_continue(mem, val, prompt, d_filler), ref)
+
+                # 3. Punctuation + capitalization flip (`, that` -> `. That`)
+                for idx in range(2, len(ref) - 4):
+                    if ref[idx] == period_id and ref[idx + 1] in tables.cap_to_lower:
+                        d_pcap = list(ref)
+                        d_pcap[idx] = comma_id
+                        d_pcap[idx + 1] = tables.cap_to_lower[ref[idx + 1]]
+                        self.assertEqual(
+                            model.verify_and_continue(mem, val, prompt, d_pcap), ref
+                        )
+                        break
+
+                # 4. Missing word in draft (insertion at idx=5, incl. repeated stopword case!)
+                d_ins = list(ref[:5]) + list(ref[6:])
+                self.assertEqual(model.verify_and_continue(mem, val, prompt, d_ins), ref)
+
+                # 5. Multi-token rewrite (replace 2 tokens with 3 bogus tokens)
+                d_multi = list(ref[:4]) + [100, 101, 102] + list(ref[6:])
+                self.assertEqual(model.verify_and_continue(mem, val, prompt, d_multi), ref)
+
+                # 6. Two separate mid-sentence edits in one utterance
+                d_two = list(ref)
+                d_two[3] = (d_two[3] + 31) % 10000 + 100
+                mid = len(ref) // 2
+                if mid > 6:
+                    d_two[mid] = (d_two[mid] + 37) % 10000 + 100
+                self.assertEqual(model.verify_and_continue(mem, val, prompt, d_two), ref)
+
+                # 7. Unrelated adversarial garbage draft
+                d_garbage = [100 + (i * 17) % 5000 for i in range(len(ref))]
+                self.assertEqual(model.verify_and_continue(mem, val, prompt, d_garbage), ref)
+
+                # 8. Masked (non-all-valid) encoder memory with trailing padded frames
+                mem_pad = mx.pad(mem, ((0, 0), (0, 4), (0, 0)))
+                val_pad = mx.concatenate([val, mx.zeros((1, 4), dtype=mx.bool_)], axis=1)
+                mx.eval(mem_pad, val_pad)
+                ref_pad = model.decode_greedy(mem_pad, val_pad, prompt)
+                self.assertEqual(
+                    model.verify_and_continue(mem_pad, val_pad, prompt, d_comma_del),
+                    ref_pad,
+                )
+
+                # 9. Cooperative preemption `check()` fires right after Pass 1 / between repair passes
+                calls = 0
+
+                def preempt_after_pass1(*_args, **_kwargs):
+                    nonlocal calls
+                    calls += 1
+                    if calls >= 2:
+                        raise cohere_scheduler.Interrupted
+
+                with self.assertRaises(cohere_scheduler.Interrupted):
+                    model.verify_and_continue(
+                        mem, val, prompt, d_comma_del, check=preempt_after_pass1
+                    )
+                self.assertEqual(calls, 2)
 
         self.runtime.executor.submit(run_checks).result()
 

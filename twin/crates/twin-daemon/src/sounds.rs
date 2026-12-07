@@ -73,7 +73,7 @@ pub struct SoundPlayer {
 impl SoundPlayer {
     pub fn new() -> Result<Self> {
         Self::spawn(|| {
-            let bank = SoundBank::new()?;
+            let mut bank = SoundBank::new()?;
             Ok(move |pack, cue| bank.play(pack, cue))
         })
     }
@@ -156,33 +156,49 @@ impl Drop for SoundPlayer {
     }
 }
 
+#[derive(Default)]
 struct SoundBank {
-    marimba: Cues,
-    macos: Option<Cues>,
-    minimal: Cues,
-    chime: Cues,
+    marimba: Option<Cues>,
+    macos: Option<Option<Cues>>,
+    minimal: Option<Cues>,
+    chime: Option<Cues>,
 }
 
 impl SoundBank {
+    /// Create an empty sound bank; individual packs are decoded lazily on first use
+    /// so idle daemon memory stays minimal and `SoundPack::Off` decodes zero `NSSound`s.
     fn new() -> Result<Self> {
-        let marimba = Cues::bundled(
+        Ok(Self::default())
+    }
+
+    fn load_marimba() -> Result<Cues> {
+        Cues::bundled(
             include_bytes!("../../../../assets/sounds/handy-marimba-start.wav"),
             include_bytes!("../../../../assets/sounds/handy-marimba-stop.wav"),
             include_bytes!("../../../../assets/sounds/handy-marimba-complete.wav"),
         )
-        .context("Cannot load Handy Marimba")?;
-        let minimal = Cues::bundled(
+        .context("Cannot load Handy Marimba")
+    }
+
+    fn load_minimal() -> Result<Cues> {
+        Cues::bundled(
             include_bytes!("../../../../assets/sounds/minimal-start.wav"),
             include_bytes!("../../../../assets/sounds/minimal-stop.wav"),
             include_bytes!("../../../../assets/sounds/minimal-complete.wav"),
         )
-        .context("Cannot load Minimal")?;
-        let chime = Cues::bundled(
+        .context("Cannot load Minimal")
+    }
+
+    fn load_chime() -> Result<Cues> {
+        Cues::bundled(
             include_bytes!("../../../../assets/sounds/chime-start.wav"),
             include_bytes!("../../../../assets/sounds/chime-stop.wav"),
             include_bytes!("../../../../assets/sounds/chime-complete.wav"),
         )
-        .context("Cannot load Chime")?;
+        .context("Cannot load Chime")
+    }
+
+    fn load_macos() -> Option<Cues> {
         let load_system = |path: &str| {
             NSSound::initWithContentsOfFile_byReference(
                 NSSound::alloc(),
@@ -202,39 +218,83 @@ impl SoundBank {
         if macos.is_none() {
             eprintln!("macOS Recording sounds unavailable; using Handy Marimba as fallback");
         }
-        Ok(Self {
-            marimba,
-            macos,
-            minimal,
-            chime,
-        })
+        macos
     }
 
     fn stop(&self) {
-        for cues in [&self.marimba, &self.minimal, &self.chime]
-            .into_iter()
-            .chain(self.macos.iter())
+        for cues in [
+            self.marimba.as_ref(),
+            self.minimal.as_ref(),
+            self.chime.as_ref(),
+            self.macos.as_ref().and_then(Option::as_ref),
+        ]
+        .into_iter()
+        .flatten()
         {
             cues.stop();
         }
     }
 
-    fn play(&self, pack: SoundPack, cue: Cue) {
+    fn play(&mut self, pack: SoundPack, cue: Cue) {
+        self.stop();
         let Some(cues) = self.cues(pack) else {
             return;
         };
-        self.stop();
         if !cues.sound(cue).play() {
             eprintln!("Could not play {} sound", pack.label());
         }
     }
 
-    fn cues(&self, pack: SoundPack) -> Option<&Cues> {
+    fn ensure_marimba(&mut self) -> Option<&Cues> {
+        if self.marimba.is_none() {
+            match Self::load_marimba() {
+                Ok(cues) => self.marimba = Some(cues),
+                Err(err) => {
+                    eprintln!("{err:#}");
+                    return None;
+                }
+            }
+        }
+        self.marimba.as_ref()
+    }
+
+    fn cues(&mut self, pack: SoundPack) -> Option<&Cues> {
         match pack {
-            SoundPack::HandyMarimba => Some(&self.marimba),
-            SoundPack::MacosRecording => Some(self.macos.as_ref().unwrap_or(&self.marimba)),
-            SoundPack::Minimal => Some(&self.minimal),
-            SoundPack::Chime => Some(&self.chime),
+            SoundPack::HandyMarimba => self.ensure_marimba(),
+            SoundPack::MacosRecording => {
+                if self.macos.is_none() {
+                    self.macos = Some(Self::load_macos());
+                }
+                if self.macos.as_ref().is_some_and(Option::is_some) {
+                    self.macos.as_ref().and_then(Option::as_ref)
+                } else {
+                    self.ensure_marimba()
+                }
+            }
+            SoundPack::Minimal => {
+                if self.minimal.is_none() {
+                    match Self::load_minimal() {
+                        Ok(cues) => self.minimal = Some(cues),
+                        Err(err) => {
+                            eprintln!("{err:#}");
+                            return None;
+                        }
+                    }
+                }
+                self.minimal.as_ref()
+            }
+            SoundPack::Chime => {
+                if self.chime.is_none() {
+                    match Self::load_chime() {
+                        Ok(cues) => self.chime = Some(cues),
+                        Err(err) => {
+                            eprintln!("{err:#}");
+                            return None;
+                        }
+                    }
+                }
+                self.chime.as_ref()
+            }
             SoundPack::Off => None,
         }
     }
@@ -404,17 +464,38 @@ mod tests {
     }
 
     #[test]
+    fn lazy_sound_bank_starts_empty_and_decodes_only_requested_pack() {
+        let _guard = SOUND_TEST.lock().unwrap();
+        let mut bank = SoundBank::new().unwrap();
+        assert!(bank.marimba.is_none());
+        assert!(bank.minimal.is_none());
+        assert!(bank.chime.is_none());
+        assert!(bank.macos.is_none());
+
+        assert!(bank.cues(SoundPack::Off).is_none());
+        assert!(bank.marimba.is_none());
+        assert!(bank.minimal.is_none());
+
+        assert!(bank.cues(SoundPack::Minimal).is_some());
+        assert!(bank.minimal.is_some());
+        assert!(bank.marimba.is_none());
+        assert!(bank.chime.is_none());
+        assert!(bank.macos.is_none());
+    }
+
+    #[test]
     fn bundled_marimba_decodes_with_the_expected_recording_cues() {
         let _guard = SOUND_TEST.lock().unwrap();
-        let bank = SoundBank::new().unwrap();
-        assert!((bank.marimba.start.duration() - 0.580).abs() < 0.005);
-        assert!((bank.marimba.stop.duration() - 0.788).abs() < 0.005);
+        let mut bank = SoundBank::new().unwrap();
+        let marimba = bank.cues(SoundPack::HandyMarimba).unwrap();
+        assert!((marimba.start.duration() - 0.580).abs() < 0.005);
+        assert!((marimba.stop.duration() - 0.788).abs() < 0.005);
     }
 
     #[test]
     fn bundled_packs_decode_all_three_auditioned_cues() {
         let _guard = SOUND_TEST.lock().unwrap();
-        let bank = SoundBank::new().unwrap();
+        let mut bank = SoundBank::new().unwrap();
         for (pack, durations) in [
             (SoundPack::HandyMarimba, [0.580, 0.788, 0.520]),
             (SoundPack::Minimal, [0.170, 0.170, 0.210]),
@@ -434,12 +515,13 @@ mod tests {
     fn unavailable_macos_pack_falls_back_for_every_cue() {
         let _guard = SOUND_TEST.lock().unwrap();
         let mut bank = SoundBank::new().unwrap();
-        bank.macos = None;
+        bank.macos = Some(None);
         for cue in [Cue::Start, Cue::Stop, Cue::Complete] {
-            assert!(std::ptr::eq(
-                bank.cues(SoundPack::MacosRecording).unwrap().sound(cue),
-                bank.cues(SoundPack::HandyMarimba).unwrap().sound(cue),
-            ));
+            let macos_ptr: *const NSSound =
+                bank.cues(SoundPack::MacosRecording).unwrap().sound(cue);
+            let marimba_ptr: *const NSSound =
+                bank.cues(SoundPack::HandyMarimba).unwrap().sound(cue);
+            assert_eq!(macos_ptr, marimba_ptr);
         }
     }
 }

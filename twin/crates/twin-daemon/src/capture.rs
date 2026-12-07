@@ -480,8 +480,12 @@ fn run_audio_worker(
     telemetry: Telemetry,
     on_event: Arc<dyn Fn(AudioEvent) + Send + Sync>,
 ) {
+    crate::set_thread_qos_user_interactive();
+
     let mut drain_buf: Vec<f32> = Vec::with_capacity(4096);
-    let mut full_16k: Vec<f32> = Vec::with_capacity(16_000 * 16);
+    // Lazily allocated on Start so idle daemon holds zero audio capture memory.
+    let mut full_16k: Vec<f32> = Vec::new();
+    let mut recycled_ring: Option<(Producer<f32>, Consumer<f32>)> = None;
     let mut active: Option<ActiveSession> = None;
 
     loop {
@@ -498,8 +502,17 @@ fn run_audio_worker(
             }
         };
 
-        // Drain SPSC on every tick while recording.
-        if let Some(sess) = active.as_mut() {
+        // Drain SPSC on periodic ticks while recording, EXCEPT when Stop/Cancel/Shutdown
+        // just arrived:
+        // - On Stop, `finalize_session` drains the ring + flushes the FIR and sends ALL
+        //   unsent samples in ONE `StopTail` frame, avoiding a stale `AudioChunk` 50 µs
+        //   before `StopTail` that could launch a doomed GPU preview!
+        // - On Cancel/Shutdown, skip resampling/CRC/streaming work entirely.
+        let skip_tick_drain = matches!(
+            next_cmd,
+            Some(AudioCmd::Stop { .. } | AudioCmd::Cancel { .. } | AudioCmd::Shutdown)
+        );
+        if !skip_tick_drain && let Some(sess) = active.as_mut() {
             if let Err(err) =
                 drain_and_stream(sess, &mut drain_buf, &mut full_16k, &engine, &live_rms)
             {
@@ -507,8 +520,10 @@ fn run_audio_worker(
                 active_gate.store(false, Ordering::Release);
                 live_rms.store(0.0_f32.to_bits(), Ordering::Relaxed);
                 let sess = active.take().unwrap();
+                let consumer = sess.consumer;
                 let receipt = sess.stream.close();
-                full_16k.clear();
+                recycled_ring = consumer.try_recycle();
+                full_16k = Vec::new();
                 engine.send(EngineCmd::DiscardSession { session_id: sid });
                 on_event(AudioEvent::StreamError {
                     receipt,
@@ -519,8 +534,10 @@ fn run_audio_worker(
                 active_gate.store(false, Ordering::Release);
                 live_rms.store(0.0_f32.to_bits(), Ordering::Relaxed);
                 let sess = active.take().unwrap();
+                let consumer = sess.consumer;
                 let receipt = sess.stream.close();
-                full_16k.clear();
+                recycled_ring = consumer.try_recycle();
+                full_16k = Vec::new();
                 engine.send(EngineCmd::DiscardSession { session_id: sid });
                 on_event(AudioEvent::StreamError {
                     receipt,
@@ -531,7 +548,7 @@ fn run_audio_worker(
                 // Auto-finalize cleanly if max recording cap is reached.
                 live_rms.store(0.0_f32.to_bits(), Ordering::Relaxed);
                 let sess = active.take().unwrap();
-                finalize_session(
+                recycled_ring = finalize_session(
                     sess,
                     Instant::now(),
                     &active_gate,
@@ -564,7 +581,9 @@ fn run_audio_worker(
                 // Drop any lingering stream defensively (unreachable under single-permit state).
                 active_gate.store(false, Ordering::Release);
                 if let Some(prev) = active.take() {
+                    let consumer = prev.consumer;
                     let receipt = prev.stream.close();
+                    recycled_ring = consumer.try_recycle();
                     on_event(AudioEvent::StreamClosed { receipt });
                 }
                 full_16k.clear();
@@ -573,8 +592,12 @@ fn run_audio_worker(
                 }
                 drain_buf.clear();
 
+                // Reuse recycled SPSC ring when available (avoids 512 KiB alloc + page-fault
+                // inside `microphone_start_ms`), allocating outside the timer on cold start.
+                let (producer, consumer) = recycled_ring
+                    .take()
+                    .unwrap_or_else(|| spsc::channel::<f32>(SPSC_CAPACITY));
                 let open_started = Instant::now();
-                let (producer, consumer) = spsc::channel::<f32>(SPSC_CAPACITY);
                 let dropped = Arc::new(AtomicU64::new(0));
                 let stream_error = Arc::new(AtomicBool::new(false));
                 // Dekker fence with `request_cancel()` + `AudioWorker::cancel()`:
@@ -583,6 +606,7 @@ fn run_audio_worker(
                 active_gate.store(true, Ordering::SeqCst);
                 if canceled.load(Ordering::SeqCst) {
                     active_gate.store(false, Ordering::SeqCst);
+                    recycled_ring = Some((producer, consumer));
                     let receipt = permit.revoke();
                     on_event(AudioEvent::Canceled { receipt });
                     continue;
@@ -602,6 +626,7 @@ fn run_audio_worker(
                         if canceled.load(Ordering::Acquire) {
                             active_gate.store(false, Ordering::Release);
                             let receipt = stream.close();
+                            recycled_ring = consumer.try_recycle();
                             on_event(AudioEvent::Canceled { receipt });
                             continue;
                         }
@@ -614,6 +639,8 @@ fn run_audio_worker(
                                     "capture_start",
                                     serde_json::json!({
                                         "microphone_start_ms": open_ms,
+                                        "stream_open_ms": open_ms,
+                                        "capture_backend": "cpal",
                                         "sample_rate": sr,
                                         "success": true,
                                     }),
@@ -641,6 +668,7 @@ fn run_audio_worker(
                             Err(err) => {
                                 active_gate.store(false, Ordering::Release);
                                 let receipt = stream.close();
+                                recycled_ring = consumer.try_recycle();
                                 telemetry.emit(
                                     Some(session_id),
                                     "capture_start",
@@ -659,6 +687,7 @@ fn run_audio_worker(
                     }
                     Err((err, permit)) => {
                         active_gate.store(false, Ordering::Release);
+                        recycled_ring = consumer.try_recycle();
                         let receipt = permit.revoke();
                         let open_ms = open_started.elapsed().as_secs_f64() * 1000.0;
                         telemetry.emit(
@@ -684,7 +713,7 @@ fn run_audio_worker(
                 live_rms.store(0.0_f32.to_bits(), Ordering::Relaxed);
                 if let Some(sess) = active.take() {
                     if sess.session_id == session_id {
-                        finalize_session(
+                        recycled_ring = finalize_session(
                             sess,
                             stopped_at,
                             &active_gate,
@@ -703,11 +732,13 @@ fn run_audio_worker(
             AudioCmd::Cancel { session_id } => {
                 active_gate.store(false, Ordering::Release);
                 live_rms.store(0.0_f32.to_bits(), Ordering::Relaxed);
-                full_16k.clear();
+                full_16k = Vec::new();
                 drain_buf.clear();
                 engine.send(EngineCmd::CancelSession { session_id });
                 if let Some(sess) = active.take() {
+                    let consumer = sess.consumer;
                     let receipt = sess.stream.close();
+                    recycled_ring = consumer.try_recycle();
                     on_event(AudioEvent::Canceled { receipt });
                 }
             }
@@ -769,7 +800,7 @@ fn finalize_session(
     engine: &EngineWorkerHandle,
     telemetry: &Telemetry,
     on_event: &Arc<dyn Fn(AudioEvent) + Send + Sync>,
-) {
+) -> Option<(Producer<f32>, Consumer<f32>)> {
     active_gate.store(false, Ordering::Release);
 
     // Final SPSC drain + right-edge FIR flush before tearing down CoreAudio stream.
@@ -788,30 +819,32 @@ fn finalize_session(
     let dropped_frames = sess.dropped.load(Ordering::Relaxed);
     let sid = sess.session_id;
 
-    // Extract stream handle so we drop it ONLY AFTER handing off `StopTail`!
+    // Extract stream handle and consumer so we close the stream ONLY AFTER handing off `StopTail`,
+    // then recycle the 512 KiB SPSC ring off the critical path.
     let stream_to_close = sess.stream;
+    let consumer = sess.consumer;
 
     if let Err(err) = finish_ok {
-        full_16k.clear();
+        *full_16k = Vec::new();
         let receipt = stream_to_close.close();
         engine.send(EngineCmd::DiscardSession { session_id: sid });
         on_event(AudioEvent::StreamError {
             receipt,
             error: format!("{err:#}"),
         });
-        return;
+        return consumer.try_recycle();
     }
 
     if sess.canceled.load(Ordering::Acquire) {
-        full_16k.clear();
+        *full_16k = Vec::new();
         let receipt = stream_to_close.close();
         engine.send(EngineCmd::CancelSession { session_id: sid });
         on_event(AudioEvent::Canceled { receipt });
-        return;
+        return consumer.try_recycle();
     }
 
     if full_16k.is_empty() || sess.resampler.peak_abs() < SILENCE_FLOOR {
-        full_16k.clear();
+        *full_16k = Vec::new();
         let receipt = stream_to_close.close();
         engine.send(EngineCmd::DiscardSession { session_id: sid });
         telemetry.emit(
@@ -829,7 +862,7 @@ fn finalize_session(
             audio_seconds,
             audio_finalize_ms,
         });
-        return;
+        return consumer.try_recycle();
     }
 
     let tail = full_16k[sess.sent_offset..].to_vec();
@@ -855,6 +888,7 @@ fn finalize_session(
     // the linear receipt unlocking `DaemonState`'s return to `Idle`.
     let receipt = stream_to_close.close();
     on_event(AudioEvent::StreamClosed { receipt });
+    consumer.try_recycle()
 }
 
 #[cfg(test)]
