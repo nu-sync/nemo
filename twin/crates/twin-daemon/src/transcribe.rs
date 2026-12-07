@@ -6,8 +6,10 @@
 //! and guarantees `killpg(SIGKILL)` + `wait()` cleanup in a drop guard so no engine process leaks.
 
 use crate::{
-    engine_worker::helper_path_for_home, format::format_transcript,
-    sandbox::ENGINE_LOCAL_ONLY_PROFILE, telemetry::rfc3339_utc,
+    engine_worker::{helper_path_for_home, resolve_locked_engine_python},
+    format::format_transcript,
+    sandbox::ENGINE_LOCAL_ONLY_PROFILE,
+    telemetry::rfc3339_utc,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -15,7 +17,7 @@ use serde_json::{Map, Value};
 use std::{
     ffi::OsStr,
     fs::{self, OpenOptions},
-    io::{self, BufWriter, Read, Write},
+    io::{self, Read, Write},
     os::{
         fd::AsRawFd,
         unix::{
@@ -32,8 +34,8 @@ use std::{
 use tempfile::TempDir;
 use twin_audio::{resample::StreamingResampler, wav::read_mono_pcm16};
 use twin_protocol::{
-    Crc32, FLAG_CLEAN_MODE, FinalMetrics, Op, decode_final_text, encode_audio_chunk,
-    encode_stop_tail, read_frame, write_frame,
+    Crc32, FLAG_CLEAN_MODE, FinalMetrics, FrameReader, Op, decode_final_text,
+    write_audio_chunk_frame, write_frame, write_stop_tail_frame,
 };
 
 const READY_TIMEOUT: Duration = Duration::from_secs(120);
@@ -113,6 +115,10 @@ pub fn transcribe_wavs(
                     "success": true,
                     "load_ms": engine.load_ms,
                     "sandbox": cfg.sandbox,
+                    "python_cache_hit": engine.python_cache_hit,
+                    "python_resolve_ms": engine.python_resolve_ms,
+                    "spawn_to_ready_ms": engine.spawn_to_ready_ms,
+                    "uds_connect_ms": engine.uds_connect_ms,
                 }),
             );
             engine
@@ -153,8 +159,12 @@ pub fn transcribe_wavs(
                         "score_ms": metrics.score_ms,
                         "pending_ms": metrics.pending_ms,
                         "total_engine_ms": metrics.total_engine_ms,
+                        "preview_work_ms": metrics.preview_work_ms,
+                        "pulse_updates": metrics.pulse_updates,
+                        "commit_updates": metrics.commit_updates,
                         "phys_footprint_mb": metrics.phys_footprint_mb,
                         "output_tokens": metrics.output_tokens,
+                        "total_samples_16k": metrics.total_samples_16k,
                     }),
                 );
                 out.push(TranscribeResult {
@@ -204,6 +214,14 @@ fn validated_python_override(raw: Option<&OsStr>) -> Option<PathBuf> {
 
 /// Build the confined `twin-engine` command with `.env_clear()` and a minimal allowlist.
 pub fn build_transcribe_command(cfg: &TranscribeConfig, sock_path: &Path) -> Command {
+    build_transcribe_command_with_python(cfg, sock_path, None)
+}
+
+fn build_transcribe_command_with_python(
+    cfg: &TranscribeConfig,
+    sock_path: &Path,
+    resolved_python: Option<&Path>,
+) -> Command {
     let mut cmd = if cfg.sandbox {
         let mut c = Command::new("/usr/bin/sandbox-exec");
         c.arg("-p")
@@ -228,6 +246,10 @@ pub fn build_transcribe_command(cfg: &TranscribeConfig, sock_path: &Path) -> Com
         cmd.env("UV_CACHE_DIR", cache);
     }
     if let Some(py) = validated_python_override(std::env::var_os("NEMO_TWIN_PYTHON").as_deref()) {
+        cmd.env("NEMO_TWIN_PYTHON", py);
+    } else if let Some(py) =
+        resolved_python.and_then(|p| validated_python_override(Some(p.as_os_str())))
+    {
         cmd.env("NEMO_TWIN_PYTHON", py);
     }
     for (k, v) in &cfg.extra_env {
@@ -303,11 +325,40 @@ fn reap_child(child: &mut Child) -> Option<std::process::ExitStatus> {
 struct TranscribeEngine {
     guard: EngineProcessGuard,
     stream: Option<UnixStream>,
+    reader: FrameReader,
     load_ms: f64,
+    python_cache_hit: bool,
+    python_resolve_ms: f64,
+    spawn_to_ready_ms: f64,
+    uds_connect_ms: f64,
 }
 
 impl TranscribeEngine {
     fn spawn(cfg: &TranscribeConfig) -> Result<Self> {
+        let cache_file = cfg.data_dir.join("run/engine-python-cache.json");
+        let sandbox_profile = cfg.sandbox.then_some(ENGINE_LOCAL_ONLY_PROFILE);
+        let resolved =
+            resolve_locked_engine_python(&cfg.engine_cmd, Some(&cache_file), sandbox_profile, None);
+        match Self::spawn_attempt(cfg, &resolved) {
+            Ok(engine) => Ok(engine),
+            Err(_err) if resolved.from_cache => {
+                let _ = fs::remove_file(&cache_file);
+                let fresh = resolve_locked_engine_python(
+                    &cfg.engine_cmd,
+                    Some(&cache_file),
+                    sandbox_profile,
+                    None,
+                );
+                Self::spawn_attempt(cfg, &fresh)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn spawn_attempt(
+        cfg: &TranscribeConfig,
+        resolved: &crate::engine_worker::ResolvedEnginePython,
+    ) -> Result<Self> {
         let started = Instant::now();
         let run_dir = tempfile::Builder::new()
             .prefix("nemo-twin-cli-")
@@ -317,7 +368,8 @@ impl TranscribeEngine {
             .context("chmod 0700 temporary UDS directory")?;
         let sock_path = run_dir.path().join("engine.sock");
 
-        let mut cmd = build_transcribe_command(cfg, &sock_path);
+        let mut cmd =
+            build_transcribe_command_with_python(cfg, &sock_path, resolved.path.as_deref());
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn twin-engine {}", cfg.engine_cmd.display()))?;
@@ -337,21 +389,30 @@ impl TranscribeEngine {
             return Err(err.context(format!("exit={status:?}")));
         }
 
+        let spawn_to_ready_ms = started.elapsed().as_secs_f64() * 1000.0;
         // Enforce owner-only 0600 mode on the bound engine socket.
         if sock_path.exists() {
             let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
         }
 
+        let connect_started = Instant::now();
         let stream = UnixStream::connect(&sock_path)
             .with_context(|| format!("connect engine UDS {}", sock_path.display()))?;
+        crate::tune_uds_socket(stream.as_raw_fd());
         stream.set_read_timeout(Some(FINAL_TIMEOUT))?;
         stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+        let uds_connect_ms = connect_started.elapsed().as_secs_f64() * 1000.0;
 
-        let load_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let load_ms = started.elapsed().as_secs_f64() * 1000.0 + resolved.resolve_ms;
         Ok(Self {
             guard,
             stream: Some(stream),
+            reader: FrameReader::new(),
             load_ms,
+            python_cache_hit: resolved.cache_hit,
+            python_resolve_ms: resolved.resolve_ms,
+            spawn_to_ready_ms,
+            uds_connect_ms,
         })
     }
 
@@ -375,30 +436,43 @@ impl TranscribeEngine {
         let mut offset = 0usize;
         while offset + STREAM_CHUNK_SAMPLES < full_16k.len() {
             let end = offset + STREAM_CHUNK_SAMPLES;
-            let payload = encode_audio_chunk(offset as u64, &full_16k[offset..end]);
-            write_frame(stream, Op::Audio16k, flags, session_id, &payload)?;
+            write_audio_chunk_frame(
+                stream,
+                flags,
+                session_id,
+                offset as u64,
+                &full_16k[offset..end],
+            )?;
             offset = end;
         }
         let tail = &full_16k[offset..];
-        let stop_payload = encode_stop_tail(full_16k.len() as u64, expected_crc, tail);
-        {
-            let mut writer = BufWriter::new(&mut *stream);
-            write_frame(&mut writer, Op::StopTail, flags, session_id, &stop_payload)?;
-            writer.flush()?;
-        }
+        write_stop_tail_frame(
+            stream,
+            Op::StopTail,
+            flags,
+            session_id,
+            full_16k.len() as u64,
+            expected_crc,
+            tail,
+        )?;
 
         loop {
-            let frame = read_frame(stream)?;
+            let frame = self.reader.read_frame(stream)?;
             if frame.session_id != session_id && frame.op != Op::Error {
                 continue;
             }
             match frame.op {
                 Op::DraftEvent => continue,
                 Op::NeedFull => {
-                    let full_payload =
-                        encode_stop_tail(full_16k.len() as u64, expected_crc, full_16k);
-                    write_frame(stream, Op::FullAudio, flags, session_id, &full_payload)?;
-                    stream.flush()?;
+                    write_stop_tail_frame(
+                        stream,
+                        Op::FullAudio,
+                        flags,
+                        session_id,
+                        full_16k.len() as u64,
+                        expected_crc,
+                        full_16k,
+                    )?;
                 }
                 Op::FinalText => {
                     return decode_final_text(&frame.payload);

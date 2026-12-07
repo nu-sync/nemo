@@ -1,14 +1,14 @@
 # Nemo
 
-Nemo is a local dictation app for Apple Silicon Macs powered by **Cohere Transcribe 2 (2B)**. Tap **right Option** to speak, watch the live draft appear, then tap again to paste clean, formatted text wherever you’re typing. After the initial model download, everything runs offline on your Mac. No account or API key required.
+Nemo is a local dictation app for Apple Silicon Macs powered by **Cohere Transcribe 2 (2B)**. Tap **right Option** to speak, watch the live draft appear, then tap again for instant sub-50 ms Stop-to-paste wherever you’re typing. After the initial model download, inference runs offline inside a macOS Seatbelt sandbox with a formally verified microphone capture window — no account or API key required.
 
-https://github.com/user-attachments/assets/1ce9dac8-0c26-440b-b558-af4a4a7a6c25
+https://github.com/user-attachments/assets/a1cd95c4-7a84-44b6-8fc1-3d65c1a6a6cd
 
 [MP4](docs/images/live-dictation.mp4) · [View the GIF](docs/images/live-dictation.gif)
 
 ## Install
 
-You’ll need an **Apple Silicon Mac** (16 GB+ unified memory recommended) running **macOS 26 or newer**, [Rust](https://rustup.rs), Homebrew, and Apple’s Command Line Tools (`xcode-select --install`). The pinned speech model download is **4.3 GB** and uses about **4.9 GB** of memory while running.
+You’ll need an **Apple Silicon Mac** (16 GB+ unified memory recommended) running **macOS 26 or newer**, [Rust](https://rustup.rs), Homebrew, and Apple’s Command Line Tools (`xcode-select --install`). The pinned speech model download is **4.3 GB** and uses about **2.8 GB** of memory on Apple M5 Macs (**~4.8 GB** on M1–M4) while running.
 
 ```sh
 brew install uv

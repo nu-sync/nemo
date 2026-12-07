@@ -119,7 +119,76 @@ impl StreamingResampler {
         if samples.is_empty() {
             return Ok(());
         }
-        self.push_iter(samples.len(), samples.iter().map(|&s| f64::from(s)), out)
+        match self {
+            Self::PassThrough16k { emitted, peak_abs } => {
+                let mut peak = *peak_abs;
+                for &s in samples {
+                    let a = s.abs();
+                    if a > peak {
+                        peak = a;
+                    }
+                }
+                *peak_abs = peak;
+                out.extend_from_slice(samples);
+                *emitted += samples.len();
+                Ok(())
+            }
+            Self::Decimate48k {
+                buf,
+                buf_origin,
+                total_in,
+                last_in,
+                next_out,
+                peak_abs,
+                finished,
+            } => {
+                ensure!(!*finished, "cannot push samples after finish()");
+                if *total_in == 0 {
+                    buf.resize(HALO, f64::from(samples[0]));
+                    *buf_origin = -(HALO as isize);
+                }
+                let mut peak = *peak_abs;
+                buf.reserve(samples.len());
+                for &s in samples {
+                    let a = s.abs();
+                    if a > peak {
+                        peak = a;
+                    }
+                    buf.push(f64::from(s));
+                }
+                *peak_abs = peak;
+                *last_in = f64::from(*samples.last().unwrap());
+                *total_in += samples.len();
+
+                // Emit every output k whose right halo 3*k + HALO < total_in.
+                let ready_end = total_in.saturating_sub(HALO + 1);
+                if *total_in > HALO {
+                    let max_k = ready_end / DOWNSAMPLE;
+                    if max_k >= *next_out {
+                        out.reserve(max_k - *next_out + 1);
+                        while *next_out <= max_k {
+                            let start =
+                                (*next_out * DOWNSAMPLE) as isize - HALO as isize - *buf_origin;
+                            let idx = start as usize;
+                            out.push(dot_385(&buf[idx..idx + CAPTURE_TAPS.len()]));
+                            *next_out += 1;
+                        }
+                    }
+                }
+
+                // Compact consumed prefix periodically so memory stays O(1).
+                let needed_logical = (*next_out * DOWNSAMPLE) as isize - HALO as isize;
+                let drop = (needed_logical - *buf_origin).max(0) as usize;
+                if drop >= 4096 {
+                    buf.drain(..drop);
+                    *buf_origin += drop as isize;
+                }
+                Ok(())
+            }
+            Self::LinearArbitrary { .. } => {
+                self.push_iter(samples.len(), samples.iter().map(|&s| f64::from(s)), out)
+            }
+        }
     }
 
     /// Push raw PCM16 samples scaled by `scale` (32768.0 for Recording, 32767.0 for CapturedWav)

@@ -4,6 +4,7 @@ use objc2::MainThreadMarker;
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
+    io::Read,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -280,8 +281,19 @@ enum DaemonEvent {
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
-    let bytes = fs::read(path)?;
-    let digest = Sha256::digest(&bytes);
+    // Stream through a 64 KiB stack buffer instead of `fs::read()` so the daemon never
+    // allocates a ~5 MiB MALLOC_LARGE region that macOS libmalloc retains dirty when idle.
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
     Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -322,8 +334,8 @@ fn main() -> Result<()> {
         return engine_launcher::run_worker(parent_pid);
     }
 
-    let exe_sha256 = sha256_file(&exe)?;
     if cli.identity {
+        let exe_sha256 = sha256_file(&exe)?;
         println!("{}", self_identity_json(identity, &exe, &exe_sha256));
         return Ok(());
     }
@@ -335,9 +347,13 @@ fn main() -> Result<()> {
     }
 
     match &cli.command {
-        None | Some(Command::Run) => run_daemon(cli, identity, exe, exe_sha256),
+        None | Some(Command::Run) => {
+            let exe_sha256 = sha256_file(&exe)?;
+            run_daemon(cli, identity, exe, exe_sha256)
+        }
         Some(Command::Identity { self_only }) => {
             if *self_only {
+                let exe_sha256 = sha256_file(&exe)?;
                 println!("{}", self_identity_json(identity, &exe, &exe_sha256));
                 Ok(())
             } else {
@@ -734,9 +750,11 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
     };
 
     let engine_proxy = proxy.clone();
-    let mut engine_worker = Some(EngineWorker::spawn_with_launcher(
+    let python_cache_file = data_dir.join("run/engine-python-cache.json");
+    let mut engine_worker = Some(EngineWorker::spawn_with_launcher_and_python_cache(
         engine_cfg,
         engine_launcher,
+        Some(python_cache_file),
         Arc::clone(&delivery_sink),
         last_dictation.clone(),
         telemetry.clone(),
@@ -812,30 +830,34 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
         mtm,
     );
 
-    let prefs_proxy = proxy.clone();
-    let prefs = PreferencesWindow::new(&event_loop, move |act| {
-        let _ = prefs_proxy.send_event(DaemonEvent::Preferences(act));
-    })?;
-    let prefs_window_id = prefs.window_id();
+    // Construct PreferencesWindow lazily on first Settings / Setup open so the background
+    // menu-bar daemon saves ~15–20 MB of idle AppKit/CoreAnimation memory.
+    let mut prefs: Option<PreferencesWindow> = None;
 
     // If the user clicked "Relaunch Nemo" from Setup & Repair, reopen Setup & Repair
     // so they immediately see the updated Shortcut & paste status.
     if permissions::take_reopen_setup(&data_dir) {
-        prefs.show(Pane::Setup);
-        let setup_snap = build_setup_snapshot(
-            observed_perms,
-            mic_prompt,
-            can_relaunch,
-            model_ready,
-            model_state,
-            downloading,
-            download_progress,
-            engine_loaded,
-            false,
-            &test_transcript,
-            &app_path_display,
-        );
-        let _ = prefs.apply_setup(&setup_snap);
+        let prefs_proxy = proxy.clone();
+        if let Ok(win) = PreferencesWindow::new(&event_loop, move |act| {
+            let _ = prefs_proxy.send_event(DaemonEvent::Preferences(act));
+        }) {
+            win.show(Pane::Setup);
+            let setup_snap = build_setup_snapshot(
+                observed_perms,
+                mic_prompt,
+                can_relaunch,
+                model_ready,
+                model_state,
+                downloading,
+                download_progress,
+                engine_loaded,
+                false,
+                &test_transcript,
+                &app_path_display,
+            );
+            let _ = win.apply_setup(&setup_snap);
+            prefs = Some(win);
+        }
     }
 
     if settings.preload_model && model_ready {
@@ -850,20 +872,36 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
     let mut recording_started_at: Option<Instant> = None;
     let mut next_overlay_tick: Option<Instant> = None;
 
-    event_loop.run(move |event, _, control_flow| {
+    event_loop.run(move |event, window_target, control_flow| {
+        let ensure_prefs_show = |prefs: &mut Option<PreferencesWindow>, pane: Pane| {
+            if prefs.is_none() {
+                let prefs_proxy = proxy.clone();
+                if let Ok(win) = PreferencesWindow::new(window_target, move |act| {
+                    let _ = prefs_proxy.send_event(DaemonEvent::Preferences(act));
+                }) {
+                    *prefs = Some(win);
+                }
+            }
+            if let Some(win) = prefs.as_ref() {
+                win.show(pane);
+            }
+        };
+
         match event {
             TaoEvent::WindowEvent {
                 window_id,
                 event: WindowEvent::CloseRequested,
                 ..
-            } if window_id == prefs_window_id => {
-                prefs.hide();
+            } if prefs.as_ref().is_some_and(|p| p.window_id() == window_id) => {
+                if let Some(p) = prefs.as_ref() {
+                    p.hide();
+                }
             }
             TaoEvent::WindowEvent {
                 window_id,
                 event: WindowEvent::Focused(true),
                 ..
-            } if window_id == prefs_window_id => {
+            } if prefs.as_ref().is_some_and(|p| p.window_id() == window_id) => {
                 let _ = proxy.send_event(DaemonEvent::PermissionsRefresh);
             }
             TaoEvent::UserEvent(daemon_ev) => {
@@ -876,7 +914,7 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                             if !model_ready {
                                 status_note =
                                     Some("Speech model not ready — open Setup & Repair".into());
-                                prefs.show(Pane::Setup);
+                                ensure_prefs_show(&mut prefs, Pane::Setup);
                             } else if let Some((handle, permit)) = state.begin_start() {
                                 status_note = None;
                                 unloaded_status_hint = false;
@@ -909,15 +947,17 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                         Activity::Recording => {
                             let stopped_at = Instant::now();
                             if let Some(handle) = state.begin_stop(stopped_at) {
+                                // Dispatch audio stop BEFORE sound cue so critical-path capture
+                                // finalization begins immediately.
+                                if let Some(aw) = audio_worker.as_ref() {
+                                    aw.stop(handle.session_id, stopped_at);
+                                }
                                 if let Some(sp) = sound_player.as_ref() {
                                     sp.play_recording(
                                         settings.sound_pack,
                                         Cue::Stop,
                                         Arc::clone(&handle.canceled),
                                     );
-                                }
-                                if let Some(aw) = audio_worker.as_ref() {
-                                    aw.stop(handle.session_id, stopped_at);
                                 }
                             }
                         }
@@ -930,15 +970,15 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                     DaemonEvent::Overlay(OverlayAction::Stop) => {
                         let stopped_at = Instant::now();
                         if let Some(handle) = state.begin_stop(stopped_at) {
+                            if let Some(aw) = audio_worker.as_ref() {
+                                aw.stop(handle.session_id, stopped_at);
+                            }
                             if let Some(sp) = sound_player.as_ref() {
                                 sp.play_recording(
                                     settings.sound_pack,
                                     Cue::Stop,
                                     Arc::clone(&handle.canceled),
                                 );
-                            }
-                            if let Some(aw) = audio_worker.as_ref() {
-                                aw.stop(handle.session_id, stopped_at);
                             }
                         }
                     }
@@ -952,7 +992,7 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                                                 "Speech model not ready — open Setup & Repair"
                                                     .into(),
                                             );
-                                            prefs.show(Pane::Setup);
+                                            ensure_prefs_show(&mut prefs, Pane::Setup);
                                         } else if let Some((handle, permit)) = state.begin_start() {
                                             status_note = None;
                                             unloaded_status_hint = false;
@@ -985,15 +1025,15 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                                     Activity::Recording => {
                                         let stopped_at = Instant::now();
                                         if let Some(handle) = state.begin_stop(stopped_at) {
+                                            if let Some(aw) = audio_worker.as_ref() {
+                                                aw.stop(handle.session_id, stopped_at);
+                                            }
                                             if let Some(sp) = sound_player.as_ref() {
                                                 sp.play_recording(
                                                     settings.sound_pack,
                                                     Cue::Stop,
                                                     Arc::clone(&handle.canceled),
                                                 );
-                                            }
-                                            if let Some(aw) = audio_worker.as_ref() {
-                                                aw.stop(handle.session_id, stopped_at);
                                             }
                                         }
                                     }
@@ -1032,14 +1072,14 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                                             canceled: Arc::new(AtomicBool::new(false)),
                                         });
                                     } else {
-                                        prefs.show(Pane::Setup);
+                                        ensure_prefs_show(&mut prefs, Pane::Setup);
                                     }
                                 }
                                 MenuAction::OpenSettings => {
-                                    prefs.show(Pane::Settings);
+                                    ensure_prefs_show(&mut prefs, Pane::Settings);
                                 }
                                 MenuAction::OpenSetup => {
-                                    prefs.show(Pane::Setup);
+                                    ensure_prefs_show(&mut prefs, Pane::Setup);
                                     sync_permissions_and_hotkey(
                                         &mut observed_perms,
                                         &mut hotkey_monitor,
@@ -1056,7 +1096,8 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                                                 .into(),
                                         );
                                     } else if can_relaunch {
-                                        if prefs.is_visible(Pane::Setup) {
+                                        if prefs.as_ref().is_some_and(|p| p.is_visible(Pane::Setup))
+                                        {
                                             permissions::mark_reopen_setup(&data_dir);
                                         }
                                         should_relaunch = true;
@@ -1075,7 +1116,9 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                         settings_message.clear();
                         match action {
                             PreferencesAction::SelectPane(pane) => {
-                                prefs.select(pane);
+                                if let Some(p) = prefs.as_ref() {
+                                    p.select(pane);
+                                }
                                 sync_permissions_and_hotkey(
                                     &mut observed_perms,
                                     &mut hotkey_monitor,
@@ -1450,15 +1493,15 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                             Activity::Recording => {
                                 let stopped_at = Instant::now();
                                 if let Some(handle) = state.begin_stop(stopped_at) {
+                                    if let Some(aw) = audio_worker.as_ref() {
+                                        aw.stop(handle.session_id, stopped_at);
+                                    }
                                     if let Some(sp) = sound_player.as_ref() {
                                         sp.play_recording(
                                             settings.sound_pack,
                                             Cue::Stop,
                                             Arc::clone(&handle.canceled),
                                         );
-                                    }
-                                    if let Some(aw) = audio_worker.as_ref() {
-                                        aw.stop(handle.session_id, stopped_at);
                                     }
                                     req.respond("stopping");
                                 } else {
@@ -1506,11 +1549,11 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                             req.respond("unloading");
                         }
                         ControlCommand::Settings | ControlCommand::Menu => {
-                            prefs.show(Pane::Settings);
+                            ensure_prefs_show(&mut prefs, Pane::Settings);
                             req.respond("ok");
                         }
                         ControlCommand::Setup => {
-                            prefs.show(Pane::Setup);
+                            ensure_prefs_show(&mut prefs, Pane::Setup);
                             sync_permissions_and_hotkey(
                                 &mut observed_perms,
                                 &mut hotkey_monitor,
@@ -1527,7 +1570,7 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                             } else if !can_relaunch {
                                 req.respond("ERR:relaunch requires packaged .app bundle");
                             } else {
-                                if prefs.is_visible(Pane::Setup) {
+                                if prefs.as_ref().is_some_and(|p| p.is_visible(Pane::Setup)) {
                                     permissions::mark_reopen_setup(&data_dir);
                                 }
                                 req.respond("relaunching");
@@ -1891,26 +1934,28 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                 );
                 let _ = overlay.apply(&next_overlay);
 
-                if prefs.is_visible(Pane::Setup) {
-                    let setup_snap = build_setup_snapshot(
-                        observed_perms,
-                        mic_prompt,
-                        can_relaunch,
-                        model_ready,
-                        model_state,
-                        downloading,
-                        download_progress,
-                        engine_loaded,
-                        state.activity() == Activity::Recording,
-                        &test_transcript,
-                        &app_path_display,
-                    );
-                    let _ = prefs.apply_setup(&setup_snap);
-                }
-                if prefs.is_visible(Pane::Settings) {
-                    let settings_snap =
-                        build_settings_snapshot(&settings, &inputs, &settings_message);
-                    let _ = prefs.apply_settings(&settings_snap);
+                if let Some(p) = prefs.as_ref() {
+                    if p.is_visible(Pane::Setup) {
+                        let setup_snap = build_setup_snapshot(
+                            observed_perms,
+                            mic_prompt,
+                            can_relaunch,
+                            model_ready,
+                            model_state,
+                            downloading,
+                            download_progress,
+                            engine_loaded,
+                            state.activity() == Activity::Recording,
+                            &test_transcript,
+                            &app_path_display,
+                        );
+                        let _ = p.apply_setup(&setup_snap);
+                    }
+                    if p.is_visible(Pane::Settings) {
+                        let settings_snap =
+                            build_settings_snapshot(&settings, &inputs, &settings_message);
+                        let _ = p.apply_settings(&settings_snap);
+                    }
                 }
             }
             _ => {}
@@ -1921,20 +1966,23 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
             let _ = proxy.send_event(DaemonEvent::PermissionsRefresh);
         }
 
-        // Active-only 30 fps overlay tick (starting dot-matrix, waveform, timer, transcribing).
-        // When Idle with no bounded recheck armed, park indefinitely in ControlFlow::Wait.
-        if matches!(
-            state.activity(),
-            Activity::Starting | Activity::Recording | Activity::Transcribing
-        ) {
+        // Active-only overlay tick (60 fps during transitions / Clean Dissolve, 30 fps steady).
+        // When settled in Idle/Hidden with no bounded recheck armed, park indefinitely in ControlFlow::Wait.
+        if let Some(interval) = overlay.tick_interval() {
             let now = Instant::now();
             if next_overlay_tick.is_none_or(|deadline| now >= deadline) {
                 let elapsed = recording_started_at
                     .map(|started| now.saturating_duration_since(started))
                     .unwrap_or_default();
-                let rms = audio_worker.as_ref().map(|aw| aw.live_rms()).unwrap_or(0.0);
+                let rms = if state.activity() == Activity::Recording {
+                    audio_worker.as_ref().map(|aw| aw.live_rms()).unwrap_or(0.0)
+                } else {
+                    0.0
+                };
                 let _ = overlay.tick(elapsed, rms);
-                next_overlay_tick = Some(now + Duration::from_millis(33));
+                next_overlay_tick = overlay.tick_interval().map(|next_iv| now + next_iv);
+            } else if let Some(deadline) = next_overlay_tick {
+                next_overlay_tick = Some(deadline.min(now + interval));
             }
         } else {
             next_overlay_tick = None;
@@ -2317,5 +2365,20 @@ mod tests {
                 .accessibility_status_text
                 .contains("auto-paste enabled")
         );
+    }
+
+    #[test]
+    fn streaming_sha256_matches_one_shot_digest_across_multi_chunk_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("blob.bin");
+        let payload: Vec<u8> = (0..(200 * 1024 + 137))
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        fs::write(&path, &payload).unwrap();
+        let expected: String = Sha256::digest(&payload)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(sha256_file(&path).unwrap(), expected);
     }
 }

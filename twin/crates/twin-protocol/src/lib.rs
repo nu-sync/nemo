@@ -10,7 +10,7 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 
 pub const MAGIC: [u8; 4] = *b"NTM2";
 pub const HEADER_LEN: usize = 16;
@@ -176,18 +176,16 @@ pub struct Frame {
     pub payload: Vec<u8>,
 }
 
-pub fn write_frame<W: Write>(
-    writer: &mut W,
+#[inline]
+fn build_header(
     op: Op,
     flags: u8,
     session_id: u32,
-    payload: &[u8],
-) -> Result<()> {
+    payload_len: usize,
+) -> Result<[u8; HEADER_LEN]> {
     ensure!(
-        payload.len() <= MAX_PAYLOAD_LEN,
-        "payload length {} exceeds cap {}",
-        payload.len(),
-        MAX_PAYLOAD_LEN
+        payload_len <= MAX_PAYLOAD_LEN,
+        "payload length {payload_len} exceeds cap {MAX_PAYLOAD_LEN}"
     );
     let mut header = [0u8; HEADER_LEN];
     header[0..4].copy_from_slice(&MAGIC);
@@ -195,12 +193,300 @@ pub fn write_frame<W: Write>(
     header[5] = flags;
     header[6..8].copy_from_slice(&0u16.to_le_bytes());
     header[8..12].copy_from_slice(&session_id.to_le_bytes());
-    header[12..16].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-    writer.write_all(&header).context("write frame header")?;
-    if !payload.is_empty() {
-        writer.write_all(payload).context("write frame payload")?;
+    header[12..16].copy_from_slice(&(payload_len as u32).to_le_bytes());
+    Ok(header)
+}
+
+#[cfg(target_endian = "little")]
+#[inline]
+fn f32_slice_as_le_bytes(samples: &[f32]) -> &[u8] {
+    // SAFETY: `f32` has no uninitialized padding bytes, and on little-endian platforms
+    // its byte layout matches `f32::to_le_bytes()` identically.
+    unsafe {
+        std::slice::from_raw_parts(
+            samples.as_ptr().cast::<u8>(),
+            std::mem::size_of_val(samples),
+        )
+    }
+}
+
+fn write_all_vectored<W: Write>(writer: &mut W, mut bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
+    // Cap per-call iovec slice count well below macOS `IOV_MAX` (1024).
+    const MAX_IOV_BATCH: usize = 64;
+    IoSlice::advance_slices(&mut bufs, 0);
+    while !bufs.is_empty() {
+        let batch = bufs.len().min(MAX_IOV_BATCH);
+        match writer.write_vectored(&bufs[..batch]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole vectored frame",
+                ));
+            }
+            Ok(n) => IoSlice::advance_slices(&mut bufs, n),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
     }
     Ok(())
+}
+
+pub fn write_frame<W: Write>(
+    writer: &mut W,
+    op: Op,
+    flags: u8,
+    session_id: u32,
+    payload: &[u8],
+) -> Result<()> {
+    let header = build_header(op, flags, session_id, payload.len())?;
+    if payload.is_empty() {
+        writer.write_all(&header).context("write frame header")?;
+    } else {
+        let mut slices = [IoSlice::new(&header), IoSlice::new(payload)];
+        write_all_vectored(writer, &mut slices).context("write frame")?;
+    }
+    Ok(())
+}
+
+/// Write an `Op::Audio16k` frame directly from `f32` sample slices with zero copy and
+/// a single vectored `writev(2)` syscall on little-endian targets.
+pub fn write_audio_chunk_slices_frame<W: Write>(
+    writer: &mut W,
+    flags: u8,
+    session_id: u32,
+    sample_offset: u64,
+    sample_slices: &[&[f32]],
+) -> Result<()> {
+    let sample_bytes: usize = sample_slices
+        .iter()
+        .map(|s| std::mem::size_of_val(*s))
+        .sum();
+    let payload_len = 8 + sample_bytes;
+    let header = build_header(Op::Audio16k, flags, session_id, payload_len)?;
+    let offset_bytes = sample_offset.to_le_bytes();
+
+    #[cfg(target_endian = "little")]
+    {
+        // Fast stack path for typical <= 8 slices (zero heap allocation).
+        if sample_slices.len() <= 8 {
+            let mut slices = [IoSlice::new(&[]); 10];
+            slices[0] = IoSlice::new(&header);
+            slices[1] = IoSlice::new(&offset_bytes);
+            for (i, s) in sample_slices.iter().enumerate() {
+                slices[2 + i] = IoSlice::new(f32_slice_as_le_bytes(s));
+            }
+            write_all_vectored(writer, &mut slices[..2 + sample_slices.len()])
+                .context("write Audio16k frame")?;
+        } else {
+            let mut slices = Vec::with_capacity(2 + sample_slices.len());
+            slices.push(IoSlice::new(&header));
+            slices.push(IoSlice::new(&offset_bytes));
+            for s in sample_slices {
+                slices.push(IoSlice::new(f32_slice_as_le_bytes(s)));
+            }
+            write_all_vectored(writer, &mut slices).context("write Audio16k frame")?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut payload = Vec::with_capacity(payload_len);
+        payload.extend_from_slice(&offset_bytes);
+        for slice in sample_slices {
+            for &s in *slice {
+                payload.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+        write_frame(writer, Op::Audio16k, flags, session_id, &payload)
+    }
+}
+
+/// Write a single `Op::Audio16k` frame directly from `samples_f32` (zero-copy vectored write).
+pub fn write_audio_chunk_frame<W: Write>(
+    writer: &mut W,
+    flags: u8,
+    session_id: u32,
+    sample_offset: u64,
+    samples_f32: &[f32],
+) -> Result<()> {
+    write_audio_chunk_slices_frame(writer, flags, session_id, sample_offset, &[samples_f32])
+}
+
+/// Write an `Op::StopTail` or `Op::FullAudio` frame directly from one or more `f32` slices
+/// with zero intermediate copy and a single vectored `writev(2)` syscall on little-endian targets.
+pub fn write_stop_tail_slices_frame<W: Write>(
+    writer: &mut W,
+    op: Op,
+    flags: u8,
+    session_id: u32,
+    total_samples: u64,
+    crc: u32,
+    sample_slices: &[&[f32]],
+) -> Result<()> {
+    let sample_bytes: usize = sample_slices
+        .iter()
+        .map(|s| std::mem::size_of_val(*s))
+        .sum();
+    let payload_len = 12 + sample_bytes;
+    let header = build_header(op, flags, session_id, payload_len)?;
+    let mut meta = [0u8; 12];
+    meta[0..8].copy_from_slice(&total_samples.to_le_bytes());
+    meta[8..12].copy_from_slice(&crc.to_le_bytes());
+
+    #[cfg(target_endian = "little")]
+    {
+        if sample_slices.len() <= 8 {
+            let mut slices = [IoSlice::new(&[]); 10];
+            slices[0] = IoSlice::new(&header);
+            slices[1] = IoSlice::new(&meta);
+            for (i, s) in sample_slices.iter().enumerate() {
+                slices[2 + i] = IoSlice::new(f32_slice_as_le_bytes(s));
+            }
+            write_all_vectored(writer, &mut slices[..2 + sample_slices.len()])
+                .context("write StopTail/FullAudio frame")?;
+        } else {
+            let mut slices = Vec::with_capacity(2 + sample_slices.len());
+            slices.push(IoSlice::new(&header));
+            slices.push(IoSlice::new(&meta));
+            for s in sample_slices {
+                slices.push(IoSlice::new(f32_slice_as_le_bytes(s)));
+            }
+            write_all_vectored(writer, &mut slices).context("write StopTail/FullAudio frame")?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut payload = Vec::with_capacity(payload_len);
+        payload.extend_from_slice(&meta);
+        for slice in sample_slices {
+            for &s in *slice {
+                payload.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+        write_frame(writer, op, flags, session_id, &payload)
+    }
+}
+
+/// Write an `Op::StopTail` or `Op::FullAudio` frame directly from `tail_f32` (zero-copy vectored write).
+pub fn write_stop_tail_frame<W: Write>(
+    writer: &mut W,
+    op: Op,
+    flags: u8,
+    session_id: u32,
+    total_samples: u64,
+    crc: u32,
+    tail_f32: &[f32],
+) -> Result<()> {
+    write_stop_tail_slices_frame(
+        writer,
+        op,
+        flags,
+        session_id,
+        total_samples,
+        crc,
+        &[tail_f32],
+    )
+}
+
+/// Reusable poll-aware buffered reader for `NTM2` UDS frames.
+///
+/// Reads header + payload in a single `read(2)` syscall for small frames (`FinalText`,
+/// `DraftEvent`, `Ack`, `NeedFull`), while exposing `has_buffered()` so callers using
+/// `poll(2)` never block waiting on bytes that are already buffered in user space.
+pub struct FrameReader {
+    buf: Vec<u8>,
+    pos: usize,
+    filled: usize,
+}
+
+impl Default for FrameReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FrameReader {
+    pub fn new() -> Self {
+        Self {
+            buf: vec![0u8; 4096],
+            pos: 0,
+            filled: 0,
+        }
+    }
+
+    /// True if unread bytes are already buffered from an earlier `read(2)` syscall.
+    #[inline]
+    pub fn has_buffered(&self) -> bool {
+        self.pos < self.filled
+    }
+
+    fn read_exact_into<R: Read>(&mut self, reader: &mut R, mut dst: &mut [u8]) -> io::Result<()> {
+        while !dst.is_empty() {
+            let avail = self.filled - self.pos;
+            if avail > 0 {
+                let take = avail.min(dst.len());
+                dst[..take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+                self.pos += take;
+                if self.pos == self.filled {
+                    self.pos = 0;
+                    self.filled = 0;
+                }
+                dst = &mut dst[take..];
+                continue;
+            }
+            // Bypass scratch buffer when reading a large payload directly into destination.
+            if dst.len() >= self.buf.len() {
+                reader.read_exact(dst)?;
+                return Ok(());
+            }
+            match reader.read(&mut self.buf) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "failed to fill whole buffer",
+                    ));
+                }
+                Ok(n) => {
+                    self.pos = 0;
+                    self.filled = n;
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn read_frame<R: Read>(&mut self, reader: &mut R) -> Result<Frame> {
+        let mut header = [0u8; HEADER_LEN];
+        self.read_exact_into(reader, &mut header)
+            .context("read frame header")?;
+        ensure!(header[0..4] == MAGIC, "invalid twin protocol magic");
+        let op = Op::from_u8(header[4])?;
+        let flags = header[5];
+        let session_id = u32::from_le_bytes(header[8..12].try_into().unwrap());
+        let payload_len = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
+        ensure!(
+            payload_len <= MAX_PAYLOAD_LEN,
+            "incoming payload length {} exceeds cap {}",
+            payload_len,
+            MAX_PAYLOAD_LEN
+        );
+        let mut payload = vec![0u8; payload_len];
+        if payload_len > 0 {
+            self.read_exact_into(reader, &mut payload)
+                .context("read frame payload")?;
+        }
+        Ok(Frame {
+            op,
+            flags,
+            session_id,
+            payload,
+        })
+    }
 }
 
 pub fn read_frame<R: Read>(reader: &mut R) -> Result<Frame> {
@@ -236,8 +522,15 @@ pub fn read_frame<R: Read>(reader: &mut R) -> Result<Frame> {
 pub fn encode_audio_chunk(sample_offset: u64, samples_f32: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + std::mem::size_of_val(samples_f32));
     out.extend_from_slice(&sample_offset.to_le_bytes());
-    for &s in samples_f32 {
-        out.extend_from_slice(&s.to_le_bytes());
+    #[cfg(target_endian = "little")]
+    {
+        out.extend_from_slice(f32_slice_as_le_bytes(samples_f32));
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for &s in samples_f32 {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
     }
     out
 }
@@ -246,8 +539,15 @@ pub fn encode_stop_tail(total_samples: u64, crc: u32, tail_f32: &[f32]) -> Vec<u
     let mut out = Vec::with_capacity(12 + std::mem::size_of_val(tail_f32));
     out.extend_from_slice(&total_samples.to_le_bytes());
     out.extend_from_slice(&crc.to_le_bytes());
-    for &s in tail_f32 {
-        out.extend_from_slice(&s.to_le_bytes());
+    #[cfg(target_endian = "little")]
+    {
+        out.extend_from_slice(f32_slice_as_le_bytes(tail_f32));
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for &s in tail_f32 {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
     }
     out
 }
@@ -310,22 +610,66 @@ const CRC32_TABLE: [u32; 256] = {
     table
 };
 
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+unsafe fn update_aarch64_crc32(mut c: u32, mut bytes: &[u8]) -> u32 {
+    use std::arch::aarch64::{__crc32b, __crc32d, __crc32h, __crc32w};
+    while bytes.len() >= 8 {
+        let word = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        c = __crc32d(c, word);
+        bytes = &bytes[8..];
+    }
+    if bytes.len() >= 4 {
+        let word = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+        c = __crc32w(c, word);
+        bytes = &bytes[4..];
+    }
+    if bytes.len() >= 2 {
+        let half = u16::from_le_bytes(bytes[..2].try_into().unwrap());
+        c = __crc32h(c, half);
+        bytes = &bytes[2..];
+    }
+    if let Some(&b) = bytes.first() {
+        c = __crc32b(c, b);
+    }
+    c
+}
+
+#[inline]
+fn update_table_crc32(mut c: u32, bytes: &[u8]) -> u32 {
+    for &b in bytes {
+        c = CRC32_TABLE[((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8);
+    }
+    c
+}
+
 impl Crc32 {
     pub const fn new() -> Self {
         Self { state: 0xFFFF_FFFF }
     }
 
     pub fn update(&mut self, bytes: &[u8]) {
-        let mut c = self.state;
-        for &b in bytes {
-            c = CRC32_TABLE[((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8);
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("crc") {
+                // SAFETY: guarded by runtime feature detection for ARMv8 CRC instructions.
+                self.state = unsafe { update_aarch64_crc32(self.state, bytes) };
+                return;
+            }
         }
-        self.state = c;
+        self.state = update_table_crc32(self.state, bytes);
     }
 
     pub fn update_f32(&mut self, samples: &[f32]) {
-        for &s in samples {
-            self.update(&s.to_le_bytes());
+        #[cfg(target_endian = "little")]
+        {
+            self.update(f32_slice_as_le_bytes(samples));
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            for &s in samples {
+                self.update(&s.to_le_bytes());
+            }
         }
     }
 
@@ -413,5 +757,110 @@ mod tests {
             assert_eq!(frame.session_id, 7);
             assert_eq!(frame.payload, payload);
         }
+    }
+
+    #[test]
+    fn hardware_crc32_matches_table_reference_across_lengths_and_splits() {
+        let data: Vec<u8> = (0..1027).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+        for len in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 31, 63, 128, 513, 1027] {
+            let slice = &data[..len];
+            let mut hw = Crc32::new();
+            hw.update(slice);
+            let expected = update_table_crc32(0xFFFF_FFFF, slice) ^ 0xFFFF_FFFF;
+            assert_eq!(hw.finalize(), expected, "mismatch at len={len}");
+        }
+        // Unaligned subslice and incremental updates
+        let mut inc = Crc32::new();
+        inc.update(&data[1..14]);
+        inc.update(&data[14..99]);
+        inc.update(&data[99..512]);
+        let expected_sub = update_table_crc32(0xFFFF_FFFF, &data[1..512]) ^ 0xFFFF_FFFF;
+        assert_eq!(inc.finalize(), expected_sub);
+
+        // f32 bulk path vs scalar to_le_bytes reference
+        let samples: Vec<f32> = (0..137).map(|i| (i as f32 - 60.0) * 0.0137).collect();
+        let mut crc_f32 = Crc32::new();
+        crc_f32.update_f32(&samples);
+        let mut scalar = 0xFFFF_FFFFu32;
+        for &s in &samples {
+            scalar = update_table_crc32(scalar, &s.to_le_bytes());
+        }
+        assert_eq!(crc_f32.finalize(), scalar ^ 0xFFFF_FFFF);
+    }
+
+    #[test]
+    fn vectored_audio_and_stop_frames_match_encoded_wire_bytes_and_frame_reader() {
+        let s1 = [0.125_f32, -0.25_f32, 0.5_f32];
+        let s2 = [0.75_f32, -1.0_f32];
+        let all: Vec<f32> = s1.iter().chain(s2.iter()).copied().collect();
+
+        let mut crc = Crc32::new();
+        crc.update_f32(&all);
+        let digest = crc.finalize();
+
+        let mut expected_audio = Vec::new();
+        let audio_payload = encode_audio_chunk(800, &all);
+        write_frame(
+            &mut expected_audio,
+            Op::Audio16k,
+            FLAG_WANT_DRAFT | FLAG_CLEAN_MODE,
+            9,
+            &audio_payload,
+        )
+        .unwrap();
+
+        let mut vectored_audio = Vec::new();
+        write_audio_chunk_slices_frame(
+            &mut vectored_audio,
+            FLAG_WANT_DRAFT | FLAG_CLEAN_MODE,
+            9,
+            800,
+            &[&s1, &s2],
+        )
+        .unwrap();
+        assert_eq!(vectored_audio, expected_audio);
+
+        let mut expected_stop = Vec::new();
+        let stop_payload = encode_stop_tail(all.len() as u64, digest, &all);
+        write_frame(
+            &mut expected_stop,
+            Op::StopTail,
+            FLAG_CLEAN_MODE,
+            9,
+            &stop_payload,
+        )
+        .unwrap();
+
+        let mut vectored_stop = Vec::new();
+        write_stop_tail_slices_frame(
+            &mut vectored_stop,
+            Op::StopTail,
+            FLAG_CLEAN_MODE,
+            9,
+            all.len() as u64,
+            digest,
+            &[&s1, &s2],
+        )
+        .unwrap();
+        assert_eq!(vectored_stop, expected_stop);
+
+        // FrameReader reads back-to-back frames cleanly and reports buffered state accurately.
+        let mut combined = Vec::new();
+        combined.extend_from_slice(&vectored_audio);
+        combined.extend_from_slice(&vectored_stop);
+        let mut cursor = Cursor::new(combined);
+        let mut reader = FrameReader::new();
+        assert!(!reader.has_buffered());
+        let f1 = reader.read_frame(&mut cursor).unwrap();
+        assert_eq!(f1.op, Op::Audio16k);
+        assert_eq!(f1.payload, audio_payload);
+        assert!(
+            reader.has_buffered(),
+            "second frame should already be buffered"
+        );
+        let f2 = reader.read_frame(&mut cursor).unwrap();
+        assert_eq!(f2.op, Op::StopTail);
+        assert_eq!(f2.payload, stop_payload);
+        assert!(!reader.has_buffered());
     }
 }

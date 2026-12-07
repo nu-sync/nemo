@@ -6,7 +6,12 @@ export TRANSFORMERS_OFFLINE=1
 export PYTHONDONTWRITEBYTECODE=1
 export MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS="${MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS:-1000}"
 
-DIR="$(cd "$(dirname "$0")" && pwd)"
+# Resolve script directory without spawning an external `dirname` subprocess.
+DIR="${0%/*}"
+if [ "$DIR" = "$0" ]; then
+    DIR="."
+fi
+DIR="$(cd -P -- "$DIR" && pwd)"
 
 # Resolve the pre-synced offline Python 3.12 + MLX 0.32.4 environment (zero network!).
 if [ -n "${NEMO_TWIN_PYTHON:-}" ] && [ -x "$NEMO_TWIN_PYTHON" ]; then

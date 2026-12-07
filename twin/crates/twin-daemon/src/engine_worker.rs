@@ -13,19 +13,25 @@
 //!   (ZERO AppKit runloop bounce, ZERO ephemeral thread spawns).
 
 use crate::{
-    delivery::{DeliveryOutcome, DeliverySink, LastDictation, deliver_transcript},
+    delivery::{DeliveryOutcome, DeliverySink, LastDictation, deliver_transcript_timed},
     engine_launcher::{EngineLauncher, LauncherEvent},
-    sandbox::ENGINE_LOCAL_ONLY_PROFILE,
+    sandbox::{ENGINE_LOCAL_ONLY_PROFILE, LOCAL_ONLY_PROFILE},
     telemetry::Telemetry,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
-    fs,
-    io::{self, BufWriter, Read, Write},
+    collections::{HashSet, VecDeque},
+    fs::{self, OpenOptions},
+    io::{self, Read, Write},
     os::fd::{AsRawFd, RawFd},
-    os::unix::{fs::PermissionsExt, net::UnixStream, process::CommandExt},
-    path::PathBuf,
+    os::unix::{
+        fs::{OpenOptionsExt, PermissionsExt},
+        net::UnixStream,
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
         Arc,
@@ -37,8 +43,8 @@ use std::{
 };
 use tempfile::TempDir;
 use twin_protocol::{
-    FLAG_CLEAN_MODE, FLAG_WANT_DRAFT, FinalMetrics, Op, decode_draft_event, decode_final_text,
-    encode_audio_chunk, encode_stop_tail, read_frame, write_frame,
+    FLAG_CLEAN_MODE, FLAG_WANT_DRAFT, FinalMetrics, FrameReader, Op, decode_draft_event,
+    decode_final_text, write_audio_chunk_slices_frame, write_frame, write_stop_tail_slices_frame,
 };
 
 const READY_TIMEOUT: Duration = Duration::from_secs(120);
@@ -67,7 +73,7 @@ pub fn helper_path_for_home(home: Option<&std::ffi::OsStr>) -> std::ffi::OsStrin
 
 fn validated_python_override(raw: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     let raw = raw?;
-    let path = std::path::Path::new(raw);
+    let path = Path::new(raw);
     if !path.is_absolute() {
         return None;
     }
@@ -76,6 +82,268 @@ fn validated_python_override(raw: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
         Some(path.to_path_buf())
     } else {
         None
+    }
+}
+
+/// Verify a cached `uv` venv Python path is still an absolute executable inside a valid venv.
+fn validated_cached_venv_python(path: &Path) -> bool {
+    if validated_python_override(Some(path.as_os_str())).is_none() {
+        return false;
+    }
+    path.parent()
+        .and_then(Path::parent)
+        .is_some_and(|venv_root| venv_root.join("pyvenv.cfg").is_file())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct PythonCacheEntry {
+    lock_key: String,
+    python_path: PathBuf,
+}
+
+/// Resolution outcome for the offline locked `twin-engine` Python environment.
+#[derive(Debug, Clone)]
+pub struct ResolvedEnginePython {
+    pub path: Option<PathBuf>,
+    pub cache_hit: bool,
+    pub from_cache: bool,
+    pub resolve_ms: f64,
+    lock_key: Option<String>,
+}
+
+fn lock_cache_key(script_path: &Path, lock_path: &Path) -> Result<String> {
+    let canonical_script = script_path
+        .canonicalize()
+        .unwrap_or_else(|_| script_path.to_path_buf());
+    let lock_bytes = fs::read(lock_path)?;
+    let uv_cache = std::env::var_os("UV_CACHE_DIR")
+        .map(|v| v.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut digest = Sha256::new();
+    digest.update(canonical_script.to_string_lossy().as_bytes());
+    digest.update([0]);
+    digest.update(uv_cache.as_bytes());
+    digest.update([0]);
+    digest.update(&lock_bytes);
+    Ok(digest
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+fn read_python_cache_file(cache_file: &Path) -> Option<PythonCacheEntry> {
+    let raw = fs::read_to_string(cache_file).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn write_python_cache_file(cache_file: &Path, entry: &PythonCacheEntry) {
+    let Some(parent) = cache_file.parent() else {
+        return;
+    };
+    let _ = fs::create_dir_all(parent);
+    let Ok(bytes) = serde_json::to_vec(entry) else {
+        return;
+    };
+    let tmp = parent.join(format!(".engine-python-cache-{}.tmp", std::process::id()));
+    let write_ok = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(&bytes));
+    if write_ok.is_ok() {
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        if fs::rename(&tmp, cache_file).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+fn run_confined_uv(
+    args: &[&std::ffi::OsStr],
+    sandbox_profile: Option<&str>,
+) -> Result<std::process::Output> {
+    let mut cmd = if let Some(profile) = sandbox_profile {
+        let mut c = Command::new("/usr/bin/sandbox-exec");
+        c.arg("-p").arg(profile).arg("uv");
+        c
+    } else {
+        Command::new("uv")
+    };
+    let home = std::env::var_os("HOME");
+    let fixed_path = helper_path_for_home(home.as_deref());
+    cmd.args(args)
+        .env_clear()
+        .env("PATH", fixed_path)
+        .stdin(Stdio::null());
+    if let Some(home) = home {
+        cmd.env("HOME", home);
+    }
+    if let Some(cache) = std::env::var_os("UV_CACHE_DIR") {
+        cmd.env("UV_CACHE_DIR", cache);
+    }
+    cmd.output().context("invoke offline uv")
+}
+
+/// Resolve and cache the pre-synced offline Python executable for `run-engine.sh`,
+/// avoiding repeated `uv sync` + `uv python find` (~45–300 ms) on every engine spawn
+/// while preserving `Offline.tla` / `Capture.tla` Seatbelt confinement and
+/// `NEMO_TWIN_PYTHON` overrides.
+pub fn resolve_locked_engine_python(
+    engine_cmd: &Path,
+    cache_file: Option<&Path>,
+    sandbox_profile: Option<&str>,
+    in_memory: Option<&(String, PathBuf)>,
+) -> ResolvedEnginePython {
+    // 1. Explicit env override always wins.
+    if let Some(py) = validated_python_override(std::env::var_os("NEMO_TWIN_PYTHON").as_deref()) {
+        return ResolvedEnginePython {
+            path: Some(py),
+            cache_hit: true,
+            from_cache: false,
+            resolve_ms: 0.0,
+            lock_key: None,
+        };
+    }
+
+    // 2. Only cache standard `run-engine.sh` paired with sibling `twin-engine.py` + `.lock`.
+    if engine_cmd.file_name().and_then(|s| s.to_str()) != Some("run-engine.sh") {
+        return ResolvedEnginePython {
+            path: None,
+            cache_hit: false,
+            from_cache: false,
+            resolve_ms: 0.0,
+            lock_key: None,
+        };
+    }
+    let Some(dir) = engine_cmd.parent() else {
+        return ResolvedEnginePython {
+            path: None,
+            cache_hit: false,
+            from_cache: false,
+            resolve_ms: 0.0,
+            lock_key: None,
+        };
+    };
+    let script_path = dir.join("twin-engine.py");
+    let lock_path = dir.join("twin-engine.py.lock");
+    if !script_path.is_file() || !lock_path.is_file() {
+        return ResolvedEnginePython {
+            path: None,
+            cache_hit: false,
+            from_cache: false,
+            resolve_ms: 0.0,
+            lock_key: None,
+        };
+    }
+
+    let Ok(lock_key) = lock_cache_key(&script_path, &lock_path) else {
+        return ResolvedEnginePython {
+            path: None,
+            cache_hit: false,
+            from_cache: false,
+            resolve_ms: 0.0,
+            lock_key: None,
+        };
+    };
+
+    // 3. Fast in-memory cache hit (e.g. post-idle respawn in the same daemon process).
+    if let Some((cached_key, cached_py)) = in_memory
+        && *cached_key == lock_key
+        && validated_cached_venv_python(cached_py)
+    {
+        return ResolvedEnginePython {
+            path: Some(cached_py.clone()),
+            cache_hit: true,
+            from_cache: true,
+            resolve_ms: 0.0,
+            lock_key: Some(lock_key),
+        };
+    }
+
+    // 4. Persistent `0600` cache file hit (survives daemon restarts & CLI `transcribe`).
+    if let Some(file) = cache_file
+        && let Some(entry) = read_python_cache_file(file)
+        && entry.lock_key == lock_key
+        && validated_cached_venv_python(&entry.python_path)
+    {
+        return ResolvedEnginePython {
+            path: Some(entry.python_path),
+            cache_hit: true,
+            from_cache: true,
+            resolve_ms: 0.0,
+            lock_key: Some(lock_key),
+        };
+    }
+
+    // 5. Cache miss: run confined offline `uv sync` + `uv python find` once and persist.
+    let started = Instant::now();
+    let script_os = script_path.as_os_str();
+    let sync_ok = run_confined_uv(
+        &[
+            std::ffi::OsStr::new("sync"),
+            std::ffi::OsStr::new("--quiet"),
+            std::ffi::OsStr::new("--offline"),
+            std::ffi::OsStr::new("--locked"),
+            std::ffi::OsStr::new("--script"),
+            script_os,
+        ],
+        sandbox_profile,
+    )
+    .is_ok_and(|out| out.status.success());
+
+    if !sync_ok {
+        return ResolvedEnginePython {
+            path: None,
+            cache_hit: false,
+            from_cache: false,
+            resolve_ms: started.elapsed().as_secs_f64() * 1000.0,
+            lock_key: Some(lock_key),
+        };
+    }
+
+    let resolved = run_confined_uv(
+        &[
+            std::ffi::OsStr::new("python"),
+            std::ffi::OsStr::new("find"),
+            std::ffi::OsStr::new("--offline"),
+            std::ffi::OsStr::new("--script"),
+            script_os,
+        ],
+        sandbox_profile,
+    )
+    .ok()
+    .filter(|out| out.status.success())
+    .and_then(|out| {
+        let raw = String::from_utf8(out.stdout).ok()?;
+        let trimmed = raw.trim();
+        let path = PathBuf::from(trimmed);
+        validated_cached_venv_python(&path).then_some(path)
+    });
+
+    let resolve_ms = started.elapsed().as_secs_f64() * 1000.0;
+    if let Some(ref py) = resolved
+        && let Some(file) = cache_file
+    {
+        write_python_cache_file(
+            file,
+            &PythonCacheEntry {
+                lock_key: lock_key.clone(),
+                python_path: py.clone(),
+            },
+        );
+    }
+
+    ResolvedEnginePython {
+        path: resolved,
+        cache_hit: false,
+        from_cache: false,
+        resolve_ms,
+        lock_key: Some(lock_key),
     }
 }
 
@@ -292,6 +560,26 @@ impl EngineWorker {
         telemetry: Telemetry,
         on_event: Arc<dyn Fn(EngineEvent) + Send + Sync>,
     ) -> Result<Self> {
+        Self::spawn_with_launcher_and_python_cache(
+            cfg,
+            launcher,
+            None,
+            delivery_sink,
+            last_dictation,
+            telemetry,
+            on_event,
+        )
+    }
+
+    pub fn spawn_with_launcher_and_python_cache(
+        cfg: EngineWorkerConfig,
+        launcher: Option<EngineLauncher>,
+        python_cache_file: Option<PathBuf>,
+        delivery_sink: Arc<dyn DeliverySink>,
+        last_dictation: LastDictation,
+        telemetry: Telemetry,
+        on_event: Arc<dyn Fn(EngineEvent) + Send + Sync>,
+    ) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
         let wake = Arc::new(WakePipe::new()?);
         let shutting_down = Arc::new(AtomicBool::new(false));
@@ -312,6 +600,7 @@ impl EngineWorker {
                 run_engine_worker(
                     cfg,
                     launcher,
+                    python_cache_file,
                     rx,
                     wake,
                     shutting_down,
@@ -361,6 +650,7 @@ struct LiveEngine {
     sock_path: PathBuf,
     child: LiveEngineChild,
     stream: UnixStream,
+    reader: FrameReader,
 }
 
 enum PollResult {
@@ -425,7 +715,10 @@ fn poll_fd_or_cancel(
 }
 
 /// Build the minimal allowlisted environment passed to `twin-engine`.
-fn build_engine_env(cfg: &EngineWorkerConfig) -> Vec<(String, String)> {
+fn build_engine_env(
+    cfg: &EngineWorkerConfig,
+    resolved_python: Option<&Path>,
+) -> Vec<(String, String)> {
     let home = std::env::var_os("HOME");
     let fixed_path = helper_path_for_home(home.as_deref())
         .to_string_lossy()
@@ -438,6 +731,10 @@ fn build_engine_env(cfg: &EngineWorkerConfig) -> Vec<(String, String)> {
         env.push(("UV_CACHE_DIR".into(), cache.to_string_lossy().into_owned()));
     }
     if let Some(py) = validated_python_override(std::env::var_os("NEMO_TWIN_PYTHON").as_deref()) {
+        env.push(("NEMO_TWIN_PYTHON".into(), py.to_string_lossy().into_owned()));
+    } else if let Some(py) =
+        resolved_python.and_then(|p| validated_python_override(Some(p.as_os_str())))
+    {
         env.push(("NEMO_TWIN_PYTHON".into(), py.to_string_lossy().into_owned()));
     }
     for (k, v) in &cfg.extra_env {
@@ -452,7 +749,17 @@ fn build_engine_env(cfg: &EngineWorkerConfig) -> Vec<(String, String)> {
 /// explicit `extra_env`, and fail-closed Seatbelt confinement when `cfg.sandbox` is enabled.
 ///
 /// Never inherits the parent process's `PATH`, tokens, or secrets.
-pub fn build_engine_command(cfg: &EngineWorkerConfig, sock_path: &std::path::Path) -> Command {
+pub fn build_engine_command(cfg: &EngineWorkerConfig, sock_path: &Path) -> Command {
+    build_engine_command_with_python(cfg, sock_path, None)
+}
+
+/// Same as [`build_engine_command`], optionally injecting a pre-resolved, lockfile-verified
+/// `NEMO_TWIN_PYTHON` executable so `run-engine.sh` skips `uv sync` + `uv python find`.
+pub fn build_engine_command_with_python(
+    cfg: &EngineWorkerConfig,
+    sock_path: &Path,
+    resolved_python: Option<&Path>,
+) -> Command {
     let mut cmd = if cfg.sandbox {
         let mut c = Command::new("/usr/bin/sandbox-exec");
         c.arg("-p")
@@ -467,7 +774,7 @@ pub fn build_engine_command(cfg: &EngineWorkerConfig, sock_path: &std::path::Pat
         .arg("--socket")
         .arg(sock_path)
         .env_clear();
-    for (k, v) in build_engine_env(cfg) {
+    for (k, v) in build_engine_env(cfg, resolved_python) {
         cmd.env(k, v);
     }
     cmd.stdout(Stdio::piped())
@@ -489,6 +796,8 @@ fn reap_child(child: &mut Child) -> Option<std::process::ExitStatus> {
 struct EngineSupervisor {
     cfg: EngineWorkerConfig,
     launcher: Option<EngineLauncher>,
+    python_cache_file: Option<PathBuf>,
+    cached_python: Option<(String, PathBuf)>,
     live: Option<LiveEngine>,
     active_helpers: Arc<AtomicUsize>,
     engine_pid: Arc<AtomicU32>,
@@ -496,8 +805,17 @@ struct EngineSupervisor {
     shutting_down: Arc<AtomicBool>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SpawnTelemetry {
+    load_ms: f64,
+    python_cache_hit: bool,
+    python_resolve_ms: f64,
+    spawn_to_ready_ms: f64,
+    uds_connect_ms: f64,
+}
+
 enum SpawnOutcome {
-    Ready { load_ms: f64 },
+    Ready(SpawnTelemetry),
     Canceled,
 }
 
@@ -505,6 +823,7 @@ impl EngineSupervisor {
     fn new(
         cfg: EngineWorkerConfig,
         launcher: Option<EngineLauncher>,
+        python_cache_file: Option<PathBuf>,
         active_helpers: Arc<AtomicUsize>,
         engine_pid: Arc<AtomicU32>,
         wake: Arc<WakePipe>,
@@ -513,6 +832,8 @@ impl EngineSupervisor {
         Self {
             cfg,
             launcher,
+            python_cache_file,
+            cached_python: None,
             live: None,
             active_helpers,
             engine_pid,
@@ -532,7 +853,67 @@ impl EngineSupervisor {
         Ok(Some(self.spawn_engine(canceled)?))
     }
 
+    fn invalidate_python_cache(&mut self) {
+        self.cached_python = None;
+        if let Some(ref file) = self.python_cache_file {
+            let _ = fs::remove_file(file);
+        }
+    }
+
+    fn uv_sandbox_profile(&self) -> Option<&'static str> {
+        if !self.cfg.sandbox {
+            None
+        } else if self.launcher.is_some() {
+            // Live daemon is already confined under `LOCAL_ONLY_PROFILE`; matching profile avoids
+            // macOS Seatbelt cross-profile nested `sandbox_apply` EPERM while `EngineLauncher`
+            // spawns `twin-engine` under `ENGINE_LOCAL_ONLY_PROFILE` (`(deny device-microphone)`).
+            Some(LOCAL_ONLY_PROFILE)
+        } else {
+            Some(ENGINE_LOCAL_ONLY_PROFILE)
+        }
+    }
+
     fn spawn_engine(&mut self, canceled: &AtomicBool) -> Result<SpawnOutcome> {
+        let uv_profile = self.uv_sandbox_profile();
+        let resolved = resolve_locked_engine_python(
+            &self.cfg.engine_cmd,
+            self.python_cache_file.as_deref(),
+            uv_profile,
+            self.cached_python.as_ref(),
+        );
+        if let (Some(key), Some(py)) = (&resolved.lock_key, &resolved.path) {
+            self.cached_python = Some((key.clone(), py.clone()));
+        }
+
+        match self.spawn_engine_attempt(canceled, &resolved) {
+            Ok(outcome) => Ok(outcome),
+            Err(_err)
+                if resolved.from_cache
+                    && !canceled.load(Ordering::Acquire)
+                    && !self.shutting_down.load(Ordering::Acquire) =>
+            {
+                // Self-heal if a cached venv was externally cleaned: clear cache and re-sync via uv.
+                self.invalidate_python_cache();
+                let fresh = resolve_locked_engine_python(
+                    &self.cfg.engine_cmd,
+                    self.python_cache_file.as_deref(),
+                    uv_profile,
+                    None,
+                );
+                if let (Some(key), Some(py)) = (&fresh.lock_key, &fresh.path) {
+                    self.cached_python = Some((key.clone(), py.clone()));
+                }
+                self.spawn_engine_attempt(canceled, &fresh)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn spawn_engine_attempt(
+        &mut self,
+        canceled: &AtomicBool,
+        resolved: &ResolvedEnginePython,
+    ) -> Result<SpawnOutcome> {
         // `Fast.tla` `NoOverlap`: never spawn while any helper slot is occupied.
         ensure!(
             self.live.is_none() && self.active_helpers.load(Ordering::Acquire) == 0,
@@ -552,7 +933,7 @@ impl EngineSupervisor {
         let sock_path = run_dir.path().join("engine.sock");
 
         let child_handle = if let Some(launcher) = self.launcher.as_mut() {
-            let env = build_engine_env(&self.cfg);
+            let env = build_engine_env(&self.cfg, resolved.path.as_deref());
             launcher.send_spawn(&self.cfg.engine_cmd, &self.cfg.model_dir, &sock_path, &env)?;
 
             let deadline = Instant::now() + READY_TIMEOUT;
@@ -624,7 +1005,8 @@ impl EngineSupervisor {
                 }
             }
         } else {
-            let mut cmd = build_engine_command(&self.cfg, &sock_path);
+            let mut cmd =
+                build_engine_command_with_python(&self.cfg, &sock_path, resolved.path.as_deref());
 
             let mut child = cmd.spawn().with_context(|| {
                 format!(
@@ -711,6 +1093,8 @@ impl EngineSupervisor {
             }
         };
 
+        let spawn_to_ready_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let connect_started = Instant::now();
         let stream = match UnixStream::connect(&sock_path)
             .with_context(|| format!("connect UDS {}", sock_path.display()))
         {
@@ -732,17 +1116,26 @@ impl EngineSupervisor {
                 return Err(err);
             }
         };
+        crate::tune_uds_socket(stream.as_raw_fd());
         stream.set_read_timeout(Some(FINAL_TIMEOUT))?;
         stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+        let uds_connect_ms = connect_started.elapsed().as_secs_f64() * 1000.0;
 
-        let load_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let load_ms = started.elapsed().as_secs_f64() * 1000.0 + resolved.resolve_ms;
         self.live = Some(LiveEngine {
             _run_dir: run_dir,
             sock_path,
             child: child_handle,
             stream,
+            reader: FrameReader::new(),
         });
-        Ok(SpawnOutcome::Ready { load_ms })
+        Ok(SpawnOutcome::Ready(SpawnTelemetry {
+            load_ms,
+            python_cache_hit: resolved.cache_hit,
+            python_resolve_ms: resolved.resolve_ms,
+            spawn_to_ready_ms,
+            uds_connect_ms,
+        }))
     }
 
     /// Graceful `Op::Unload` followed by bounded grace wait and confirmed `killpg` + `wait()`.
@@ -802,32 +1195,37 @@ impl EngineSupervisor {
     }
 
     /// Non-blocking drain of any already-buffered `Op::DraftEvent` frames on the UDS socket.
+    /// Returns `Ok(true)` if at least one matching draft for `active_session_id` was emitted.
     fn drain_drafts(
         &mut self,
         active_session_id: u32,
         canceled: &AtomicBool,
         on_event: &Arc<dyn Fn(EngineEvent) + Send + Sync>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Some(live) = self.live.as_mut() else {
-            return Ok(());
+            return Ok(false);
         };
         let fd = live.stream.as_raw_fd();
+        let mut saw_draft = false;
         loop {
-            let mut pfd = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
-            if rc <= 0 || (pfd.revents & libc::POLLIN == 0) {
-                break;
+            if !live.reader.has_buffered() {
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+                if rc <= 0 || (pfd.revents & libc::POLLIN == 0) {
+                    break;
+                }
             }
-            let frame = read_frame(&mut live.stream)?;
+            let frame = live.reader.read_frame(&mut live.stream)?;
             if frame.op == Op::DraftEvent
                 && frame.session_id == active_session_id
                 && !canceled.load(Ordering::Acquire)
                 && let Ok((revision, text)) = decode_draft_event(&frame.payload)
             {
+                saw_draft = true;
                 // Drafts ONLY go to UI — NEVER to DeliverySink or LastDictation!
                 on_event(EngineEvent::Draft {
                     session_id: active_session_id,
@@ -836,27 +1234,30 @@ impl EngineSupervisor {
                 });
             }
         }
-        Ok(())
+        Ok(saw_draft)
     }
 
     /// Send `Op::Cancel` for a recording session and wait briefly for `Op::Ack`.
-    /// Returns `Ok(false)` if engine cleanly acknowledged and stayed warm, or
-    /// `Ok(true)` if engine had to be reaped.
+    /// Returns `false` if engine cleanly acknowledged and stayed warm, or
+    /// `true` if engine had to be reaped.
     fn cancel_warm_session(&mut self, session_id: u32) -> bool {
         let Some(live) = self.live.as_mut() else {
             return false;
         };
-        if write_frame(&mut live.stream, Op::Cancel, 0, session_id, &[]).is_err()
-            || live.stream.flush().is_err()
-        {
+        if write_frame(&mut live.stream, Op::Cancel, 0, session_id, &[]).is_err() {
             return self.force_reap();
         }
         let deadline = Instant::now() + CANCEL_ACK_TIMEOUT;
         let fd = live.stream.as_raw_fd();
         let never_cancel = AtomicBool::new(false);
         loop {
-            match poll_fd_or_cancel(fd, &self.wake, &never_cancel, &self.shutting_down, deadline) {
-                Ok(PollResult::Readable) => match read_frame(&mut live.stream) {
+            let ready = if live.reader.has_buffered() {
+                Ok(PollResult::Readable)
+            } else {
+                poll_fd_or_cancel(fd, &self.wake, &never_cancel, &self.shutting_down, deadline)
+            };
+            match ready {
+                Ok(PollResult::Readable) => match live.reader.read_frame(&mut live.stream) {
                     Ok(frame) if frame.op == Op::Ack && frame.session_id == session_id => {
                         return false;
                     }
@@ -876,10 +1277,39 @@ impl Drop for EngineSupervisor {
     }
 }
 
+fn emit_model_load(
+    telemetry: &Telemetry,
+    session_id: Option<u32>,
+    sandbox: bool,
+    tel: SpawnTelemetry,
+) {
+    telemetry.emit(
+        session_id,
+        "model_load",
+        serde_json::json!({
+            "load_ms": tel.load_ms,
+            "sandbox": sandbox,
+            "success": true,
+            "python_cache_hit": tel.python_cache_hit,
+            "python_resolve_ms": tel.python_resolve_ms,
+            "spawn_to_ready_ms": tel.spawn_to_ready_ms,
+            "uds_connect_ms": tel.uds_connect_ms,
+        }),
+    );
+}
+
+fn prune_canceled_sessions(canceled_sessions: &mut HashSet<u32>, current_session_id: u32) {
+    if canceled_sessions.len() > 64 {
+        let floor = current_session_id.saturating_sub(64);
+        canceled_sessions.retain(|&sid| sid >= floor);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_engine_worker(
     cfg: EngineWorkerConfig,
     launcher: Option<EngineLauncher>,
+    python_cache_file: Option<PathBuf>,
     rx: mpsc::Receiver<EngineCmd>,
     wake: Arc<WakePipe>,
     shutting_down: Arc<AtomicBool>,
@@ -890,6 +1320,11 @@ fn run_engine_worker(
     telemetry: Telemetry,
     on_event: Arc<dyn Fn(EngineEvent) + Send + Sync>,
 ) {
+    crate::set_thread_qos_user_interactive();
+    // Warm NSPasteboard, CGEvent, and CGPreflightPostEventAccess once off the critical path
+    // so Dictation #1 never pays the ~1.5–2 ms cold XPC bind penalty.
+    delivery_sink.warm();
+
     let mut idle_unload = cfg.idle_unload;
     let mut remove_trailing_period = cfg.remove_trailing_period;
     let mut paste_enabled = cfg.paste_enabled;
@@ -897,6 +1332,7 @@ fn run_engine_worker(
     let mut sup = EngineSupervisor::new(
         cfg,
         launcher,
+        python_cache_file,
         active_helpers,
         engine_pid,
         wake,
@@ -904,24 +1340,31 @@ fn run_engine_worker(
     );
     let mut canceled_sessions: HashSet<u32> = HashSet::new();
     let mut session_in_progress = false;
+    let mut pending_cmds: VecDeque<EngineCmd> = VecDeque::new();
+    let mut last_draft_at: Option<(u32, Instant)> = None;
+    let mut last_chunk_at: Option<(u32, Instant)> = None;
+    let mut last_dictation_end_at: Option<Instant> = None;
 
     loop {
-        let recv = if sup.is_loaded() && !idle_unload.is_zero() && !session_in_progress {
-            rx.recv_timeout(idle_unload)
+        let cmd = if let Some(queued) = pending_cmds.pop_front() {
+            queued
         } else {
-            rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
-        };
-
-        let cmd = match recv {
-            Ok(cmd) => cmd,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if sup.unload_graceful() {
-                    telemetry.emit(None, "model_unload", serde_json::json!({"reason": "idle"}));
-                    on_event(EngineEvent::Unloaded { reason: "idle" });
+            let recv = if sup.is_loaded() && !idle_unload.is_zero() && !session_in_progress {
+                rx.recv_timeout(idle_unload)
+            } else {
+                rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+            };
+            match recv {
+                Ok(cmd) => cmd,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if sup.unload_graceful() {
+                        telemetry.emit(None, "model_unload", serde_json::json!({"reason": "idle"}));
+                        on_event(EngineEvent::Unloaded { reason: "idle" });
+                    }
+                    continue;
                 }
-                continue;
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
 
         match cmd {
@@ -929,9 +1372,12 @@ fn run_engine_worker(
                 session_id,
                 canceled,
             } => {
+                // Refresh macOS paste authorization off the Stop-to-paste critical path.
+                delivery_sink.refresh_paste_trust();
                 if canceled.load(Ordering::Acquire) {
                     if let Some(sid) = session_id {
                         canceled_sessions.insert(sid);
+                        prune_canceled_sessions(&mut canceled_sessions, sid);
                         on_event(EngineEvent::SessionCanceled {
                             session_id: sid,
                             engine_reaped: false,
@@ -940,21 +1386,16 @@ fn run_engine_worker(
                     continue;
                 }
                 match sup.ensure_loaded(&canceled) {
-                    Ok(Some(SpawnOutcome::Ready { load_ms })) => {
-                        telemetry.emit(
-                            session_id,
-                            "model_load",
-                            serde_json::json!({
-                                "load_ms": load_ms,
-                                "sandbox": sup.cfg.sandbox,
-                                "success": true,
-                            }),
-                        );
-                        on_event(EngineEvent::Loaded { load_ms });
+                    Ok(Some(SpawnOutcome::Ready(tel))) => {
+                        emit_model_load(&telemetry, session_id, sup.cfg.sandbox, tel);
+                        on_event(EngineEvent::Loaded {
+                            load_ms: tel.load_ms,
+                        });
                     }
                     Ok(Some(SpawnOutcome::Canceled)) => {
                         if let Some(sid) = session_id {
                             canceled_sessions.insert(sid);
+                            prune_canceled_sessions(&mut canceled_sessions, sid);
                             on_event(EngineEvent::SessionCanceled {
                                 session_id: sid,
                                 engine_reaped: true,
@@ -988,21 +1429,17 @@ fn run_engine_worker(
                     continue;
                 }
                 session_in_progress = true;
-                match sup.ensure_loaded(&canceled) {
-                    Ok(Some(SpawnOutcome::Ready { load_ms })) => {
-                        telemetry.emit(
-                            Some(session_id),
-                            "model_load",
-                            serde_json::json!({
-                                "load_ms": load_ms,
-                                "sandbox": sup.cfg.sandbox,
-                                "success": true,
-                            }),
-                        );
-                        on_event(EngineEvent::Loaded { load_ms });
+                let freshly_spawned_here = match sup.ensure_loaded(&canceled) {
+                    Ok(Some(SpawnOutcome::Ready(tel))) => {
+                        emit_model_load(&telemetry, Some(session_id), sup.cfg.sandbox, tel);
+                        on_event(EngineEvent::Loaded {
+                            load_ms: tel.load_ms,
+                        });
+                        true
                     }
                     Ok(Some(SpawnOutcome::Canceled)) => {
                         canceled_sessions.insert(session_id);
+                        prune_canceled_sessions(&mut canceled_sessions, session_id);
                         session_in_progress = false;
                         on_event(EngineEvent::SessionCanceled {
                             session_id,
@@ -1010,7 +1447,7 @@ fn run_engine_worker(
                         });
                         continue;
                     }
-                    Ok(None) => {}
+                    Ok(None) => false,
                     Err(err) => {
                         // Do not abort capture on cold load failure yet; `StopTail` will report cleanly.
                         telemetry.emit(
@@ -1020,27 +1457,159 @@ fn run_engine_worker(
                         );
                         continue;
                     }
+                };
+
+                // Drain any already-queued commands from `rx` so we can:
+                // 1. Immediately drop chunks if Cancel/Discard is already queued.
+                // 2. Fold stale `AudioChunk`s directly into a queued `StopTail` whenever the
+                //    session has reached >= 450 ms (`7_200` samples @ 16 kHz, safely below
+                //    `cohere_scheduler.py`'s `FIRST_DRAFT_MS`), preventing doomed GPU previews
+                //    50 µs before Stop while preserving individual `Audio16k` frames on tiny
+                //    sub-450 ms clips (which never trigger GPU previews).
+                // 3. Coalesce contiguous backlog chunks (e.g. during cold model load) into a
+                //    single zero-copy vectored `Op::Audio16k` frame when still recording.
+                const FOLD_INTO_STOP_MIN_SAMPLES: u64 = 7_200; // 450 ms @ 16 kHz
+
+                while let Ok(next) = rx.try_recv() {
+                    pending_cmds.push_back(next);
+                }
+
+                let mut contiguous_chunks = 0usize;
+                let mut expected_next_offset = sample_offset.saturating_add(samples.len() as u64);
+                for queued in &pending_cmds {
+                    match queued {
+                        EngineCmd::AudioChunk {
+                            session_id: next_sid,
+                            sample_offset: next_off,
+                            samples: next_samples,
+                            ..
+                        } if *next_sid == session_id && *next_off == expected_next_offset => {
+                            contiguous_chunks += 1;
+                            expected_next_offset =
+                                expected_next_offset.saturating_add(next_samples.len() as u64);
+                        }
+                        _ => break,
+                    }
+                }
+
+                let after_contiguous = pending_cmds.get(contiguous_chunks);
+                let cancel_or_discard_behind = matches!(
+                    after_contiguous,
+                    Some(
+                        EngineCmd::CancelSession { session_id: sid }
+                            | EngineCmd::DiscardSession { session_id: sid }
+                    ) if *sid == session_id
+                );
+                if cancel_or_discard_behind {
+                    for _ in 0..contiguous_chunks {
+                        let _ = pending_cmds.pop_front();
+                    }
+                    continue;
+                }
+
+                let stop_tail_behind = matches!(
+                    after_contiguous,
+                    Some(EngineCmd::StopTail { session_id: sid, .. }) if *sid == session_id
+                );
+                let should_fold_into_stop =
+                    stop_tail_behind && expected_next_offset >= FOLD_INTO_STOP_MIN_SAMPLES;
+                let should_coalesce_chunks = should_fold_into_stop || !stop_tail_behind;
+
+                let mut coalesced: Vec<Vec<f32>> = vec![samples];
+                let mut effective_want_draft = want_draft;
+                if should_coalesce_chunks {
+                    for _ in 0..contiguous_chunks {
+                        let Some(EngineCmd::AudioChunk {
+                            samples: next_samples,
+                            want_draft: next_wd,
+                            ..
+                        }) = pending_cmds.pop_front()
+                        else {
+                            unreachable!()
+                        };
+                        effective_want_draft = next_wd;
+                        coalesced.push(next_samples);
+                    }
+                }
+
+                if should_fold_into_stop {
+                    let Some(EngineCmd::StopTail {
+                        session_id,
+                        total_samples,
+                        crc32,
+                        tail,
+                        full_16k,
+                        canceled,
+                        stopped_at,
+                        audio_finalize_ms,
+                        audio_seconds,
+                        dropped_frames,
+                    }) = pending_cmds.pop_front()
+                    else {
+                        unreachable!()
+                    };
+                    let coalesced_count = coalesced.len();
+                    let missing_prefix = freshly_spawned_here && sample_offset > 0;
+                    handle_stop_tail(
+                        &mut sup,
+                        &mut session_in_progress,
+                        &mut canceled_sessions,
+                        &mut last_draft_at,
+                        &mut last_chunk_at,
+                        &mut last_dictation_end_at,
+                        &delivery_sink,
+                        &last_dictation,
+                        &telemetry,
+                        &on_event,
+                        remove_trailing_period,
+                        paste_enabled,
+                        clean_transcript,
+                        freshly_spawned_here,
+                        missing_prefix,
+                        session_id,
+                        total_samples,
+                        crc32,
+                        &coalesced,
+                        coalesced_count,
+                        &tail,
+                        &full_16k,
+                        canceled,
+                        stopped_at,
+                        audio_finalize_ms,
+                        audio_seconds,
+                        dropped_frames,
+                    );
+                    continue;
                 }
 
                 if let Some(live) = sup.live.as_mut() {
-                    let payload = encode_audio_chunk(sample_offset, &samples);
                     let mut flags = 0u8;
-                    if want_draft {
+                    if effective_want_draft {
                         flags |= FLAG_WANT_DRAFT;
                     }
                     if clean_transcript {
                         flags |= FLAG_CLEAN_MODE;
                     }
-                    let write_res =
-                        write_frame(&mut live.stream, Op::Audio16k, flags, session_id, &payload)
-                            .and_then(|()| live.stream.flush().context("flush Audio16k frame"));
+                    let slice_refs: Vec<&[f32]> = coalesced.iter().map(Vec::as_slice).collect();
+                    let write_res = write_audio_chunk_slices_frame(
+                        &mut live.stream,
+                        flags,
+                        session_id,
+                        sample_offset,
+                        &slice_refs,
+                    );
                     if write_res.is_err() {
                         // Engine socket broken; reap cleanly so `StopTail` can recover or report.
                         let _ = sup.force_reap();
                         continue;
                     }
-                    if sup.drain_drafts(session_id, &canceled, &on_event).is_err() {
-                        let _ = sup.force_reap();
+                    last_chunk_at = Some((session_id, Instant::now()));
+                    match sup.drain_drafts(session_id, &canceled, &on_event) {
+                        Ok(true) => last_draft_at = Some((session_id, Instant::now())),
+                        Ok(false) => {}
+                        Err(_) => {
+                            let _ = sup.force_reap();
+                        }
                     }
                 }
             }
@@ -1056,209 +1625,35 @@ fn run_engine_worker(
                 audio_seconds,
                 dropped_frames,
             } => {
-                session_in_progress = false;
-                if canceled_sessions.remove(&session_id) || canceled.load(Ordering::Acquire) {
-                    let reaped = sup.cancel_warm_session(session_id);
-                    on_event(EngineEvent::SessionCanceled {
-                        session_id,
-                        engine_reaped: reaped,
-                    });
-                    continue;
-                }
-
-                // Ensure engine is ready (handles cold start or crash during recording).
-                let freshly_spawned = match sup.ensure_loaded(&canceled) {
-                    Ok(Some(SpawnOutcome::Ready { load_ms })) => {
-                        telemetry.emit(
-                            Some(session_id),
-                            "model_load",
-                            serde_json::json!({
-                                "load_ms": load_ms,
-                                "sandbox": sup.cfg.sandbox,
-                                "success": true,
-                            }),
-                        );
-                        on_event(EngineEvent::Loaded { load_ms });
-                        true
-                    }
-                    Ok(Some(SpawnOutcome::Canceled)) => {
-                        canceled_sessions.insert(session_id);
-                        on_event(EngineEvent::SessionCanceled {
-                            session_id,
-                            engine_reaped: true,
-                        });
-                        continue;
-                    }
-                    Ok(None) => false,
-                    Err(err) => {
-                        telemetry.emit(
-                            Some(session_id),
-                            "dictation",
-                            serde_json::json!({
-                                "outcome": "failed",
-                                "phase": "transcription",
-                                "error": format!("{err:#}"),
-                            }),
-                        );
-                        on_event(EngineEvent::SessionFailed {
-                            session_id,
-                            error: format!("{err:#}"),
-                        });
-                        continue;
-                    }
-                };
-
-                let ipc_start = Instant::now();
-                let finish_res = execute_stop_tail(
+                handle_stop_tail(
                     &mut sup,
+                    &mut session_in_progress,
+                    &mut canceled_sessions,
+                    &mut last_draft_at,
+                    &mut last_chunk_at,
+                    &mut last_dictation_end_at,
+                    &delivery_sink,
+                    &last_dictation,
+                    &telemetry,
+                    &on_event,
+                    remove_trailing_period,
+                    paste_enabled,
+                    clean_transcript,
+                    false,
+                    false,
                     session_id,
                     total_samples,
                     crc32,
+                    &[],
+                    0,
                     &tail,
                     &full_16k,
-                    freshly_spawned,
-                    clean_transcript,
-                    &canceled,
+                    canceled,
+                    stopped_at,
+                    audio_finalize_ms,
+                    audio_seconds,
+                    dropped_frames,
                 );
-
-                match finish_res {
-                    Ok(StopTailResult::Canceled) => {
-                        // In-flight `StopTail` was canceled: confirm reap (`Fast.tla`).
-                        let reaped = sup.force_reap();
-                        canceled_sessions.insert(session_id);
-                        telemetry.emit(
-                            Some(session_id),
-                            "dictation",
-                            serde_json::json!({
-                                "outcome": "canceled",
-                                "phase": "transcription",
-                                "engine_reaped": reaped,
-                            }),
-                        );
-                        on_event(EngineEvent::SessionCanceled {
-                            session_id,
-                            engine_reaped: reaped,
-                        });
-                    }
-                    Ok(StopTailResult::Final { text, metrics }) => {
-                        let ipc_and_engine_ms = ipc_start.elapsed().as_secs_f64() * 1000.0;
-
-                        // ---- DIRECT-FROM-WORKER DELIVERY (ZERO UI RUNLOOP BOUNCE) ----
-                        let delivery_start = Instant::now();
-                        let delivery_res = deliver_transcript(
-                            &text,
-                            remove_trailing_period,
-                            paste_enabled,
-                            &canceled,
-                            delivery_sink.as_ref(),
-                            &last_dictation,
-                        );
-                        let delivery_ms = delivery_start.elapsed().as_secs_f64() * 1000.0;
-                        let stop_to_dispatch_ms = stopped_at.elapsed().as_secs_f64() * 1000.0;
-
-                        // ---- ONLY AFTER DISPATCH: NOTIFY UI + BACKGROUND TELEMETRY ----
-                        match delivery_res {
-                            Ok(outcome) => {
-                                on_event(EngineEvent::Delivered {
-                                    session_id,
-                                    outcome,
-                                    stop_to_dispatch_ms,
-                                    audio_finalize_ms,
-                                    ipc_and_engine_ms,
-                                    delivery_ms,
-                                    metrics,
-                                });
-                                let delivered_ok = matches!(
-                                    outcome,
-                                    DeliveryOutcome::Pasted
-                                        | DeliveryOutcome::CopiedOnly
-                                        | DeliveryOutcome::CopiedAccessibilityMissing
-                                );
-                                telemetry.emit(
-                                    Some(session_id),
-                                    "delivery",
-                                    serde_json::json!({
-                                        "dictation": session_id,
-                                        "speech_profile": crate::model_store::PROFILE_NAME,
-                                        "clean_transcript": clean_transcript,
-                                        "success": delivered_ok,
-                                        "reused_model": !freshly_spawned,
-                                        "outcome": outcome.as_str(),
-                                        "delivery_target": outcome.target_str(),
-                                        "stop_to_dispatch_ms": stop_to_dispatch_ms,
-                                        "audio_finalize_ms": audio_finalize_ms,
-                                        "ipc_and_engine_ms": ipc_and_engine_ms,
-                                        "delivery_ms": delivery_ms,
-                                        "audio_seconds": audio_seconds,
-                                        "dropped_frames": dropped_frames,
-                                        "decision": metrics.decision().as_str(),
-                                        "streamed": metrics.streamed != 0,
-                                        "encode_ms": metrics.encode_ms,
-                                        "ctc_ms": metrics.ctc_ms,
-                                        "score_ms": metrics.score_ms,
-                                        "pending_ms": metrics.pending_ms,
-                                        "total_engine_ms": metrics.total_engine_ms,
-                                        "phys_footprint_mb": metrics.phys_footprint_mb,
-                                        "output_tokens": metrics.output_tokens,
-                                    }),
-                                );
-                                telemetry.emit(
-                                    Some(session_id),
-                                    "dictation",
-                                    serde_json::json!({
-                                        "dictation": session_id,
-                                        "speech_profile": crate::model_store::PROFILE_NAME,
-                                        "clean_transcript": clean_transcript,
-                                        "outcome": if delivered_ok {
-                                            "delivered"
-                                        } else if outcome == DeliveryOutcome::Empty {
-                                            "empty"
-                                        } else {
-                                            "canceled"
-                                        },
-                                        "phase": "delivery",
-                                        "audio_seconds": audio_seconds,
-                                        "stop_to_dispatch_ms": stop_to_dispatch_ms,
-                                        "decision": metrics.decision().as_str(),
-                                    }),
-                                );
-                            }
-                            Err(err) => {
-                                let msg = format!("{err:#}");
-                                on_event(EngineEvent::SessionFailed {
-                                    session_id,
-                                    error: msg.clone(),
-                                });
-                                telemetry.emit(
-                                    Some(session_id),
-                                    "dictation",
-                                    serde_json::json!({
-                                        "outcome": "failed",
-                                        "phase": "delivery",
-                                        "error": msg,
-                                    }),
-                                );
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        let _ = sup.force_reap();
-                        let msg = format!("{err:#}");
-                        on_event(EngineEvent::SessionFailed {
-                            session_id,
-                            error: msg.clone(),
-                        });
-                        telemetry.emit(
-                            Some(session_id),
-                            "dictation",
-                            serde_json::json!({
-                                "outcome": "failed",
-                                "phase": "transcription",
-                                "error": msg,
-                            }),
-                        );
-                    }
-                }
             }
             EngineCmd::CancelSession { session_id } => {
                 session_in_progress = false;
@@ -1267,6 +1662,7 @@ fn run_engine_worker(
                     continue;
                 }
                 canceled_sessions.insert(session_id);
+                prune_canceled_sessions(&mut canceled_sessions, session_id);
                 let reaped = sup.cancel_warm_session(session_id);
                 telemetry.emit(
                     Some(session_id),
@@ -1285,6 +1681,7 @@ fn run_engine_worker(
             EngineCmd::DiscardSession { session_id } => {
                 session_in_progress = false;
                 canceled_sessions.insert(session_id);
+                prune_canceled_sessions(&mut canceled_sessions, session_id);
                 let _ = sup.cancel_warm_session(session_id);
             }
             EngineCmd::SetPasteEnabled(enabled) => {
@@ -1332,8 +1729,290 @@ fn run_engine_worker(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn handle_stop_tail(
+    sup: &mut EngineSupervisor,
+    session_in_progress: &mut bool,
+    canceled_sessions: &mut HashSet<u32>,
+    last_draft_at: &mut Option<(u32, Instant)>,
+    last_chunk_at: &mut Option<(u32, Instant)>,
+    last_dictation_end_at: &mut Option<Instant>,
+    delivery_sink: &Arc<dyn DeliverySink>,
+    last_dictation: &LastDictation,
+    telemetry: &Telemetry,
+    on_event: &Arc<dyn Fn(EngineEvent) + Send + Sync>,
+    remove_trailing_period: bool,
+    paste_enabled: bool,
+    clean_transcript: bool,
+    spawned_in_audio_chunk: bool,
+    missing_prefix: bool,
+    session_id: u32,
+    total_samples: u64,
+    crc32: u32,
+    coalesced_prefix: &[Vec<f32>],
+    coalesced_audio_chunks: usize,
+    tail: &[f32],
+    full_16k: &[f32],
+    canceled: Arc<AtomicBool>,
+    stopped_at: Instant,
+    audio_finalize_ms: f64,
+    audio_seconds: f64,
+    dropped_frames: u64,
+) {
+    *session_in_progress = false;
+    if canceled_sessions.remove(&session_id) || canceled.load(Ordering::Acquire) {
+        let reaped = sup.cancel_warm_session(session_id);
+        on_event(EngineEvent::SessionCanceled {
+            session_id,
+            engine_reaped: reaped,
+        });
+        return;
+    }
+
+    // Ensure engine is ready (handles cold start or crash during recording).
+    let spawned_in_stop = match sup.ensure_loaded(&canceled) {
+        Ok(Some(SpawnOutcome::Ready(tel))) => {
+            emit_model_load(telemetry, Some(session_id), sup.cfg.sandbox, tel);
+            on_event(EngineEvent::Loaded {
+                load_ms: tel.load_ms,
+            });
+            true
+        }
+        Ok(Some(SpawnOutcome::Canceled)) => {
+            canceled_sessions.insert(session_id);
+            prune_canceled_sessions(canceled_sessions, session_id);
+            on_event(EngineEvent::SessionCanceled {
+                session_id,
+                engine_reaped: true,
+            });
+            return;
+        }
+        Ok(None) => false,
+        Err(err) => {
+            telemetry.emit(
+                Some(session_id),
+                "dictation",
+                serde_json::json!({
+                    "outcome": "failed",
+                    "phase": "transcription",
+                    "error": format!("{err:#}"),
+                }),
+            );
+            on_event(EngineEvent::SessionFailed {
+                session_id,
+                error: format!("{err:#}"),
+            });
+            return;
+        }
+    };
+    let freshly_spawned = spawned_in_audio_chunk || spawned_in_stop;
+    let send_full_directly = spawned_in_stop || missing_prefix;
+
+    let ipc_start = Instant::now();
+    let audio_to_engine_queue_ms = (ipc_start
+        .saturating_duration_since(stopped_at)
+        .as_secs_f64()
+        * 1000.0
+        - audio_finalize_ms)
+        .max(0.0);
+    let gap_since_last_draft_ms = last_draft_at
+        .filter(|(sid, _)| *sid == session_id)
+        .map(|(_, at)| ipc_start.saturating_duration_since(at).as_secs_f64() * 1000.0);
+    let gap_since_last_chunk_ms = last_chunk_at
+        .filter(|(sid, _)| *sid == session_id)
+        .map(|(_, at)| ipc_start.saturating_duration_since(at).as_secs_f64() * 1000.0);
+    let time_since_last_dictation_ms = last_dictation_end_at
+        .map(|at| ipc_start.saturating_duration_since(at).as_secs_f64() * 1000.0);
+
+    let finish_res = execute_stop_tail(
+        sup,
+        session_id,
+        total_samples,
+        crc32,
+        coalesced_prefix,
+        tail,
+        full_16k,
+        send_full_directly,
+        clean_transcript,
+        &canceled,
+    );
+
+    match finish_res {
+        Ok(StopTailResult::Canceled) => {
+            // In-flight `StopTail` was canceled: confirm reap (`Fast.tla`).
+            let reaped = sup.force_reap();
+            canceled_sessions.insert(session_id);
+            prune_canceled_sessions(canceled_sessions, session_id);
+            telemetry.emit(
+                Some(session_id),
+                "dictation",
+                serde_json::json!({
+                    "outcome": "canceled",
+                    "phase": "transcription",
+                    "engine_reaped": reaped,
+                }),
+            );
+            on_event(EngineEvent::SessionCanceled {
+                session_id,
+                engine_reaped: reaped,
+            });
+        }
+        Ok(StopTailResult::Final {
+            text,
+            metrics,
+            need_full_fallback,
+        }) => {
+            let ipc_and_engine_ms = ipc_start.elapsed().as_secs_f64() * 1000.0;
+
+            // ---- DIRECT-FROM-WORKER DELIVERY (ZERO UI RUNLOOP BOUNCE) ----
+            let delivery_start = Instant::now();
+            let delivery_res = deliver_transcript_timed(
+                &text,
+                remove_trailing_period,
+                paste_enabled,
+                &canceled,
+                delivery_sink.as_ref(),
+                last_dictation,
+            );
+            let delivery_ms = delivery_start.elapsed().as_secs_f64() * 1000.0;
+            let stop_to_dispatch_ms = stopped_at.elapsed().as_secs_f64() * 1000.0;
+            *last_dictation_end_at = Some(Instant::now());
+
+            // ---- ONLY AFTER DISPATCH: NOTIFY UI + BACKGROUND TELEMETRY ----
+            match delivery_res {
+                Ok(report) => {
+                    let outcome = report.outcome;
+                    on_event(EngineEvent::Delivered {
+                        session_id,
+                        outcome,
+                        stop_to_dispatch_ms,
+                        audio_finalize_ms,
+                        ipc_and_engine_ms,
+                        delivery_ms,
+                        metrics,
+                    });
+                    let delivered_ok = matches!(
+                        outcome,
+                        DeliveryOutcome::Pasted
+                            | DeliveryOutcome::CopiedOnly
+                            | DeliveryOutcome::CopiedAccessibilityMissing
+                    );
+                    let tail_samples_16k: usize =
+                        coalesced_prefix.iter().map(Vec::len).sum::<usize>() + tail.len();
+                    let ipc_overhead_ms =
+                        (ipc_and_engine_ms - f64::from(metrics.total_engine_ms)).max(0.0);
+                    let mut fields = serde_json::json!({
+                        "dictation": session_id,
+                        "speech_profile": crate::model_store::PROFILE_NAME,
+                        "clean_transcript": clean_transcript,
+                        "success": delivered_ok,
+                        "reused_model": !freshly_spawned,
+                        "outcome": outcome.as_str(),
+                        "delivery_target": outcome.target_str(),
+                        "stop_to_dispatch_ms": stop_to_dispatch_ms,
+                        "audio_finalize_ms": audio_finalize_ms,
+                        "audio_to_engine_queue_ms": audio_to_engine_queue_ms,
+                        "ipc_and_engine_ms": ipc_and_engine_ms,
+                        "ipc_overhead_ms": ipc_overhead_ms,
+                        "delivery_ms": delivery_ms,
+                        "clipboard_ms": report.clipboard_ms,
+                        "paste_ms": report.paste_ms,
+                        "audio_seconds": audio_seconds,
+                        "dropped_frames": dropped_frames,
+                        "decision": metrics.decision().as_str(),
+                        "streamed": metrics.streamed != 0,
+                        "encode_ms": metrics.encode_ms,
+                        "ctc_ms": metrics.ctc_ms,
+                        "score_ms": metrics.score_ms,
+                        "pending_ms": metrics.pending_ms,
+                        "total_engine_ms": metrics.total_engine_ms,
+                        "preview_work_ms": metrics.preview_work_ms,
+                        "pulse_updates": metrics.pulse_updates,
+                        "commit_updates": metrics.commit_updates,
+                        "phys_footprint_mb": metrics.phys_footprint_mb,
+                        "output_tokens": metrics.output_tokens,
+                        "total_samples_16k": metrics.total_samples_16k,
+                        "tail_samples_16k": tail_samples_16k,
+                        "need_full_fallback": need_full_fallback,
+                        "coalesced_audio_chunks": coalesced_audio_chunks,
+                    });
+                    if let Some(obj) = fields.as_object_mut() {
+                        if let Some(gap) = gap_since_last_draft_ms {
+                            obj.insert("gap_since_last_draft_ms".into(), gap.into());
+                        }
+                        if let Some(gap) = gap_since_last_chunk_ms {
+                            obj.insert("gap_since_last_chunk_ms".into(), gap.into());
+                        }
+                        if let Some(gap) = time_since_last_dictation_ms {
+                            obj.insert("time_since_last_dictation_ms".into(), gap.into());
+                        }
+                    }
+                    telemetry.emit(Some(session_id), "delivery", fields);
+                    telemetry.emit(
+                        Some(session_id),
+                        "dictation",
+                        serde_json::json!({
+                            "dictation": session_id,
+                            "speech_profile": crate::model_store::PROFILE_NAME,
+                            "clean_transcript": clean_transcript,
+                            "outcome": if delivered_ok {
+                                "delivered"
+                            } else if outcome == DeliveryOutcome::Empty {
+                                "empty"
+                            } else {
+                                "canceled"
+                            },
+                            "phase": "delivery",
+                            "audio_seconds": audio_seconds,
+                            "stop_to_dispatch_ms": stop_to_dispatch_ms,
+                            "decision": metrics.decision().as_str(),
+                        }),
+                    );
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    on_event(EngineEvent::SessionFailed {
+                        session_id,
+                        error: msg.clone(),
+                    });
+                    telemetry.emit(
+                        Some(session_id),
+                        "dictation",
+                        serde_json::json!({
+                            "outcome": "failed",
+                            "phase": "delivery",
+                            "error": msg,
+                        }),
+                    );
+                }
+            }
+        }
+        Err(err) => {
+            let _ = sup.force_reap();
+            let msg = format!("{err:#}");
+            on_event(EngineEvent::SessionFailed {
+                session_id,
+                error: msg.clone(),
+            });
+            telemetry.emit(
+                Some(session_id),
+                "dictation",
+                serde_json::json!({
+                    "outcome": "failed",
+                    "phase": "transcription",
+                    "error": msg,
+                }),
+            );
+        }
+    }
+}
+
 enum StopTailResult {
-    Final { text: String, metrics: FinalMetrics },
+    Final {
+        text: String,
+        metrics: FinalMetrics,
+        need_full_fallback: bool,
+    },
     Canceled,
 }
 
@@ -1343,6 +2022,7 @@ fn execute_stop_tail(
     session_id: u32,
     total_samples: u64,
     crc32: u32,
+    coalesced_prefix: &[Vec<f32>],
     tail: &[f32],
     full_16k: &[f32],
     send_full_directly: bool,
@@ -1359,25 +2039,58 @@ fn execute_stop_tail(
     let flags = if clean_transcript { FLAG_CLEAN_MODE } else { 0 };
 
     if send_full_directly {
-        let payload = encode_stop_tail(full_16k.len() as u64, crc32, full_16k);
-        let mut writer = BufWriter::new(&mut live.stream);
-        write_frame(&mut writer, Op::FullAudio, flags, session_id, &payload)?;
-        writer.flush()?;
+        write_stop_tail_slices_frame(
+            &mut live.stream,
+            Op::FullAudio,
+            flags,
+            session_id,
+            full_16k.len() as u64,
+            crc32,
+            &[full_16k],
+        )?;
+    } else if coalesced_prefix.is_empty() {
+        write_stop_tail_slices_frame(
+            &mut live.stream,
+            Op::StopTail,
+            flags,
+            session_id,
+            total_samples,
+            crc32,
+            &[tail],
+        )?;
     } else {
-        let payload = encode_stop_tail(total_samples, crc32, tail);
-        let mut writer = BufWriter::new(&mut live.stream);
-        write_frame(&mut writer, Op::StopTail, flags, session_id, &payload)?;
-        writer.flush()?;
+        let mut slices: Vec<&[f32]> = Vec::with_capacity(coalesced_prefix.len() + 1);
+        for chunk in coalesced_prefix {
+            slices.push(chunk.as_slice());
+        }
+        if !tail.is_empty() {
+            slices.push(tail);
+        }
+        write_stop_tail_slices_frame(
+            &mut live.stream,
+            Op::StopTail,
+            flags,
+            session_id,
+            total_samples,
+            crc32,
+            &slices,
+        )?;
     }
 
     let deadline = Instant::now() + FINAL_TIMEOUT;
     let fd = live.stream.as_raw_fd();
+    let mut need_full_fallback = false;
     loop {
-        match poll_fd_or_cancel(fd, &sup.wake, canceled, &sup.shutting_down, deadline)? {
+        let ready = if live.reader.has_buffered() {
+            PollResult::Readable
+        } else {
+            poll_fd_or_cancel(fd, &sup.wake, canceled, &sup.shutting_down, deadline)?
+        };
+        match ready {
             PollResult::Canceled => return Ok(StopTailResult::Canceled),
             PollResult::TimedOut => bail!("twin-engine timed out waiting for FinalText"),
             PollResult::Readable => {
-                let frame = read_frame(&mut live.stream)?;
+                let frame = live.reader.read_frame(&mut live.stream)?;
                 if frame.session_id != session_id && frame.op != Op::Error {
                     continue;
                 }
@@ -1388,22 +2101,27 @@ fn execute_stop_tail(
                         if canceled.load(Ordering::Acquire) {
                             return Ok(StopTailResult::Canceled);
                         }
-                        let full_payload = encode_stop_tail(full_16k.len() as u64, crc32, full_16k);
-                        write_frame(
+                        need_full_fallback = true;
+                        write_stop_tail_slices_frame(
                             &mut live.stream,
                             Op::FullAudio,
                             flags,
                             session_id,
-                            &full_payload,
+                            full_16k.len() as u64,
+                            crc32,
+                            &[full_16k],
                         )?;
-                        live.stream.flush()?;
                     }
                     Op::FinalText => {
                         let (text, metrics) = decode_final_text(&frame.payload)?;
                         if canceled.load(Ordering::Acquire) {
                             return Ok(StopTailResult::Canceled);
                         }
-                        return Ok(StopTailResult::Final { text, metrics });
+                        return Ok(StopTailResult::Final {
+                            text,
+                            metrics,
+                            need_full_fallback,
+                        });
                     }
                     Op::Error => {
                         let msg = String::from_utf8_lossy(&frame.payload);
@@ -1508,5 +2226,60 @@ mod tests {
         assert!(
             validated_python_override(Some(std::ffi::OsStr::new("/usr/bin/python3"))).is_some()
         );
+    }
+
+    #[test]
+    fn python_cache_hits_on_matching_lock_and_invalidates_on_lock_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine_dir = tmp.path().join("engine");
+        let venv_bin = tmp.path().join("venv/bin");
+        fs::create_dir_all(&engine_dir).unwrap();
+        fs::create_dir_all(&venv_bin).unwrap();
+
+        let run_sh = engine_dir.join("run-engine.sh");
+        let script_py = engine_dir.join("twin-engine.py");
+        let lock_file = engine_dir.join("twin-engine.py.lock");
+        let fake_py = venv_bin.join("python3");
+        let cache_file = tmp.path().join("run/engine-python-cache.json");
+
+        fs::write(&run_sh, "#!/bin/bash\n").unwrap();
+        fs::write(&script_py, "# script\n").unwrap();
+        fs::write(&lock_file, "version = 1\n# lock-a\n").unwrap();
+        fs::write(tmp.path().join("venv/pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        fs::write(&fake_py, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&fake_py, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let key_a = lock_cache_key(&script_py, &lock_file).unwrap();
+        write_python_cache_file(
+            &cache_file,
+            &PythonCacheEntry {
+                lock_key: key_a.clone(),
+                python_path: fake_py.clone(),
+            },
+        );
+        let mode = fs::metadata(&cache_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "python cache file must be owner-only 0600");
+
+        // Persistent disk cache hit (only if NEMO_TWIN_PYTHON is unset in test env).
+        if std::env::var_os("NEMO_TWIN_PYTHON").is_none() {
+            let disk_hit = resolve_locked_engine_python(&run_sh, Some(&cache_file), None, None);
+            assert!(disk_hit.cache_hit);
+            assert!(disk_hit.from_cache);
+            assert_eq!(disk_hit.path.as_deref(), Some(fake_py.as_path()));
+
+            // In-memory cache hit succeeds even when disk cache file is removed.
+            fs::remove_file(&cache_file).unwrap();
+            let mem_entry = (key_a.clone(), fake_py.clone());
+            let mem_hit =
+                resolve_locked_engine_python(&run_sh, Some(&cache_file), None, Some(&mem_entry));
+            assert!(mem_hit.cache_hit);
+            assert!(mem_hit.from_cache);
+            assert_eq!(mem_hit.path.as_deref(), Some(fake_py.as_path()));
+
+            // Changing lockfile content changes key so stale cache entry no longer matches.
+            fs::write(&lock_file, "version = 1\n# lock-b\n").unwrap();
+            let key_b = lock_cache_key(&script_py, &lock_file).unwrap();
+            assert_ne!(key_a, key_b);
+        }
     }
 }

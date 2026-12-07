@@ -2001,3 +2001,247 @@ srv.close()
         String::from_utf8_lossy(&result.stderr)
     );
 }
+
+#[test]
+fn coalesces_stale_audio_chunks_into_stop_tail_and_emits_forensics_telemetry() {
+    let (_tmp, script, model_dir) = create_mock_fixture();
+    let log_path = _tmp.path().join("NemoTwin/forensics.log");
+    let telemetry = Telemetry::start(Some(&log_path), false, Some("deadbeef1234".into())).unwrap();
+
+    let sink = Arc::new(DryRunDeliverySink::new(true));
+    let last = LastDictation::default();
+    let (ev_tx, ev_rx) = mpsc::channel::<EngineEvent>();
+
+    let mut engine = EngineWorker::spawn(
+        base_cfg(
+            &script,
+            &model_dir,
+            false,
+            vec![(
+                "MOCK_FINAL_TEXT".into(),
+                "Secret cedar horizon phrase.".into(),
+            )],
+            Duration::from_secs(60),
+        ),
+        Arc::clone(&sink) as Arc<dyn DeliverySink>,
+        last,
+        telemetry.clone(),
+        Arc::new(move |ev| {
+            let _ = ev_tx.send(ev);
+        }),
+    )
+    .unwrap();
+    let ehandle = engine.handle();
+    let canceled = Arc::new(AtomicBool::new(false));
+
+    // Preload warm engine first so cold-load latency doesn't mask coalescing.
+    ehandle.send(EngineCmd::Prepare {
+        session_id: Some(1),
+        canceled: Arc::clone(&canceled),
+    });
+    assert!(matches!(
+        ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        EngineEvent::Loaded { .. }
+    ));
+
+    // Stream 0.5 s @ 16 kHz (`8_000` samples) across two initial chunks so a live DraftEvent
+    // arrives and the session crosses the 450 ms fold threshold, then burst two stale trailing
+    // chunks + StopTail back-to-back so EngineWorker folds them directly into StopTail via
+    // vectored writev with exact CRC32 (zero NeedFull).
+    let pcm: Vec<f32> = (0..12_000)
+        .map(|i| ((i as f32) * 0.01).sin() * 0.2)
+        .collect();
+    let mut crc = twin_protocol::Crc32::new();
+    crc.update_f32(&pcm);
+    let digest = crc.finalize();
+
+    ehandle.send(EngineCmd::AudioChunk {
+        session_id: 1,
+        sample_offset: 0,
+        samples: pcm[0..4000].to_vec(),
+        want_draft: true,
+        canceled: Arc::clone(&canceled),
+    });
+    thread::sleep(Duration::from_millis(30));
+    ehandle.send(EngineCmd::AudioChunk {
+        session_id: 1,
+        sample_offset: 4000,
+        samples: pcm[4000..8000].to_vec(),
+        want_draft: true,
+        canceled: Arc::clone(&canceled),
+    });
+    // Chunk 1 drains chunk 0's DraftEvent from the UDS socket.
+    assert!(matches!(
+        ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        EngineEvent::Draft { session_id: 1, .. }
+    ));
+
+    ehandle.send(EngineCmd::AudioChunk {
+        session_id: 1,
+        sample_offset: 8000,
+        samples: pcm[8000..9600].to_vec(),
+        want_draft: true,
+        canceled: Arc::clone(&canceled),
+    });
+    ehandle.send(EngineCmd::AudioChunk {
+        session_id: 1,
+        sample_offset: 9600,
+        samples: pcm[9600..11200].to_vec(),
+        want_draft: true,
+        canceled: Arc::clone(&canceled),
+    });
+    ehandle.send(EngineCmd::StopTail {
+        session_id: 1,
+        total_samples: pcm.len() as u64,
+        crc32: digest,
+        tail: pcm[11200..].to_vec(),
+        full_16k: pcm.clone(),
+        canceled: Arc::clone(&canceled),
+        stopped_at: Instant::now(),
+        audio_finalize_ms: 0.08,
+        audio_seconds: 0.75,
+        dropped_frames: 0,
+    });
+
+    loop {
+        match ev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            EngineEvent::Draft { .. } => {}
+            EngineEvent::Delivered {
+                session_id: 1,
+                outcome,
+                metrics,
+                ..
+            } => {
+                assert_eq!(outcome, DeliveryOutcome::Pasted);
+                assert_eq!(
+                    metrics.streamed, 1,
+                    "coalesced StopTail must keep streamed=1"
+                );
+                break;
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    assert_eq!(sink.pasted(), vec!["Secret cedar horizon phrase"]);
+
+    // Session 2: force cold-load backlog folding by unloading first, then queueing
+    // 0.6s (`9_600 >= 7_200` samples) across 2 AudioChunks + StopTail immediately.
+    // Because cold spawn takes >15 ms, both chunks + StopTail are guaranteed queued
+    // together when READY arrives -> `coalesced_audio_chunks == 2` and `streamed == 1`.
+    ehandle.send(EngineCmd::Unload);
+    assert!(matches!(
+        ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        EngineEvent::Unloaded { .. }
+    ));
+    ehandle.send(EngineCmd::AudioChunk {
+        session_id: 2,
+        sample_offset: 0,
+        samples: pcm[0..4800].to_vec(),
+        want_draft: true,
+        canceled: Arc::clone(&canceled),
+    });
+    ehandle.send(EngineCmd::AudioChunk {
+        session_id: 2,
+        sample_offset: 4800,
+        samples: pcm[4800..9600].to_vec(),
+        want_draft: true,
+        canceled: Arc::clone(&canceled),
+    });
+    ehandle.send(EngineCmd::StopTail {
+        session_id: 2,
+        total_samples: pcm.len() as u64,
+        crc32: digest,
+        tail: pcm[9600..].to_vec(),
+        full_16k: pcm,
+        canceled,
+        stopped_at: Instant::now(),
+        audio_finalize_ms: 0.05,
+        audio_seconds: 0.75,
+        dropped_frames: 0,
+    });
+    loop {
+        match ev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            EngineEvent::Loaded { .. } | EngineEvent::Draft { .. } => {}
+            EngineEvent::Delivered {
+                session_id: 2,
+                outcome,
+                metrics,
+                ..
+            } => {
+                assert_eq!(outcome, DeliveryOutcome::Pasted);
+                assert_eq!(
+                    metrics.streamed, 1,
+                    "folded StopTail must pass CRC with streamed=1"
+                );
+                break;
+            }
+            other => panic!("unexpected event in session 2: {other:?}"),
+        }
+    }
+
+    engine.shutdown();
+    telemetry.flush();
+    telemetry.shutdown();
+
+    let raw = fs::read_to_string(&log_path).unwrap();
+    let lower = raw.to_lowercase();
+    for forbidden in ["secret", "cedar", "horizon", "phrase"] {
+        assert!(!lower.contains(forbidden), "leaked {forbidden:?} into log");
+    }
+
+    let events: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let load_ev = events
+        .iter()
+        .find(|e| e["event"] == "model_load" && e["success"] == true)
+        .expect("missing model_load event");
+    for field in [
+        "load_ms",
+        "python_cache_hit",
+        "python_resolve_ms",
+        "spawn_to_ready_ms",
+        "uds_connect_ms",
+    ] {
+        assert!(
+            load_ev.get(field).is_some(),
+            "missing {field} in model_load: {load_ev}"
+        );
+    }
+
+    let deliv_ev1 = events
+        .iter()
+        .find(|e| e["event"] == "delivery" && e["session_id"] == 1)
+        .expect("missing delivery event for session 1");
+    for field in [
+        "preview_work_ms",
+        "pulse_updates",
+        "commit_updates",
+        "ipc_overhead_ms",
+        "audio_to_engine_queue_ms",
+        "clipboard_ms",
+        "paste_ms",
+        "tail_samples_16k",
+        "need_full_fallback",
+        "coalesced_audio_chunks",
+        "total_samples_16k",
+        "gap_since_last_draft_ms",
+        "gap_since_last_chunk_ms",
+    ] {
+        assert!(
+            deliv_ev1.get(field).is_some(),
+            "missing {field} in delivery: {deliv_ev1}"
+        );
+    }
+    assert_eq!(deliv_ev1["need_full_fallback"], false);
+
+    let deliv_ev2 = events
+        .iter()
+        .find(|e| e["event"] == "delivery" && e["session_id"] == 2)
+        .expect("missing delivery event for session 2");
+    assert_eq!(deliv_ev2["coalesced_audio_chunks"], 2);
+    assert_eq!(deliv_ev2["tail_samples_16k"], 12_000);
+    assert_eq!(deliv_ev2["need_full_fallback"], false);
+    assert!(deliv_ev2.get("time_since_last_dictation_ms").is_some());
+}

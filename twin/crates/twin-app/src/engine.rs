@@ -8,17 +8,49 @@ use crate::sandbox::ENGINE_LOCAL_ONLY_PROFILE;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::{
     fs,
-    io::{BufRead, BufReader, BufWriter, Write},
-    os::unix::{fs::PermissionsExt, net::UnixStream, process::CommandExt},
+    io::{BufRead, BufReader, Write},
+    os::{
+        fd::AsRawFd,
+        unix::{fs::PermissionsExt, net::UnixStream, process::CommandExt},
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
 use twin_protocol::{
-    Crc32, FLAG_CLEAN_MODE, FLAG_WANT_DRAFT, FinalMetrics, Op, decode_draft_event,
-    decode_final_text, encode_audio_chunk, encode_stop_tail, read_frame, write_frame,
+    Crc32, FLAG_CLEAN_MODE, FLAG_WANT_DRAFT, FinalMetrics, FrameReader, Op, decode_draft_event,
+    decode_final_text, write_audio_chunk_frame, write_frame, write_stop_tail_frame,
 };
+
+fn tune_uds_socket(fd: std::os::fd::RawFd) {
+    const UDS_BUF_BYTES: libc::c_int = 256 * 1024;
+    let one: libc::c_int = 1;
+    unsafe {
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            (&UDS_BUF_BYTES as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&UDS_BUF_BYTES as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        #[cfg(target_os = "macos")]
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_NOSIGPIPE,
+            (&one as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
 
 pub struct EngineConfig {
     pub engine_cmd: PathBuf,
@@ -38,6 +70,7 @@ pub struct Engine {
     sock_path: PathBuf,
     child: Option<Child>,
     stream: UnixStream,
+    reader: FrameReader,
     next_session: u32,
     pub load_ms: f64,
 }
@@ -97,6 +130,7 @@ impl Engine {
 
         let stream = UnixStream::connect(&sock_path)
             .with_context(|| format!("connect UDS {}", sock_path.display()))?;
+        tune_uds_socket(stream.as_raw_fd());
         stream.set_read_timeout(Some(Duration::from_secs(120)))?;
         stream.set_write_timeout(Some(Duration::from_secs(30)))?;
 
@@ -106,6 +140,7 @@ impl Engine {
             sock_path,
             child: Some(child),
             stream,
+            reader: FrameReader::new(),
             next_session: 1,
             load_ms,
         })
@@ -128,7 +163,6 @@ impl Engine {
         if samples_16k.is_empty() {
             return Ok(());
         }
-        let payload = encode_audio_chunk(sample_offset, samples_16k);
         let mut flags = 0u8;
         if want_draft {
             flags |= FLAG_WANT_DRAFT;
@@ -136,8 +170,13 @@ impl Engine {
         if clean_mode {
             flags |= FLAG_CLEAN_MODE;
         }
-        write_frame(&mut self.stream, Op::Audio16k, flags, session_id, &payload)?;
-        self.stream.flush()?;
+        write_audio_chunk_frame(
+            &mut self.stream,
+            flags,
+            session_id,
+            sample_offset,
+            samples_16k,
+        )?;
         Ok(())
     }
 
@@ -151,16 +190,19 @@ impl Engine {
         clean_mode: bool,
     ) -> Result<EngineReply> {
         let flags = if clean_mode { FLAG_CLEAN_MODE } else { 0 };
-        let payload = encode_stop_tail(total_samples, crc32, tail_16k);
-        {
-            let mut writer = BufWriter::new(&mut self.stream);
-            write_frame(&mut writer, Op::StopTail, flags, session_id, &payload)?;
-            writer.flush()?;
-        }
+        write_stop_tail_frame(
+            &mut self.stream,
+            Op::StopTail,
+            flags,
+            session_id,
+            total_samples,
+            crc32,
+            tail_16k,
+        )?;
 
         let mut last_draft: Option<String> = None;
         loop {
-            let frame = read_frame(&mut self.stream)?;
+            let frame = self.reader.read_frame(&mut self.stream)?;
             if frame.session_id != session_id && frame.op != Op::Error {
                 // Ignore stale drafts from any prior session.
                 continue;
@@ -172,15 +214,15 @@ impl Engine {
                     }
                 }
                 Op::NeedFull => {
-                    let full_payload = encode_stop_tail(full_16k.len() as u64, crc32, full_16k);
-                    write_frame(
+                    write_stop_tail_frame(
                         &mut self.stream,
                         Op::FullAudio,
                         flags,
                         session_id,
-                        &full_payload,
+                        full_16k.len() as u64,
+                        crc32,
+                        full_16k,
                     )?;
-                    self.stream.flush()?;
                 }
                 Op::FinalText => {
                     let (text, metrics) = decode_final_text(&frame.payload)?;
@@ -210,12 +252,18 @@ impl Engine {
         let flags = if clean_mode { FLAG_CLEAN_MODE } else { 0 };
         let mut crc = Crc32::new();
         crc.update_f32(full_16k);
-        let payload = encode_stop_tail(full_16k.len() as u64, crc.finalize(), full_16k);
-        write_frame(&mut self.stream, Op::FullAudio, flags, session_id, &payload)?;
-        self.stream.flush()?;
+        write_stop_tail_frame(
+            &mut self.stream,
+            Op::FullAudio,
+            flags,
+            session_id,
+            full_16k.len() as u64,
+            crc.finalize(),
+            full_16k,
+        )?;
 
         loop {
-            let frame = read_frame(&mut self.stream)?;
+            let frame = self.reader.read_frame(&mut self.stream)?;
             match frame.op {
                 Op::FinalText => {
                     let (text, metrics) = decode_final_text(&frame.payload)?;

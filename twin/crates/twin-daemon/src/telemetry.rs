@@ -120,6 +120,7 @@ fn run_writer(
     pid: u32,
     build: Option<String>,
 ) {
+    crate::set_thread_qos_utility();
     let mut stderr = mirror_stderr.then(|| BufWriter::new(io::stderr()));
     let mut line_buf: Vec<u8> = Vec::with_capacity(512);
 
