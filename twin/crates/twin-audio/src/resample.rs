@@ -8,14 +8,7 @@ use anyhow::{Result, ensure};
 
 #[link(name = "Accelerate", kind = "framework")]
 unsafe extern "C" {
-    fn vDSP_dotprD(
-        a: *const f64,
-        ia: isize,
-        b: *const f64,
-        ib: isize,
-        c: *mut f64,
-        n: usize,
-    );
+    fn vDSP_dotprD(a: *const f64, ia: isize, b: *const f64, ib: isize, c: *mut f64, n: usize);
 }
 
 #[inline]
@@ -79,7 +72,9 @@ impl StreamingResampler {
                 peak_abs: 0.0,
                 finished: false,
             }),
-            other => anyhow::bail!("unsupported input sample rate {other} Hz (expected 48000 or 16000)"),
+            other => {
+                anyhow::bail!("unsupported input sample rate {other} Hz (expected 48000 or 16000)")
+            }
         }
     }
 
@@ -124,11 +119,7 @@ impl StreamingResampler {
         if samples.is_empty() {
             return Ok(());
         }
-        self.push_iter(
-            samples.len(),
-            samples.iter().map(|&s| f64::from(s)),
-            out,
-        )
+        self.push_iter(samples.len(), samples.iter().map(|&s| f64::from(s)), out)
     }
 
     /// Push raw PCM16 samples scaled by `scale` (32768.0 for Recording, 32767.0 for CapturedWav)
@@ -199,7 +190,8 @@ impl StreamingResampler {
                     if max_k >= *next_out {
                         out.reserve(max_k - *next_out + 1);
                         while *next_out <= max_k {
-                            let start = (*next_out * DOWNSAMPLE) as isize - HALO as isize - *buf_origin;
+                            let start =
+                                (*next_out * DOWNSAMPLE) as isize - HALO as isize - *buf_origin;
                             let idx = start as usize;
                             out.push(dot_385(&buf[idx..idx + CAPTURE_TAPS.len()]));
                             *next_out += 1;
@@ -392,7 +384,10 @@ mod tests {
     #[test]
     fn push_f32_matches_push_i16_bit_for_bit_at_48k() {
         let pcm = synthetic_48k(48_000 + 211);
-        let f32_samples: Vec<f32> = pcm.iter().map(|&s| (f64::from(s) / 32_768.0) as f32).collect();
+        let f32_samples: Vec<f32> = pcm
+            .iter()
+            .map(|&s| (f64::from(s) / 32_768.0) as f32)
+            .collect();
 
         let mut r_i16 = StreamingResampler::new(48_000).unwrap();
         let mut out_i16 = Vec::new();

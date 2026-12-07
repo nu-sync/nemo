@@ -24,8 +24,10 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSAccessibility",
     "NSAccessibilityProtocols",
+    "NSAlert",
     "NSApplication",
     "NSBezierPath",
+    "NSBox",
     "NSButton",
     "NSButtonCell",
     "NSCell",
@@ -34,10 +36,15 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSEvent",
     "NSFont",
     "NSGraphics",
+    "NSImageView",
     "NSPanel",
     "NSPasteboard",
+    "NSPopUpButton",
+    "NSProgressIndicator",
     "NSRunningApplication",
     "NSScreen",
+    "NSSegmentedControl",
+    "NSSound",
     "NSText",
     "NSTextField",
     "NSView",
@@ -46,6 +53,11 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "block2",
     "objc2-core-foundation",
 ] }
+objc2-av-foundation = { version = "0.3", default-features = false, features = [
+    "AVCaptureDevice",
+    "AVMediaFormat",
+    "block2",
+] }
 objc2-core-audio = { version = "0.3", default-features = false, features = [
     "AudioHardware",
     "block2",
@@ -53,18 +65,37 @@ objc2-core-audio = { version = "0.3", default-features = false, features = [
 ] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = [
     "CFArray",
+    "CFDictionary",
+    "CFNumber",
     "CFString",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
+    "NSArray",
+    "NSBundle",
+    "NSData",
     "NSGeometry",
     "NSObject",
     "NSString",
+    "NSURL",
+] }
+objc2-service-management = { version = "0.3", default-features = false, features = [
+    "std",
+    "objc2",
+    "objc2-foundation",
+    "SMAppService",
+] }
+plist = "1"
+reqwest = { version = "0.13", default-features = false, features = [
+    "blocking",
+    "json",
+    "native-tls-no-alpn",
 ] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tao = "0.37"
 tempfile = "3"
+toml = "0.9"
 tray-icon = "0.26"
 twin-audio = { path = "../twin-audio" }
 twin-protocol = { path = "../twin-protocol" }

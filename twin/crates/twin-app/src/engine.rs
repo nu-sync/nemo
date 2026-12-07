@@ -9,11 +9,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::{
     fs,
     io::{BufRead, BufReader, BufWriter, Write},
-    os::unix::{
-        fs::PermissionsExt,
-        net::UnixStream,
-        process::CommandExt,
-    },
+    os::unix::{fs::PermissionsExt, net::UnixStream, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -166,7 +162,13 @@ impl Engine {
                 }
                 Op::NeedFull => {
                     let full_payload = encode_stop_tail(full_16k.len() as u64, crc32, full_16k);
-                    write_frame(&mut self.stream, Op::FullAudio, 0, session_id, &full_payload)?;
+                    write_frame(
+                        &mut self.stream,
+                        Op::FullAudio,
+                        0,
+                        session_id,
+                        &full_payload,
+                    )?;
                     self.stream.flush()?;
                 }
                 Op::FinalText => {
@@ -260,7 +262,11 @@ fn reap_child(child: &mut Child) -> Option<std::process::ExitStatus> {
 }
 
 pub fn check_model_dir(dir: &Path) -> Result<()> {
-    ensure!(dir.is_dir(), "model directory does not exist: {}", dir.display());
+    ensure!(
+        dir.is_dir(),
+        "model directory does not exist: {}",
+        dir.display()
+    );
     ensure!(
         dir.join("config.json").is_file(),
         "missing config.json in {}",

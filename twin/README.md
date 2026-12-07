@@ -13,13 +13,16 @@ Clean-room greenfield rewrite of Nemo anchored on PR #65's 4-bit in-place Nemotr
   - Fused Metal kernels: `_ROWS4_FUSED` (in-place 4-bit + ReLU² epilogue), `twin_invert_order`, `twin_moe_combine`, direct BF16 `twin_suffix_scan_bf16`, `whole_from_instructions()` for <1 s clips, and verified MTP `k=2` Stop decode.
 - `bench/compare-twins.py`: Paired A/B harness comparing installed `~/Applications/Nemo.app` (v1) vs `twin/target/release/nemo-twin` (v2) on the shared read-only `cf036bb` checkpoint with paired bootstrap 95% CIs, `libIOReport` SoC GPU+DRAM Joules, `phys_footprint` memory checks, and hashed-only privacy mode for retained recordings.
 
-## Architecture (Milestone 1 — Live Dictation Daemon)
-- `crates/twin-daemon` (`nemo-twin-daemon`): Lean macOS menu bar live dictation daemon (`com.nemo.twin`, isolated data in `~/Library/Application Support/NemoTwin`, read-only shared `cf036bb` model store):
+## Architecture (Milestone 1 & 2 — Live Daily-Driver Daemon & Packaging)
+- `crates/twin-daemon` (`nemo-twin-daemon`): Lean macOS menu bar live dictation daemon & CLI supporting both side-by-side Twin (`com.nemo.twin`, `~/Library/Application Support/NemoTwin`) and promoted official Nemo (`computer.nemo.dictate`, `~/Library/Application Support/Nemo`) identities:
   - Lock-free CoreAudio (`cpal`) -> SPSC ring (`twin-audio::spsc`) -> persistent `twin-audio-worker` (20 ms drain, 48→16 kHz vDSP FIR, peak silence & incremental CRC-32, 50 ms `AUDIO_16K` deltas, off-critical-path stream teardown).
   - Event-driven CoreAudio HAL device listener (`AudioObjectAddPropertyListenerBlock` on `kAudioObjectSystemObject`), zero polling loops.
   - Zero-idle-wakeup Right Option hotkey (`FlagsChanged` only while idle; dynamic chord/Escape monitors only while held or active).
   - Persistent single-helper `twin-engine-worker` (`Fast.tla` `helpers <= 1`, confirmed `killpg(SIGKILL)` + `wait()`, `Offline.tla` fail-closed Seatbelt `local-only.sb`, self-pipe `poll(2)` cancel wakeup, idle auto-unload) with direct-from-worker `NSPasteboard` + `CGEventPost(Cmd+V)` delivery (zero UI runloop bounce, zero ephemeral thread spawns) and background buffered JSON telemetry (`twin-telemetry`).
-  - Minimal diffed menu bar (`Nemo Twin`) + non-activating floating overlay panel (`OverlayController`), `--dry-run-delivery`, and mock-UDS end-to-end integration tests.
+  - Constrained `Offline.tla` model download helper (`download-worker` + `download_only` Seatbelt sandbox denying `device-microphone`, `process-exec`, and non-model file reads; pinned 25-file `cf036bb` SHA-256 manifest + HTTPS HuggingFace/XetHub host allowlist + confirmed retirement before inference).
+  - Owner-only `0600` Unix control socket (`control.sock` + `daemon.lock` single-instance `flock`) with full CLI control (`identity`, `status [--json]`, `readiness`, `permissions`, `start`, `stop`, `cancel`, `copy-last`, `warm`, `unload`, `settings`, `setup`, `quit`, `config`, `transcribe [--json]`, `model <status|verify|download>`).
+  - Persistent atomic `0600` `settings.json` (with lenient v1 `config.toml` fallback), native AppKit **Settings** & **Setup & Repair** panes (`nemo-design-system` shared geometry), off-critical-path sound cues (`SoundPlayer`), and `SMAppService` launch-on-startup integration.
+- `crates/twin-packager` (`nemo-twin-packager`): Builds and signs self-contained `NemoTwin.app` (`--mode twin`) or official `Nemo.app` (`--mode official`) bundles containing the release binary, bundled `twin-engine/` + `local-only.sb`, licenses, pinned `model-manifest.json`, and `install-receipt.json`, verified via `codesign --verify --deep --strict`.
 
 ## Offline Setup & Verification
 Sync the pinned Python 3.12 + MLX environment offline (zero network access; `engine/run-engine.sh` runs under `/usr/bin/sandbox-exec -f twin/local-only.sb`):

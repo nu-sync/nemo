@@ -493,9 +493,16 @@ fn end_to_end_spsc_resample_uds_drafts_direct_worker_delivery_and_telemetry() {
         }
     }
 
-    assert!(delivered.is_some(), "did not receive EngineEvent::Delivered");
+    assert!(
+        delivered.is_some(),
+        "did not receive EngineEvent::Delivered"
+    );
     assert!(saw_draft, "expected live DraftEvent during streaming");
-    assert_eq!(ehandle.active_helpers(), 1, "helpers must equal 1 while warm");
+    assert_eq!(
+        ehandle.active_helpers(),
+        1,
+        "helpers must equal 1 while warm"
+    );
 
     // Verify exact formatted final text was copied & pasted ONCE (drafts NEVER pasted!).
     assert_eq!(
@@ -527,8 +534,14 @@ fn end_to_end_spsc_resample_uds_drafts_direct_worker_delivery_and_telemetry() {
     let log_mode = fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
     assert_eq!(log_mode, 0o600);
     let log_text = fs::read_to_string(&log_path).unwrap();
-    assert!(!log_text.contains("Thursday"), "transcript leaked into telemetry!");
-    assert!(!log_text.contains("Draft rev"), "draft leaked into telemetry!");
+    assert!(
+        !log_text.contains("Thursday"),
+        "transcript leaked into telemetry!"
+    );
+    assert!(
+        !log_text.contains("Draft rev"),
+        "draft leaked into telemetry!"
+    );
     assert!(log_text.contains("\"event\":\"delivery\""));
     assert!(log_text.contains("\"stop_to_dispatch_ms\""));
 
@@ -538,7 +551,10 @@ fn end_to_end_spsc_resample_uds_drafts_direct_worker_delivery_and_telemetry() {
     engine.shutdown();
     telemetry.shutdown();
     assert_eq!(ehandle.active_helpers(), 0);
-    assert!(wait_until_dead(pid), "engine child was not reaped on shutdown");
+    assert!(
+        wait_until_dead(pid),
+        "engine child was not reaped on shutdown"
+    );
 }
 
 #[test]
@@ -815,7 +831,10 @@ fn cancel_during_recording_retains_warm_engine_and_only_delivers_next_session() 
                 session_id: 1,
                 engine_reaped,
             } => {
-                assert!(!engine_reaped, "warm engine should stay loaded on recording cancel");
+                assert!(
+                    !engine_reaped,
+                    "warm engine should stay loaded on recording cancel"
+                );
                 break;
             }
             EngineEvent::Draft { .. } => {}
@@ -940,10 +959,20 @@ fn cancel_during_slow_stop_tail_reaps_helper_immediately_and_vetoes_paste() {
         cancel_ms < 1000,
         "cancel waited too long ({cancel_ms} ms); self-pipe wakeup failed"
     );
-    assert_eq!(ehandle.active_helpers(), 0, "Fast.tla NoPrematureIdle violated");
+    assert_eq!(
+        ehandle.active_helpers(),
+        0,
+        "Fast.tla NoPrematureIdle violated"
+    );
     assert!(wait_until_dead(pid), "reaped helper PID still alive");
-    assert!(sink.copied().is_empty(), "NoCanceledPaste violated (copied)");
-    assert!(sink.pasted().is_empty(), "NoCanceledPaste violated (pasted)");
+    assert!(
+        sink.copied().is_empty(),
+        "NoCanceledPaste violated (copied)"
+    );
+    assert!(
+        sink.pasted().is_empty(),
+        "NoCanceledPaste violated (pasted)"
+    );
 
     audio.shutdown();
     engine.shutdown();
@@ -1195,7 +1224,10 @@ fn shutdown_during_cold_preload_interrupts_and_reaps_immediately() {
         "shutdown hung waiting for cold preload READY"
     );
     assert_eq!(ehandle.active_helpers(), 0);
-    assert!(wait_until_dead(pid), "cold-preload child not reaped on shutdown");
+    assert!(
+        wait_until_dead(pid),
+        "cold-preload child not reaped on shutdown"
+    );
 }
 
 #[test]
@@ -1268,7 +1300,11 @@ fn cli_identity_outputs_isolated_twin_bundle_json() {
         .arg("--identity")
         .output()
         .expect("run nemo-twin-daemon --identity");
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json["bundle_id"], "com.nemo.twin");
     assert_eq!(json["app"], "Nemo Twin");
