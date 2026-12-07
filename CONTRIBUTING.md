@@ -1,6 +1,6 @@
 # Contributing to Nemo
 
-Nemo targets Apple Silicon Macs running macOS 26 or newer. Install Rust, Homebrew, and Xcode Command Line Tools before working on the app.
+Nemo targets Apple Silicon Macs running macOS 26 or newer. Install Rust, Homebrew, `uv` (`brew install uv`), and Xcode Command Line Tools before working on the app.
 
 ## Build and check
 
@@ -12,9 +12,9 @@ cargo xtask build
 cargo xtask package
 ```
 
-`check` runs formatting, Clippy with warnings denied, and workspace tests without model weights, microphone access, or audio playback. Packaging needs the pinned native runtime; use `cargo xtask runtime` to build it.
+`check` runs formatting, Clippy with warnings denied, and workspace tests without model weights, microphone access, or audio playback. `package` bundles the release daemon together with the locked speech engine (`twin/engine/`) into a signed `dist/Nemo.app`.
 
-Use `cargo xtask install` to update your local app. It preserves the signing-identity guard, refuses to interrupt active dictation, and retains the previous bundle. Set both `NEMO_DATA_DIR` and `NEMO_APP_PATH` to temporary absolute paths for isolated installation tests.
+Use `cargo xtask setup` on a fresh checkout to sync the locked Python runtime, download the pinned speech model, and install `~/Applications/Nemo.app`. Use `cargo xtask install` to update your local app without re-downloading the model. It syncs the locked runtime if needed, preserves the signing-identity guard, refuses to interrupt active dictation, and retains the previous bundle. Set both `NEMO_DATA_DIR` and `NEMO_APP_PATH` to temporary absolute paths for isolated installation tests.
 
 ## Make a change
 

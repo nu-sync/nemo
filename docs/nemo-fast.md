@@ -1,13 +1,12 @@
 # Nemo Fast
 
-Nemo Fast is the preferred engine for a new installation. The Rust app
-handles the shortcut, microphone, permissions and delivery. The packaged
-[Python engine](../scripts/nemo_fast) owns the model and decides when to
-compute each preview. The app contains its source, launcher and locked
-dependencies manifest. Setup fetches the interpreter, dependencies and
-model assets. A separate application or source checkout is unnecessary.
-
-![Nemo Fast selected in Dictation settings](nemo-fast-settings.png)
+Nemo Fast is Nemo’s built-in streaming speech engine. The Rust app
+handles the shortcut, microphone, permissions and delivery. The bundled
+[Python engine](../twin/engine) runs offline inside a Seatbelt sandbox, owns
+the 4-bit Nemotron model and computes live drafts while you speak. The app
+bundle contains its source, launcher and locked dependencies manifest.
+`cargo xtask setup` prepares the interpreter, dependencies, model assets and
+`~/Applications/Nemo.app`.
 
 [Watch a live dictation](images/live-dictation.mp4) or read about [the draft, timer and recording limits](live-preview.md).
 
@@ -15,12 +14,14 @@ See [quiet previews](quiet-previews.md) for the experimental pause scheduler and
 
 [Why we deferred Silero and lower preview thresholds](preview-detection.md) covers the speech, noise and latency comparisons.
 
-## Switch an existing installation
+## Upgrading from an earlier multi-backend release
 
-Update Nemo first. Existing MLX Audio, Rust/Metal and built-in selections
-survive an upgrade. To try Fast, install uv and run these commands with
-the updated launcher. For a prebuilt app, substitute its executable at
-`~/Applications/Nemo.app/Contents/MacOS/nemo` for `nemo`.
+Current installations run Nemo Fast directly with no backend switcher needed.
+To upgrade an earlier installation, follow [Upgrade Nemo](upgrading.md); Nemo
+preserves compatible settings and reuses existing 4-bit weights automatically.
+
+If you are running a preserved `--legacy` build (`nemo-dictate`) for rollback
+or comparison, its engine commands are:
 
 ```sh
 brew install uv
@@ -29,21 +30,8 @@ nemo backend use nemo-fast
 nemo backend list
 ```
 
-Quit and reopen Nemo. Settings also lets you select the engine. Setup &
-Repair can resume the model download and prepare a cached runtime offline.
-If the dependencies are missing, run the setup command online once and retry.
-Use `nemo model path` and `nemo model verify` to inspect the selected model.
-
-If you previously registered a development helper, the explicit paths still
-take precedence. Run `nemo backend unregister-nemo-fast` to clear those two
-settings, then select the bundled engine and reopen Nemo. This leaves the
-external files intact.
-
-To roll back, select a deprecated engine and reopen Nemo. The CLI equivalents
-are `nemo backend use mlx-audio`, `nemo backend use rust-metal` (requires a
-registered launcher), and `nemo backend use nemo-speech`. Keep the
-corresponding weights if you want to switch back. For a binary downgrade,
-restore your previous config too. Older versions reject unfamiliar keys.
+Use `nemo backend use mlx-audio`, `nemo backend use rust-metal`, or
+`nemo backend use nemo-speech` to switch backends within a legacy build.
 
 A failed preview can still use the full recording inside Fast. If the helper
 itself fails, Nemo can retry with a provisioned MLX Audio profile, or the

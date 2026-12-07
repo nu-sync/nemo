@@ -65,6 +65,10 @@ enum Task {
     },
     /// Prepare dependencies, download the pinned 4-bit model, and install Nemo.
     Setup {
+        #[arg(long)]
+        allow_permission_reset: bool,
+        #[arg(long)]
+        no_launch: bool,
         /// Set up the preserved legacy v1 build instead of the promoted twin.
         #[arg(long)]
         legacy: bool,
@@ -162,7 +166,11 @@ fn execute() -> Result<()> {
             allow_permission_reset,
             legacy,
         } => upgrade::run_upgrade(&root, allow_permission_reset, legacy),
-        Task::Setup { legacy } => {
+        Task::Setup {
+            allow_permission_reset,
+            no_launch,
+            legacy,
+        } => {
             if legacy {
                 native::prepare_tools()?;
                 timed("Runtime", || native::build(&root))?;
@@ -184,12 +192,22 @@ fn execute() -> Result<()> {
                         .arg(root.join("models")))?;
                 }
                 run(Command::new(&binary).args(["model", "download"]))?;
-                install_legacy_checkout(&root, destination(None)?, false, true)
+                install_legacy_checkout(
+                    &root,
+                    destination(None)?,
+                    allow_permission_reset,
+                    !no_launch,
+                )
             } else {
                 sync_twin_engine_env(&root)?;
                 let binary = timed("Build (twin)", || build_twin_daemon(&root))?;
                 run(Command::new(&binary).args(["--official", "model", "download"]))?;
-                install_twin_checkout(&root, destination(None)?, false, true)
+                install_twin_checkout(
+                    &root,
+                    destination(None)?,
+                    allow_permission_reset,
+                    !no_launch,
+                )
             }
         }
         Task::DownloadModel { legacy } => {
@@ -310,17 +328,27 @@ fn build_twin_packager(root: &Path) -> Result<PathBuf> {
 }
 
 fn sync_twin_engine_env(root: &Path) -> Result<()> {
-    let script = root.join("twin/engine/twin-engine.py");
-    let offline = Command::new("uv")
+    sync_twin_engine_env_with(Path::new("uv"), &root.join("twin/engine/twin-engine.py"))
+}
+
+fn sync_twin_engine_env_with(uv_bin: &Path, script: &Path) -> Result<()> {
+    match Command::new(uv_bin)
         .args(["sync", "--quiet", "--offline", "--locked", "--script"])
-        .arg(&script)
-        .status();
-    if offline.is_ok_and(|s| s.success()) {
-        return Ok(());
+        .arg(script)
+        .status()
+    {
+        Ok(status) if status.success() => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!(
+                "Cannot find `uv` on PATH. Install uv first (for example: `brew install uv`)."
+            );
+        }
+        _ => {}
     }
-    run(Command::new("uv")
+    run(Command::new(uv_bin)
         .args(["sync", "--quiet", "--locked", "--script"])
-        .arg(&script))
+        .arg(script))
+    .context("Cannot prepare the locked Python runtime with `uv`")
 }
 
 fn package_official_twin(
@@ -532,6 +560,7 @@ fn install_twin_checkout(
     allow_permission_reset: bool,
     launch: bool,
 ) -> Result<()> {
+    sync_twin_engine_env(root)?;
     let sign_identity = env::var("NEMO_SIGN_IDENTITY")
         .ok()
         .or(package::signing_identity(&destination)?);
@@ -858,5 +887,31 @@ mod tests {
             "0.1.0",
             "native+assets"
         ));
+    }
+
+    #[test]
+    fn setup_accepts_permission_reset_and_no_launch_flags() {
+        let parsed =
+            Cli::try_parse_from(["xtask", "setup", "--allow-permission-reset", "--no-launch"])
+                .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Task::Setup {
+                allow_permission_reset: true,
+                no_launch: true,
+                legacy: false,
+            }
+        ));
+    }
+
+    #[test]
+    fn missing_uv_reports_actionable_install_hint() {
+        let error = sync_twin_engine_env_with(
+            Path::new("/nonexistent/uv-binary-for-test"),
+            Path::new("twin/engine/twin-engine.py"),
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("brew install uv"), "{message}");
     }
 }

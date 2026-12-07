@@ -68,8 +68,6 @@ pub(super) fn run_upgrade(root: &Path, allow_permission_reset: bool, legacy: boo
     // Run the updated checkout's build and install logic after the fast-forward.
     if legacy {
         run(cargo().args(["xtask", "runtime"]))?;
-    } else {
-        super::sync_twin_engine_env(root)?;
     }
     let mut install = cargo();
     install.args(["xtask", "install"]);
