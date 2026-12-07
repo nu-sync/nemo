@@ -38,7 +38,6 @@ pub enum Topic {
     Delivery,
     Sounds,
     General,
-    Theme,
     Test,
 }
 
@@ -51,7 +50,6 @@ impl Topic {
             Self::Delivery => "doc.on.clipboard",
             Self::Sounds => "speaker.wave.2.fill",
             Self::General => "gearshape",
-            Self::Theme => "paintpalette",
             Self::Test => "text.bubble",
         }
     }
@@ -61,7 +59,7 @@ impl Topic {
             Self::Engine => NSColor::systemTealColor(),
             Self::Microphone => NSColor::systemBlueColor(),
             Self::Shortcut | Self::Delivery => NSColor::systemPurpleColor(),
-            Self::Sounds | Self::Theme | Self::Test => NSColor::systemIndigoColor(),
+            Self::Sounds | Self::Test => NSColor::systemIndigoColor(),
             Self::General => NSColor::secondaryLabelColor(),
         };
         (self.symbol_name(), color)
