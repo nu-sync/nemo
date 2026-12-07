@@ -134,9 +134,14 @@ weight bank keeps streaming active and delegates those multiplications to
 MLX. The runtime reserves `None` for unavailable streaming. Preserve this
 distinction when adding accelerators or handling failures.
 
-On the qualified M5 Max, Fast also considers a packed Metal kernel. It reads
-a second copy of the same three-bit weights arranged by GPU lane. The pinned
-model needs 11.02 GB for this copy. Ordinary decoding uses the original rows.
+On the qualified M5 Max, Fast also considers its own Metal expert kernels.
+For three-bit experts it reads a second copy of the same weights arranged by
+GPU lane. The previous three-bit checkpoint needs 11.02 GB for this copy.
+Ordinary decoding uses the original rows. Four-bit experts need no copy. Each lane's four codes are one aligned halfword
+of the original row, so a four-bit kernel uses the packed kernel's lane
+coordinates and reads the rows in place. With four-bit experts, `auto`,
+`packed` and `direct` all select this reader after the same layout and parity
+checks, and `fast_projection` records `bits: 4` and `packed_bytes: 0`.
 Metal assigns cooperative tensor elements to lanes according to the operation
 and GPU. A kernel can compile successfully and still read the wrong elements.
 [Apple's cooperative tensor layout](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf#page=104)
@@ -243,9 +248,15 @@ together across visits.
 
 ## Managed files and privacy
 
-The [manifest](../models/manifest.json) pins a Divergent conversion of
+The [manifest](../models/manifest.json) pins Nemo's 4-bit expert package of
 Nemotron 3.5 Transcribe 30B-A4B and NVIDIA's timestamp head. The two sources
-have separate revisions. Setup checks each size and SHA-256. Setup, readiness checks and cold launch
+have separate revisions. The package is the Divergent Labs conversion with
+its three-bit experts replaced by four-bit experts decoded from NVIDIA's
+NVFP4 release. [convert-nemo-fast-4bit.py](../scripts/convert-nemo-fast-4bit.py)
+rebuilds it from both pinned sources and compares the result with the
+manifest. On 150 LibriSpeech dev clips of 5–15 seconds it made 90 word errors
+in each of two streamed runs, against 95 and 96 for the three-bit experts.
+The engine peaked at 19 GB instead of 26 GB. Setup checks each size and SHA-256. Setup, readiness checks and cold launch
 verify the checkpoint Python sources, including same-size changes. The timestamp
 head lives under `ending/` so MLX cannot load it as a main model shard.
 

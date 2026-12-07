@@ -1,8 +1,10 @@
-"""Routed Metal projections for the pinned affine three-bit expert matrices.
+"""Routed Metal projections for affine three- and four-bit expert matrices.
 
-In the M5 packed layout one 16 by 16 tile occupies 96 bytes. Each SIMD lane
-owns two rows of four codes. The direct reader uses the GPU's coordinates
-and the original weights used by ordinary depth-one decoding.
+In the M5 packed layout one 16 by 16 three-bit tile occupies 96 bytes. Each
+SIMD lane owns two rows of four codes. The direct reader uses the GPU's
+coordinates and the original weights used by ordinary depth-one decoding.
+Four-bit codes need no packed copy: each lane's four codes are one aligned
+halfword of the original row, so the four-bit kernel reads those rows.
 """
 from functools import lru_cache
 from typing import NamedTuple
@@ -100,6 +102,53 @@ _PROJECT = _TILE + """
 """
 
 
+# Four-bit rows hold codes k..k+3 in halfword k/4, lowest code first, so each
+# lane reads its two rows in place using the packed kernel's coordinates.
+_ROWS4 = _TILE + """
+    const uint lane = thread_index_in_simdgroup;
+""" + _COORDS + """
+    const uint col = threadgroup_position_in_grid.x * 32;
+    const uint base = ids[first]*N + col;
+    const device ushort* words = reinterpret_cast<const device ushort*>(packed);
+    uint xr[2];
+    for (uint j = 0; j < 2; ++j) {
+        uint r = first + min(cy + 8*j, count-1);
+        xr[j] = Gather ? order[r]/Width : r;
+    }
+""" + _OP + """
+    for (int j = 0; j < 16; ++j) c[j] = 0.f;
+    for (uint k = 0; k < K; k += 64) {
+        float scale[4], bias[4];
+        for (uint j = 0; j < 4; ++j) {
+            uint g = (base + cy + j*8)*(K/64) + k/64;
+            scale[j] = float(scales[g]);
+            bias[j] = float(biases[g]);
+        }
+        for (uint t = 0; t < 4; ++t) {
+            for (uint j = 0; j < 2; ++j)
+                for (uint p = 0; p < 4; ++p)
+                    a[4*j+p] = x[xr[j]*K + k + t*16 + cx + p];
+            for (uint n = 0; n < 2; ++n) {
+                // Rows cy and cy+8 are 8*(K/4) = 2*K halfwords apart.
+                const uint at = (base + n*16 + cy)*(K/4) + (k + t*16 + cx)/4;
+                const uint v = uint(words[at]) | (uint(words[at + 2*K]) << 16);
+                for (uint j = 0; j < 2; ++j)
+                    for (uint p = 0; p < 4; ++p) {
+                        uint code = (v >> (16*j + 4*p)) & 15;
+                        b[8*n+4*j+p] = T(float(code)*scale[2*n+j]+bias[2*n+j]);
+                    }
+            }
+            op.run(a, b, c);
+        }
+    }
+    for (uint n = 0; n < 2; ++n)
+        for (uint j = 0; j < 2; ++j)
+            if (cy + 8*j < count)
+                for (uint p = 0; p < 4; ++p)
+                    out[(first+cy+8*j)*N + col + n*16 + cx + p] = T(c[8*n+4*j+p]);
+"""
+
+
 # Probe the same descriptor, types and SIMD width used by the packed kernel.
 # The transposed right operand indexes (k, n), the destination indexes (n, m).
 _LAYOUT = _OP + """
@@ -177,6 +226,7 @@ class Kernels(NamedTuple):
     tiles: object
     packed: object
     direct: object
+    rows4: object
 
 
 @lru_cache(None)
@@ -193,6 +243,7 @@ def kernels():
         make("dynamic_tiles", "ids", "tiles", "const uint M = uint(ids_shape[0]);\n" + _TILES),
         make("routed_project", inputs, "out", _PROJECT, _HEADER),
         make("direct_project", inputs, "out", _DIRECT, _HEADER),
+        make("rows4_project", inputs, "out", _ROWS4, _HEADER),
     )
 
 
@@ -200,17 +251,19 @@ def validate(w):
     import mlx.core as mx
 
     k = w.scales.shape[-1]*64
-    if (w.bits != 3 or w.group_size != 64 or w.mode != "affine" or "bias" in w
+    if (w.bits not in (3, 4) or w.group_size != 64 or w.mode != "affine" or "bias" in w
             or w.weight.ndim != 3 or w.weight.shape[:-1] != w.scales.shape[:-1]
-            or w.scales.shape != w.biases.shape or w.weight.shape[-1]*32 != 3*k
+            or w.scales.shape != w.biases.shape or w.weight.shape[-1]*32 != w.bits*k
             or w.weight.shape[1] % 32 or w.weight.dtype != mx.uint32):
-        raise ValueError("Expected the aligned, bias-free three-bit projection")
+        raise ValueError("Expected the aligned, bias-free three- or four-bit projection")
 
 
 def pack(w):
     import mlx.core as mx
 
     validate(w)
+    if w.bits != 3:
+        raise ValueError("Only three-bit projections use a packed copy")
     k = w.scales.shape[-1]*64
     return kernels().pack(inputs=[w.weight], template=[("K", k)], output_shapes=[(w.weight.nbytes,)],
                           output_dtypes=[mx.uint8], grid=(w.weight.nbytes//3, 1, 1), threadgroup=(128, 1, 1))[0]
@@ -227,7 +280,12 @@ def tiles(ids, groups):
 
 def project(w, packed, x, order, ids, blocks, gather, width):
     n = w.weight.shape[1]
-    kernel = kernels().direct if packed is None else kernels().packed
+    if w.bits == 4:
+        if packed is not None:
+            raise ValueError("Four-bit projections read their original rows")
+        kernel = kernels().rows4
+    else:
+        kernel = kernels().direct if packed is None else kernels().packed
     weights = w.weight if packed is None else packed
     return kernel(inputs=[x, order, ids, blocks, weights, w.scales, w.biases],
                   template=[("T", x.dtype), ("K", x.shape[-1]), ("N", n), ("Gather", gather), ("Width", width)],

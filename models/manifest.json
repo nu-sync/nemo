@@ -101,18 +101,18 @@
       ]
     },
     "nemo-fast": {
-      "repository": "divergentlabs/Nemotron-3.5-Transcribe-30B-A4B-MLX",
-      "revision": "40d4c323933d0a324ed9ab3f2112942903c7c1d5",
+      "repository": "wcygan/Nemotron-3.5-Transcribe-30B-A4B-MLX-Nemo-4bit",
+      "revision": "cf036bb858c3cfd47a2b82a5bf2ca760cfef6824",
       "files": [
         {
           "name": "config.json",
           "bytes": 95067,
-          "sha256": "d959837c8d477de7832dd89adeb7639bc0b4dfa9b3ffeddf2fb9048782b08c6f"
+          "sha256": "d5528a9191d6feb36d646861dd259b56cd2b3fc7ab58c5ec13c1c82935b64bb1"
         },
         {
           "name": "conversion.json",
-          "bytes": 308,
-          "sha256": "ba77e4716ad7b36a0e66eb627b5c19f1efdbdf0dd5f0178589c40c0520bf1289"
+          "bytes": 755,
+          "sha256": "a360e88feeafd69a72e39c717232964d95bc7da3f5ea85a04583208f7d8afd7f"
         },
         {
           "name": "generation_config.json",
@@ -121,28 +121,28 @@
         },
         {
           "name": "model-00001-of-00004.safetensors",
-          "bytes": 4562622658,
-          "sha256": "4b632af92e80546993d54836723c338f3d855e23b4995a3360fc9a70ea2a5c30"
+          "bytes": 651297441,
+          "sha256": "70ae401f423f2aec5f33bd6a2448db6167bce4c919f4409649322f48a0c98b12"
         },
         {
           "name": "model-00002-of-00004.safetensors",
-          "bytes": 4470857537,
-          "sha256": "9f203442de4de63b2ecfec40956b11ee88594ae170b0fb949cc45f0b673f6817"
+          "bytes": 280151967,
+          "sha256": "d1a3a1e4b2190d89f48cf7c201ded689510f05a31621a3676675c0f82f393dc7"
         },
         {
           "name": "model-00003-of-00004.safetensors",
-          "bytes": 4458249044,
-          "sha256": "3b66873a47e0f08e623f57e0e0d2f584058992e7c1511f027323f3ffd8c07a25"
+          "bytes": 267543522,
+          "sha256": "935d0b1afb1ab67288fbd9d1e8dbbf954639f123c877fff7b6b46186d7bfd812"
         },
         {
           "name": "model-00004-of-00004.safetensors",
-          "bytes": 1408934992,
-          "sha256": "6deba1eabf956255391ec348a4893cd44af23b244b04fd784aba69f69cd1921d"
+          "bytes": 850174155,
+          "sha256": "42d7973e34c0e625def2bed399764861f5045e3477d735d9b3680258a64331f5"
         },
         {
           "name": "model.safetensors.index.json",
-          "bytes": 211372,
-          "sha256": "98e168b7d5f1710c33b8fdc7bc4b5e472ee716a2fd2a4c31b0398c8b8826111c"
+          "bytes": 210682,
+          "sha256": "01f5d8575ab1c63196a2f1cbdb0b0136ac4b811e4175a807638fcb79239b6a5c"
         },
         {
           "name": "mtp/mtp.safetensors",
@@ -188,6 +188,41 @@
           "name": "tokenizer_config.json",
           "bytes": 11782,
           "sha256": "e11d0bb1b107a182a6db567822b605db852edcb01e87368bd8e28c62c2991d15"
+        },
+        {
+          "name": "LICENSE",
+          "bytes": 2694,
+          "sha256": "18c3a96fd1ee779263aa9210e3d962d5899511890254f3f3efd70ece81d89866"
+        },
+        {
+          "name": "experts-4bit-00.safetensors",
+          "bytes": 4310438500,
+          "sha256": "747f080268bfb8cc10568f494dc7ca066de31efe3ec4daa808d128b65e1b2571"
+        },
+        {
+          "name": "experts-4bit-01.safetensors",
+          "bytes": 4310438522,
+          "sha256": "42f6eb7abaa1814afce8c36cf12c02e102ddd77be560cab8448c3f3cf39319fb"
+        },
+        {
+          "name": "experts-4bit-02.safetensors",
+          "bytes": 4310438518,
+          "sha256": "64bbd6a5a30d4293447bdf0cfc494b0bd961fb75297bb934c13f4905ea60e046"
+        },
+        {
+          "name": "experts-4bit-03.safetensors",
+          "bytes": 3592032112,
+          "sha256": "9eb081db649f328aae16434b66418a4916a237d42659586ddee6ed8c716bdcc9"
+        },
+        {
+          "name": "licenses/Qwen3-ASR-LICENSE.txt",
+          "bytes": 11343,
+          "sha256": "a44a6081c73ad75f0255bb2bb5cab74ef1829565a895a24e53a4f11290ab7655"
+        },
+        {
+          "name": "licenses/vLLM-LICENSE.txt",
+          "bytes": 11357,
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
         },
         {
           "name": "ending/model-ctc-bf16.safetensors",

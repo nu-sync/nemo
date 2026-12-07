@@ -73,20 +73,23 @@ def _verification_draws():
         raise ValueError("Invalid projection verifier fixture size")
 
 
-def verify_math(mode):
+def verify_math(mode, width=3):
     """Compare the real kernels to independent, exactly representable BF16 fixtures."""
     import mlx.core as mx
     import numpy as np
 
     class Matrix(dict):
-        bits = 3
+        bits = width
         group_size = 64
         mode = "affine"
 
     draws = iter(tuple(_verification_draws()))
     experts, n = 8, 64
     codes = next(draws)
-    bits = ((codes[..., None] >> np.arange(3)) & 1).reshape(experts, n, -1)
+    if width == 4:
+        # Spread the three-bit fixture over all sixteen codes without new draws.
+        codes = ((codes << 1) | (np.arange(codes.shape[-1], dtype=np.uint8) & 1)) & 15
+    bits = ((codes[..., None] >> np.arange(width)) & 1).reshape(experts, n, -1)
     words = np.packbits(bits, axis=-1, bitorder="little").view(np.uint32)
     scales = next(draws).astype(np.float32) / 8
     biases = -next(draws).astype(np.float32) / 4
@@ -123,8 +126,8 @@ def prepare(tr, info):
         if (info["device"], info["architecture"]) != ("Apple M5 Max", "applegpu_g17s"):
             info["reason"] = "unqualified_gpu"
             return {}
-        requested = "packed"
-    if requested not in ("packed", "direct"):
+        requested = "auto"
+    elif requested not in ("packed", "direct"):
         return {}
 
     info["reason"] = "unsupported_weights"
@@ -132,13 +135,25 @@ def prepare(tr, info):
     if not layers:
         return {}
     size = 0
+    widths = set()
     for layer in layers:
         for w in (layer.fc1, layer.fc2):
             projection.validate(w)
             if w.scales.dtype != mx.bfloat16 or w.biases.dtype != mx.bfloat16:
                 return {}
             size += w.weight.nbytes
-    info["bank_bytes"] = size
+            widths.add(w.bits)
+    if len(widths) != 1:
+        return {}
+    width = widths.pop()
+    info.update(bank_bytes=size, bits=width)
+    # Four-bit rows are read in place, so there is no packed copy to allocate.
+    if requested == "auto" or width == 4:
+        requested = "packed" if width == 3 else "direct"
+    if width == 4:
+        info["reason"] = "incompatible_layout"
+        if not projection.packed_layout_matches():
+            return {}
     if requested == "packed":
         info.update(reason="memory_unknown", memory="unknown")
         available = memory_available()
@@ -151,7 +166,7 @@ def prepare(tr, info):
             return {}
 
     info.update(reason="parity_failed", parity="failed")
-    verify_math(requested)
+    verify_math(requested, width)
     info.update(parity="passed", reason="allocation_failed")
     bank = {}
     for layer in layers:

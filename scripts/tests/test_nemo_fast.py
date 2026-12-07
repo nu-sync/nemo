@@ -48,7 +48,7 @@ class ProjectionSelectionTests(unittest.TestCase):
         self.mx.device_info.return_value = self.device
         self.enterContext(patch.dict(sys.modules, {"mlx": SimpleNamespace(core=self.mx), "mlx.core": self.mx}))
         self.enterContext(patch.dict(os.environ, NEMO_FAST_PROJECTION="auto", NEMO_MLX_WIRED="0"))
-        matrix = SimpleNamespace(weight=SimpleNamespace(nbytes=1 << 30),
+        self.matrix = matrix = SimpleNamespace(bits=3, weight=SimpleNamespace(nbytes=1 << 30),
                                  scales=SimpleNamespace(dtype=self.mx.bfloat16),
                                  biases=SimpleNamespace(dtype=self.mx.bfloat16))
         layers = [SimpleNamespace(block_type="E", mixer=SimpleNamespace(
@@ -64,7 +64,7 @@ class ProjectionSelectionTests(unittest.TestCase):
     def test_48_gib_can_pack_when_the_bank_and_reserve_fit(self):
         self.assertEqual(len(projection.build(self.tr, self.info)), 2)
         self.assertEqual(self.info["packed_bytes"], 4 << 30)
-        self.verify.assert_called_once_with("packed")
+        self.verify.assert_called_once_with("packed", 3)
         self.assertEqual(self.pack.call_count, 4)
 
     def test_unqualified_gpu_uses_native_streaming_without_compilation(self):
@@ -134,10 +134,36 @@ class ProjectionSelectionTests(unittest.TestCase):
         os.environ["NEMO_FAST_PROJECTION"] = "direct"
         bank = projection.build(self.tr, self.info)
         self.assertEqual(list(bank.values()), [(None, None)] * 2)
-        self.verify.assert_called_once_with("direct")
+        self.verify.assert_called_once_with("direct", 3)
         self.assertEqual(self.info["packed_bytes"], 0)
         self.memory.assert_not_called()
         self.pack.assert_not_called()
+
+    def test_four_bit_experts_read_rows_in_place_without_a_packed_copy(self):
+        self.matrix.bits = 4
+        for requested in ("auto", "packed", "direct"):
+            os.environ["NEMO_FAST_PROJECTION"] = requested
+            self.verify.reset_mock()
+            bank = projection.build(self.tr, self.info)
+            self.assertEqual(list(bank.values()), [(None, None)] * 2)
+            self.verify.assert_called_once_with("direct", 4)
+            self.assertEqual((self.info["selected"], self.info["bits"], self.info["packed_bytes"]), ("direct", 4, 0))
+        self.memory.assert_not_called()
+        self.pack.assert_not_called()
+
+    def test_four_bit_rows_require_the_verified_lane_layout(self):
+        self.matrix.bits = 4
+        self.layout.return_value = False
+        self.assertEqual(projection.build(self.tr, self.info), {})
+        self.assertEqual(self.info["reason"], "incompatible_layout")
+        self.verify.assert_not_called()
+
+    def test_mixed_expert_widths_use_native_projections(self):
+        layer = self.tr.spec.bb.layers[0].mixer.switch_mlp
+        layer.fc2 = SimpleNamespace(**{**vars(self.matrix), "bits": 4})
+        self.assertEqual(projection.build(self.tr, self.info), {})
+        self.assertEqual(self.info["reason"], "unsupported_weights")
+        self.verify.assert_not_called()
 
     def test_wired_override_only_lowers_the_limit_set_by_transcriber(self):
         for value in ("", "0", "-1", "invalid", str(64 << 30)):
@@ -211,6 +237,37 @@ class ProjectionGpuTests(unittest.TestCase):
             self.assertTrue(compatible)
         if compatible:
             selection.verify_math("packed")
+            selection.verify_math("direct", 4)
+
+    def test_four_bit_rows_match_native_gather_on_mlx_quantized_experts(self):
+        import mlx.core as mx
+
+        if not projection.packed_layout_matches():
+            self.skipTest("four-bit rows use the packed lane layout")
+
+        class Matrix(dict):
+            group_size = 64
+            mode = "affine"
+
+        experts, n, k = 8, 96, 256
+        w = Matrix()
+        w.bits = 4
+        mx.random.seed(5)
+        dense = mx.random.normal((experts, n, k)) / 16
+        w.weight, w.scales, w.biases = mx.quantize(dense.astype(mx.bfloat16), group_size=64, bits=4)
+        routes = mx.array([[(3*i + j) % experts for j in range(6)] for i in range(19)], mx.uint32)
+        x = (mx.random.normal((19, k)) / 4).astype(mx.bfloat16)
+        flat = routes.flatten()
+        order = mx.argsort(flat).astype(mx.uint32)
+        ids = flat[order]
+        actual = projection.project(w, None, x, order, ids, projection.tiles(ids, experts), True, 6)[:, 0]
+        native = mx.gather_qmm(x[:, None, None, :], w.weight, w.scales, w.biases, rhs_indices=routes,
+                               transpose=True, group_size=64, bits=4).reshape(-1, n)[order]
+        self.assertTrue(mx.allclose(actual, native, atol=2e-2, rtol=2e-2).item())
+        with self.assertRaisesRegex(ValueError, "original rows"):
+            projection.project(w, mx.zeros((1,), mx.uint32), x, order, ids, projection.tiles(ids, experts), True, 6)
+        with self.assertRaisesRegex(ValueError, "three-bit"):
+            projection.pack(w)
 
     def test_corrupted_nonfinite_and_finite_outputs_fail_parity(self):
         import mlx.core as mx
