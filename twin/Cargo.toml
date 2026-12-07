@@ -1,0 +1,16 @@
+[workspace]
+members = [
+    "crates/twin-protocol",
+    "crates/twin-audio",
+    "crates/twin-app",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[profile.release]
+lto = "thin"
+strip = true
