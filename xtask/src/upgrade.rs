@@ -49,7 +49,7 @@ fn upgrade_lock(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-pub(super) fn run_upgrade(root: &Path, allow_permission_reset: bool) -> Result<()> {
+pub(super) fn run_upgrade(root: &Path, allow_permission_reset: bool, legacy: bool) -> Result<()> {
     let git_lock = output(Command::new("git").current_dir(root).args([
         "rev-parse",
         "--git-path",
@@ -66,9 +66,16 @@ pub(super) fn run_upgrade(root: &Path, allow_permission_reset: bool) -> Result<(
     let _app_lock = upgrade_lock(&parent.join(format!(".{name}.upgrade.lock")))?;
     update_checkout(root)?;
     // Run the updated checkout's build and install logic after the fast-forward.
-    run(cargo().args(["xtask", "runtime"]))?;
+    if legacy {
+        run(cargo().args(["xtask", "runtime"]))?;
+    } else {
+        super::sync_twin_engine_env(root)?;
+    }
     let mut install = cargo();
     install.args(["xtask", "install"]);
+    if legacy {
+        install.arg("--legacy");
+    }
     if allow_permission_reset {
         install.arg("--allow-permission-reset");
         eprintln!("You allowed an identity change. macOS may ask you to grant permissions again.");

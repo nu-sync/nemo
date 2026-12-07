@@ -21,19 +21,26 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Task {
-    /// Run formatting, workspace Clippy, and tests without microphone or model access.
+    /// Run formatting, workspace Clippy, and tests across both Nemo and the promoted twin workspace.
     Check,
-    /// Build the release executable.
-    Build,
-    /// Prepare the pinned native speech runtime.
+    /// Build the official release executable (pass --legacy for v1 nemo-dictate).
+    Build {
+        /// Build the preserved legacy v1 `nemo-dictate` binary instead of the promoted twin.
+        #[arg(long)]
+        legacy: bool,
+    },
+    /// Prepare the pinned legacy native speech runtime (v1 rollback only).
     Runtime,
-    /// Build a signed application bundle without installing it.
+    /// Build a signed Nemo.app bundle without installing it (pass --legacy for v1).
     Package {
         #[arg(long)]
         output: Option<PathBuf>,
-        /// Include the local WAV demonstration and frame exporter.
+        /// Include the legacy WAV demonstration and frame exporter (implies --legacy).
         #[arg(long)]
         preview_tools: bool,
+        /// Package the preserved legacy v1 Nemo.app instead of the promoted twin.
+        #[arg(long)]
+        legacy: bool,
     },
     /// Build and safely update the installed application, then confirm the running build.
     Install {
@@ -43,19 +50,37 @@ enum Task {
         allow_permission_reset: bool,
         #[arg(long)]
         no_launch: bool,
+        /// Install the preserved legacy v1 Nemo.app instead of the promoted twin.
+        #[arg(long)]
+        legacy: bool,
     },
     /// Fast-forward a clean main checkout, then build, install and check the running app.
     Upgrade {
         /// Permit an identity change that may require new macOS grants.
         #[arg(long)]
         allow_permission_reset: bool,
+        /// Upgrade using the preserved legacy v1 Nemo.app instead of the promoted twin.
+        #[arg(long)]
+        legacy: bool,
     },
-    /// Prepare native tools, download the model, and install Nemo.
-    Setup,
+    /// Prepare dependencies, download the pinned 4-bit model, and install Nemo.
+    Setup {
+        /// Set up the preserved legacy v1 build instead of the promoted twin.
+        #[arg(long)]
+        legacy: bool,
+    },
     /// Download or resume the pinned model files.
-    DownloadModel,
+    DownloadModel {
+        /// Download legacy v1 GGUF weights instead of the promoted 4-bit checkpoint.
+        #[arg(long)]
+        legacy: bool,
+    },
     /// Run checks and transcribe a generated speech file; no speaker playback or microphone.
-    Verify,
+    Verify {
+        /// Verify the preserved legacy v1 binary instead of the promoted twin.
+        #[arg(long)]
+        legacy: bool,
+    },
     /// Check public-release metadata and documentation without publishing.
     ReleaseCheck,
     /// Scan reachable history and a clean source snapshot with Gitleaks.
@@ -77,9 +102,14 @@ fn execute() -> Result<()> {
     let root = workspace_root()?;
     env::set_current_dir(&root)?;
     match cli.command {
-        Task::Check => check(),
-        Task::Build => {
-            println!("{}", timed("Build", build)?.display());
+        Task::Check => check(&root),
+        Task::Build { legacy } => {
+            let binary = if legacy {
+                timed("Build (legacy)", build_legacy)?
+            } else {
+                timed("Build (twin)", || build_twin_daemon(&root))?
+            };
+            println!("{}", binary.display());
             Ok(())
         }
         Task::Runtime => {
@@ -90,59 +120,94 @@ fn execute() -> Result<()> {
         Task::Package {
             output,
             preview_tools,
+            legacy,
         } => {
-            let binary = timed("Build", || build_with_tools(preview_tools))?;
             let destination = destination(None)?;
-            let mut options = package_options(&root, binary, output)?;
-            if options.sign_identity.is_none() {
-                options.sign_identity = package::signing_identity(&destination)?;
+            if legacy || preview_tools {
+                let binary = timed("Build (legacy)", || build_legacy_with_tools(preview_tools))?;
+                let mut options = legacy_package_options(&root, binary, output)?;
+                if options.sign_identity.is_none() {
+                    options.sign_identity = package::signing_identity(&destination)?;
+                }
+                println!(
+                    "{}",
+                    timed("Package (legacy)", || package::build(&options))?.display()
+                );
+            } else {
+                let out = output.unwrap_or_else(|| root.join("dist/Nemo.app"));
+                let sign_identity = env::var("NEMO_SIGN_IDENTITY")
+                    .ok()
+                    .or(package::signing_identity(&destination)?);
+                let bundled = timed("Package (twin)", || {
+                    package_official_twin(&root, &out, sign_identity.as_deref())
+                })?;
+                println!("{}", bundled.display());
             }
-            println!(
-                "{}",
-                timed("Package", || package::build(&options))?.display()
-            );
             Ok(())
         }
         Task::Install {
             destination: requested,
             allow_permission_reset,
             no_launch,
-        } => install_checkout(
-            &root,
-            destination(requested)?,
-            allow_permission_reset,
-            !no_launch,
-        ),
+            legacy,
+        } => {
+            let dest = destination(requested)?;
+            if legacy {
+                install_legacy_checkout(&root, dest, allow_permission_reset, !no_launch)
+            } else {
+                install_twin_checkout(&root, dest, allow_permission_reset, !no_launch)
+            }
+        }
         Task::Upgrade {
             allow_permission_reset,
-        } => upgrade::run_upgrade(&root, allow_permission_reset),
-        Task::Setup => {
-            native::prepare_tools()?;
-            timed("Runtime", || native::build(&root))?;
-            let binary = timed("Build", build)?;
-            let manifest: Value =
-                serde_json::from_slice(&fs::read(root.join("models/manifest.json"))?)?;
-            if manifest["files"]
-                .as_array()
-                .context("Model manifest has no files")?
-                .iter()
-                .any(|file| {
-                    file["name"]
-                        .as_str()
-                        .is_some_and(|name| root.join("models").join(name).is_file())
-                })
-            {
-                run(Command::new(&binary)
-                    .args(["model", "migrate", "--from"])
-                    .arg(root.join("models")))?;
+            legacy,
+        } => upgrade::run_upgrade(&root, allow_permission_reset, legacy),
+        Task::Setup { legacy } => {
+            if legacy {
+                native::prepare_tools()?;
+                timed("Runtime", || native::build(&root))?;
+                let binary = timed("Build (legacy)", build_legacy)?;
+                let manifest: Value =
+                    serde_json::from_slice(&fs::read(root.join("models/manifest.json"))?)?;
+                if manifest["files"]
+                    .as_array()
+                    .context("Model manifest has no files")?
+                    .iter()
+                    .any(|file| {
+                        file["name"]
+                            .as_str()
+                            .is_some_and(|name| root.join("models").join(name).is_file())
+                    })
+                {
+                    run(Command::new(&binary)
+                        .args(["model", "migrate", "--from"])
+                        .arg(root.join("models")))?;
+                }
+                run(Command::new(&binary).args(["model", "download"]))?;
+                install_legacy_checkout(&root, destination(None)?, false, true)
+            } else {
+                sync_twin_engine_env(&root)?;
+                let binary = timed("Build (twin)", || build_twin_daemon(&root))?;
+                run(Command::new(&binary).args(["--official", "model", "download"]))?;
+                install_twin_checkout(&root, destination(None)?, false, true)
             }
-            run(Command::new(&binary).args(["model", "download"]))?;
-            install_checkout(&root, destination(None)?, false, true)
         }
-        Task::DownloadModel => {
-            run(Command::new(timed("Build", build)?).args(["model", "download"]))
+        Task::DownloadModel { legacy } => {
+            if legacy {
+                run(Command::new(timed("Build (legacy)", build_legacy)?)
+                    .args(["model", "download"]))
+            } else {
+                let binary = timed("Build (twin)", || build_twin_daemon(&root))?;
+                run(Command::new(binary).args(["--official", "model", "download"]))
+            }
         }
-        Task::Verify => verify(&root),
+        Task::Verify { legacy } => {
+            if legacy {
+                verify_legacy(&root)
+            } else {
+                verify_twin(&root)
+            }
+        }
         Task::ReleaseCheck => release_check(&root),
         Task::PrivacyCheck { gitleaks } => privacy::check(&root, &gitleaks),
     }
@@ -194,11 +259,101 @@ fn workspace_root() -> Result<PathBuf> {
     ))
 }
 
-fn build() -> Result<PathBuf> {
-    build_with_tools(false)
+fn package_version() -> Result<String> {
+    let metadata: Value = serde_json::from_str(&output(cargo().args([
+        "metadata",
+        "--no-deps",
+        "--locked",
+        "--format-version",
+        "1",
+    ]))?)?;
+    metadata["packages"]
+        .as_array()
+        .context("Cargo metadata has no packages")?
+        .iter()
+        .find(|package| package["name"] == "nemo-dictate")
+        .and_then(|package| package["version"].as_str())
+        .map(str::to_owned)
+        .context("Cannot find Nemo package version")
 }
 
-fn build_with_tools(preview_tools: bool) -> Result<PathBuf> {
+fn build_twin_binary(root: &Path, package: &str, bin: &str) -> Result<PathBuf> {
+    let result = cargo()
+        .args([
+            "build",
+            "--manifest-path",
+            &root.join("twin/Cargo.toml").to_string_lossy(),
+            "--release",
+            "--locked",
+            "-p",
+            package,
+            "--bin",
+            bin,
+            "--message-format=json-render-diagnostics",
+        ])
+        .stderr(Stdio::inherit())
+        .output()?;
+    ensure!(
+        result.status.success(),
+        "Twin build ({bin}) failed ({})",
+        result.status
+    );
+    built_executable_named(&String::from_utf8(result.stdout)?, bin)
+}
+
+fn build_twin_daemon(root: &Path) -> Result<PathBuf> {
+    build_twin_binary(root, "twin-daemon", "nemo-twin-daemon")
+}
+
+fn build_twin_packager(root: &Path) -> Result<PathBuf> {
+    build_twin_binary(root, "twin-packager", "nemo-twin-packager")
+}
+
+fn sync_twin_engine_env(root: &Path) -> Result<()> {
+    let script = root.join("twin/engine/twin-engine.py");
+    let offline = Command::new("uv")
+        .args(["sync", "--quiet", "--offline", "--locked", "--script"])
+        .arg(&script)
+        .status();
+    if offline.is_ok_and(|s| s.success()) {
+        return Ok(());
+    }
+    run(Command::new("uv")
+        .args(["sync", "--quiet", "--locked", "--script"])
+        .arg(&script))
+}
+
+fn package_official_twin(
+    root: &Path,
+    output_app: &Path,
+    sign_identity: Option<&str>,
+) -> Result<PathBuf> {
+    let daemon_bin = build_twin_daemon(root)?;
+    let packager_bin = build_twin_packager(root)?;
+    let version = package_version()?;
+    let mut cmd = Command::new(packager_bin);
+    cmd.args(["--mode", "official", "--binary"])
+        .arg(&daemon_bin)
+        .arg("--output")
+        .arg(output_app)
+        .arg("--repo-root")
+        .arg(root)
+        .arg("--twin-root")
+        .arg(root.join("twin"))
+        .arg("--version")
+        .arg(&version);
+    if let Some(id) = sign_identity {
+        cmd.arg("--sign-identity").arg(id);
+    }
+    let out = output(&mut cmd)?;
+    Ok(PathBuf::from(out.trim()))
+}
+
+fn build_legacy() -> Result<PathBuf> {
+    build_legacy_with_tools(false)
+}
+
+fn build_legacy_with_tools(preview_tools: bool) -> Result<PathBuf> {
     let mut command = cargo();
     command.arg("build");
     if preview_tools {
@@ -225,19 +380,24 @@ fn build_with_tools(preview_tools: bool) -> Result<PathBuf> {
 }
 
 fn built_executable(messages: &str) -> Result<PathBuf> {
+    built_executable_named(messages, "nemo")
+}
+
+fn built_executable_named(messages: &str, name: &str) -> Result<PathBuf> {
     messages
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .find_map(|message| {
-            (message["reason"] == "compiler-artifact" && message["target"]["name"] == "nemo")
+            (message["reason"] == "compiler-artifact" && message["target"]["name"] == name)
                 .then(|| message["executable"].as_str().map(PathBuf::from))
                 .flatten()
         })
-        .context("Cargo did not report the nemo executable")
+        .with_context(|| format!("Cargo did not report the {name} executable"))
 }
 
-fn check() -> Result<()> {
+fn check(root: &Path) -> Result<()> {
     let temporary = tempfile::tempdir()?;
+    // 1. Root workspace (v1 + xtask + nemo-build)
     run(cargo().args(["fmt", "--all", "--check"]))?;
     run(Command::new("uv")
         .args([
@@ -283,7 +443,63 @@ fn check() -> Result<()> {
         .args(["test", "--workspace", "--locked"])
         .env("NEMO_DATA_DIR", temporary.path().join("data"))
         .env("NEMO_APP_PATH", temporary.path().join("Nemo.app"))
-        .env_remove("NEMO_RUNTIME"))
+        .env_remove("NEMO_RUNTIME"))?;
+
+    // 2. Promoted official Twin workspace (`twin/`)
+    let twin_manifest = root.join("twin/Cargo.toml");
+    run(cargo().args([
+        "fmt",
+        "--manifest-path",
+        &twin_manifest.to_string_lossy(),
+        "--all",
+        "--check",
+    ]))?;
+    run(Command::new("uv").args([
+        "run",
+        "--no-project",
+        "--python",
+        ">=3.11",
+        "python",
+        "-B",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "twin/tests",
+    ]))?;
+    run(Command::new("uv").args([
+        "run",
+        "--no-project",
+        "--python",
+        ">=3.11",
+        "python",
+        "-B",
+        "-m",
+        "unittest",
+        "twin/bench/test_compare_twins.py",
+    ]))?;
+    run(cargo().args([
+        "clippy",
+        "--manifest-path",
+        &twin_manifest.to_string_lossy(),
+        "--workspace",
+        "--all-targets",
+        "--locked",
+        "--",
+        "-D",
+        "warnings",
+    ]))?;
+    run(cargo()
+        .args([
+            "test",
+            "--manifest-path",
+            &twin_manifest.to_string_lossy(),
+            "--workspace",
+            "--locked",
+        ])
+        .env("NEMO_DATA_DIR", temporary.path().join("twin-data"))
+        .env("NEMO_TWIN_DATA_DIR", temporary.path().join("twin-data"))
+        .env("NEMO_APP_PATH", temporary.path().join("TwinNemo.app")))
 }
 
 fn destination(requested: Option<PathBuf>) -> Result<PathBuf> {
@@ -295,44 +511,90 @@ fn destination(requested: Option<PathBuf>) -> Result<PathBuf> {
         ))
 }
 
-fn package_options(
+fn legacy_package_options(
     root: &Path,
     binary: PathBuf,
     requested: Option<PathBuf>,
 ) -> Result<package::Options> {
-    let metadata: Value = serde_json::from_str(&output(cargo().args([
-        "metadata",
-        "--no-deps",
-        "--locked",
-        "--format-version",
-        "1",
-    ]))?)?;
-    let version = metadata["packages"]
-        .as_array()
-        .context("Cargo metadata has no packages")?
-        .iter()
-        .find(|package| package["name"] == "nemo-dictate")
-        .and_then(|package| package["version"].as_str())
-        .context("Cannot find Nemo package version")?
-        .to_owned();
     Ok(package::Options {
         root: root.to_path_buf(),
         binary,
         native_dir: root.join("vendor/NeMo-Speech.cpp/build/metal-server/bin"),
         output: requested.unwrap_or_else(|| root.join("dist/Nemo.app")),
-        version,
+        version: package_version()?,
         sign_identity: env::var("NEMO_SIGN_IDENTITY").ok(),
     })
 }
 
-fn install_checkout(
+fn install_twin_checkout(
     root: &Path,
     destination: PathBuf,
     allow_permission_reset: bool,
     launch: bool,
 ) -> Result<()> {
-    let binary = timed("Build", build)?;
-    let mut options = package_options(root, binary.clone(), None)?;
+    let sign_identity = env::var("NEMO_SIGN_IDENTITY")
+        .ok()
+        .or(package::signing_identity(&destination)?);
+    let staging = tempfile::tempdir()?;
+    let staged_app = staging.path().join("Nemo.app");
+    let source = timed("Package (twin)", || {
+        package_official_twin(root, &staged_app, sign_identity.as_deref())
+    })?;
+    let staged_receipt = fs::read(source.join("Contents/Resources/install-receipt.json"))
+        .context("Read staged twin install-receipt.json")?;
+    let installed_receipt = fs::read(destination.join("Contents/Resources/install-receipt.json"));
+    let payload_current = installed_receipt.is_ok_and(|cur| cur == staged_receipt)
+        && match sign_identity.as_deref() {
+            Some(requested) => package::signer_matches(&destination, requested)?,
+            None => true,
+        };
+    let installed_exe = destination.join("Contents/MacOS/nemo");
+
+    if payload_current {
+        install::verify(&destination)?;
+        println!("Installed payload is current: {}", destination.display());
+        if launch {
+            timed("Startup", || confirm_running(&installed_exe, &destination))?;
+        }
+    } else {
+        timed("Install (twin)", || {
+            install::install_with(
+                &install::Options {
+                    source,
+                    destination: destination.clone(),
+                    allow_permission_reset,
+                    launch: false,
+                },
+                |_| {
+                    if launch {
+                        confirm_running(&installed_exe, &destination)
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+        })
+        .map_err(|error| {
+            if error.is::<install::SigningIdentityChanged>() {
+                error.context("To accept new macOS grants on a source upgrade, rerun cargo xtask upgrade --allow-permission-reset. For a local build use cargo xtask install --allow-permission-reset")
+            } else {
+                error
+            }
+        })?;
+        println!("Installed {}", destination.display());
+    }
+    install::report_install(&destination, launch);
+    Ok(())
+}
+
+fn install_legacy_checkout(
+    root: &Path,
+    destination: PathBuf,
+    allow_permission_reset: bool,
+    launch: bool,
+) -> Result<()> {
+    let binary = timed("Build (legacy)", build_legacy)?;
+    let mut options = legacy_package_options(root, binary.clone(), None)?;
     if receipt_matches(
         &destination,
         &nemo_build::sha256(&binary)?,
@@ -354,8 +616,8 @@ fn install_checkout(
         }
         let staging = tempfile::tempdir()?;
         options.output = staging.path().join("Nemo.app");
-        let source = timed("Package", || package::build(&options))?;
-        timed("Install", || {
+        let source = timed("Package (legacy)", || package::build(&options))?;
+        timed("Install (legacy)", || {
             install::install_with(
                 &install::Options {
                     source,
@@ -371,7 +633,8 @@ fn install_checkout(
                     }
                 },
             )
-        }).map_err(|error| {
+        })
+        .map_err(|error| {
             if error.is::<install::SigningIdentityChanged>() {
                 error.context("To accept new macOS grants on a source upgrade, rerun cargo xtask upgrade --allow-permission-reset. For a local build use cargo xtask install --allow-permission-reset")
             } else {
@@ -404,9 +667,41 @@ fn confirm_running(binary: &Path, app: &Path) -> Result<()> {
     Ok(())
 }
 
-fn verify(root: &Path) -> Result<()> {
-    check()?;
-    let binary = timed("Build", build)?;
+fn verify_twin(root: &Path) -> Result<()> {
+    check(root)?;
+    let binary = timed("Build (twin)", || build_twin_daemon(root))?;
+    let temporary = tempfile::tempdir()?;
+    let phrase = "The quick brown fox jumps over the lazy dog. This is a local speech recognition test on my laptop.";
+    let aiff = temporary.path().join("sample.aiff");
+    let wav = temporary.path().join("sample.wav");
+    run(Command::new("/usr/bin/say")
+        .args(["-v", "Samantha", "-o"])
+        .arg(&aiff)
+        .arg(phrase))?;
+    run(Command::new("/usr/bin/afconvert")
+        .args(["-f", "WAVE", "-d", "LEI16@16000", "-c", "1"])
+        .arg(aiff)
+        .arg(&wav))?;
+    fs::create_dir_all(root.join("artifacts"))?;
+    fs::copy(&wav, root.join("artifacts/sample.wav"))?;
+    let transcript = output(
+        Command::new(&binary)
+            .args(["--official", "transcribe"])
+            .arg(&wav)
+            .env("NEMO_DATA_DIR", temporary.path()),
+    )?;
+    ensure!(
+        words(&transcript) == words(phrase),
+        "Transcript mismatch: {transcript}"
+    );
+    fs::write(root.join("artifacts/sample-transcript.txt"), &transcript)?;
+    println!("Verified twin file transcription: {}", transcript.trim());
+    Ok(())
+}
+
+fn verify_legacy(root: &Path) -> Result<()> {
+    check(root)?;
+    let binary = timed("Build (legacy)", build_legacy)?;
     let temporary = tempfile::tempdir()?;
     let configuration = output(Command::new(&binary).arg("config"))?;
     fs::write(temporary.path().join("config.toml"), configuration)?;
@@ -465,6 +760,8 @@ fn release_check(root: &Path) -> Result<()> {
         "docs/releasing.md",
         "models/LICENSE",
         "assets/sounds/Handy-MIT.txt",
+        "twin/engine/twin-engine.py.lock",
+        "twin/local-only.sb",
     ] {
         ensure!(
             root.join(required).is_file(),
@@ -482,7 +779,12 @@ fn release_check(root: &Path) -> Result<()> {
         .as_array()
         .context("Manifest files missing")?
     {
-        ensure!(file["sha256"].as_str().is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())), "Model SHA-256 must be pinned");
+        ensure!(
+            file["sha256"]
+                .as_str()
+                .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())),
+            "Model SHA-256 must be pinned"
+        );
     }
     let _ = workspace_root()?;
     println!(
@@ -497,10 +799,14 @@ mod tests {
 
     #[test]
     fn artifact_discovery_uses_cargos_executable_path() {
-        let messages = "not json\n{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"xtask\"},\"executable\":\"/wrong/xtask\"}\n{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"nemo\"},\"executable\":\"/custom target/release/nemo\"}\n";
+        let messages = "not json\n{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"xtask\"},\"executable\":\"/wrong/xtask\"}\n{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"nemo\"},\"executable\":\"/custom target/release/nemo\"}\n{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"nemo-twin-daemon\"},\"executable\":\"/custom target/release/nemo-twin-daemon\"}\n";
         assert_eq!(
             built_executable(messages).unwrap(),
             PathBuf::from("/custom target/release/nemo")
+        );
+        assert_eq!(
+            built_executable_named(messages, "nemo-twin-daemon").unwrap(),
+            PathBuf::from("/custom target/release/nemo-twin-daemon")
         );
         assert!(built_executable("{\"reason\":\"build-finished\",\"success\":true}").is_err());
     }

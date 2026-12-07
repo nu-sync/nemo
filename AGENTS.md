@@ -17,7 +17,7 @@ Keep the daily app available. Use isolated builds, silent replay and only opted-
 
 ## Working in the repository
 
-Nemo is a local macOS 26+ dictation app. The Rust 2024 package `nemo-dictate` builds `nemo`. The event loop in `src/main.rs` owns recording state and menus. Keep microphone opening and inference off the UI thread. The rolling engine lives in `scripts/nemo_fast/`. Preserve pinned revisions, offline operation and bundled licenses.
+Nemo is a local macOS 26+ dictation app. The promoted greenfield Rust 2024 workspace in `twin/` (`twin/crates/twin-daemon` + `twin/crates/twin-packager` + `twin/engine/`) builds and packages the official `Nemo.app` (`cargo xtask build`, `cargo xtask package`, `cargo xtask install`, `cargo xtask verify`). The legacy v1 package `nemo-dictate` (`src/main.rs` + `scripts/nemo_fast/`) is preserved for rollback (`--legacy`) and paired A/B comparisons (`twin/bench/compare-twins.py`). Keep microphone opening and inference off the UI thread. Preserve pinned revisions, offline operation and bundled licenses.
 
 - Run commands from the repository root. See [development](docs/development.md) for setup, packaging and installation. For isolated app tests set both `NEMO_DATA_DIR` and `NEMO_APP_PATH` to temporary absolute paths.
 - Use [mbx](.agents/skills/use-mbx/SKILL.md) when available locally, including `.agents/skills/use-mbx/scripts/xtask` for nested Cargo commands. Keep separate targets per worktree. Otherwise use Cargo directly, as hosted CI does.
