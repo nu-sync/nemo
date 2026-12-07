@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Promote the new native macOS dictation daemon and streaming MLX engine (`twin/`) to the default `Nemo.app` built and installed by `cargo xtask`.
+- Update source installation and upgrade documentation for `cargo xtask setup`, `cargo xtask install`, and `cargo xtask upgrade`, and sync the locked `uv` runtime automatically during `cargo xtask install`.
 - Make [Nemo Fast](docs/nemo-fast.md) the preferred speech engine for new installs. It drafts locally while you speak and checks the complete recording at Stop.
 - Preserve existing selections. MLX Audio, Rust/Metal and the built-in engine remain available as deprecated options. No model is removed.
 

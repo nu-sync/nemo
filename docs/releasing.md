@@ -18,18 +18,18 @@ The dated performance and verification documents describe specific local runs. T
 
 ## Validate installation from source
 
-Use a fresh checkout of the intended commit and an isolated app/data directory. Verify that the Cargo-installed launcher prepares an app without relying on an existing checkout, registered helper or previously downloaded weights. Install uv for the preferred engine. Verify a second identical installation reuses the app and that a changed build retains the signing-identity and busy-app guards.
+Use a fresh checkout of the intended commit and an isolated app/data directory. Install `uv` (`brew install uv`), then verify that `cargo xtask install --no-launch` (or `cargo xtask setup --no-launch` when validating model downloads) builds, packages, and verifies a self-contained `Nemo.app` without relying on previously downloaded weights. Verify a second identical installation reuses the app and that a changed build retains the signing-identity and busy-app guards.
 
 The source installation path is:
 
 ```sh
-cargo install --locked --git https://github.com/nu-sync/nemo.git nemo-dictate
-nemo install
-nemo backend setup nemo-fast
-nemo
+brew install uv
+git clone https://github.com/nu-sync/nemo.git
+cd nemo
+cargo xtask setup
 ```
 
-Record the commit used for the release. Pin a tag or revision when validating a candidate so later branch changes cannot change the tested inputs. A source install still needs Rust, Homebrew, Xcode Command Line Tools, native compilation, and the model download. It is not equivalent to a prebuilt app download.
+Record the commit used for the release. Pin a tag or revision when validating a candidate so later branch changes cannot change the tested inputs. A source install still needs Rust, Homebrew, `uv`, Xcode Command Line Tools, compilation, and the model download. It is not equivalent to a prebuilt app download.
 
 ## Prepare a downloadable app
 
