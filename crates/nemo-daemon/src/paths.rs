@@ -28,6 +28,24 @@ pub fn app_bundle_path(exe: &Path) -> Option<PathBuf> {
         .then(|| app.to_path_buf())
 }
 
+/// Read `signing_mode` from `<app_bundle>/Contents/Resources/install-receipt.json`
+/// via a plain file read (Seatbelt-safe, zero subprocesses).
+///
+/// Returns `true` only when the bundle receipt explicitly records `"signing_mode": "adhoc"`.
+pub fn bundle_is_adhoc_signed(app_bundle: &Path) -> bool {
+    let receipt_path = app_bundle.join("Contents/Resources/install-receipt.json");
+    let Ok(raw) = fs::read_to_string(receipt_path) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    parsed
+        .get("signing_mode")
+        .and_then(|value| value.as_str())
+        .is_some_and(|mode| mode == "adhoc")
+}
+
 /// Resolve the writable Nemo data directory, honoring `NEMO_DATA_DIR`.
 pub fn default_data_dir() -> Result<PathBuf> {
     if let Ok(explicit) = env::var("NEMO_DATA_DIR")
@@ -194,6 +212,26 @@ mod tests {
         let app = app_bundle_path(Path::new("/tmp/Nemo.app/Contents/MacOS/nemo"));
         assert_eq!(app.as_deref(), Some(Path::new("/tmp/Nemo.app")));
         assert!(app_bundle_path(Path::new("/usr/local/bin/nemo")).is_none());
+    }
+
+    #[test]
+    fn bundle_is_adhoc_signed_reads_install_receipt_without_subprocesses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("Nemo.app");
+        let resources = app.join("Contents/Resources");
+        fs::create_dir_all(&resources).unwrap();
+
+        assert!(!bundle_is_adhoc_signed(&app));
+
+        let receipt = resources.join("install-receipt.json");
+        fs::write(&receipt, br#"{"signing_mode":"adhoc"}"#).unwrap();
+        assert!(bundle_is_adhoc_signed(&app));
+
+        fs::write(&receipt, br#"{"signing_mode":"certificate"}"#).unwrap();
+        assert!(!bundle_is_adhoc_signed(&app));
+
+        fs::write(&receipt, br#"{"version":"0.2.0"}"#).unwrap();
+        assert!(!bundle_is_adhoc_signed(&app));
     }
 
     #[test]

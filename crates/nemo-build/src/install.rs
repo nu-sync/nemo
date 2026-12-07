@@ -27,7 +27,10 @@ impl std::fmt::Display for SigningIdentityChanged {
 
 impl std::error::Error for SigningIdentityChanged {}
 
+const BUNDLE_ID: &str = "computer.nemo.dictate";
+
 type Executor<'a> = dyn Fn(&mut Command) -> Result<String> + 'a;
+type AccessibilityResetter<'a> = dyn Fn(&str) -> Result<()> + 'a;
 
 pub fn verify(app: &Path) -> Result<()> {
     verify_with(app, &crate::run)
@@ -327,6 +330,33 @@ fn swap_bundles(left: &Path, right: &Path) -> Result<()> {
     Ok(())
 }
 
+fn reset_stale_accessibility(bundle_id: &str, execute: &Executor<'_>) -> Result<()> {
+    execute(Command::new("/usr/bin/tccutil").args(["reset", "Accessibility", bundle_id]))?;
+    Ok(())
+}
+
+fn is_standard_applications_bundle(destination: &Path) -> bool {
+    let Some(parent) = destination.parent() else {
+        return false;
+    };
+    let parent_canon = parent
+        .canonicalize()
+        .unwrap_or_else(|_| parent.to_path_buf());
+    if parent == Path::new("/Applications") || parent_canon == Path::new("/Applications") {
+        return true;
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let user_apps = PathBuf::from(home).join("Applications");
+        let user_apps_canon = user_apps
+            .canonicalize()
+            .unwrap_or_else(|_| user_apps.clone());
+        if parent == user_apps || parent_canon == user_apps_canon {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn install(options: &Options) -> Result<Option<PathBuf>> {
     install_with(options, |_| Ok(()))
 }
@@ -335,12 +365,25 @@ pub fn install_with(
     options: &Options,
     confirm: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<Option<PathBuf>> {
-    install_execute(options, &crate::run, confirm)
+    let destination = std::path::absolute(&options.destination)?;
+    install_execute(
+        options,
+        &crate::run,
+        &|bundle_id| {
+            if is_standard_applications_bundle(&destination) {
+                reset_stale_accessibility(bundle_id, &crate::run)
+            } else {
+                Ok(())
+            }
+        },
+        confirm,
+    )
 }
 
 fn install_execute(
     options: &Options,
     execute: &Executor<'_>,
+    reset_tcc: &AccessibilityResetter<'_>,
     confirm: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<Option<PathBuf>> {
     let source = std::path::absolute(&options.source)?;
@@ -388,10 +431,12 @@ fn install_execute(
     let staged = temporary.path().join(destination.file_name().unwrap());
     execute(Command::new("/usr/bin/ditto").arg(&source).arg(&staged))?;
     verify_with(&staged, execute)?;
-    if destination.exists()
-        && !options.allow_permission_reset
-        && !same_identity_with(&destination, &staged, execute)?
-    {
+    let identity_changed = if destination.exists() {
+        !same_identity_with(&destination, &staged, execute)?
+    } else {
+        false
+    };
+    if identity_changed && !options.allow_permission_reset {
         return Err(SigningIdentityChanged.into());
     }
     let backup = if destination.exists() {
@@ -418,6 +463,20 @@ fn install_execute(
         }
         published = true;
         verify_with(&destination, execute)?;
+        if identity_changed && options.allow_permission_reset {
+            match reset_tcc(BUNDLE_ID) {
+                Ok(()) => {
+                    eprintln!(
+                        "Cleared stale Accessibility entry for {BUNDLE_ID} after signing identity change. Re-enable Nemo in System Settings -> Privacy & Security -> Accessibility."
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Warning: could not clear stale Accessibility entry for {BUNDLE_ID}: {err:#}. If auto-paste does not respond, click Reset & Open Accessibility in Setup & Repair."
+                    );
+                }
+            }
+        }
         if was_running && options.launch {
             open_with(&destination, execute)?;
         }
@@ -640,7 +699,7 @@ mod tests {
             crate::run(command)
         };
         assert!(
-            install_execute(&options, &execute, |_| Ok(()))
+            install_execute(&options, &execute, &|_| Ok(()), |_| Ok(()))
                 .unwrap_err()
                 .to_string()
                 .contains("busy")
@@ -695,7 +754,7 @@ mod tests {
             crate::run(command)
         };
         assert!(
-            install_execute(&options, &execute, |_| Ok(()))
+            install_execute(&options, &execute, &|_| Ok(()), |_| Ok(()))
                 .unwrap_err()
                 .to_string()
                 .contains("post-install failure")
@@ -703,5 +762,82 @@ mod tests {
         assert_eq!(version(&options.destination), "1");
         assert!(opened.get());
         verify(&options.destination).unwrap();
+    }
+
+    #[test]
+    fn tcc_reset_runs_only_on_identity_changing_upgrade_and_never_rolls_back() {
+        let root = tempfile::tempdir().unwrap();
+        let mut opts = options(root.path());
+        app(&opts.source, "1", BUNDLE_ID);
+
+        // 1. Fresh install NEVER calls tccutil.
+        let calls = std::cell::RefCell::new(Vec::<String>::new());
+        let reset_hook = |bundle_id: &str| {
+            calls.borrow_mut().push(bundle_id.to_owned());
+            Ok(())
+        };
+        install_execute(&opts, &crate::run, &reset_hook, |_| Ok(())).unwrap();
+        assert!(
+            calls.borrow().is_empty(),
+            "fresh install must not reset TCC"
+        );
+
+        // 2. Stable identity upgrade (same_identity == true) NEVER calls tccutil.
+        opts.allow_permission_reset = true;
+        install_execute(&opts, &crate::run, &reset_hook, |_| Ok(())).unwrap();
+        assert!(
+            calls.borrow().is_empty(),
+            "same-identity upgrade must not reset TCC"
+        );
+
+        // 3. Identity-changing upgrade (allow_permission_reset && !same_identity) calls
+        //    tccutil reset Accessibility computer.nemo.dictate once, after swap and before confirm.
+        fs::remove_dir_all(&opts.source).unwrap();
+        app(&opts.source, "2", BUNDLE_ID);
+        let events = std::cell::RefCell::new(Vec::<String>::new());
+        let reset_recording = |bundle_id: &str| {
+            events.borrow_mut().push(format!("reset:{bundle_id}"));
+            // Verify command builder formats exact tccutil args.
+            let recorded_cmd = std::cell::RefCell::new(Vec::new());
+            let fake_exec = |cmd: &mut Command| {
+                let mut recorded = recorded_cmd.borrow_mut();
+                recorded.push(cmd.get_program().to_string_lossy().into_owned());
+                recorded.extend(cmd.get_args().map(|a| a.to_string_lossy().into_owned()));
+                Ok(String::new())
+            };
+            reset_stale_accessibility(bundle_id, &fake_exec)?;
+            assert_eq!(
+                *recorded_cmd.borrow(),
+                [
+                    "/usr/bin/tccutil",
+                    "reset",
+                    "Accessibility",
+                    "computer.nemo.dictate"
+                ]
+            );
+            Ok(())
+        };
+        install_execute(&opts, &crate::run, &reset_recording, |installed| {
+            events
+                .borrow_mut()
+                .push(format!("confirm:v{}", version(installed)));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                "reset:computer.nemo.dictate".to_owned(),
+                "confirm:v2".to_owned()
+            ]
+        );
+
+        // 4. Best-effort: tccutil failure logs a warning and does NOT roll back a verified install.
+        fs::remove_dir_all(&opts.source).unwrap();
+        app(&opts.source, "3", BUNDLE_ID);
+        let failing_reset = |_: &str| anyhow::bail!("simulated tccutil failure");
+        install_execute(&opts, &crate::run, &failing_reset, |_| Ok(())).unwrap();
+        assert_eq!(version(&opts.destination), "3");
+        verify(&opts.destination).unwrap();
     }
 }
