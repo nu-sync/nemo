@@ -47,7 +47,8 @@ use twin_daemon::{
     telemetry::Telemetry,
     transcribe::{TranscribeConfig, transcribe_wavs},
     ui::{
-        MenuAction, MenuSnapshot, OverlayAction, OverlayController, OverlaySnapshot, TrayController,
+        MenuAction, MenuSnapshot, OverlayAction, OverlayController, OverlaySnapshot,
+        TrayController, render_overlay_preview_suite,
     },
 };
 
@@ -190,6 +191,12 @@ enum Command {
         parent_pid: u32,
         #[arg(long)]
         data_dir: PathBuf,
+    },
+    /// Render offscreen PNG snapshots of the live overlay states for visual verification.
+    #[command(hide = true)]
+    PreviewOverlay {
+        #[arg(long)]
+        output: PathBuf,
     },
 }
 
@@ -423,6 +430,7 @@ fn main() -> Result<()> {
         }
         Some(Command::Model { action }) => run_model_command(&cli, identity, action),
         Some(Command::DownloadWorker { .. }) => unreachable!(),
+        Some(Command::PreviewOverlay { output }) => run_preview_overlay(output),
     }
 }
 
@@ -688,10 +696,10 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
 
     let mut control_server = Some(control_server);
     let identity_payload = self_identity_json(identity, &exe, &exe_sha256);
+    let mut recording_started_at: Option<Instant> = None;
+    let mut next_overlay_tick: Option<Instant> = None;
 
     event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::Wait;
-
         match event {
             TaoEvent::WindowEvent {
                 window_id,
@@ -1459,6 +1467,12 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                 );
                 let _ = tray.apply(&next_menu);
 
+                if state.activity() == Activity::Recording {
+                    recording_started_at.get_or_insert_with(Instant::now);
+                } else {
+                    recording_started_at = None;
+                }
+
                 let next_overlay = OverlaySnapshot::from_state(
                     state.activity(),
                     settings.show_live_draft,
@@ -1492,7 +1506,38 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
             }
             _ => {}
         }
+
+        // Active-only 30 fps overlay tick (waveform, elapsed timer, transcribing spinner).
+        // When Idle, park indefinitely in ControlFlow::Wait (zero wakeups).
+        if matches!(state.activity(), Activity::Recording | Activity::Transcribing) {
+            let now = Instant::now();
+            if next_overlay_tick.is_none_or(|deadline| now >= deadline) {
+                let elapsed = recording_started_at
+                    .map(|started| now.saturating_duration_since(started))
+                    .unwrap_or_default();
+                let rms = audio_worker.as_ref().map(|aw| aw.live_rms()).unwrap_or(0.0);
+                let _ = overlay.tick(elapsed, rms);
+                next_overlay_tick = Some(now + Duration::from_millis(33));
+            }
+            *control_flow = ControlFlow::WaitUntil(next_overlay_tick.unwrap());
+        } else {
+            next_overlay_tick = None;
+            *control_flow = ControlFlow::Wait;
+        }
     });
+}
+
+fn run_preview_overlay(output_dir: &Path) -> Result<()> {
+    let mut event_loop = EventLoopBuilder::<()>::with_user_event().build();
+    event_loop.set_activation_policy(ActivationPolicy::Accessory);
+    let mtm =
+        MainThreadMarker::new().context("overlay preview must run on the macOS main thread")?;
+    let paths = render_overlay_preview_suite(output_dir, mtm)?;
+    for path in paths {
+        println!("{}", path.display());
+    }
+    drop(event_loop);
+    Ok(())
 }
 
 fn try_register_hotkey(

@@ -25,7 +25,7 @@ use cpal::{
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -289,6 +289,9 @@ pub struct AudioWorker {
     /// Shared active-capture gate flipped immediately at Stop to freeze the audio
     /// boundary before `cpal::Stream` teardown.
     active_gate: Arc<AtomicBool>,
+    /// Latest drained input RMS level (`f32::to_bits()`) for the live waveform meter.
+    /// Updated lock-free every 20 ms while recording; zero overhead while idle.
+    live_rms: Arc<AtomicU32>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -301,18 +304,34 @@ impl AudioWorker {
     ) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
         let active_gate = Arc::new(AtomicBool::new(false));
+        let live_rms = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
         let gate_worker = Arc::clone(&active_gate);
+        let rms_worker = Arc::clone(&live_rms);
         let handle = thread::Builder::new()
             .name("twin-audio-worker".into())
             .spawn(move || {
-                run_audio_worker(rx, gate_worker, backend, engine, telemetry, on_event);
+                run_audio_worker(
+                    rx,
+                    gate_worker,
+                    rms_worker,
+                    backend,
+                    engine,
+                    telemetry,
+                    on_event,
+                );
             })
             .context("spawn twin-audio-worker")?;
         Ok(Self {
             tx,
             active_gate,
+            live_rms,
             handle: Some(handle),
         })
+    }
+
+    /// Read the most recent captured RMS amplitude (`0.0..=1.0`) without locking.
+    pub fn live_rms(&self) -> f32 {
+        f32::from_bits(self.live_rms.load(Ordering::Relaxed))
     }
 
     pub fn start(
@@ -378,6 +397,7 @@ struct ActiveSession {
 fn run_audio_worker(
     rx: mpsc::Receiver<AudioCmd>,
     active_gate: Arc<AtomicBool>,
+    live_rms: Arc<AtomicU32>,
     backend: Arc<dyn CaptureBackend>,
     engine: EngineWorkerHandle,
     telemetry: Telemetry,
@@ -403,9 +423,12 @@ fn run_audio_worker(
 
         // Drain SPSC on every tick while recording.
         if let Some(sess) = active.as_mut() {
-            if let Err(err) = drain_and_stream(sess, &mut drain_buf, &mut full_16k, &engine) {
+            if let Err(err) =
+                drain_and_stream(sess, &mut drain_buf, &mut full_16k, &engine, &live_rms)
+            {
                 let sid = sess.session_id;
                 active_gate.store(false, Ordering::Release);
+                live_rms.store(0.0_f32.to_bits(), Ordering::Relaxed);
                 active = None;
                 full_16k.clear();
                 engine.send(EngineCmd::DiscardSession { session_id: sid });
@@ -416,6 +439,7 @@ fn run_audio_worker(
             } else if sess.stream_error.load(Ordering::Acquire) {
                 let sid = sess.session_id;
                 active_gate.store(false, Ordering::Release);
+                live_rms.store(0.0_f32.to_bits(), Ordering::Relaxed);
                 active = None;
                 full_16k.clear();
                 engine.send(EngineCmd::DiscardSession { session_id: sid });
@@ -426,6 +450,7 @@ fn run_audio_worker(
             } else if sess.total_input_samples >= sess.sample_rate as usize * MAX_RECORDING_SECONDS
             {
                 // Auto-finalize cleanly if max recording cap is reached.
+                live_rms.store(0.0_f32.to_bits(), Ordering::Relaxed);
                 let sess = active.take().unwrap();
                 finalize_session(
                     sess,
@@ -560,6 +585,7 @@ fn run_audio_worker(
                 session_id,
                 stopped_at,
             } => {
+                live_rms.store(0.0_f32.to_bits(), Ordering::Relaxed);
                 if let Some(sess) = active.take() {
                     if sess.session_id == session_id {
                         finalize_session(
@@ -580,6 +606,7 @@ fn run_audio_worker(
             }
             AudioCmd::Cancel { session_id } => {
                 active_gate.store(false, Ordering::Release);
+                live_rms.store(0.0_f32.to_bits(), Ordering::Relaxed);
                 if let Some(sess) = active.take() {
                     drop(sess.stream);
                 }
@@ -604,12 +631,16 @@ fn drain_and_stream(
     drain_buf: &mut Vec<f32>,
     full_16k: &mut Vec<f32>,
     engine: &EngineWorkerHandle,
+    live_rms: &AtomicU32,
 ) -> Result<()> {
     drain_buf.clear();
     let count = sess.consumer.drain_into(drain_buf);
     if count == 0 {
         return Ok(());
     }
+    let sum_sq: f32 = drain_buf.iter().map(|&s| s * s).sum();
+    let rms = (sum_sq / count as f32).sqrt().clamp(0.0, 1.0);
+    live_rms.store(rms.to_bits(), Ordering::Relaxed);
     sess.total_input_samples += count;
     let prev_len = full_16k.len();
     sess.resampler.push_f32(drain_buf, full_16k)?;
