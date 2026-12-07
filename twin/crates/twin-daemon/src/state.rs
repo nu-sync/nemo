@@ -7,6 +7,7 @@
 //! - `NoPrematureIdle`: canceling an in-flight session enters `Canceling` until the
 //!   worker confirms work completion and (when needed) process reaping.
 
+use crate::control::CompletedResult;
 use std::{
     sync::{
         Arc,
@@ -47,6 +48,7 @@ pub enum Phase {
     Starting {
         session_id: u32,
         canceled: Arc<AtomicBool>,
+        stop_queued: bool,
     },
     Recording {
         session_id: u32,
@@ -70,6 +72,7 @@ pub enum Phase {
 pub struct DaemonState {
     next_session_id: u32,
     phase: Phase,
+    last_completed: Option<CompletedResult>,
 }
 
 impl Default for DaemonState {
@@ -83,6 +86,40 @@ impl DaemonState {
         Self {
             next_session_id: 1,
             phase: Phase::Idle,
+            last_completed: None,
+        }
+    }
+
+    pub fn last_completed(&self) -> Option<&CompletedResult> {
+        self.last_completed.as_ref()
+    }
+
+    pub fn record_completed(&mut self, id: u32, outcome: impl Into<String>) {
+        self.last_completed = Some(CompletedResult {
+            id,
+            outcome: outcome.into(),
+        });
+    }
+
+    /// True if Stop was requested while the microphone was still opening.
+    pub fn has_queued_stop(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Starting {
+                stop_queued: true,
+                ..
+            }
+        )
+    }
+
+    /// Queue a Stop request while in `Starting` (`opening_microphone`).
+    pub fn queue_stop_during_start(&mut self) -> bool {
+        if let Phase::Starting { stop_queued, .. } = &mut self.phase {
+            let first = !*stop_queued;
+            *stop_queued = true;
+            first
+        } else {
+            false
         }
     }
 
@@ -112,7 +149,10 @@ impl DaemonState {
 
     /// True while Escape cancellation should be monitored (`Recording` or `Transcribing`).
     pub fn cancel_hotkey_active(&self) -> bool {
-        matches!(self.phase, Phase::Recording { .. } | Phase::Transcribing { .. })
+        matches!(
+            self.phase,
+            Phase::Recording { .. } | Phase::Transcribing { .. }
+        )
     }
 
     pub fn latest_draft(&self) -> &str {
@@ -133,6 +173,7 @@ impl DaemonState {
         self.phase = Phase::Starting {
             session_id,
             canceled: Arc::clone(&canceled),
+            stop_queued: false,
         };
         Some(SessionHandle {
             session_id,
@@ -142,11 +183,23 @@ impl DaemonState {
 
     /// Transition `Starting -> Recording` if `session_id` still matches the active session.
     pub fn on_recording_started(&mut self, session_id: u32, now: Instant) -> bool {
+        self.on_recording_started_with_queued_stop(session_id, now)
+            .is_some()
+    }
+
+    /// Transition `Starting -> Recording` and return `Some(stop_was_queued)` on match.
+    pub fn on_recording_started_with_queued_stop(
+        &mut self,
+        session_id: u32,
+        now: Instant,
+    ) -> Option<bool> {
         match &self.phase {
             Phase::Starting {
                 session_id: cur,
                 canceled,
+                stop_queued,
             } if *cur == session_id && !canceled.load(Ordering::Acquire) => {
+                let queued = *stop_queued;
                 let canceled = Arc::clone(canceled);
                 self.phase = Phase::Recording {
                     session_id,
@@ -154,16 +207,18 @@ impl DaemonState {
                     canceled,
                     latest_draft: String::new(),
                 };
-                true
+                Some(queued)
             }
-            _ => false,
+            _ => None,
         }
     }
 
     /// Record a startup failure if `session_id` matches `Starting`.
     pub fn on_start_failed(&mut self, session_id: u32) -> bool {
         match self.phase {
-            Phase::Starting { session_id: cur, .. } if cur == session_id => {
+            Phase::Starting {
+                session_id: cur, ..
+            } if cur == session_id => {
                 self.phase = Phase::Idle;
                 true
             }
@@ -235,6 +290,7 @@ impl DaemonState {
             Phase::Starting {
                 session_id,
                 canceled,
+                ..
             } => {
                 let sid = *session_id;
                 canceled.store(true, Ordering::Release);
@@ -298,12 +354,16 @@ impl DaemonState {
     /// failed, or canceled & reaped). Rejects stale session IDs.
     pub fn on_session_finished(&mut self, session_id: u32) -> bool {
         match &mut self.phase {
-            Phase::Transcribing { session_id: cur, .. } if *cur == session_id => {
+            Phase::Transcribing {
+                session_id: cur, ..
+            } if *cur == session_id => {
                 self.phase = Phase::Idle;
                 true
             }
             // Audio worker can short-circuit silence directly after Stop or before engine runs.
-            Phase::Recording { session_id: cur, .. } if *cur == session_id => {
+            Phase::Recording {
+                session_id: cur, ..
+            } if *cur == session_id => {
                 self.phase = Phase::Idle;
                 true
             }
@@ -347,7 +407,10 @@ mod tests {
         assert_eq!(stop.session_id, 1);
         assert_eq!(st.activity(), Activity::Transcribing);
         assert_eq!(st.latest_draft(), "", "draft cleared on Stop");
-        assert!(st.begin_stop(Instant::now()).is_none(), "double Stop is no-op");
+        assert!(
+            st.begin_stop(Instant::now()).is_none(),
+            "double Stop is no-op"
+        );
 
         assert!(!st.on_session_finished(99), "stale finish ignored");
         assert!(st.on_session_finished(1));
@@ -389,5 +452,34 @@ mod tests {
         assert!(st.begin_start().is_none());
         assert!(st.on_session_finished(1));
         assert_eq!(st.activity(), Activity::Idle);
+    }
+
+    #[test]
+    fn queued_stop_during_starting_fires_once_recording_begins() {
+        let mut st = DaemonState::new();
+        let h = st.begin_start().unwrap();
+        assert_eq!(st.activity(), Activity::Starting);
+        assert!(st.queue_stop_during_start());
+        assert!(
+            !st.queue_stop_during_start(),
+            "second stop is already queued"
+        );
+        assert!(st.has_queued_stop());
+        assert_eq!(
+            st.on_recording_started_with_queued_stop(h.session_id, Instant::now()),
+            Some(true)
+        );
+        assert_eq!(st.activity(), Activity::Recording);
+        assert!(st.begin_stop(Instant::now()).is_some());
+        assert_eq!(st.activity(), Activity::Transcribing);
+        assert!(st.on_session_finished(h.session_id));
+        st.record_completed(h.session_id, "delivered");
+        assert_eq!(
+            st.last_completed(),
+            Some(&CompletedResult {
+                id: 1,
+                outcome: "delivered".into()
+            })
+        );
     }
 }

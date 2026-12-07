@@ -1,9 +1,12 @@
-//! Isolated bundle/data paths and read-only shared model store resolution.
+//! Bundle/data path resolution for both side-by-side `Nemo Twin` and official `Nemo` modes.
 //!
-//! `NemoTwin` writes only to `~/Library/Application Support/NemoTwin` (or
-//! `NEMO_TWIN_DATA_DIR`) and reads the PR #65 4-bit checkpoint strictly read-only
-//! from `~/Library/Application Support/Nemo/models/cf036bb...` so it never
-//! interferes with the installed daily `Nemo.app`.
+//! - In side-by-side Twin mode (`com.nemo.twin`), writable state lives in
+//!   `~/Library/Application Support/NemoTwin` while reading the pinned PR #65
+//!   `cf036bb` 4-bit checkpoint read-only from `~/Library/Application Support/Nemo/models/...`
+//!   when already present.
+//! - In official Nemo mode (`computer.nemo.dictate`, auto-detected when packaged as
+//!   `Nemo.app` / executable `nemo` or requested with `--official`), writable state lives
+//!   in `~/Library/Application Support/Nemo` (or `NEMO_DATA_DIR`).
 
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -13,21 +16,114 @@ use std::{
 };
 
 pub const BUNDLE_ID: &str = "com.nemo.twin";
+pub const OFFICIAL_BUNDLE_ID: &str = "computer.nemo.dictate";
 pub const APP_NAME: &str = "Nemo Twin";
+pub const OFFICIAL_APP_NAME: &str = "Nemo";
 pub const DEFAULT_MODEL_REV: &str = "cf036bb858c3cfd47a2b82a5bf2ca760cfef6824";
 
-/// Resolve the isolated writable data directory for `Nemo Twin`.
+/// Active bundle identity (side-by-side Twin vs promoted official Nemo).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuntimeIdentity {
+    pub official: bool,
+    pub app_name: &'static str,
+    pub bundle_id: &'static str,
+}
+
+impl RuntimeIdentity {
+    pub const TWIN: Self = Self {
+        official: false,
+        app_name: APP_NAME,
+        bundle_id: BUNDLE_ID,
+    };
+
+    pub const OFFICIAL: Self = Self {
+        official: true,
+        app_name: OFFICIAL_APP_NAME,
+        bundle_id: OFFICIAL_BUNDLE_ID,
+    };
+
+    /// Detect whether this process is running as official `Nemo` or side-by-side `Nemo Twin`.
+    pub fn detect(force_official: bool, exe: &Path) -> Self {
+        if force_official {
+            return Self::OFFICIAL;
+        }
+        if let Some(bundle_id) = enclosing_bundle_id(exe) {
+            if bundle_id == OFFICIAL_BUNDLE_ID {
+                return Self::OFFICIAL;
+            }
+            if bundle_id == BUNDLE_ID {
+                return Self::TWIN;
+            }
+        }
+        if exe.file_name().is_some_and(|name| name == "nemo") {
+            return Self::OFFICIAL;
+        }
+        Self::TWIN
+    }
+}
+
+/// Return the enclosing `.app` bundle path if `exe` is `<App>.app/Contents/MacOS/<bin>`.
+pub fn app_bundle_path(exe: &Path) -> Option<PathBuf> {
+    let macos = exe.parent()?;
+    if macos.file_name()? != "MacOS" {
+        return None;
+    }
+    let contents = macos.parent()?;
+    if contents.file_name()? != "Contents" {
+        return None;
+    }
+    let app = contents.parent()?;
+    app.extension()
+        .is_some_and(|ext| ext == "app")
+        .then(|| app.to_path_buf())
+}
+
+fn enclosing_bundle_id(exe: &Path) -> Option<String> {
+    let app = app_bundle_path(exe)?;
+    let info = plist::Value::from_file(app.join("Contents/Info.plist")).ok()?;
+    info.as_dictionary()?
+        .get("CFBundleIdentifier")?
+        .as_string()
+        .map(str::to_owned)
+}
+
+/// Resolve the isolated writable data directory for `Nemo Twin` (legacy default helper).
 pub fn default_data_dir() -> Result<PathBuf> {
-    if let Ok(explicit) = env::var("NEMO_TWIN_DATA_DIR")
+    default_data_dir_for(RuntimeIdentity::TWIN)
+}
+
+/// Resolve the writable data directory for `identity`, honoring `NEMO_TWIN_DATA_DIR`
+/// and `NEMO_DATA_DIR` overrides cleanly.
+pub fn default_data_dir_for(identity: RuntimeIdentity) -> Result<PathBuf> {
+    if !identity.official
+        && let Ok(explicit) = env::var("NEMO_TWIN_DATA_DIR")
+        && !explicit.trim().is_empty()
+    {
+        return Ok(PathBuf::from(explicit));
+    }
+    if let Ok(explicit) = env::var("NEMO_DATA_DIR")
+        && !explicit.trim().is_empty()
+    {
+        return Ok(PathBuf::from(explicit));
+    }
+    if identity.official
+        && let Ok(explicit) = env::var("NEMO_TWIN_DATA_DIR")
         && !explicit.trim().is_empty()
     {
         return Ok(PathBuf::from(explicit));
     }
     let home = env::var("HOME").context("HOME is not set")?;
-    Ok(PathBuf::from(home).join("Library/Application Support/NemoTwin"))
+    let folder = if identity.official {
+        "Nemo"
+    } else {
+        "NemoTwin"
+    };
+    Ok(PathBuf::from(home)
+        .join("Library/Application Support")
+        .join(folder))
 }
 
-/// Ensure the isolated data directory exists with owner-only `0700` permissions.
+/// Ensure the data directory exists with owner-only `0700` permissions.
 pub fn ensure_data_dir(dir: &Path) -> Result<PathBuf> {
     fs::create_dir_all(dir)
         .with_context(|| format!("create twin data directory {}", dir.display()))?;
@@ -56,7 +152,36 @@ pub fn default_model_dir() -> Result<PathBuf> {
     )
 }
 
-/// Validate that the read-only model directory contains required files.
+/// Resolve the model directory for a given `data_dir` without failing when unprovisioned:
+/// 1. Explicit CLI override or `NEMO_TWIN_MODEL_DIR`
+/// 2. Managed `<data_dir>/models/<DEFAULT_MODEL_REV>` if present
+/// 3. Shared read-only `~/Library/Application Support/Nemo/models/<DEFAULT_MODEL_REV>` if present
+/// 4. Managed `<data_dir>/models/<DEFAULT_MODEL_REV>` (target for Setup & Repair download)
+pub fn resolve_model_dir(data_dir: &Path, explicit_override: Option<PathBuf>) -> PathBuf {
+    if let Some(path) = explicit_override {
+        return path;
+    }
+    if let Ok(explicit) = env::var("NEMO_TWIN_MODEL_DIR")
+        && !explicit.trim().is_empty()
+    {
+        return PathBuf::from(explicit);
+    }
+    let managed = data_dir.join("models").join(DEFAULT_MODEL_REV);
+    if managed.is_dir() {
+        return managed;
+    }
+    if let Ok(home) = env::var("HOME") {
+        let shared = PathBuf::from(home)
+            .join("Library/Application Support/Nemo/models")
+            .join(DEFAULT_MODEL_REV);
+        if shared.is_dir() {
+            return shared;
+        }
+    }
+    managed
+}
+
+/// Validate that the model directory contains required entry files.
 pub fn check_model_dir(dir: &Path) -> Result<()> {
     ensure!(
         dir.is_dir(),
@@ -76,12 +201,22 @@ pub fn check_model_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Locate the sibling `twin/engine/run-engine.sh` launcher.
+/// Locate the `twin-engine` launcher (`run-engine.sh`), checking the enclosing `.app`
+/// bundle's `Contents/Resources/twin-engine/run-engine.sh` first so packaged apps are
+/// 100% self-contained.
 pub fn default_engine_cmd() -> Result<PathBuf> {
     if let Ok(explicit) = env::var("NEMO_TWIN_ENGINE")
         && !explicit.trim().is_empty()
     {
         return Ok(PathBuf::from(explicit));
+    }
+    if let Ok(exe) = env::current_exe()
+        && let Some(app) = app_bundle_path(&exe)
+    {
+        let bundled = app.join("Contents/Resources/twin-engine/run-engine.sh");
+        if bundled.is_file() {
+            return Ok(bundled.canonicalize()?);
+        }
     }
     let candidates = [
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../engine/run-engine.sh"),
@@ -108,6 +243,38 @@ mod tests {
         assert_ne!(dir, v1_models);
         assert!(!dir.starts_with("/Users/example/Library/Application Support/Nemo/"));
         assert_eq!(BUNDLE_ID, "com.nemo.twin");
+        assert_eq!(OFFICIAL_BUNDLE_ID, "computer.nemo.dictate");
+    }
+
+    #[test]
+    fn runtime_identity_detects_official_vs_twin_executables() {
+        assert_eq!(
+            RuntimeIdentity::detect(
+                false,
+                Path::new("/Applications/Nemo.app/Contents/MacOS/nemo")
+            ),
+            RuntimeIdentity::OFFICIAL
+        );
+        assert_eq!(
+            RuntimeIdentity::detect(
+                false,
+                Path::new("/Applications/NemoTwin.app/Contents/MacOS/nemo-twin-daemon")
+            ),
+            RuntimeIdentity::TWIN
+        );
+        assert_eq!(
+            RuntimeIdentity::detect(true, Path::new("/tmp/nemo-twin-daemon")),
+            RuntimeIdentity::OFFICIAL
+        );
+    }
+
+    #[test]
+    fn app_bundle_path_extracts_enclosing_bundle() {
+        let app = app_bundle_path(Path::new(
+            "/tmp/NemoTwin.app/Contents/MacOS/nemo-twin-daemon",
+        ));
+        assert_eq!(app.as_deref(), Some(Path::new("/tmp/NemoTwin.app")));
+        assert!(app_bundle_path(Path::new("/usr/local/bin/nemo")).is_none());
     }
 
     #[test]

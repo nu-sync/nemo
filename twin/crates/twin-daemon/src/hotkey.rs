@@ -208,9 +208,9 @@ impl RightOptionMonitor {
             handle_flags_event(&l_state, &l_action, unsafe { event.as_ref() });
             event.as_ptr()
         });
-        let Some(flags_local) =
-            (unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(idle_mask, &local_handler) })
-        else {
+        let Some(flags_local) = (unsafe {
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(idle_mask, &local_handler)
+        }) else {
             unsafe {
                 NSEvent::removeMonitor(&flags_global);
             }
@@ -305,7 +305,8 @@ fn sync_aux_monitors(
     let global_handler = RcBlock::new(move |event: NonNull<NSEvent>| {
         handle_aux_event(&g_state, &g_action, unsafe { event.as_ref() });
     });
-    let Some(global) = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &global_handler)
+    let Some(global) =
+        NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &global_handler)
     else {
         return;
     };

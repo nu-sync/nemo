@@ -45,8 +45,7 @@ const FINAL_TIMEOUT: Duration = Duration::from_secs(60);
 const CANCEL_ACK_TIMEOUT: Duration = Duration::from_millis(500);
 const UNLOAD_GRACE: Duration = Duration::from_millis(500);
 /// Fixed system PATH base for spawned engine helpers (never inherits caller's PATH or secrets).
-pub const HELPER_SYSTEM_PATH: &str =
-    "/nix/var/nix/profiles/default/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+pub const HELPER_SYSTEM_PATH: &str = "/nix/var/nix/profiles/default/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
 /// Build the fixed allowlist `PATH` for spawned engine helpers: standard user tool
 /// directories (`$HOME/.local/bin`, `$HOME/.nix-profile/bin`, `$HOME/.cargo/bin`)
@@ -119,15 +118,17 @@ pub enum EngineCmd {
         dropped_frames: u64,
     },
     /// Cancel a session cleanly (`Op::Cancel` + `Op::Ack` when idle, or reap if wedged).
-    CancelSession {
-        session_id: u32,
-    },
+    CancelSession { session_id: u32 },
     /// Discard engine-side streamed buffer after local silence or stream error (no cancel event).
-    DiscardSession {
-        session_id: u32,
-    },
+    DiscardSession { session_id: u32 },
     /// Update paste toggle at runtime.
     SetPasteEnabled(bool),
+    /// Update trailing period formatting at runtime.
+    SetRemoveTrailingPeriod(bool),
+    /// Update idle auto-unload timeout at runtime.
+    SetIdleUnload(Duration),
+    /// Update model directory after Setup & Repair prepares weights.
+    SetModelDir(PathBuf),
     /// Explicitly unload engine and confirm reap.
     Unload,
     /// Graceful shutdown + confirmed reap.
@@ -710,13 +711,7 @@ impl EngineSupervisor {
         let fd = live.stream.as_raw_fd();
         let never_cancel = AtomicBool::new(false);
         loop {
-            match poll_fd_or_cancel(
-                fd,
-                &self.wake,
-                &never_cancel,
-                &self.shutting_down,
-                deadline,
-            ) {
+            match poll_fd_or_cancel(fd, &self.wake, &never_cancel, &self.shutting_down, deadline) {
                 Ok(PollResult::Readable) => match read_frame(&mut live.stream) {
                     Ok(frame) if frame.op == Op::Ack && frame.session_id == session_id => {
                         return false;
@@ -750,8 +745,8 @@ fn run_engine_worker(
     telemetry: Telemetry,
     on_event: Arc<dyn Fn(EngineEvent) + Send + Sync>,
 ) {
-    let idle_unload = cfg.idle_unload;
-    let remove_trailing_period = cfg.remove_trailing_period;
+    let mut idle_unload = cfg.idle_unload;
+    let mut remove_trailing_period = cfg.remove_trailing_period;
     let mut paste_enabled = cfg.paste_enabled;
     let mut sup = EngineSupervisor::new(
         cfg,
@@ -774,11 +769,7 @@ fn run_engine_worker(
             Ok(cmd) => cmd,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if sup.unload_graceful() {
-                    telemetry.emit(
-                        None,
-                        "model_unload",
-                        serde_json::json!({"reason": "idle"}),
-                    );
+                    telemetry.emit(None, "model_unload", serde_json::json!({"reason": "idle"}));
                     on_event(EngineEvent::Unloaded { reason: "idle" });
                 }
                 continue;
@@ -889,9 +880,7 @@ fn run_engine_worker(
                     let flags = if want_draft { FLAG_WANT_DRAFT } else { 0 };
                     let write_res =
                         write_frame(&mut live.stream, Op::Audio16k, flags, session_id, &payload)
-                            .and_then(|()| {
-                                live.stream.flush().context("flush Audio16k frame")
-                            });
+                            .and_then(|()| live.stream.flush().context("flush Audio16k frame"));
                     if write_res.is_err() {
                         // Engine socket broken; reap cleanly so `StopTail` can recover or report.
                         let _ = sup.force_reap();
@@ -1029,6 +1018,14 @@ fn run_engine_worker(
                                     Some(session_id),
                                     "delivery",
                                     serde_json::json!({
+                                        "dictation": session_id,
+                                        "success": matches!(
+                                            outcome,
+                                            DeliveryOutcome::Pasted
+                                                | DeliveryOutcome::CopiedOnly
+                                                | DeliveryOutcome::CopiedAccessibilityMissing
+                                        ),
+                                        "reused_model": !freshly_spawned,
                                         "outcome": outcome.as_str(),
                                         "delivery_target": outcome.target_str(),
                                         "stop_to_dispatch_ms": stop_to_dispatch_ms,
@@ -1116,6 +1113,18 @@ fn run_engine_worker(
             EngineCmd::SetPasteEnabled(enabled) => {
                 paste_enabled = enabled;
             }
+            EngineCmd::SetRemoveTrailingPeriod(remove) => {
+                remove_trailing_period = remove;
+            }
+            EngineCmd::SetIdleUnload(timeout) => {
+                idle_unload = timeout;
+            }
+            EngineCmd::SetModelDir(model_dir) => {
+                if sup.cfg.model_dir != model_dir {
+                    sup.unload_graceful();
+                    sup.cfg.model_dir = model_dir;
+                }
+            }
             EngineCmd::Unload => {
                 if sup.unload_graceful() {
                     telemetry.emit(
@@ -1173,13 +1182,7 @@ fn execute_stop_tail(
     let deadline = Instant::now() + FINAL_TIMEOUT;
     let fd = live.stream.as_raw_fd();
     loop {
-        match poll_fd_or_cancel(
-            fd,
-            &sup.wake,
-            canceled,
-            &sup.shutting_down,
-            deadline,
-        )? {
+        match poll_fd_or_cancel(fd, &sup.wake, canceled, &sup.shutting_down, deadline)? {
             PollResult::Canceled => return Ok(StopTailResult::Canceled),
             PollResult::TimedOut => bail!("twin-engine timed out waiting for FinalText"),
             PollResult::Readable => {
@@ -1194,8 +1197,7 @@ fn execute_stop_tail(
                         if canceled.load(Ordering::Acquire) {
                             return Ok(StopTailResult::Canceled);
                         }
-                        let full_payload =
-                            encode_stop_tail(full_16k.len() as u64, crc32, full_16k);
+                        let full_payload = encode_stop_tail(full_16k.len() as u64, crc32, full_16k);
                         write_frame(
                             &mut live.stream,
                             Op::FullAudio,
@@ -1296,7 +1298,8 @@ mod tests {
         assert!(
             validated_python_override(Some(std::ffi::OsStr::new("/nonexistent/python3"))).is_none()
         );
-        assert!(validated_python_override(Some(std::ffi::OsStr::new("/usr/bin/python3"))).is_some());
+        assert!(
+            validated_python_override(Some(std::ffi::OsStr::new("/usr/bin/python3"))).is_some()
+        );
     }
 }
-

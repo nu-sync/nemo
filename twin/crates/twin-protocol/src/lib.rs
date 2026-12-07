@@ -204,7 +204,9 @@ pub fn write_frame<W: Write>(
 
 pub fn read_frame<R: Read>(reader: &mut R) -> Result<Frame> {
     let mut header = [0u8; HEADER_LEN];
-    reader.read_exact(&mut header).context("read frame header")?;
+    reader
+        .read_exact(&mut header)
+        .context("read frame header")?;
     ensure!(header[0..4] == MAGIC, "invalid twin protocol magic");
     let op = Op::from_u8(header[4])?;
     let flags = header[5];
@@ -262,8 +264,8 @@ pub fn decode_final_text(payload: &[u8]) -> Result<(String, FinalMetrics)> {
         payload.len(),
         4 + text_len + FinalMetrics::WIRE_LEN
     );
-    let text = String::from_utf8(payload[4..4 + text_len].to_vec())
-        .context("FinalText invalid UTF-8")?;
+    let text =
+        String::from_utf8(payload[4..4 + text_len].to_vec()).context("FinalText invalid UTF-8")?;
     let metrics = FinalMetrics::decode(&payload[4 + text_len..])?;
     Ok((text, metrics))
 }

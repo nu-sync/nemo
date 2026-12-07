@@ -20,7 +20,9 @@ pub fn confine_local_only() -> Result<()> {
         let msg = if err.is_null() {
             format!("sandbox_init failed with status {rc}")
         } else {
-            let s = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
+            let s = unsafe { CStr::from_ptr(err) }
+                .to_string_lossy()
+                .into_owned();
             unsafe { sandbox_free_error(err) };
             s
         };

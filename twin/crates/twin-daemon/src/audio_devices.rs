@@ -107,8 +107,8 @@ impl DeviceChangeListener {
             kAudioHardwarePropertyDefaultInputDevice,
             kAudioObjectPropertyScopeGlobal,
         );
-        let listener_ptr =
-            RcBlock::as_ptr(&block) as *mut DynBlock<dyn Fn(u32, NonNull<AudioObjectPropertyAddress>)>;
+        let listener_ptr = RcBlock::as_ptr(&block)
+            as *mut DynBlock<dyn Fn(u32, NonNull<AudioObjectPropertyAddress>)>;
 
         // SAFETY: `devices_addr` is valid for the duration of the call, `queue` is retained
         // by `Self`, and `block` is copied by CoreAudio and retained by `Self` until removed
@@ -229,7 +229,10 @@ fn property_size(id: AudioObjectID, address: &AudioObjectPropertyAddress) -> Res
             NonNull::from(&mut bytes),
         )
     };
-    ensure!(status == 0, "Cannot read CoreAudio property size ({status})");
+    ensure!(
+        status == 0,
+        "Cannot read CoreAudio property size ({status})"
+    );
     Ok(bytes)
 }
 

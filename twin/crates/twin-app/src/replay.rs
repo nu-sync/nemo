@@ -146,7 +146,11 @@ pub fn transcribe_whole_file(
 
     let stopped = Instant::now();
     let mut resampler = StreamingResampler::new(sample_rate)?;
-    let mut full_16k = Vec::with_capacity(pcm.len().div_ceil(if sample_rate == 48_000 { 3 } else { 1 }));
+    let mut full_16k =
+        Vec::with_capacity(
+            pcm.len()
+                .div_ceil(if sample_rate == 48_000 { 3 } else { 1 }),
+        );
     resampler.push_i16(&pcm, 32_768.0, &mut full_16k)?;
     resampler.finish(&mut full_16k)?;
     let rust_finalize_ms = stopped.elapsed().as_secs_f64() * 1000.0;

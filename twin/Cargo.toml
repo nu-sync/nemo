@@ -4,6 +4,7 @@ members = [
     "crates/twin-audio",
     "crates/twin-app",
     "crates/twin-daemon",
+    "crates/twin-packager",
 ]
 resolver = "3"
 

@@ -27,6 +27,7 @@ use tray_icon::{
 /// Pure snapshot of the menu bar state for diffed updates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MenuSnapshot {
+    pub app_name: String,
     pub activity: Activity,
     pub engine_loaded: bool,
     pub can_copy_last: bool,
@@ -40,11 +41,11 @@ pub struct MenuSnapshot {
 impl MenuSnapshot {
     pub fn icon_rgb(&self) -> [u8; 3] {
         match self.activity {
-            Activity::Recording => [235, 68, 60],           // red: microphone live
-            Activity::Transcribing => [242, 169, 44],       // amber: finalizing
+            Activity::Recording => [235, 68, 60], // red: microphone live
+            Activity::Transcribing => [242, 169, 44], // amber: finalizing
             Activity::Starting | Activity::Canceling => [130, 155, 235], // soft blue: transitioning
-            Activity::Idle if self.engine_loaded => [56, 198, 122],      // green: warm & ready
-            Activity::Idle => [156, 163, 175],              // slate: idle / unloaded
+            Activity::Idle if self.engine_loaded => [56, 198, 122], // green: warm & ready
+            Activity::Idle => [156, 163, 175],    // slate: idle / unloaded
         }
     }
 
@@ -52,13 +53,18 @@ impl MenuSnapshot {
         if let Some(note) = &self.status_note {
             return note.clone();
         }
+        let name = if self.app_name.is_empty() {
+            "Nemo Twin"
+        } else {
+            self.app_name.as_str()
+        };
         match self.activity {
-            Activity::Idle if self.engine_loaded => "Nemo Twin — Ready (Warm)".into(),
-            Activity::Idle => "Nemo Twin — Idle (On Demand)".into(),
-            Activity::Starting => "Nemo Twin — Opening Microphone…".into(),
-            Activity::Recording => "Nemo Twin — Recording…".into(),
-            Activity::Transcribing => "Nemo Twin — Transcribing…".into(),
-            Activity::Canceling => "Nemo Twin — Canceling…".into(),
+            Activity::Idle if self.engine_loaded => format!("{name} — Ready (Warm)"),
+            Activity::Idle => format!("{name} — Idle (On Demand)"),
+            Activity::Starting => format!("{name} — Opening Microphone…"),
+            Activity::Recording => format!("{name} — Recording…"),
+            Activity::Transcribing => format!("{name} — Transcribing…"),
+            Activity::Canceling => format!("{name} — Canceling…"),
         }
     }
 
@@ -132,8 +138,7 @@ impl MenuDiff {
             paste_toggle: old.paste_enabled != new.paste_enabled,
             drafts_toggle: old.drafts_enabled != new.drafts_enabled,
             mic_line: old.mic_line() != new.mic_line(),
-            model_action: old.engine_loaded != new.engine_loaded
-                || old.activity != new.activity,
+            model_action: old.engine_loaded != new.engine_loaded || old.activity != new.activity,
         }
     }
 
@@ -158,6 +163,8 @@ pub enum MenuAction {
     TogglePaste,
     ToggleDrafts,
     ToggleModel,
+    OpenSettings,
+    OpenSetup,
     Quit,
 }
 
@@ -171,6 +178,8 @@ pub struct TrayController {
     drafts_item: CheckMenuItem,
     mic_item: MenuItem,
     model_item: MenuItem,
+    settings_id: MenuId,
+    setup_id: MenuId,
     quit_id: MenuId,
     last: Option<MenuSnapshot>,
 }
@@ -178,16 +187,25 @@ pub struct TrayController {
 impl TrayController {
     pub fn new(initial: &MenuSnapshot) -> Result<Self> {
         let menu = Menu::new();
+        let app_name = if initial.app_name.is_empty() {
+            "Nemo Twin"
+        } else {
+            initial.app_name.as_str()
+        };
         let status_item = MenuItem::new(initial.status_line(), false, None);
         let toggle_item = MenuItem::new(initial.toggle_label(), initial.toggle_enabled(), None);
         let cancel_item = MenuItem::new("Cancel Dictation (Esc)", initial.cancel_enabled(), None);
         let copy_last_item = MenuItem::new("Copy Last Dictation", initial.can_copy_last, None);
-        let paste_item = CheckMenuItem::new("Auto-Paste (Cmd+V)", true, initial.paste_enabled, None);
-        let drafts_item =
-            CheckMenuItem::new("Show Live Draft", true, initial.drafts_enabled, None);
+        let paste_item =
+            CheckMenuItem::new("Auto-Paste (Cmd+V)", true, initial.paste_enabled, None);
+        let drafts_item = CheckMenuItem::new("Show Live Draft", true, initial.drafts_enabled, None);
         let mic_item = MenuItem::new(initial.mic_line(), false, None);
         let model_item = MenuItem::new(initial.model_action_label(), true, None);
-        let quit_item = MenuItem::new("Quit Nemo Twin", true, None);
+        let settings_item = MenuItem::new("Settings…", true, None);
+        let setup_item = MenuItem::new("Setup & Repair…", true, None);
+        let quit_item = MenuItem::new(format!("Quit {app_name}"), true, None);
+        let settings_id = settings_item.id().clone();
+        let setup_id = setup_item.id().clone();
         let quit_id = quit_item.id().clone();
 
         menu.append(&status_item)?;
@@ -201,10 +219,13 @@ impl TrayController {
         menu.append(&mic_item)?;
         menu.append(&model_item)?;
         menu.append(&PredefinedMenuItem::separator())?;
+        menu.append(&settings_item)?;
+        menu.append(&setup_item)?;
+        menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&quit_item)?;
 
         let tray = TrayIconBuilder::new()
-            .with_tooltip("Nemo Twin")
+            .with_tooltip(app_name)
             .with_icon(build_dot_icon(initial.icon_rgb()))
             .with_menu(Box::new(menu))
             .build()?;
@@ -219,6 +240,8 @@ impl TrayController {
             drafts_item,
             mic_item,
             model_item,
+            settings_id,
+            setup_id,
             quit_id,
             last: Some(initial.clone()),
         })
@@ -237,6 +260,10 @@ impl TrayController {
             Some(MenuAction::ToggleDrafts)
         } else if id == self.model_item.id() {
             Some(MenuAction::ToggleModel)
+        } else if id == &self.settings_id {
+            Some(MenuAction::OpenSettings)
+        } else if id == &self.setup_id {
+            Some(MenuAction::OpenSetup)
         } else if id == &self.quit_id {
             Some(MenuAction::Quit)
         } else {
@@ -533,7 +560,8 @@ impl OverlayController {
                 | NSWindowCollectionBehavior::IgnoresCycle,
         );
 
-        let content_rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(PILL_WIDTH, PILL_HEIGHT));
+        let content_rect =
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(PILL_WIDTH, PILL_HEIGHT));
         let canvas = PillCanvasView::alloc(mtm).set_ivars(RefCell::new(OverlayPhase::Hidden));
         let canvas: Retained<PillCanvasView> =
             unsafe { msg_send![super(canvas), initWithFrame: content_rect] };
@@ -550,14 +578,20 @@ impl OverlayController {
         let shared_cb: Rc<dyn Fn(OverlayAction)> = Rc::new(on_action);
         let stop_button = PillButton::new(
             OverlayAction::Stop,
-            NSRect::new(NSPoint::new(PILL_WIDTH - 128.0, 9.0), NSSize::new(56.0, 28.0)),
+            NSRect::new(
+                NSPoint::new(PILL_WIDTH - 128.0, 9.0),
+                NSSize::new(56.0, 28.0),
+            ),
             "Stop",
             Rc::clone(&shared_cb),
             mtm,
         );
         let cancel_button = PillButton::new(
             OverlayAction::Cancel,
-            NSRect::new(NSPoint::new(PILL_WIDTH - 66.0, 9.0), NSSize::new(56.0, 28.0)),
+            NSRect::new(
+                NSPoint::new(PILL_WIDTH - 66.0, 9.0),
+                NSSize::new(56.0, 28.0),
+            ),
             "Cancel",
             shared_cb,
             mtm,
@@ -622,6 +656,7 @@ mod tests {
 
     fn base_menu() -> MenuSnapshot {
         MenuSnapshot {
+            app_name: "Nemo Twin".into(),
             activity: Activity::Idle,
             engine_loaded: false,
             can_copy_last: false,
