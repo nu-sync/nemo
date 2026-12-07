@@ -17,7 +17,7 @@ session IDs (`Nat`) — with zero `sorry` and zero custom axioms — that:
 7. `monotonic_session_ids`: Session IDs never decrease across arbitrary-length traces.
 8. `recording_requires_explicit_user_start_in_trace`: Any trace reaching an open stream or
    any recorded sample MUST contain an explicit `Action.userStart` event.
-9. `non_capture_processes_never_have_mic`: Neither `twin-engine` nor `download-worker`
+9. `non_capture_processes_never_have_mic`: Neither `nemo-engine` nor `download-worker`
    ever possesses `device-microphone` capability.
 -/
 
@@ -1125,7 +1125,7 @@ theorem recording_requires_explicit_user_start_in_trace
     · omega
     · omega
 
-/-- 9. Process microphone isolation: neither `twin-engine` nor `download-worker`
+/-- 9. Process microphone isolation: neither `nemo-engine` nor `download-worker`
     ever possesses `device-microphone` capability. -/
 theorem non_capture_processes_never_have_mic (p : Process) (hne : p ≠ .controller) :
     hasMicCapability p = false := by

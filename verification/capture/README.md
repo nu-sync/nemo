@@ -17,7 +17,7 @@ and Rust compile-time linear capability tokens (`RecordingPermit` -> `StreamClos
 
 This is formal verification of the capture lifecycle protocol and pure Rust state
 machine under explicit assumptions — not a proof of `cpal`, CoreAudio, or macOS kernel
-internals. Keep runtime Seatbelt kernel checks (`cargo test -p twin-daemon sandbox::tests`)
+internals. Keep runtime Seatbelt kernel checks (`cargo test -p nemo-daemon sandbox::tests`)
 and E2E slow-stream-close tests (`mock_uds_e2e`) alongside these proofs.
 
 ## Run
@@ -43,23 +43,23 @@ Expected exit code is **0** (`status: "passed"`).
 | `NoSamplesOutsideWindow` | `rt_push_interleaved` never accepts audio frames outside an active, user-authorized, non-canceled `starting`/`recording` window — even during deferred CoreAudio teardown or concurrent cancel. |
 | `StreamOpenOnlyInWindow` | CoreAudio `cpal::Stream` is only ever open during a user-initiated non-idle session. |
 | `SinglePermitConservation` | At most one `RecordingPermit` exists at any time (`permitCount <= 1`), and any open stream holds that permit. |
-| `NonCaptureProcessesHaveNoMic` | Neither `twin-engine` nor `download-worker` holds `device-microphone` capability (`twin/engine-local-only.sb` + `confine_download_only`). |
+| `NonCaptureProcessesHaveNoMic` | Neither `nemo-engine` nor `download-worker` holds `device-microphone` capability (`sandbox/engine-local-only.sb` + `confine_download_only`). |
 | `DeadlockFree` | With shutdown disabled (`DeadlockFree.cfg`), every active session state has a forward progress transition back toward `idle`. |
 
 ## Findings caught and fixed during modeling
 
-1. **`twin-engine` lacked `(deny device-microphone)` (and macOS rejects cross-profile nested `sandbox_apply`):**
-   `twin/local-only.sb` previously denied only `network*`, leaving the Python/MLX
+1. **`nemo-engine` lacked `(deny device-microphone)` (and macOS rejects cross-profile nested `sandbox_apply`):**
+   `sandbox/local-only.sb` previously denied only `network*`, leaving the Python/MLX
    inference subprocess without a kernel-level microphone denial even though it inherits
    app TCC attribution. Testing the real release binary also revealed that macOS Seatbelt
    returns `EPERM` when a `local-only.sb`-confined daemon tries to `sandbox-exec` a child
    with a *different* profile (`engine-local-only.sb`). Fixed both:
-   - Added `twin/engine-local-only.sb` with `(deny network*)` and `(deny device-microphone)`.
-   - Confined CLI file transcription (`nemo transcribe` / `nemo-twin`) directly with
+   - Added `sandbox/engine-local-only.sb` with `(deny network*)` and `(deny device-microphone)`.
+   - Confined CLI file transcription (`nemo transcribe`) directly with
      `confine_engine_local_only()`.
    - Added pre-confined `engine-launcher` (`engine_launcher.rs`) spawned BEFORE
      `confine_local_only()` in the live daemon, applying `confine_engine_local_only()`
-     immediately so every spawned `twin-engine` inherits kernel-enforced
+     immediately so every spawned `nemo-engine` inherits kernel-enforced
      `sandbox_check(pid, "device-microphone", 0) == 1` and outbound TCP `EPERM`.
 2. **Stop -> immediate Cancel race (`Transcribing -> Canceling`):** `DaemonState::request_cancel()`
    previously hardcoded `awaiting_audio: false` in `Phase::Transcribing`, allowing a return to
@@ -109,4 +109,4 @@ stateDiagram-v2
 6. `engine-mic-allowed` (`DenyEngineMic = FALSE` -> `NonCaptureProcessesHaveNoMic`)
 7. `duplicate-stream-no-permit` (`LinearPermit = FALSE` -> `SinglePermitConservation`)
 
-And mutating `twin/engine-local-only.sb` in scratch space must fail the `source-map.json` drift gate.
+And mutating `sandbox/engine-local-only.sb` in scratch space must fail the `source-map.json` drift gate.

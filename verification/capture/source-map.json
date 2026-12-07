@@ -1,47 +1,47 @@
 {
-  "twin/crates/twin-daemon/src/state.rs": {
+  "crates/nemo-daemon/src/state.rs": {
     "symbols": "RecordingPermit; StreamClosedReceipt; DaemonState::begin_start/begin_stop/on_stream_closed/on_audio_terminated/on_audio_canceled/on_start_failed/request_cancel/on_session_finished",
     "mapping": "UserStart, UserQueueStopDuringStart, ControllerReceiveStarted, UserStop, UserCancel, ControllerReceiveAudioReceipt, ControllerReceiveEngineFinished; #![forbid(unsafe_code)]",
     "sha256": "433ea3cd93b9b61ca0e64e824c88adf7e07052cd589c75d5d80d172fdd5588ec"
   },
-  "twin/crates/twin-daemon/src/capture.rs": {
+  "crates/nemo-daemon/src/capture.rs": {
     "symbols": "rt_push_interleaved; LiveStream::new/close; CoreAudioCapture::open; AudioWorker::start/stop/cancel/shutdown; run_audio_worker; finalize_session",
     "mapping": "AudioStartCanceledBeforeOpen, AudioOpenStream, AudioStartFailed, AudioAutoFinalize, AudioFinalizeSendStopTail, AudioCloseAfterStopTail, AudioTerminateSilenceOrError, AudioCancelClose, RtAudioCallback, Shutdown; Dekker SeqCst cancel fence; #![forbid(unsafe_code)]",
-    "sha256": "1875fde0f4d341ec9d6e885429c0345f6cac82c0895364b59989f3fef2b78022"
+    "sha256": "21538f8cc169823a32d159ac51e60d630031c623c4cf42d0c0af2e552febc1cd"
   },
-  "twin/crates/twin-daemon/src/main.rs": {
+  "crates/nemo-daemon/src/main.rs": {
     "symbols": "HotkeyAction::Toggle; MenuAction::Toggle; PreferencesAction::StartTest; ControlCommand::Start; trigger_cancel; DaemonEvent::Audio/Engine; should_quit",
     "mapping": "Only explicit user triggers call begin_start() and forward RecordingPermit to AudioWorker; Stop/Cancel synchronously close active_gate",
-    "sha256": "d136f71fabb82d8bef1b39df5f461c798d36b0f3e92a391167b2c3e902e9938f"
+    "sha256": "0e5f305443280a34de7b7254771bd8a2b3b368cb34cb2c74c2023f5beb76f24e"
   },
-  "twin/crates/twin-daemon/src/sandbox.rs": {
+  "crates/nemo-daemon/src/sandbox.rs": {
     "symbols": "ENGINE_LOCAL_ONLY_PROFILE; confine_engine_local_only; confine_download_only",
-    "mapping": "NonCaptureProcessesHaveNoMic; kernel-checked (deny device-microphone) on twin-engine and download-worker",
-    "sha256": "2bb9add4da164f959055022519c01b546716af5aa67b88aaff03aee4c2463c60"
+    "mapping": "NonCaptureProcessesHaveNoMic; kernel-checked (deny device-microphone) on nemo-engine and download-worker",
+    "sha256": "66655217eb1dfb5277514643a11541e2f7a7f5deb45906674bf2e85f9f4bb98d"
   },
-  "twin/engine-local-only.sb": {
+  "sandbox/engine-local-only.sb": {
     "symbols": "embedded engine sandbox profile",
     "mapping": "Denies both network* and device-microphone for Python/MLX inference subprocesses",
     "sha256": "56d5bfb99e9c9246d3ea7a4e6c13dca8ec07c8b18b41ca002d7e3af12c26602e"
   },
-  "twin/crates/twin-daemon/src/engine_worker.rs": {
+  "crates/nemo-daemon/src/engine_worker.rs": {
     "symbols": "build_engine_command",
-    "mapping": "Launches twin-engine fail-closed under /usr/bin/sandbox-exec -p ENGINE_LOCAL_ONLY_PROFILE",
-    "sha256": "67534fe1b6e29f3074853bc80fd327dc6b3c121c72b95d2f8f093c7fb11c1888"
+    "mapping": "Launches nemo-engine fail-closed under /usr/bin/sandbox-exec -p ENGINE_LOCAL_ONLY_PROFILE",
+    "sha256": "3a5c2d375fb7176eab0ede992861902683a8dee7fb3583fc9bc8964d72e92e51"
   },
-  "twin/crates/twin-daemon/src/transcribe.rs": {
+  "crates/nemo-daemon/src/transcribe.rs": {
     "symbols": "build_transcribe_command",
-    "mapping": "Launches CLI twin-engine fail-closed under /usr/bin/sandbox-exec -p ENGINE_LOCAL_ONLY_PROFILE",
-    "sha256": "22f0ad8a0e008d0cb71747e2bd155920cf4e998ed3983ef8f1ba0e26d3b8eba2"
+    "mapping": "Launches CLI nemo-engine fail-closed under /usr/bin/sandbox-exec -p ENGINE_LOCAL_ONLY_PROFILE",
+    "sha256": "27929c529d28f76e750caaed1f5eee5ad0a9c790ba796e99d351104795d32890"
   },
-  "twin/crates/twin-daemon/src/audio_devices.rs": {
+  "crates/nemo-daemon/src/audio_devices.rs": {
     "symbols": "Inputs::current; DeviceChangeListener::register",
     "mapping": "Enumerates CoreAudio HAL metadata without instantiating an AudioUnit or opening an input stream",
-    "sha256": "ff8feef952e87bf9c5945f152a1db58e4269100de75c3b6a918148b9129f8e8e"
+    "sha256": "9f91844493d2e0849f9f4d31738a56807f3791b2d74d19ebf587ea18fef89ce2"
   },
-  "twin/crates/twin-daemon/src/engine_launcher.rs": {
+  "crates/nemo-daemon/src/engine_launcher.rs": {
     "symbols": "EngineLauncher::spawn/start/send_spawn/reap_child_sync/wait_graceful_sync; run_worker",
-    "mapping": "Pre-confined (deny network*)(deny device-microphone) launcher for live-daemon twin-engine subprocesses; parent watchdog + confirmed killpg/wait reaping",
-    "sha256": "13450b697da94c336addd2b7b206460cc3c11aacdd92d9a7f33d08dae1fd1465"
+    "mapping": "Pre-confined (deny network*)(deny device-microphone) launcher for live-daemon nemo-engine subprocesses; parent watchdog + confirmed killpg/wait reaping",
+    "sha256": "73ed375e62d3cfb69bd439f4ff2d5d87b6841dbeaf0036e24878284d5d0f5ae2"
   }
 }

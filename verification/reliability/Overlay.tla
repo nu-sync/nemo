@@ -4,7 +4,7 @@
 \* mid-fade Start interrupts, and the daemon session lifecycle.
 \*
 \* Toggle any of the four bug-injection constants to TRUE as negative controls
-\* to reproduce the concrete failure modes observed in twin-daemon/src/ui.rs.
+\* to reproduce the concrete failure modes observed in crates/nemo-daemon/src/ui.rs.
 
 CONSTANTS
     SkipRepositionOnSameSize,   \* Bug 1: skip setFrame when width/height unchanged

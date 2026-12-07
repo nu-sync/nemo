@@ -2,10 +2,10 @@
 # Nemo Microphone Capture Formal Model (Unbounded Lean 4)
 
 Formalizes the exact interaction between:
-- `DaemonState` (`twin/crates/twin-daemon/src/state.rs`)
-- `AudioWorker`, `LiveStream`, `rt_push_interleaved` (`twin/crates/twin-daemon/src/capture.rs`)
-- `EngineWorker` completion/cancel notifications (`twin/crates/twin-daemon/src/engine_worker.rs`)
-- macOS Seatbelt process microphone capabilities (`twin/engine-local-only.sb`, `sandbox.rs`)
+- `DaemonState` (`crates/nemo-daemon/src/state.rs`)
+- `AudioWorker`, `LiveStream`, `rt_push_interleaved` (`crates/nemo-daemon/src/capture.rs`)
+- `EngineWorker` completion/cancel notifications (`crates/nemo-daemon/src/engine_worker.rs`)
+- macOS Seatbelt process microphone capabilities (`sandbox/engine-local-only.sb`, `sandbox.rs`)
 
 Unlike finite-state TLC model checking, session IDs (`Nat`), sample counts (`Nat`),
 and execution traces (`List Action`) are completely unbounded.
@@ -21,14 +21,14 @@ inductive Process where
   deriving DecidableEq, Repr
 
 /-- Whether macOS Seatbelt permits `device-microphone` for each process.
-    Both `twin-engine` (`twin/engine-local-only.sb`) and `download-worker`
+    Both `nemo-engine` (`sandbox/engine-local-only.sb`) and `download-worker`
     (`confine_download_only`) apply `(deny device-microphone)` fail-closed. -/
 def hasMicCapability : Process → Bool
   | .controller => true
   | .engine => false
   | .downloadHelper => false
 
-/-- Controller session lifecycle phase (`twin/crates/twin-daemon/src/state.rs`). -/
+/-- Controller session lifecycle phase (`crates/nemo-daemon/src/state.rs`). -/
 inductive Phase where
   | idle
   | starting
@@ -39,7 +39,7 @@ inductive Phase where
   | shutdown
   deriving DecidableEq, Repr
 
-/-- Asynchronous audio worker state (`twin/crates/twin-daemon/src/capture.rs`). -/
+/-- Asynchronous audio worker state (`crates/nemo-daemon/src/capture.rs`). -/
 inductive AudioState where
   | idle
   | cmdStart

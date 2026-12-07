@@ -6,7 +6,7 @@ ignore every draft, pause mid-sentence, and stop without leaving a gap for
 Nemo to catch up.
 
 This is the intended behavior of interactive dictation on Mac. The streaming
-requirements apply to Nemo's streaming MLX engine (`twin/engine/`) running
+requirements apply to Nemo's streaming MLX engine (`engine/`) running
 **Cohere Transcribe 2 (2B)**. The 50 ms goal and quality criteria below are
 acceptance targets. Current measurements and known tradeoffs are documented in
 [Cohere Transcribe 2 engine & benchmarks](cohere-transcribe-2-prototype.md) and

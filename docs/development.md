@@ -60,7 +60,7 @@ Settings stored in `~/Library/Application Support/Nemo/settings.json`:
 }
 ```
 
-Model weights live in `~/Library/Application Support/Nemo/models/<pinned revision>/`, independently of this checkout and app upgrades. The installed `Nemo.app` bundles its speech engine (`Contents/Resources/twin-engine/`), Seatbelt sandbox profile (`local-only.sb`), pinned model manifest, and licenses.
+Model weights live in `~/Library/Application Support/Nemo/models/<pinned revision>/`, independently of this checkout and app upgrades. The installed `Nemo.app` bundles its speech engine (`Contents/Resources/engine/`), Seatbelt sandbox profiles (`local-only.sb`, `engine-local-only.sb`), pinned model manifest, and licenses.
 
 ## CLI
 
@@ -101,9 +101,9 @@ To keep personal examples for replay, turn on **Keep recent recordings** in **Se
 Requires Apple Silicon (16 GB+ unified memory recommended), macOS 26+, Rust, Homebrew, `uv`, and Xcode Command Line Tools. The pinned Cohere Transcribe 2 (2B) speech model download is **4.3 GB** (`4,296,643,625` B across 5 files) and uses ~4.9 GB of unified memory while loaded. Allow additional space for dependencies and builds. This is currently macOS-only.
 
 ```sh
-cargo xtask check          # formatting, Clippy, and tests across both root and twin workspaces
-cargo xtask build          # build the release twin daemon and CLI
-cargo xtask package        # create signed official dist/Nemo.app
+cargo xtask check          # formatting, Clippy, and tests across the Rust workspace and Python test suites
+cargo xtask build          # build the release daemon and CLI
+cargo xtask package        # create signed dist/Nemo.app
 cargo xtask install        # build, package, safely install ~/Applications/Nemo.app, confirm running build
 cargo xtask upgrade        # fast-forward clean main, sync locked engine env, and safely install
 cargo xtask setup          # prepare locked engine env, download pinned Cohere 2B model, and install app
@@ -113,9 +113,9 @@ cargo xtask privacy-check --gitleaks /path/to/gitleaks # optional source/history
 cargo xtask verify         # run checks and transcribe a generated WAV offline
 ```
 
-`xtask` is a member of the root virtual workspace (`xtask/` + `crates/nemo-build/`). The `.cargo/config.toml` alias runs it through Cargo; no separately installed task runner is needed. `twin/` builds the official `Nemo.app` (`twin-daemon`, `twin-packager`, `twin-app`, and `twin/engine/`), and `crates/nemo-build` owns the shared guarded installer used by `xtask`.
+`xtask` is a member of the single root Cargo workspace (`crates/nemo-build`, `crates/nemo-protocol`, `crates/nemo-audio`, `crates/nemo-daemon`, `crates/nemo-packager`, `crates/nemo-replay`, `xtask/`). The `.cargo/config.toml` alias runs it through Cargo; no separately installed task runner is needed. `nemo-daemon`, `nemo-packager`, and `engine/` build and package `Nemo.app`, and `crates/nemo-build` owns the shared guarded installer used by `xtask`.
 
-Model revisions and SHA-256 digests are pinned in `models/manifest.json`; the Python MLX runtime is locked in `twin/engine/twin-engine.py.lock`. `cargo xtask check` needs no model weights, microphone, or Accessibility permission. `NEMO_DATA_DIR` selects a separate absolute data directory for isolated tests.
+Model revisions and SHA-256 digests are pinned in `models/manifest.json`; the Python MLX runtime is locked in `engine/nemo-engine.py.lock`. `cargo xtask check` needs no model weights, microphone, or Accessibility permission. `NEMO_DATA_DIR` selects a separate absolute data directory for isolated tests.
 
 The benchmark and test checks in `cargo xtask check` require `uv` and Python 3.11+. The same tools run the optional diagnostics under `scripts/`, such as `verify-package.py`, `verify-lifecycle.py`, `verify-offline.py`, `verify-offline-model.py`, benchmarks, and the installed-audio verification helper. `cargo xtask verify` needs the locked runtime and pinned Cohere Transcribe 2 weights; it generates speech to a WAV file and transcribes it offline without speaker playback or microphone capture. Live dictation checks require explicit authorization when speaker playback or microphone use would be disruptive.
 
@@ -205,7 +205,7 @@ The controller is MIT licensed. Cohere Transcribe 2 weights and MLX model code a
 
 ## Model and runtime
 
-Uses [Cohere Transcribe 2 (2B)](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (Apache 2.0, pinned revision `48365bd792a8542f8a833ee468c261106a9dc80d`) running inside Nemo’s Seatbelt-confined (`twin/local-only.sb`) local MLX engine (`twin/engine/`). The controller, microphone capture, shortcut, and paste integration are Rust (`twin/crates/`). No cloud service or API key is required at runtime. See [Cohere Transcribe 2 engine & benchmarks](cohere-transcribe-2-prototype.md) and [the next encoder-windowing optimization plan](next-optimization-encoder-windowing.md).
+Uses [Cohere Transcribe 2 (2B)](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (Apache 2.0, pinned revision `48365bd792a8542f8a833ee468c261106a9dc80d`) running inside Nemo’s Seatbelt-confined (`sandbox/local-only.sb`, `sandbox/engine-local-only.sb`) local MLX engine (`engine/`). The controller, microphone capture, shortcut, and paste integration are Rust (`crates/`). No cloud service or API key is required at runtime. See [Cohere Transcribe 2 engine & benchmarks](cohere-transcribe-2-prototype.md) and [the next encoder-windowing optimization plan](next-optimization-encoder-windowing.md).
 
 ## Microphone selection
 
@@ -226,10 +226,10 @@ the saved input. Unplug it during capture and check that a new recording can
 start after the interrupted one ends. Follow the `verify-nemo` skill for acoustic
 transcription and clipboard verification.
 
-For automated audio and microphone regression checks inside the `twin/` workspace:
+For automated audio and microphone regression checks:
 
 ```sh
-cargo test --manifest-path twin/Cargo.toml --package twin-audio --offline
+cargo test --package nemo-audio --offline
 ```
 
 This verifies capture ring-buffer, resampling, and device-fallback behavior without requiring a live microphone.

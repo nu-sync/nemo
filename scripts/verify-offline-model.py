@@ -79,7 +79,7 @@ def source_mutation_check(output):
             target = scratch / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / name, target)
-        main = scratch / 'twin/crates/twin-daemon/src/main.rs'
+        main = scratch / 'crates/nemo-daemon/src/main.rs'
         before = main.read_text()
         assert 'sandbox::confine_local_only()?;' in before
         mutated = before.replace(
@@ -92,7 +92,7 @@ def source_mutation_check(output):
             check_sources(scratch)
         except RuntimeError as error:
             (output / 'source-mutation.txt').write_text(
-                'Scratch Rust change: ignored the result of sandbox::confine_local_only() in twin-daemon.\n'
+                'Scratch Rust change: ignored the result of sandbox::confine_local_only() in nemo-daemon.\n'
                 f'Drift gate rejected it: {error}\n'
                 'This is source-drift detection, not automatic Rust-to-TLA refinement.\n')
         else:

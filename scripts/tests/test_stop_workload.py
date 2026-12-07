@@ -78,7 +78,7 @@ class StopWorkloadTests(unittest.TestCase):
         samples = array.array("h", [-32768, -2, -1, 0, 1, 2, 32767])
         self.assertEqual(list(workload.captured(samples)), [-32767, -1, 0, 0, 0, 1, 32766])
         # Verify the active resampler scales PCM16 recordings by 32_768.0.
-        resample_src = (ROOT / "twin/crates/twin-audio/src/resample.rs").read_text()
+        resample_src = (ROOT / "crates/nemo-audio/src/resample.rs").read_text()
         self.assertIn("f64::from(s) / scale", resample_src)
         self.assertIn("32_768.0", resample_src)
 

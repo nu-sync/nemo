@@ -4,14 +4,14 @@ Nemo uses **Cohere Transcribe 2** (`CohereLabs/cohere-transcribe-2.0`, 2.15B par
 
 - **Lighter footprint for 16 GB+ Macs:** Cuts download size from ~19.5 GB to **4.30 GB** (`4,296,643,625` B across 5 pinned files) and peak physical memory from **19.20 GiB -> 4.89 GiB** (`-74.5%`).
 - **Higher accuracy & lower energy:** On LibriSpeech-150 (`n=150`, 3,539 words), Cohere Transcribe 2 reduces word errors from **2.402% (85)** to **2.034% (72)** (`1.950%` / 69 raw 16 kHz whole-file) while cutting preview GPU work by **53.5%** and SoC GPU+DRAM energy by **40.6%**.
-- **Zero new Python dependencies:** Runs inside Nemo's locked offline Python 3.12 + `mlx==0.32.4` + `mlx-audio[stt]==0.6.3` environment under the fail-closed `twin/local-only.sb` Seatbelt sandbox.
+- **Zero new Python dependencies:** Runs inside Nemo's locked offline Python 3.12 + `mlx==0.32.4` + `mlx-audio[stt]==0.6.3` environment under the fail-closed `sandbox/engine-local-only.sb` Seatbelt sandbox.
 - **Next latency step:** See [`docs/next-optimization-encoder-windowing.md`](next-optimization-encoder-windowing.md) for the planned cached left-prefix + trailing-overlap encoder windowing optimization targeting another **15–25 ms** reduction on `Decision.SCORE` stops.
 
 ---
 
 ## Architecture
 
-### Model & Hybrid Precision (`twin/engine/twin_engine/cohere_v2.py`)
+### Model & Hybrid Precision (`engine/nemo_engine/cohere_v2.py`)
 
 `cohere_v2.py` provides a self-contained Apache-2.0 MLX implementation of `cohere_asr_v2`:
 
@@ -20,9 +20,9 @@ Nemo uses **Cohere Transcribe 2** (`CohereLabs/cohere-transcribe-2.0`, 2.15B par
 - **Loading & memory bounds:** Loads pinned `model.safetensors` with `strict=True` (ignoring `fp8_scales.safetensors`), sets a 512 MB MLX buffer cache limit, and warms 3 s / 6 s / 11 s tile buckets (`warm_ms ~131 ms`).
 - **Language:** Defaults to `en` via `NEMO_COHERE_LANGUAGE` (accepts `auto` or any of the 14 supported languages: `ar`, `de`, `el`, `en`, `es`, `fr`, `it`, `ja`, `ko`, `nl`, `pl`, `pt`, `vi`, `zh`). Explicit `en` is the default because Cohere documents higher WER under `language="auto"` on clips shorter than 4 s.
 
-### Rolling Drafts & 1-Pass Parallel Verification (`twin/engine/twin_engine/cohere_scheduler.py`)
+### Rolling Drafts & 1-Pass Parallel Verification (`engine/nemo_engine/cohere_scheduler.py`)
 
-`twin/engine/twin_engine/server.py` validates `config.json` (`model_type == "cohere_asr_v2"`) and runs `CohereTwinRuntime` over the `NTM2` Unix-domain-socket protocol (`48-byte FinalMetrics`, incremental IEEE CRC-32 validation with `NEED_FULL` recovery, single-active-session isolation, and `>35 s` quiet-boundary chunk freezing).
+`engine/nemo_engine/server.py` validates `config.json` (`model_type == "cohere_asr_v2"`) and runs the Cohere streaming runtime over the `NTM2` Unix-domain-socket protocol (`48-byte FinalMetrics`, incremental IEEE CRC-32 validation with `NEED_FULL` recovery, single-active-session isolation, and `>35 s` quiet-boundary chunk freezing).
 
 ```mermaid
 flowchart LR
@@ -38,12 +38,12 @@ flowchart LR
 
 ### Clean Mode (`FLAG_CLEAN_MODE`)
 
-- **Wire protocol:** `FLAG_CLEAN_MODE = 1 << 1` sits alongside `FLAG_WANT_DRAFT = 1 << 0` in `twin/crates/twin-protocol/src/lib.rs` and `twin/engine/twin_engine/protocol.py` without changing `MAGIC`, `HEADER_LEN`, `Decision`, or `FinalMetrics`.
+- **Wire protocol:** `FLAG_CLEAN_MODE = 1 << 1` sits alongside `FLAG_WANT_DRAFT = 1 << 0` in `crates/nemo-protocol/src/lib.rs` and `engine/nemo_engine/protocol.py` without changing `MAGIC`, `HEADER_LEN`, `Decision`, or `FinalMetrics`.
 - **Default ON, zero-restart toggle:** `clean_transcript` defaults to `true` in `settings.json` and **Settings -> Delivery & formatting -> Clean transcript**. Toggling it via Settings or `control.sock` (`set-clean on` / `set-clean off`) takes effect on the next dictation without restarting the engine; if a rolling draft was generated in the opposite mode, `STOP_TAIL` discards the draft and decodes in the requested mode immediately.
 - **Verification (`bcn_weather.wav`, 11.04 s):**
   - Verbatim (30 tokens): `"Yesterday it was, uh, 35 degrees in Barcelona, but today the temperature will go go down to minus, uh, 20 degrees."`
   - Clean (23 tokens): `"Yesterday it was 35 degrees in Barcelona, but today the temperature will go down to minus 20 degrees."`
-  - Verified in both whole-file (`--clean`, 72.5 ms) and paced streaming (`--replay-recording --drafts --clean`, 0.68 ms, `Decision.SPEAKER`), as well as isolated `nemo-twin-daemon transcribe --json` (`sandbox: true`, 65.2 ms).
+  - Verified in both whole-file (`--clean`, 72.5 ms) and paced streaming (`--replay-recording --drafts --clean`, 0.68 ms, `Decision.SPEAKER`), as well as isolated `nemo-daemon transcribe --json` (`sandbox: true`, 65.2 ms).
 
 ---
 
@@ -51,7 +51,7 @@ flowchart LR
 
 **Hardware:** Apple M5 Max, 128 GB unified memory, macOS 26.x.  
 **Measurement boundaries:**
-- **Paced streaming (`nemo-twin replay`):** 48 kHz WAVs streamed at 1x real time and resampled to 16 kHz through the Rust supervisor and Seatbelt `local-only.sb` sandbox (`Stop` to formatted text, prior to clipboard/paste dispatch).
+- **Paced streaming (`nemo-replay replay`):** 48 kHz WAVs streamed at 1x real time and resampled to 16 kHz through the Rust supervisor and Seatbelt `engine-local-only.sb` sandbox (`Stop` to formatted text, prior to clipboard/paste dispatch).
 - **Retired Nemotron 30B Twin v2 control:** Recorded ABBA baseline (`artifacts/twin-ab-librispeech-150-abba-1c2.json`) using bit-exact 48 kHz paced replay through the same Twin supervisor.
 - **Live dictation telemetry (`daemon.log`):** End-to-end `stop_to_dispatch_ms` (audio finalization + engine IPC + inference + formatting + clipboard + Cmd+V dispatch) recorded on the installed `Nemo.app`.
 - **`cohere_transcribe_rs` v2.0.0 reference:** Prebuilt ARM64 release (`5667929`, `mlx-c` `a1290d2` / MLX `v0.30.6`) running warm whole-file raw 16 kHz inference (`transcribe-server -vv` in-process stage sum, `n=7` warm median on fixtures, `n=150` on LibriSpeech-150).
@@ -82,16 +82,16 @@ Live human dictation checks on the installed `Nemo.app` confirmed 11/11 successf
 *\*Contention & exactness forensics on LibriSpeech-150:*
 - **GPU contention outliers:** During the 20.3-minute 1x real-time LS-150 run, the prior daily `Nemo.app` 30B helper executed 14.7 s of overlapping GPU work, spiking several clips (e.g., `1993-147149-0003`: 597.3 ms, `8254-84205-0019`: 80.2 ms). Clean uncontended re-replay of the 9 slowest clips dropped 6 of 9 immediately to **0.58–41.27 ms** (`1993-147149-0003`: `597.3 -> 0.58 ms`, `8254-84205-0019`: `80.2 -> 0.62 ms`).
 - **Genuine uncontended tail (~52–98 ms):** Occurs when Stop revises an early mid-sentence punctuation token (for example `, that` -> `. That` on `2277-149896-0030`; 3x warm repeat spread = `51.7 / 54.9 / 58.1 ms`), requiring `verify_and_continue` to rewind the KV cache and re-decode the sentence suffix for exact parity.
-- **Rolling-draft exactness:** Across all 79 `SCORE` clips, paced streaming matched `nemo-twin` 48->16 kHz whole-file **79/79 (100.0%) character-for-character**. Across 71 `SPEAKER` clips, 66/71 were exact character matches, 3 differed only in punctuation, 1 regressed +2 (`"worthwhile"` vs `"worth while"`), and 1 improved -1 (`"see 'em"` vs `"see him"`), yielding **+1 net word error** over 48->16 kHz whole-file (72 vs 71; 2.034% vs 2.006%). On raw 16 kHz whole-file WAVs, `nemo-twin` Cohere 2B scores **1.950% (69/3,539)** (`1.391%` clean / `2.575%` other).
+- **Rolling-draft exactness:** Across all 79 `SCORE` clips, paced streaming matched `nemo-replay` 48->16 kHz whole-file **79/79 (100.0%) character-for-character**. Across 71 `SPEAKER` clips, 66/71 were exact character matches, 3 differed only in punctuation, 1 regressed +2 (`"worthwhile"` vs `"worth while"`), and 1 improved -1 (`"see 'em"` vs `"see him"`), yielding **+1 net word error** over 48->16 kHz whole-file (72 vs 71; 2.034% vs 2.006%). On raw 16 kHz whole-file WAVs, `nemo-replay` Cohere 2B scores **1.950% (69/3,539)** (`1.391%` clean / `2.575%` other).
 
 ### 3. Synthetic `stop-workload` Typical 5–15 s (`n=24`, 577 words)
 
-| Suite (Cohere 2B, `nemo-twin` paced) | n | Stop p50 / p95 / p99 | WER (Err / Words) | Decisions | Preview GPU | SoC GPU+DRAM | Peak RAM |
+| Suite (Cohere 2B, `nemo-replay` paced) | n | Stop p50 / p95 / p99 | WER (Err / Words) | Decisions | Preview GPU | SoC GPU+DRAM | Peak RAM |
 | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: |
 | `stop-workload` typical, normal pauses | 24 | **35.0 / 48.2 / 48.8 ms** | 0.52% (3/577) | `speaker:11, score:13` | 23.71 s | 2,194 J | 4.91 GiB |
 | `stop-workload` typical, abrupt 50 ms endings (uncontended) | 24 | **44.0 / 76.6 / 89.3 ms** | 0.52% (3/577) | `score:24` | 24.61 s | 2,718 J | 4.90 GiB |
 
-### 4. Runtime Evaluation: Python MLX (`twin/engine`) vs. `second-state/cohere_transcribe_rs` v2.0.0
+### 4. Runtime Evaluation: Python MLX (`engine/`) vs. `second-state/cohere_transcribe_rs` v2.0.0
 
 Standalone comparison on this M5 Max (warm whole-file raw 16 kHz, zero GPU contention) against `second-state/cohere_transcribe_rs` `v2.0.0` (`5667929`, `mlx-c` `a1290d2`, MLX `v0.30.6`):
 
@@ -103,7 +103,7 @@ Standalone comparison on this M5 Max (warm whole-file raw 16 kHz, zero GPU conte
 | **Python MLX Nano BF16** (`mlx 0.32.4`) | **35.6 / 65.1 / 73.2 ms** | 2.261% (80) | **14.8 / 27.5 / 56.0 / 68.6 ms** | **1,633 / 1,930 MiB** | ~0.7–0.9 s | ~463–474 MiB (`uv` + MLX) |
 | **Rust `cohere_transcribe_rs` Nano** (prebuilt `v2.0.0`, MLX `0.30.6`) | 61.8 / 91.1 / 109.9 ms | 2.261% (80) | 24.7 / 42.4 / 67.2 / 112.0 ms | 1,772 / 3,036 MiB | **0.23 s** | **~123–125 MiB** |
 
-*(Python MLX rows in Table 4 reflect un-fused stock whole-file BF16/Q8 on raw 16 kHz WAVs; with the in-place encoder fusions in `cohere_v2.py`, whole-file `nemo-twin` Cohere 2B also achieves 1.950% / 69 errors on raw 16 kHz LS-150 with encoder p50 = 31.1 ms.)*
+*(Python MLX rows in Table 4 reflect un-fused stock whole-file BF16/Q8 on raw 16 kHz WAVs; with the in-place encoder fusions in `cohere_v2.py`, whole-file `nemo-replay` Cohere 2B also achieves 1.950% / 69 errors on raw 16 kHz LS-150 with encoder p50 = 31.1 ms.)*
 
 **Why we keep Python MLX now and defer Rust `mlx-c`:**
 1. **Performance & memory:** `cohere_transcribe_rs` v2.0.0 is **1.7x–2.1x slower** and uses **1.8x–2.0x more RAM** (FP32 encoder, older MLX `v0.30.6`, sequential prompt priming, synchronous per-token `argmax`, CPU RoPE, `ops::cat` KV cache).
@@ -115,8 +115,8 @@ Standalone comparison on this M5 Max (warm whole-file raw 16 kHz, zero GPU conte
 ## Offline Confinement, Manifest & Licensing
 
 - **Pinned manifest (`models/manifest.json`):** Pins `"cohere-transcribe-2"` (`CohereLabs/cohere-transcribe-2.0`, revision `48365bd792a8542f8a833ee468c261106a9dc80d`) with exact byte sizes and SHA-256 digests for its 5 files (`config.json`, `processor_config.json`, `generation_config.json`, `tokenizer.json`, `model.safetensors`; 4,296,643,625 B total).
-- **Confinement:** `twin/local-only.sb` is enforced (`sandbox: true`) for all inference workers; `downloader.rs` only downloads the pinned profile inside its confined `Offline.tla` download helper and reaps it on exit.
-- **Apache-2.0 attribution:** `twin/engine/twin_engine/cohere_v2.py` includes an Apache-2.0 attribution header referencing Hugging Face Transformers and `mlx-audio`, and `twin-packager` bundles `models/Cohere-Transcribe-2-Apache-2.0.txt` into `Contents/Resources/licenses/Cohere-Transcribe-2-Apache-2.0.txt` alongside `Nemo-MIT.txt` and `Handy-MIT.txt`.
+- **Confinement:** `sandbox/local-only.sb` and `sandbox/engine-local-only.sb` are enforced (`sandbox: true`) for the daemon and inference workers; `downloader.rs` only downloads the pinned profile inside its confined `Offline.tla` download helper and reaps it on exit.
+- **Apache-2.0 attribution:** `engine/nemo_engine/cohere_v2.py` includes an Apache-2.0 attribution header referencing Hugging Face Transformers and `mlx-audio`, and `nemo-packager` bundles `models/Cohere-Transcribe-2-Apache-2.0.txt` into `Contents/Resources/licenses/Cohere-Transcribe-2-Apache-2.0.txt` alongside `Nemo-MIT.txt` and `Handy-MIT.txt`.
 
 ---
 
@@ -135,7 +135,7 @@ Standalone comparison on this M5 Max (warm whole-file raw 16 kHz, zero GPU conte
 ~/Applications/Nemo.app/Contents/MacOS/nemo config
 ```
 
-Clean Mode (`clean_transcript = true` by default) can be toggled live in **Settings -> Delivery & formatting -> Clean transcript** (no engine restart) or per invocation with `--clean` / `--verbatim` on `nemo transcribe` and `nemo-twin`.
+Clean Mode (`clean_transcript = true` by default) can be toggled live in **Settings -> Delivery & formatting -> Clean transcript** (no engine restart) or per invocation with `--clean` / `--verbatim` on `nemo transcribe` and `nemo-replay`.
 
 ### Run tests & workspace checks
 
@@ -143,27 +143,27 @@ Clean Mode (`clean_transcript = true` by default) can be toggled live in **Setti
 # Full Rust + Python workspace verification
 cargo xtask check
 
-# Offline locked twin-engine Python tests
-uv sync --quiet --offline --locked --script twin/engine/twin-engine.py
-"$(uv python find --script twin/engine/twin-engine.py)" -m unittest discover -s twin/tests -v
+# Offline locked engine Python tests
+uv sync --quiet --offline --locked --script engine/nemo-engine.py
+"$(uv python find --script engine/nemo-engine.py)" -m unittest discover -s engine/tests -v
 
 # Benchmark harness unit tests
-uv run --no-project -m unittest twin/bench/test_compare_twins.py
+uv run --no-project -m unittest scripts/tests/test_benchmark_replay.py
 ```
 
-### Run Seatbelt-confined `nemo-twin` benchmarks
+### Run Seatbelt-confined `nemo-replay` benchmarks
 
 ```sh
-# Build release twin CLI
-(cd twin && cargo build --release --workspace --offline)
+# Build release replay CLI
+cargo build --release --workspace --offline
 
 # Decode a public fixture to 48 kHz mono PCM16 WAV for paced replay
 /usr/bin/afconvert -f WAVE -d LEI16@48000 -c 1 benchmarks/speech/audio/005s-lunch.flac /tmp/005s-lunch-48k.wav
 
 # Whole-file and paced rolling replay (default or explicit --clean / --verbatim)
-twin/target/release/nemo-twin transcribe --json /tmp/005s-lunch-48k.wav
-twin/target/release/nemo-twin replay --drafts --json /tmp/005s-lunch-48k.wav
-twin/target/release/nemo-twin replay --drafts --clean --json <disfluent-clip.wav>
+target/release/nemo-replay transcribe --json /tmp/005s-lunch-48k.wav
+target/release/nemo-replay replay --drafts --json /tmp/005s-lunch-48k.wav
+target/release/nemo-replay replay --drafts --clean --json <disfluent-clip.wav>
 ```
 
 ---

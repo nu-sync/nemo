@@ -1,0 +1,590 @@
+//! Pre-confined `engine-launcher` helper for macOS Seatbelt microphone isolation
+//! (`Offline.tla` + `Capture.tla`).
+//!
+//! Why this exists: macOS `sandbox_apply` refuses to switch a process from one
+//! Seatbelt profile (`local-only.sb`, which allows `device-microphone` for
+//! `CoreAudioCapture`) to a *different* profile (`engine-local-only.sb`, which
+//! adds `(deny device-microphone)`), returning `EPERM` even when the child
+//! profile is strictly more restrictive.
+//!
+//! Mirroring [`crate::downloader::Downloader`], the live daemon spawns a tiny
+//! `engine-launcher` subprocess BEFORE calling `confine_local_only()`. The
+//! launcher immediately applies `confine_engine_local_only()` (fail-closed
+//! `(deny network*)(deny device-microphone)`) before acknowledging `"ready\n"`,
+//! so every `nemo-engine` (Python/MLX) subprocess it subsequently spawns inherits
+//! kernel-enforced network AND microphone denial with zero hot-path IPC overhead
+//! (audio/inference still talk directly over the owner-only `0600` UDS socket).
+
+use crate::sandbox;
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    io::{self, BufRead, BufReader, Read, Write},
+    os::{
+        fd::{AsRawFd, RawFd},
+        unix::process::CommandExt,
+    },
+    path::Path,
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum LauncherRequest {
+    Spawn {
+        engine_cmd: String,
+        model_dir: String,
+        socket: String,
+        env: Vec<(String, String)>,
+    },
+    Reap,
+    WaitGraceful {
+        grace_ms: u64,
+    },
+    Shutdown,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum LauncherEvent {
+    Spawned { pid: u32 },
+    Ready,
+    Failed { error: String },
+    Reaped,
+}
+
+/// Parent-side handle to the pre-confined `engine-launcher` subprocess.
+pub struct EngineLauncher {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+    read_buf: Vec<u8>,
+}
+
+impl EngineLauncher {
+    /// Spawn `current_exe() engine-launcher --parent-pid <pid>` with `.env_clear()`
+    /// and wait until it confirms fail-closed `ENGINE_LOCAL_ONLY_PROFILE` confinement.
+    pub fn spawn() -> Result<Self> {
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .arg("engine-launcher")
+            .arg("--parent-pid")
+            .arg(std::process::id().to_string())
+            .env_clear();
+        Self::start(&mut command)
+    }
+
+    /// Spawn a custom launcher command (used by unit tests to launch the test binary
+    /// in launcher mode).
+    pub fn start(command: &mut Command) -> Result<Self> {
+        let mut child = command
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .context("Cannot start the confined engine launcher")?;
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        set_nonblocking(stdout.as_raw_fd()).inspect_err(|_| {
+            let _ = kill_and_wait(&mut child);
+        })?;
+
+        let mut launcher = Self {
+            child,
+            stdin,
+            stdout,
+            read_buf: Vec::with_capacity(256),
+        };
+        let deadline = Instant::now() + STARTUP_TIMEOUT;
+        let greeting = launcher
+            .read_line_until(deadline)
+            .context("Engine launcher did not become ready")?;
+        ensure!(
+            greeting.trim() == "ready",
+            "Invalid engine launcher greeting: {:?}",
+            greeting.trim()
+        );
+        Ok(launcher)
+    }
+
+    pub fn stdout_fd(&self) -> RawFd {
+        self.stdout.as_raw_fd()
+    }
+
+    pub fn has_buffered_line(&self) -> bool {
+        self.read_buf.contains(&b'\n')
+    }
+
+    /// Ask the confined launcher to spawn `nemo-engine` with explicit allowlisted env.
+    pub fn send_spawn(
+        &mut self,
+        engine_cmd: &Path,
+        model_dir: &Path,
+        socket: &Path,
+        env: &[(String, String)],
+    ) -> Result<()> {
+        self.send(&LauncherRequest::Spawn {
+            engine_cmd: engine_cmd.to_string_lossy().into_owned(),
+            model_dir: model_dir.to_string_lossy().into_owned(),
+            socket: socket.to_string_lossy().into_owned(),
+            env: env.to_vec(),
+        })
+    }
+
+    /// Ask the launcher to immediately `killpg(SIGKILL)` + `wait()` the active engine
+    /// and wait for confirmed `"reaped"` acknowledgement (`Fast.tla`).
+    pub fn reap_child_sync(&mut self) -> Result<()> {
+        self.send(&LauncherRequest::Reap)?;
+        let deadline = Instant::now() + CONTROL_TIMEOUT;
+        loop {
+            match self.read_event_until(deadline)? {
+                LauncherEvent::Reaped => return Ok(()),
+                LauncherEvent::Ready
+                | LauncherEvent::Failed { .. }
+                | LauncherEvent::Spawned { .. } => {
+                    // Drain any in-flight startup event before the `Reaped` reply.
+                    continue;
+                }
+            }
+        }
+    }
+
+    /// Ask the launcher to wait up to `grace` for graceful exit (after `Op::Unload`),
+    /// then `killpg(SIGKILL)` + `wait()` and confirm `"reaped"`.
+    pub fn wait_graceful_sync(&mut self, grace: Duration) -> Result<()> {
+        self.send(&LauncherRequest::WaitGraceful {
+            grace_ms: grace.as_millis().clamp(1, u64::MAX as u128) as u64,
+        })?;
+        let deadline = Instant::now() + grace + CONTROL_TIMEOUT;
+        loop {
+            match self.read_event_until(deadline)? {
+                LauncherEvent::Reaped => return Ok(()),
+                LauncherEvent::Ready
+                | LauncherEvent::Failed { .. }
+                | LauncherEvent::Spawned { .. } => {
+                    continue;
+                }
+            }
+        }
+    }
+
+    /// Non-blocking attempt to read one complete JSON event line after `poll(2)` reports
+    /// `stdout_fd` readable. Returns `Ok(None)` if only a partial line is available so far.
+    pub fn try_read_event_nonblocking(&mut self) -> Result<Option<LauncherEvent>> {
+        if let Some(line) = self.take_buffered_line() {
+            return Ok(Some(parse_event(&line)?));
+        }
+        let mut tmp = [0u8; 256];
+        loop {
+            match self.stdout.read(&mut tmp) {
+                Ok(0) => bail!("confined engine launcher exited unexpectedly"),
+                Ok(n) => {
+                    self.read_buf.extend_from_slice(&tmp[..n]);
+                    if let Some(line) = self.take_buffered_line() {
+                        return Ok(Some(parse_event(&line)?));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e).context("read engine launcher stdout"),
+            }
+        }
+    }
+
+    fn send(&mut self, req: &LauncherRequest) -> Result<()> {
+        let line = serde_json::to_string(req)?;
+        writeln!(self.stdin, "{line}").context("write command to engine launcher")?;
+        self.stdin.flush().context("flush engine launcher stdin")?;
+        Ok(())
+    }
+
+    fn take_buffered_line(&mut self) -> Option<String> {
+        let pos = self.read_buf.iter().position(|&b| b == b'\n')?;
+        let line = String::from_utf8_lossy(&self.read_buf[..pos]).into_owned();
+        self.read_buf.drain(..=pos);
+        Some(line)
+    }
+
+    fn read_line_until(&mut self, deadline: Instant) -> Result<String> {
+        if let Some(line) = self.take_buffered_line() {
+            return Ok(line);
+        }
+        let fd = self.stdout.as_raw_fd();
+        let mut tmp = [0u8; 256];
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                bail!("timed out waiting for confined engine launcher");
+            }
+            let rem_ms = deadline
+                .duration_since(now)
+                .as_millis()
+                .clamp(1, i32::MAX as u128) as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err).context("poll engine launcher stdout");
+            }
+            if rc == 0 {
+                bail!("timed out waiting for confined engine launcher");
+            }
+            match self.stdout.read(&mut tmp) {
+                Ok(0) => bail!("confined engine launcher exited before replying"),
+                Ok(n) => {
+                    self.read_buf.extend_from_slice(&tmp[..n]);
+                    if let Some(line) = self.take_buffered_line() {
+                        return Ok(line);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e).context("read engine launcher stdout"),
+            }
+        }
+    }
+
+    fn read_event_until(&mut self, deadline: Instant) -> Result<LauncherEvent> {
+        let line = self.read_line_until(deadline)?;
+        parse_event(&line)
+    }
+
+    pub fn shutdown(&mut self) {
+        let _ = self.send(&LauncherRequest::Shutdown);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                _ => {
+                    let _ = kill_and_wait(&mut self.child);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for EngineLauncher {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn parse_event(line: &str) -> Result<LauncherEvent> {
+    serde_json::from_str(line.trim())
+        .with_context(|| format!("invalid engine launcher event JSON: {:?}", line.trim()))
+}
+
+fn set_nonblocking(fd: RawFd) -> Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    ensure!(flags >= 0, io::Error::last_os_error());
+    let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    ensure!(rc >= 0, io::Error::last_os_error());
+    Ok(())
+}
+
+fn kill_and_wait(child: &mut Child) -> Option<std::process::ExitStatus> {
+    let pid = child.id() as libc::pid_t;
+    if pid > 0 {
+        unsafe {
+            libc::killpg(pid, libc::SIGKILL);
+        }
+    }
+    child.wait().ok()
+}
+
+fn emit_event(out: &mut impl Write, ev: &LauncherEvent) -> Result<()> {
+    let line = serde_json::to_string(ev)?;
+    writeln!(out, "{line}")?;
+    out.flush()?;
+    Ok(())
+}
+
+/// Entry point for the internal `engine-launcher` subprocess.
+///
+/// Immediately applies fail-closed `ENGINE_LOCAL_ONLY_PROFILE` (`(deny network*)`
+/// and `(deny device-microphone)`) before acknowledging `"ready\n"`.
+pub fn run_worker(parent_pid: u32) -> Result<()> {
+    // 1. Confine IMMEDIATELY before any I/O or child spawning (`Capture.tla` + `Offline.tla`).
+    sandbox::confine_engine_local_only()?;
+
+    let active_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+    let shutting_down = Arc::new(AtomicBool::new(false));
+
+    // 2. Parent-death watchdog so an abrupt daemon crash never orphans `nemo-engine`.
+    let watchdog_child = Arc::clone(&active_child);
+    let watchdog_stop = Arc::clone(&shutting_down);
+    thread::Builder::new()
+        .name("nemo-engine-launcher-watchdog".into())
+        .spawn(move || {
+            let parent = parent_pid as libc::pid_t;
+            while !watchdog_stop.load(Ordering::Acquire) {
+                let alive = unsafe { libc::getppid() } == parent
+                    && (unsafe { libc::kill(parent, 0) } == 0
+                        || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM));
+                if !alive {
+                    if let Ok(mut guard) = watchdog_child.lock()
+                        && let Some(mut child) = guard.take()
+                    {
+                        let _ = kill_and_wait(&mut child);
+                    }
+                    unsafe {
+                        libc::_exit(0);
+                    }
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+        })
+        .context("spawn engine launcher watchdog")?;
+
+    // 3. Signal confinement complete.
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    writeln!(out, "ready")?;
+    out.flush()?;
+
+    // 4. Command loop over stdin.
+    let stdin = io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: LauncherRequest = match serde_json::from_str(trimmed) {
+            Ok(req) => req,
+            Err(err) => {
+                emit_event(
+                    &mut out,
+                    &LauncherEvent::Failed {
+                        error: format!("malformed launcher request: {err}"),
+                    },
+                )?;
+                continue;
+            }
+        };
+
+        match req {
+            LauncherRequest::Spawn {
+                engine_cmd,
+                model_dir,
+                socket,
+                env,
+            } => {
+                // Enforce `Fast.tla` `helpers <= 1` defensively before spawning.
+                if let Ok(mut guard) = active_child.lock()
+                    && let Some(mut prev) = guard.take()
+                {
+                    let _ = kill_and_wait(&mut prev);
+                }
+
+                let mut cmd = Command::new(&engine_cmd);
+                cmd.arg("--model-dir")
+                    .arg(&model_dir)
+                    .arg("--socket")
+                    .arg(&socket)
+                    .env_clear();
+                for (k, v) in env {
+                    cmd.env(k, v);
+                }
+                cmd.stdout(Stdio::piped())
+                    .stderr(Stdio::inherit())
+                    .process_group(0);
+
+                let mut child = match cmd.spawn() {
+                    Ok(child) => child,
+                    Err(err) => {
+                        emit_event(
+                            &mut out,
+                            &LauncherEvent::Failed {
+                                error: format!("failed to spawn nemo-engine {engine_cmd}: {err}"),
+                            },
+                        )?;
+                        continue;
+                    }
+                };
+                let pid = child.id();
+                let mut child_stdout = match child.stdout.take() {
+                    Some(s) => s,
+                    None => {
+                        let _ = kill_and_wait(&mut child);
+                        emit_event(
+                            &mut out,
+                            &LauncherEvent::Failed {
+                                error: "missing nemo-engine stdout pipe".into(),
+                            },
+                        )?;
+                        continue;
+                    }
+                };
+                if let Ok(mut guard) = active_child.lock() {
+                    *guard = Some(child);
+                }
+                emit_event(&mut out, &LauncherEvent::Spawned { pid })?;
+
+                // Poll child stdout AND parent stdin concurrently so a `Reap` cancel
+                // interrupts cold load immediately without blocking!
+                let child_fd = child_stdout.as_raw_fd();
+                let stdin_fd = libc::STDIN_FILENO;
+                let mut ready_bytes = Vec::with_capacity(32);
+                let outcome: Result<bool, String> = loop {
+                    let mut fds = [
+                        libc::pollfd {
+                            fd: child_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: stdin_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+                    if rc < 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        break Err(format!("poll child stdout: {err}"));
+                    }
+                    if fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                        // Parent sent a control command (e.g., Reap or Shutdown) or closed stdin!
+                        break Ok(false);
+                    }
+                    if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                        let mut byte = [0u8; 1];
+                        match child_stdout.read(&mut byte) {
+                            Ok(0) => {
+                                let partial = String::from_utf8_lossy(&ready_bytes);
+                                break Err(format!(
+                                    "nemo-engine exited before READY (got {:?})",
+                                    partial.trim()
+                                ));
+                            }
+                            Ok(_) => {
+                                ready_bytes.push(byte[0]);
+                                if byte[0] == b'\n' || ready_bytes.len() >= 128 {
+                                    let ready_line = String::from_utf8_lossy(&ready_bytes);
+                                    if ready_line.trim() == "READY" {
+                                        break Ok(true);
+                                    } else {
+                                        break Err(format!(
+                                            "unexpected nemo-engine readiness line: {:?}",
+                                            ready_line.trim()
+                                        ));
+                                    }
+                                }
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e) => {
+                                break Err(format!("read nemo-engine READY line: {e}"));
+                            }
+                        }
+                    }
+                };
+
+                match outcome {
+                    Ok(true) => {
+                        emit_event(&mut out, &LauncherEvent::Ready)?;
+                    }
+                    Ok(false) => {
+                        // Interrupted by parent command/EOF on stdin; the outer loop will
+                        // immediately read and handle `Reap`/`Shutdown`.
+                    }
+                    Err(err) => {
+                        let status = active_child
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| g.take())
+                            .and_then(|mut c| kill_and_wait(&mut c));
+                        emit_event(
+                            &mut out,
+                            &LauncherEvent::Failed {
+                                error: format!("{err} (exit={status:?})"),
+                            },
+                        )?;
+                    }
+                }
+            }
+            LauncherRequest::Reap => {
+                if let Ok(mut guard) = active_child.lock()
+                    && let Some(mut child) = guard.take()
+                {
+                    let _ = kill_and_wait(&mut child);
+                }
+                emit_event(&mut out, &LauncherEvent::Reaped)?;
+            }
+            LauncherRequest::WaitGraceful { grace_ms } => {
+                if let Ok(mut guard) = active_child.lock()
+                    && let Some(mut child) = guard.take()
+                {
+                    let deadline = Instant::now() + Duration::from_millis(grace_ms);
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(_)) => break,
+                            Ok(None) if Instant::now() < deadline => {
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                            _ => {
+                                let _ = kill_and_wait(&mut child);
+                                break;
+                            }
+                        }
+                    }
+                }
+                emit_event(&mut out, &LauncherEvent::Reaped)?;
+            }
+            LauncherRequest::Shutdown => {
+                break;
+            }
+        }
+    }
+
+    shutting_down.store(true, Ordering::Release);
+    if let Ok(mut guard) = active_child.lock()
+        && let Some(mut child) = guard.take()
+    {
+        let _ = kill_and_wait(&mut child);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launcher_rejects_invalid_greeting_and_reaps_child() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "printf 'not-ready\\n'; sleep 10"]);
+        let err = EngineLauncher::start(&mut cmd)
+            .err()
+            .expect("invalid greeting must fail");
+        assert!(err.to_string().contains("Invalid engine launcher greeting"));
+    }
+}

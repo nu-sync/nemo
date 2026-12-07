@@ -94,7 +94,7 @@ def daemon_journey(binary, sandbox, data, env, report, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--binary', type=pathlib.Path, default=ROOT / 'twin/target/release/nemo-twin-daemon')
+    parser.add_argument('--binary', type=pathlib.Path, default=ROOT / 'target/release/nemo-daemon')
     parser.add_argument('--output', type=pathlib.Path, required=True)
     parser.add_argument('--daemon', action='store_true', help='also launch an isolated menu daemon, warm the model, and verify quit cleanup')
     args = parser.parse_args()
@@ -105,7 +105,7 @@ def main():
               'platform': subprocess.check_output(['sw_vers'], text=True),
               'coverage': 'CLI WAV transcription and descendant external-network denial; no microphone or paste claim'}
     try:
-        profile = (ROOT / 'scripts/local-only.sb').read_text()
+        profile = (ROOT / 'sandbox/local-only.sb').read_text()
         (output / 'local-only.sb').write_text(profile)
         sandbox = ['/usr/bin/sandbox-exec', '-p', profile]
         listener = socket.socket()

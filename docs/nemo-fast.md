@@ -1,10 +1,10 @@
 # Nemo Fast (Retired — Historical Reference)
 
-> **Archived:** Nemo has cut over exclusively to **Cohere Transcribe 2 (2B)** (`CohereLabs/cohere-transcribe-2.0`, Apache 2.0) on the streaming MLX engine (`twin/engine/`), retiring NVIDIA Nemotron 3.5 Transcribe 30B-A4B and the legacy `nemo-fast` / v1 stack. See [Cohere Transcribe 2 Engine & Benchmarks](cohere-transcribe-2-prototype.md) for current architecture, benchmarks, and usage, and [Next Optimization: Encoder Windowing](next-optimization-encoder-windowing.md) for the planned Stop-latency optimization. This document is preserved as historical evidence and to keep existing links valid.
+> **Archived:** Nemo has cut over exclusively to **Cohere Transcribe 2 (2B)** (`CohereLabs/cohere-transcribe-2.0`, Apache 2.0) on the streaming MLX engine (`engine/`), retiring NVIDIA Nemotron 3.5 Transcribe 30B-A4B and the legacy `nemo-fast` / v1 stack. See [Cohere Transcribe 2 Engine & Benchmarks](cohere-transcribe-2-prototype.md) for current architecture, benchmarks, and usage, and [Next Optimization: Encoder Windowing](next-optimization-encoder-windowing.md) for the planned Stop-latency optimization. This document is preserved as historical evidence and to keep existing links valid.
 
 Nemo Fast was Nemo’s earlier streaming speech engine built around 4-bit Nemotron 30B. The Rust app
 handles the shortcut, microphone, permissions and delivery. The bundled
-[Python engine](../twin/engine) runs offline inside a Seatbelt sandbox and
+[Python engine](../engine) runs offline inside a Seatbelt sandbox and
 computes live drafts while you speak. The app
 bundle contains its source, launcher and locked dependencies manifest.
 `cargo xtask setup` prepares the interpreter, dependencies, model assets and

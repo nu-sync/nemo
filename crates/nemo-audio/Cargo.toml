@@ -1,0 +1,9 @@
+[package]
+name = "nemo-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1"
+hound = "3.5"

@@ -45,7 +45,7 @@ def main():
     target = probe = None
     samples = []
     report = {"status": "running", "samples": samples,
-              "output_sha256": hashlib.sha256((ROOT / "twin/crates/twin-daemon/src/delivery.rs").read_bytes()).hexdigest(),
+              "output_sha256": hashlib.sha256((ROOT / "crates/nemo-daemon/src/delivery.rs").read_bytes()).hexdigest(),
               "method": "alternating pairs; actual NSTextView insertion receipts; same paste keystroke code; no inference",
               "timing_note": "Insertion uses same-host wall clocks, not pixel rendering; dispatch uses Rust Instant.",
               "baseline": "recreated prior pbcopy + 100ms wait, using unchanged paste event dispatch"}
@@ -65,13 +65,13 @@ def main():
                 '[dependencies]\n'
                 'anyhow = "1"\n'
                 'serde_json = "1"\n'
-                f'twin-daemon = {{ path = {json.dumps(str(ROOT / "twin/crates/twin-daemon"))} }}\n'
+                f'nemo-daemon = {{ path = {json.dumps(str(ROOT / "crates/nemo-daemon"))} }}\n'
                 '\n[[bin]]\nname="probe"\npath='
                 + json.dumps(str(ROOT / 'scripts/verification/delivery-probe.rs'))
                 + '\n'
             )
             (work / "Cargo.toml").write_text(manifest)
-            shutil.copyfile(ROOT / "twin/Cargo.lock", work / "Cargo.lock")
+            shutil.copyfile(ROOT / "Cargo.lock", work / "Cargo.lock")
             subprocess.run(["cargo", "build", "--release", "--offline", "--manifest-path", str(work / "Cargo.toml")],
                            check=True)
             shutil.copyfile(work / "Cargo.lock", destination / "probe.Cargo.lock")

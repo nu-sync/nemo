@@ -252,7 +252,7 @@ def main():
             raise Inconclusive("Installed daemon exited or was replaced during verification")
         if "engine_cmd" in config:
             return [pid for pid, parent, _, arguments in rows
-                    if parent == daemon_pid and "twin-engine.py" in arguments]
+                    if parent == daemon_pid and "nemo-engine.py" in arguments]
         return [pid for pid, parent, _, arguments in rows
                 if parent == daemon_pid and arguments.split(maxsplit=1)[:1] == [str(runtime)]]
 
