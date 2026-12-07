@@ -12,13 +12,13 @@ cargo xtask build
 cargo xtask package
 ```
 
-`check` runs formatting, Clippy with warnings denied, and workspace tests across both the root workspace (`xtask`, `crates/nemo-build`) and `twin/` without model weights, microphone access, or audio playback. `package` bundles the release daemon together with the locked Cohere Transcribe 2 MLX speech engine (`twin/engine/`) into a signed `dist/Nemo.app`.
+`check` runs formatting, Clippy with warnings denied, and workspace tests across the root Cargo workspace (`crates/*`, `xtask`) and Python test suites (`engine/tests/`, `scripts/tests/`) without model weights, microphone access, or audio playback. `package` bundles the release daemon together with the locked Cohere Transcribe 2 MLX speech engine (`engine/`) into a signed `dist/Nemo.app`.
 
 Use `cargo xtask setup` on a fresh checkout to sync the locked Python runtime, download the pinned 4.3 GB Cohere Transcribe 2 (2B) model, and install `~/Applications/Nemo.app`. Use `cargo xtask install` to update your local app without re-downloading the model. It syncs the locked runtime if needed, preserves the signing-identity guard, refuses to interrupt active dictation, and retains the previous bundle. Set both `NEMO_DATA_DIR` and `NEMO_APP_PATH` to temporary absolute paths for isolated installation tests.
 
 ## Make a change
 
-Keep modules focused, follow the existing Rust naming conventions, and cover changed behavior with regression tests. The main event loop owns recording state and native UI updates; microphone setup and inference belong off the UI thread. Preserve pinned model/runtime revisions, fail-closed Seatbelt confinement (`twin/local-only.sb`), and bundled license notices.
+Keep modules focused, follow the existing Rust naming conventions, and cover changed behavior with regression tests. The main event loop owns recording state and native UI updates; microphone setup and inference belong off the UI thread. Preserve pinned model/runtime revisions, fail-closed Seatbelt confinement (`sandbox/local-only.sb`, `sandbox/engine-local-only.sb`), and bundled license notices.
 
 For dictation latency work, start with [Cohere Transcribe 2 engine & benchmarks](docs/cohere-transcribe-2-prototype.md) and the [next encoder-windowing optimization plan](docs/next-optimization-encoder-windowing.md). Report paced Stop-to-formatted-text latency (p50/p95/p99), sample sizes, memory/energy costs, and exact transcript matches when proposing a performance change.
 

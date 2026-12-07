@@ -1,5 +1,5 @@
 Cohere Transcribe 2 (CohereLabs/cohere-transcribe-2.0) and Nemo's MLX
-adaptation (`twin/engine/twin_engine/cohere_v2.py`, adapted from Hugging Face
+adaptation (`engine/nemo_engine/cohere_v2.py`, adapted from Hugging Face
 Transformers and mlx-audio) are distributed under the Apache License, Version 2.0.
 
                                  Apache License

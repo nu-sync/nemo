@@ -1,0 +1,527 @@
+//! Dedicated-thread macOS `NSSound` cue player with cancel-aware recording cues
+//! and non-blocking shutdown.
+
+pub use crate::settings::SoundPack;
+use anyhow::{Context, Result};
+use objc2::{
+    AllocAnyThread,
+    rc::{Retained, autoreleasepool},
+};
+use objc2_app_kit::NSSound;
+use objc2_foundation::{NSData, NSString};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cue {
+    Start,
+    Stop,
+    Complete,
+}
+
+struct Cues {
+    start: Retained<NSSound>,
+    stop: Retained<NSSound>,
+    complete: Retained<NSSound>,
+}
+
+impl Cues {
+    fn bundled(start: &[u8], stop: &[u8], complete: &[u8]) -> Result<Self> {
+        let load = |bytes: &[u8]| {
+            NSSound::initWithData(NSSound::alloc(), &NSData::with_bytes(bytes))
+                .context("Cannot decode bundled sound")
+        };
+        Ok(Self {
+            start: load(start)?,
+            stop: load(stop)?,
+            complete: load(complete)?,
+        })
+    }
+
+    fn sound(&self, cue: Cue) -> &NSSound {
+        match cue {
+            Cue::Start => &self.start,
+            Cue::Stop => &self.stop,
+            Cue::Complete => &self.complete,
+        }
+    }
+
+    fn stop(&self) {
+        self.start.stop();
+        self.stop.stop();
+        self.complete.stop();
+    }
+}
+
+struct Request {
+    pack: SoundPack,
+    cue: Cue,
+    canceled: Option<Arc<AtomicBool>>,
+}
+
+pub struct SoundPlayer {
+    requests: mpsc::Sender<Request>,
+    closing: Arc<AtomicBool>,
+}
+
+impl SoundPlayer {
+    pub fn new() -> Result<Self> {
+        Self::spawn(|| {
+            let mut bank = SoundBank::new()?;
+            Ok(move |pack, cue| bank.play(pack, cue))
+        })
+    }
+
+    fn spawn<P>(initialize: impl FnOnce() -> Result<P> + Send + 'static) -> Result<Self>
+    where
+        P: FnMut(SoundPack, Cue) + 'static,
+    {
+        // Construct, use, and release all NSSounds exclusively on their worker thread.
+        let (requests, pending) = mpsc::channel::<Request>();
+        let (initialized, ready) = mpsc::sync_channel(0);
+        let closing = Arc::new(AtomicBool::new(false));
+        let worker_closing = closing.clone();
+        let worker = thread::Builder::new()
+            .name("nemo-sounds".into())
+            .spawn(move || {
+                autoreleasepool(|_| {
+                    let mut play = match initialize() {
+                        Ok(play) => play,
+                        Err(error) => {
+                            let _ = initialized.send(Err(error));
+                            return;
+                        }
+                    };
+                    if initialized.send(Ok(())).is_err() {
+                        return;
+                    }
+                    for request in pending {
+                        if worker_closing.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if request.pack == SoundPack::Off {
+                            continue;
+                        }
+                        if request
+                            .canceled
+                            .is_some_and(|canceled| canceled.load(Ordering::Acquire))
+                        {
+                            continue;
+                        }
+                        autoreleasepool(|_| play(request.pack, request.cue));
+                    }
+                });
+            })
+            .context("Cannot start nemo-sounds worker")?;
+        ready
+            .recv()
+            .context("Sound worker stopped during startup")??;
+        // An audio driver can stall inside a cue; never block shutdown waiting for the worker.
+        drop(worker);
+        Ok(Self { requests, closing })
+    }
+
+    pub fn play(&self, pack: SoundPack, cue: Cue) {
+        if pack == SoundPack::Off {
+            return;
+        }
+        let _ = self.requests.send(Request {
+            pack,
+            cue,
+            canceled: None,
+        });
+    }
+
+    pub fn play_recording(&self, pack: SoundPack, cue: Cue, canceled: Arc<AtomicBool>) {
+        if pack == SoundPack::Off {
+            return;
+        }
+        let _ = self.requests.send(Request {
+            pack,
+            cue,
+            canceled: Some(canceled),
+        });
+    }
+}
+
+impl Drop for SoundPlayer {
+    fn drop(&mut self) {
+        self.closing.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Default)]
+struct SoundBank {
+    marimba: Option<Cues>,
+    macos: Option<Option<Cues>>,
+    minimal: Option<Cues>,
+    chime: Option<Cues>,
+}
+
+impl SoundBank {
+    /// Create an empty sound bank; individual packs are decoded lazily on first use
+    /// so idle daemon memory stays minimal and `SoundPack::Off` decodes zero `NSSound`s.
+    fn new() -> Result<Self> {
+        Ok(Self::default())
+    }
+
+    fn load_marimba() -> Result<Cues> {
+        Cues::bundled(
+            include_bytes!("../../../assets/sounds/handy-marimba-start.wav"),
+            include_bytes!("../../../assets/sounds/handy-marimba-stop.wav"),
+            include_bytes!("../../../assets/sounds/handy-marimba-complete.wav"),
+        )
+        .context("Cannot load Handy Marimba")
+    }
+
+    fn load_minimal() -> Result<Cues> {
+        Cues::bundled(
+            include_bytes!("../../../assets/sounds/minimal-start.wav"),
+            include_bytes!("../../../assets/sounds/minimal-stop.wav"),
+            include_bytes!("../../../assets/sounds/minimal-complete.wav"),
+        )
+        .context("Cannot load Minimal")
+    }
+
+    fn load_chime() -> Result<Cues> {
+        Cues::bundled(
+            include_bytes!("../../../assets/sounds/chime-start.wav"),
+            include_bytes!("../../../assets/sounds/chime-stop.wav"),
+            include_bytes!("../../../assets/sounds/chime-complete.wav"),
+        )
+        .context("Cannot load Chime")
+    }
+
+    fn load_macos() -> Option<Cues> {
+        let load_system = |path: &str| {
+            NSSound::initWithContentsOfFile_byReference(
+                NSSound::alloc(),
+                &NSString::from_str(path),
+                false,
+            )
+        };
+        let system = "/System/Library/Components/CoreAudio.component/Contents/SharedSupport/SystemSounds/system";
+        let macos = load_system(&format!("{system}/begin_record.caf"))
+            .zip(load_system(&format!("{system}/end_record.caf")))
+            .zip(load_system("/System/Library/Sounds/Glass.aiff"))
+            .map(|((start, stop), complete)| Cues {
+                start,
+                stop,
+                complete,
+            });
+        if macos.is_none() {
+            eprintln!("macOS Recording sounds unavailable; using Handy Marimba as fallback");
+        }
+        macos
+    }
+
+    fn stop(&self) {
+        for cues in [
+            self.marimba.as_ref(),
+            self.minimal.as_ref(),
+            self.chime.as_ref(),
+            self.macos.as_ref().and_then(Option::as_ref),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            cues.stop();
+        }
+    }
+
+    fn play(&mut self, pack: SoundPack, cue: Cue) {
+        self.stop();
+        let Some(cues) = self.cues(pack) else {
+            return;
+        };
+        if !cues.sound(cue).play() {
+            eprintln!("Could not play {} sound", pack.label());
+        }
+    }
+
+    fn ensure_marimba(&mut self) -> Option<&Cues> {
+        if self.marimba.is_none() {
+            match Self::load_marimba() {
+                Ok(cues) => self.marimba = Some(cues),
+                Err(err) => {
+                    eprintln!("{err:#}");
+                    return None;
+                }
+            }
+        }
+        self.marimba.as_ref()
+    }
+
+    fn cues(&mut self, pack: SoundPack) -> Option<&Cues> {
+        match pack {
+            SoundPack::HandyMarimba => self.ensure_marimba(),
+            SoundPack::MacosRecording => {
+                if self.macos.is_none() {
+                    self.macos = Some(Self::load_macos());
+                }
+                if self.macos.as_ref().is_some_and(Option::is_some) {
+                    self.macos.as_ref().and_then(Option::as_ref)
+                } else {
+                    self.ensure_marimba()
+                }
+            }
+            SoundPack::Minimal => {
+                if self.minimal.is_none() {
+                    match Self::load_minimal() {
+                        Ok(cues) => self.minimal = Some(cues),
+                        Err(err) => {
+                            eprintln!("{err:#}");
+                            return None;
+                        }
+                    }
+                }
+                self.minimal.as_ref()
+            }
+            SoundPack::Chime => {
+                if self.chime.is_none() {
+                    match Self::load_chime() {
+                        Ok(cues) => self.chime = Some(cues),
+                        Err(err) => {
+                            eprintln!("{err:#}");
+                            return None;
+                        }
+                    }
+                }
+                self.chime.as_ref()
+            }
+            SoundPack::Off => None,
+        }
+    }
+}
+
+impl Drop for SoundBank {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // NSSound initializes a shared macOS file-type cache during player construction.
+    static SOUND_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn queued_cues_preserve_order_while_playback_is_blocked() {
+        let deadline = std::time::Duration::from_secs(3);
+        let (handled, calls) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let player = SoundPlayer::spawn(move || {
+            Ok(move |pack, cue| {
+                handled.send((pack, cue)).unwrap();
+                if cue == Cue::Start {
+                    blocked.recv_timeout(deadline).unwrap();
+                }
+            })
+        })
+        .unwrap();
+
+        player.play(SoundPack::Chime, Cue::Start);
+        assert_eq!(
+            calls.recv_timeout(deadline).unwrap(),
+            (SoundPack::Chime, Cue::Start)
+        );
+        player.play(SoundPack::Minimal, Cue::Stop);
+        player.play(SoundPack::MacosRecording, Cue::Complete);
+        assert_eq!(calls.try_recv(), Err(mpsc::TryRecvError::Empty));
+        release.send(()).unwrap();
+        assert_eq!(
+            calls.recv_timeout(deadline).unwrap(),
+            (SoundPack::Minimal, Cue::Stop)
+        );
+        assert_eq!(
+            calls.recv_timeout(deadline).unwrap(),
+            (SoundPack::MacosRecording, Cue::Complete)
+        );
+        drop(player);
+        assert_eq!(
+            calls.recv_timeout(deadline),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn off_pack_is_a_noop_for_play_and_play_recording() {
+        let deadline = std::time::Duration::from_secs(3);
+        let (handled, calls) = mpsc::channel();
+        let player = SoundPlayer::spawn(move || {
+            Ok(move |pack, cue| {
+                handled.send((pack, cue)).unwrap();
+            })
+        })
+        .unwrap();
+
+        player.play(SoundPack::Off, Cue::Start);
+        player.play_recording(SoundPack::Off, Cue::Stop, Arc::new(AtomicBool::new(false)));
+        player.play(SoundPack::Minimal, Cue::Complete);
+
+        assert_eq!(
+            calls.recv_timeout(deadline).unwrap(),
+            (SoundPack::Minimal, Cue::Complete)
+        );
+        drop(player);
+        assert_eq!(
+            calls.recv_timeout(deadline),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn shutdown_returns_while_playing_and_discards_pending_cues() {
+        let deadline = std::time::Duration::from_secs(3);
+        let (handled, calls) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let player = SoundPlayer::spawn(move || {
+            Ok(move |_, cue| {
+                handled.send(cue).unwrap();
+                if cue == Cue::Start {
+                    blocked.recv_timeout(deadline).unwrap();
+                }
+            })
+        })
+        .unwrap();
+
+        player.play(SoundPack::Chime, Cue::Start);
+        assert_eq!(calls.recv_timeout(deadline).unwrap(), Cue::Start);
+        player.play(SoundPack::Chime, Cue::Stop);
+        let (dropped, close_result) = mpsc::channel();
+        let shutdown = thread::spawn(move || {
+            drop(player);
+            dropped.send(()).unwrap();
+        });
+
+        close_result.recv_timeout(deadline).unwrap();
+        release.send(()).unwrap();
+        shutdown.join().unwrap();
+        assert_eq!(
+            calls.recv_timeout(deadline),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn canceled_recording_cues_do_not_delay_the_next_recording_or_audition() {
+        let deadline = std::time::Duration::from_secs(3);
+        let (handled, calls) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let player = SoundPlayer::spawn(move || {
+            Ok(move |pack, cue| {
+                handled.send((pack, cue)).unwrap();
+                if cue == Cue::Complete {
+                    blocked.recv_timeout(deadline).unwrap();
+                }
+            })
+        })
+        .unwrap();
+        player.play(SoundPack::Chime, Cue::Complete);
+        assert_eq!(
+            calls.recv_timeout(deadline).unwrap(),
+            (SoundPack::Chime, Cue::Complete)
+        );
+
+        let canceled = Arc::new(AtomicBool::new(false));
+        player.play_recording(SoundPack::HandyMarimba, Cue::Start, canceled.clone());
+        player.play_recording(SoundPack::HandyMarimba, Cue::Stop, canceled.clone());
+        canceled.store(true, Ordering::Release);
+        player.play_recording(
+            SoundPack::Minimal,
+            Cue::Start,
+            Arc::new(AtomicBool::new(false)),
+        );
+        player.play(SoundPack::MacosRecording, Cue::Stop);
+
+        release.send(()).unwrap();
+        assert_eq!(
+            calls.recv_timeout(deadline).unwrap(),
+            (SoundPack::Minimal, Cue::Start)
+        );
+        assert_eq!(
+            calls.recv_timeout(deadline).unwrap(),
+            (SoundPack::MacosRecording, Cue::Stop)
+        );
+    }
+
+    #[test]
+    fn sound_worker_returns_initialization_errors() {
+        let Err(error) =
+            SoundPlayer::spawn::<fn(SoundPack, Cue)>(|| anyhow::bail!("decode failed"))
+        else {
+            panic!("expected initialization failure");
+        };
+        assert_eq!(error.to_string(), "decode failed");
+    }
+
+    #[test]
+    fn lazy_sound_bank_starts_empty_and_decodes_only_requested_pack() {
+        let _guard = SOUND_TEST.lock().unwrap();
+        let mut bank = SoundBank::new().unwrap();
+        assert!(bank.marimba.is_none());
+        assert!(bank.minimal.is_none());
+        assert!(bank.chime.is_none());
+        assert!(bank.macos.is_none());
+
+        assert!(bank.cues(SoundPack::Off).is_none());
+        assert!(bank.marimba.is_none());
+        assert!(bank.minimal.is_none());
+
+        assert!(bank.cues(SoundPack::Minimal).is_some());
+        assert!(bank.minimal.is_some());
+        assert!(bank.marimba.is_none());
+        assert!(bank.chime.is_none());
+        assert!(bank.macos.is_none());
+    }
+
+    #[test]
+    fn bundled_marimba_decodes_with_the_expected_recording_cues() {
+        let _guard = SOUND_TEST.lock().unwrap();
+        let mut bank = SoundBank::new().unwrap();
+        let marimba = bank.cues(SoundPack::HandyMarimba).unwrap();
+        assert!((marimba.start.duration() - 0.580).abs() < 0.005);
+        assert!((marimba.stop.duration() - 0.788).abs() < 0.005);
+    }
+
+    #[test]
+    fn bundled_packs_decode_all_three_auditioned_cues() {
+        let _guard = SOUND_TEST.lock().unwrap();
+        let mut bank = SoundBank::new().unwrap();
+        for (pack, durations) in [
+            (SoundPack::HandyMarimba, [0.580, 0.788, 0.520]),
+            (SoundPack::Minimal, [0.170, 0.170, 0.210]),
+            (SoundPack::Chime, [0.430, 0.430, 0.650]),
+        ] {
+            for (cue, duration) in [Cue::Start, Cue::Stop, Cue::Complete]
+                .into_iter()
+                .zip(durations)
+            {
+                assert!((bank.cues(pack).unwrap().sound(cue).duration() - duration).abs() < 0.005);
+            }
+        }
+        assert!(bank.cues(SoundPack::Off).is_none());
+    }
+
+    #[test]
+    fn unavailable_macos_pack_falls_back_for_every_cue() {
+        let _guard = SOUND_TEST.lock().unwrap();
+        let mut bank = SoundBank::new().unwrap();
+        bank.macos = Some(None);
+        for cue in [Cue::Start, Cue::Stop, Cue::Complete] {
+            let macos_ptr: *const NSSound =
+                bank.cues(SoundPack::MacosRecording).unwrap().sound(cue);
+            let marimba_ptr: *const NSSound =
+                bank.cues(SoundPack::HandyMarimba).unwrap().sound(cue);
+            assert_eq!(macos_ptr, marimba_ptr);
+        }
+    }
+}

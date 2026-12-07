@@ -38,7 +38,7 @@ From live human dictations on the installed prototype (11/11 pasted, 0 dropped f
 
 ## 2. Architecture Constraints in `cohere_v2.py`
 
-From `models/manifest.json` (`CohereLabs/cohere-transcribe-2.0`, rev `48365bd792a8542f8a833ee468c261106a9dc80d`) `config.json` and `twin/engine/twin_engine/cohere_v2.py`:
+From `models/manifest.json` (`CohereLabs/cohere-transcribe-2.0`, rev `48365bd792a8542f8a833ee468c261106a9dc80d`) `config.json` and `engine/nemo_engine/cohere_v2.py`:
 
 | Parameter | Value | Windowing implication |
 | --- | --- | --- |
@@ -122,7 +122,7 @@ Run paired A/B comparisons (`unwindowed control` vs `windowed candidate`, sweepi
    - Abrupt 50 ms endings: target **<50 ms** at p50 and p95 (and report p99 + outlier breakdown for mid-sentence punctuation rewinds).
 3. **Long-audio & edge-case regressions:**
    - Verify 20–35 s clips, `>35 s` multi-chunk splits, rapid-fire short clips (<5 s fallback), Clean vs Verbatim mode switching at Stop, and 5 s silence (`""`).
-4. **Unit tests (`twin/tests/test_cohere_engine.py`):**
+4. **Unit tests (`engine/tests/test_cohere_engine.py`):**
    - Add deterministic numerical tests verifying RoPE `offset=T_win` alignment, subsampler left-halo alignment against full-clip subsampling, and fallback triggers on short/stale/CRC-mismatched sessions.
 
 ---

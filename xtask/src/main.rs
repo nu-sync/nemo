@@ -21,9 +21,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Task {
-    /// Run formatting, Clippy, Rust tests, and Python unit tests across root and twin workspaces.
+    /// Run formatting, Clippy, Rust tests, and Python unit tests across the workspace.
     Check,
-    /// Build the official release executable (`nemo-twin-daemon`).
+    /// Build the release executable (`nemo-daemon`).
     Build,
     /// Build a signed Nemo.app bundle without installing it.
     Package {
@@ -79,7 +79,7 @@ fn execute() -> Result<()> {
     match cli.command {
         Task::Check => check(&root),
         Task::Build => {
-            let binary = timed("Build", || build_twin_daemon(&root))?;
+            let binary = timed("Build", || build_daemon(&root))?;
             println!("{}", binary.display());
             Ok(())
         }
@@ -90,7 +90,7 @@ fn execute() -> Result<()> {
                 .ok()
                 .or(package::signing_identity(&destination)?);
             let bundled = timed("Package", || {
-                package_official_twin(&root, &out, sign_identity.as_deref())
+                package_nemo(&root, &out, sign_identity.as_deref())
             })?;
             println!("{}", bundled.display());
             Ok(())
@@ -101,7 +101,7 @@ fn execute() -> Result<()> {
             no_launch,
         } => {
             let dest = destination(requested)?;
-            install_twin_checkout(&root, dest, allow_permission_reset, !no_launch)
+            install_checkout(&root, dest, allow_permission_reset, !no_launch)
         }
         Task::Upgrade {
             allow_permission_reset,
@@ -110,10 +110,10 @@ fn execute() -> Result<()> {
             allow_permission_reset,
             no_launch,
         } => {
-            sync_twin_engine_env(&root)?;
-            let binary = timed("Build", || build_twin_daemon(&root))?;
-            run(Command::new(&binary).args(["--official", "model", "download"]))?;
-            install_twin_checkout(
+            sync_engine_env(&root)?;
+            let binary = timed("Build", || build_daemon(&root))?;
+            run(Command::new(&binary).args(["model", "download"]))?;
+            install_checkout(
                 &root,
                 destination(None)?,
                 allow_permission_reset,
@@ -121,10 +121,10 @@ fn execute() -> Result<()> {
             )
         }
         Task::DownloadModel => {
-            let binary = timed("Build", || build_twin_daemon(&root))?;
-            run(Command::new(binary).args(["--official", "model", "download"]))
+            let binary = timed("Build", || build_daemon(&root))?;
+            run(Command::new(binary).args(["model", "download"]))
         }
-        Task::Verify => verify_twin(&root),
+        Task::Verify => verify(&root),
         Task::ReleaseCheck => release_check(&root),
         Task::PrivacyCheck { gitleaks } => privacy::check(&root, &gitleaks),
     }
@@ -194,12 +194,10 @@ fn package_version() -> Result<String> {
         .context("Cannot find Nemo package version")
 }
 
-fn build_twin_binary(root: &Path, package: &str, bin: &str) -> Result<PathBuf> {
+fn build_workspace_binary(_root: &Path, package: &str, bin: &str) -> Result<PathBuf> {
     let result = cargo()
         .args([
             "build",
-            "--manifest-path",
-            &root.join("twin/Cargo.toml").to_string_lossy(),
             "--release",
             "--locked",
             "-p",
@@ -218,19 +216,19 @@ fn build_twin_binary(root: &Path, package: &str, bin: &str) -> Result<PathBuf> {
     built_executable_named(&String::from_utf8(result.stdout)?, bin)
 }
 
-fn build_twin_daemon(root: &Path) -> Result<PathBuf> {
-    build_twin_binary(root, "twin-daemon", "nemo-twin-daemon")
+fn build_daemon(root: &Path) -> Result<PathBuf> {
+    build_workspace_binary(root, "nemo-daemon", "nemo-daemon")
 }
 
-fn build_twin_packager(root: &Path) -> Result<PathBuf> {
-    build_twin_binary(root, "twin-packager", "nemo-twin-packager")
+fn build_packager(root: &Path) -> Result<PathBuf> {
+    build_workspace_binary(root, "nemo-packager", "nemo-packager")
 }
 
-fn sync_twin_engine_env(root: &Path) -> Result<()> {
-    sync_twin_engine_env_with(Path::new("uv"), &root.join("twin/engine/twin-engine.py"))
+fn sync_engine_env(root: &Path) -> Result<()> {
+    sync_engine_env_with(Path::new("uv"), &root.join("engine/nemo-engine.py"))
 }
 
-fn sync_twin_engine_env_with(uv_bin: &Path, script: &Path) -> Result<()> {
+fn sync_engine_env_with(uv_bin: &Path, script: &Path) -> Result<()> {
     match Command::new(uv_bin)
         .args(["sync", "--quiet", "--offline", "--locked", "--script"])
         .arg(script)
@@ -250,23 +248,17 @@ fn sync_twin_engine_env_with(uv_bin: &Path, script: &Path) -> Result<()> {
     .context("Cannot prepare the locked Python runtime with `uv`")
 }
 
-fn package_official_twin(
-    root: &Path,
-    output_app: &Path,
-    sign_identity: Option<&str>,
-) -> Result<PathBuf> {
-    let daemon_bin = build_twin_daemon(root)?;
-    let packager_bin = build_twin_packager(root)?;
+fn package_nemo(root: &Path, output_app: &Path, sign_identity: Option<&str>) -> Result<PathBuf> {
+    let daemon_bin = build_daemon(root)?;
+    let packager_bin = build_packager(root)?;
     let version = package_version()?;
     let mut cmd = Command::new(packager_bin);
-    cmd.args(["--mode", "official", "--binary"])
+    cmd.arg("--binary")
         .arg(&daemon_bin)
         .arg("--output")
         .arg(output_app)
         .arg("--repo-root")
         .arg(root)
-        .arg("--twin-root")
-        .arg(root.join("twin"))
         .arg("--version")
         .arg(&version);
     if let Some(id) = sign_identity {
@@ -288,9 +280,8 @@ fn built_executable_named(messages: &str, name: &str) -> Result<PathBuf> {
         .with_context(|| format!("Cargo did not report the {name} executable"))
 }
 
-fn check(root: &Path) -> Result<()> {
+fn check(_root: &Path) -> Result<()> {
     let temporary = tempfile::tempdir()?;
-    // 1. Root workspace (`crates/nemo-build` + `xtask`) and shared Python tooling tests
     run(cargo().args(["fmt", "--all", "--check"]))?;
     run(Command::new("uv")
         .args([
@@ -307,6 +298,19 @@ fn check(root: &Path) -> Result<()> {
             "scripts/tests",
         ])
         .env_remove("NEMO_FRONTIER_DEADLINE"))?;
+    run(Command::new("uv").args([
+        "run",
+        "--no-project",
+        "--python",
+        ">=3.11",
+        "python",
+        "-B",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "engine/tests",
+    ]))?;
     run(cargo().args([
         "clippy",
         "--workspace",
@@ -319,63 +323,7 @@ fn check(root: &Path) -> Result<()> {
     run(cargo()
         .args(["test", "--workspace", "--locked"])
         .env("NEMO_DATA_DIR", temporary.path().join("data"))
-        .env("NEMO_APP_PATH", temporary.path().join("Nemo.app")))?;
-
-    // 2. Promoted official Twin workspace (`twin/`)
-    let twin_manifest = root.join("twin/Cargo.toml");
-    run(cargo().args([
-        "fmt",
-        "--manifest-path",
-        &twin_manifest.to_string_lossy(),
-        "--all",
-        "--check",
-    ]))?;
-    run(Command::new("uv").args([
-        "run",
-        "--no-project",
-        "--python",
-        ">=3.11",
-        "python",
-        "-B",
-        "-m",
-        "unittest",
-        "discover",
-        "-s",
-        "twin/tests",
-    ]))?;
-    run(Command::new("uv").args([
-        "run",
-        "--no-project",
-        "--python",
-        ">=3.11",
-        "python",
-        "-B",
-        "-m",
-        "unittest",
-        "twin/bench/test_compare_twins.py",
-    ]))?;
-    run(cargo().args([
-        "clippy",
-        "--manifest-path",
-        &twin_manifest.to_string_lossy(),
-        "--workspace",
-        "--all-targets",
-        "--locked",
-        "--",
-        "-D",
-        "warnings",
-    ]))?;
-    run(cargo()
-        .args([
-            "test",
-            "--manifest-path",
-            &twin_manifest.to_string_lossy(),
-            "--workspace",
-            "--locked",
-        ])
-        .env("NEMO_DATA_DIR", temporary.path().join("twin-data"))
-        .env("NEMO_TWIN_DATA_DIR", temporary.path().join("twin-data"))
-        .env("NEMO_APP_PATH", temporary.path().join("TwinNemo.app")))
+        .env("NEMO_APP_PATH", temporary.path().join("Nemo.app")))
 }
 
 fn destination(requested: Option<PathBuf>) -> Result<PathBuf> {
@@ -387,20 +335,20 @@ fn destination(requested: Option<PathBuf>) -> Result<PathBuf> {
         ))
 }
 
-fn install_twin_checkout(
+fn install_checkout(
     root: &Path,
     destination: PathBuf,
     allow_permission_reset: bool,
     launch: bool,
 ) -> Result<()> {
-    sync_twin_engine_env(root)?;
+    sync_engine_env(root)?;
     let sign_identity = env::var("NEMO_SIGN_IDENTITY")
         .ok()
         .or(package::signing_identity(&destination)?);
     let staging = tempfile::tempdir()?;
     let staged_app = staging.path().join("Nemo.app");
     let source = timed("Package", || {
-        package_official_twin(root, &staged_app, sign_identity.as_deref())
+        package_nemo(root, &staged_app, sign_identity.as_deref())
     })?;
     let staged_receipt = fs::read(source.join("Contents/Resources/install-receipt.json"))
         .context("Read staged install-receipt.json")?;
@@ -457,9 +405,9 @@ fn confirm_running(binary: &Path, app: &Path) -> Result<()> {
     Ok(())
 }
 
-fn verify_twin(root: &Path) -> Result<()> {
+fn verify(root: &Path) -> Result<()> {
     check(root)?;
-    let binary = timed("Build", || build_twin_daemon(root))?;
+    let binary = timed("Build", || build_daemon(root))?;
     let temporary = tempfile::tempdir()?;
     let phrase = "The quick brown fox jumps over the lazy dog. This is a local speech recognition test on my laptop.";
     let aiff = temporary.path().join("sample.aiff");
@@ -476,10 +424,9 @@ fn verify_twin(root: &Path) -> Result<()> {
     fs::copy(&wav, root.join("artifacts/sample.wav"))?;
     let transcript = output(
         Command::new(&binary)
-            .args(["--official", "transcribe"])
+            .arg("transcribe")
             .arg(&wav)
-            .env("NEMO_DATA_DIR", temporary.path())
-            .env_remove("NEMO_TWIN_DATA_DIR"),
+            .env("NEMO_DATA_DIR", temporary.path()),
     )?;
     ensure!(
         words(&transcript) == words(phrase),
@@ -551,9 +498,9 @@ fn release_check(root: &Path) -> Result<()> {
         "docs/releasing.md",
         "models/Cohere-Transcribe-2-Apache-2.0.txt",
         "assets/sounds/Handy-MIT.txt",
-        "twin/engine/twin-engine.py.lock",
-        "twin/local-only.sb",
-        "twin/engine-local-only.sb",
+        "engine/nemo-engine.py.lock",
+        "sandbox/local-only.sb",
+        "sandbox/engine-local-only.sb",
     ] {
         ensure!(
             root.join(required).is_file(),
@@ -575,15 +522,15 @@ mod tests {
 
     #[test]
     fn artifact_discovery_uses_cargos_executable_path() {
-        let messages = "not json\n{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"xtask\"},\"executable\":\"/wrong/xtask\"}\n{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"nemo-twin-daemon\"},\"executable\":\"/custom target/release/nemo-twin-daemon\"}\n";
+        let messages = "not json\n{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"xtask\"},\"executable\":\"/wrong/xtask\"}\n{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"nemo-daemon\"},\"executable\":\"/custom target/release/nemo-daemon\"}\n";
         assert_eq!(
-            built_executable_named(messages, "nemo-twin-daemon").unwrap(),
-            PathBuf::from("/custom target/release/nemo-twin-daemon")
+            built_executable_named(messages, "nemo-daemon").unwrap(),
+            PathBuf::from("/custom target/release/nemo-daemon")
         );
         assert!(
             built_executable_named(
                 "{\"reason\":\"build-finished\",\"success\":true}",
-                "nemo-twin-daemon"
+                "nemo-daemon"
             )
             .is_err()
         );
@@ -618,9 +565,9 @@ mod tests {
 
     #[test]
     fn missing_uv_reports_actionable_install_hint() {
-        let error = sync_twin_engine_env_with(
+        let error = sync_engine_env_with(
             Path::new("/nonexistent/uv-binary-for-test"),
-            Path::new("twin/engine/twin-engine.py"),
+            Path::new("engine/nemo-engine.py"),
         )
         .unwrap_err();
         let message = format!("{error:#}");

@@ -37,8 +37,9 @@ it is not a Rust refinement proof. Temporary source edits are isolated and remov
 logs, copied models/configurations and counterexamples remain in the output directory.
 
 The watched source is enumerated in `verification/offline/source-map.json`:
-`src/main.rs`, `src/download.rs`, `src/backend.rs`, `src/network.rs`, `src/model.rs`,
-and `scripts/local-only.sb`. On drift, review the actual changed semantics against
+`crates/nemo-daemon/src/main.rs`, `crates/nemo-daemon/src/downloader.rs`,
+`crates/nemo-daemon/src/engine_worker.rs`, `crates/nemo-daemon/src/sandbox.rs`,
+`crates/nemo-daemon/src/model_store.rs`, and `sandbox/local-only.sb`. On drift, review the actual changed semantics against
 the action mapping before refreshing hashes using the README's command. HTTP
 transfers run in the helper; its policy denies subprocess execution. Separate
 publication from accepted success, and termination from wait. Permit helper death

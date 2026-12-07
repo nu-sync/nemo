@@ -31,4 +31,4 @@ python3 scripts/verify-capture-model.py --self-test --check-lean \
 6. `single_permit_conservation`: `permitCount <= 1` in every reachable state, and `streamOpen = true` implies `permitCount = 1`.
 7. `monotonic_session_ids`: `nextSessionId` never decreases across arbitrary-length traces.
 8. `recording_requires_explicit_user_start_in_trace`: any trace from `init` reaching an open stream, open RT gate, live permit, or recorded sample MUST contain an explicit `Action.userStart` event.
-9. `non_capture_processes_never_have_mic`: neither `twin-engine` nor `download-worker` holds `device-microphone` capability.
+9. `non_capture_processes_never_have_mic`: neither `nemo-engine` nor `download-worker` holds `device-microphone` capability.

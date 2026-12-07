@@ -100,7 +100,7 @@ def source_mutation_check(output: Path) -> None:
             target = scratch / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / name, target)
-        engine_sb = scratch / 'twin/engine-local-only.sb'
+        engine_sb = scratch / 'sandbox/engine-local-only.sb'
         before = engine_sb.read_text()
         assert '(deny device-microphone)' in before
         engine_sb.write_text(before.replace('(deny device-microphone)\n', '', 1))
@@ -108,7 +108,7 @@ def source_mutation_check(output: Path) -> None:
             check_sources(scratch)
         except RuntimeError as error:
             (output / 'source-mutation.txt').write_text(
-                'Scratch Seatbelt change: removed (deny device-microphone) from twin/engine-local-only.sb.\n'
+                'Scratch Seatbelt change: removed (deny device-microphone) from sandbox/engine-local-only.sb.\n'
                 f'Drift gate rejected it: {error}\n'
                 'This is source-drift detection, not automatic Rust-to-TLA refinement.\n'
             )

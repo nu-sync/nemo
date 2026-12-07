@@ -55,7 +55,7 @@ def main():
               'paste_verified': False, 'external_networking': 'denied by sandbox-exec',
               'normal_app_was_running': was_running, 'normal_app_restored': False}
     try:
-        command = ['/usr/bin/sandbox-exec', '-f', str(ROOT / 'scripts/local-only.sb'),
+        command = ['/usr/bin/sandbox-exec', '-f', str(ROOT / 'sandbox/local-only.sb'),
                    str(binary), 'run']
         report['command'] = command
         with (output / 'daemon.log').open('w') as log:

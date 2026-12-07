@@ -63,7 +63,7 @@ pub fn open(app: &Path) -> Result<()> {
 fn open_with(app: &Path, execute: &Executor<'_>) -> Result<()> {
     let mut command = Command::new("/usr/bin/open");
     command.arg("-g");
-    let overrides: Vec<_> = ["NEMO_DATA_DIR", "NEMO_TWIN_DATA_DIR", "NEMO_TWIN_MODEL_DIR"]
+    let overrides: Vec<_> = ["NEMO_DATA_DIR", "NEMO_MODEL_DIR"]
         .into_iter()
         .filter_map(|name| {
             std::env::var_os(name).map(|value| {

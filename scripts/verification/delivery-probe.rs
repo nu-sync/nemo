@@ -5,7 +5,7 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use twin_daemon::delivery::{
+use nemo_daemon::delivery::{
     DeliveryOutcome, DeliverySink, LastDictation, MacOsDeliverySink, can_post_events,
     deliver_transcript, frontmost_app_name, is_accessibility_trusted,
 };

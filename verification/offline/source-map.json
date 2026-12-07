@@ -1,31 +1,31 @@
 {
-  "twin/crates/twin-daemon/src/main.rs": {
-    "sha256": "d136f71fabb82d8bef1b39df5f461c798d36b0f3e92a391167b2c3e902e9938f",
+  "crates/nemo-daemon/src/main.rs": {
+    "sha256": "0e5f305443280a34de7b7254771bd8a2b3b368cb34cb2c74c2023f5beb76f24e",
     "symbols": "run; Downloader; recording worker",
     "mapping": "ChooseStartup, LockSuccess/Failure, BeginDownload, DropDownloadHelper, ReapDownloadHelper, Record"
   },
-  "twin/crates/twin-daemon/src/downloader.rs": {
-    "sha256": "ef6d0ae4e52e625002eb9d58eff69a46ef476a5f7da6f44b975db4a198efee20",
+  "crates/nemo-daemon/src/downloader.rs": {
+    "sha256": "b8e23a955aa834a2bcedecd8d60f516097f4b4147cfaaca9e7017dcb27fb4a45",
     "symbols": "Downloader::spawn/download/retire/drop; worker",
     "mapping": "HelperReady, CancelPublishedResult, DropDownloadHelper, ReapDownloadHelper, ParentWatchdog, HelperKilled; fixed pipe has no audio parameter"
   },
-  "twin/crates/twin-daemon/src/engine_worker.rs": {
-    "sha256": "67534fe1b6e29f3074853bc80fd327dc6b3c121c72b95d2f8f093c7fb11c1888",
+  "crates/nemo-daemon/src/engine_worker.rs": {
+    "sha256": "3a5c2d375fb7176eab0ede992861902683a8dee7fb3583fc9bc8964d72e92e51",
     "symbols": "EngineWorker::spawn/shutdown; build_engine_command; spawn_engine",
     "mapping": "Infer, InferenceExits; one confined inference owner"
   },
-  "twin/crates/twin-daemon/src/sandbox.rs": {
-    "sha256": "2bb9add4da164f959055022519c01b546716af5aa67b88aaff03aee4c2463c60",
+  "crates/nemo-daemon/src/sandbox.rs": {
+    "sha256": "66655217eb1dfb5277514643a11541e2f7a7f5deb45906674bf2e85f9f4bb98d",
     "symbols": "confine_local_only, confine_download_only, confine_with_profile",
     "mapping": "LockSuccess/Failure, HelperReadsAudio, Infer; helper process-exec denied; OS enforcement assumed"
   },
-  "twin/local-only.sb": {
+  "sandbox/local-only.sb": {
     "sha256": "512e7ebd7073697166eb7adc1b9820515ff59a3d91a3500318998c428cfec52e",
     "symbols": "embedded sandbox profile",
     "mapping": "confined means no direct external IP connections; loopback/Unix sockets excluded"
   },
-  "twin/crates/twin-daemon/src/model_store.rs": {
-    "sha256": "61d2df714f5f0f038831b687cf1ce9220b5f99a8248cbd803835a36620ce30ff",
+  "crates/nemo-daemon/src/model_store.rs": {
+    "sha256": "9b2b67ed29061f401e568640f8c948fa61e0a006acdb11a9e748fb864a84da42",
     "symbols": "ModelStore::state/download/verify/verify_state; allowed_download_url",
     "mapping": "StartTransfer, TransferCompletes, CancelCompletes, VerifySuccess/Failure; helper owns HTTP, cached readiness checks pinned sizes and sha256"
   }
