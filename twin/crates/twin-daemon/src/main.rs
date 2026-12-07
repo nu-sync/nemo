@@ -1921,9 +1921,12 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
             let _ = proxy.send_event(DaemonEvent::PermissionsRefresh);
         }
 
-        // Active-only 30 fps overlay tick (waveform, elapsed timer, transcribing spinner).
+        // Active-only 30 fps overlay tick (starting dot-matrix, waveform, timer, transcribing).
         // When Idle with no bounded recheck armed, park indefinitely in ControlFlow::Wait.
-        if matches!(state.activity(), Activity::Recording | Activity::Transcribing) {
+        if matches!(
+            state.activity(),
+            Activity::Starting | Activity::Recording | Activity::Transcribing
+        ) {
             let now = Instant::now();
             if next_overlay_tick.is_none_or(|deadline| now >= deadline) {
                 let elapsed = recording_started_at
