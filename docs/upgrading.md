@@ -29,13 +29,26 @@ cargo xtask upgrade --allow-permission-reset
 
 (Or pass `--allow-permission-reset` to `cargo xtask setup`.) The flag accepts the identity change. You still control which permissions macOS grants.
 
+### Avoid permission resets across upgrades
+
+On first install, Nemo automatically signs `Nemo.app` with an available `Apple Development` certificate if your keychain has one, and subsequent upgrades reuse that exact certificate so microphone and Accessibility grants survive rebuilds.
+
+If your existing install uses ad hoc signing, check available certificates with `security find-identity -v -p codesigning` (or create a free personal `Apple Development` certificate in Xcode) and migrate once:
+
+```sh
+NEMO_SIGN_IDENTITY=<40-char-fingerprint> cargo xtask upgrade --allow-permission-reset
+```
+
+After that one-time migration, plain `cargo xtask upgrade` reuses the certificate automatically.
+
 ## Restore access if needed
 
 Open **Setup & Repair**. If all three checks pass, skip the reset.
 
 1. **Microphone** — Click **Continue** and allow access if prompted.
-2. **Accessibility** — Turn on Nemo in **System Settings → Privacy & Security → Accessibility**.
-3. **Already enabled, but Nemo still reports missing access?** The switch may refer to the previous build. Click **Reset Accessibility…** in Nemo and confirm. Drag the app icon (or click **Reveal App** / **Copy App Path**) into the Accessibility list and turn it on. Nemo checks again automatically.
+2. **Accessibility** — Turn on Nemo in **System Settings → Privacy & Security → Accessibility**. Nemo listens for macOS Accessibility updates (`com.apple.accessibility.api`) and registers the Right Option hotkey automatically.
+3. **Relaunch for auto-paste (first grant or reset)** — macOS WindowServer caches synthetic key-posting permission (`CGPreflightPostEventAccess`) per process, so auto-paste may stay inactive until Nemo restarts. When **Setup & Repair** shows **Relaunch Nemo** (or choose **Relaunch Nemo (Enable Auto-Paste)** from the menu bar, or run `~/Applications/Nemo.app/Contents/MacOS/nemo relaunch`), click it once; Nemo restarts cleanly and reopens **Setup & Repair**.
+4. **Already enabled, but Nemo still reports missing access?** The switch may refer to the previous build. Click **Reset Accessibility…** in Nemo and confirm the dialog. Drag the app icon (or click **Reveal App** / **Copy App Path**) into the Accessibility list and turn it on. Nemo checks again automatically.
 
 The reset clears Accessibility for copies sharing Nemo’s bundle ID. It leaves microphone access and other apps alone. If the old entry remains, select it, click **−**, and add the app back in. If the controls are locked, contact your administrator.
 

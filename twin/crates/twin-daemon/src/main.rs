@@ -37,7 +37,10 @@ use twin_daemon::{
         RuntimeIdentity, app_bundle_path, check_model_dir, default_data_dir_for,
         default_engine_cmd, ensure_data_dir, resolve_model_dir,
     },
-    permissions::{self, MicrophonePrompt, MicrophoneStatus, PermissionsSnapshot},
+    permissions::{
+        self, AccessibilityObserver, MicrophonePrompt, MicrophoneStatus, PermissionRecheck,
+        PermissionsSnapshot, RelaunchHandoff,
+    },
     preferences::{
         Pane, PreferencesAction, PreferencesWindow, SettingsSnapshot, SetupSnapshot,
         render_preferences_preview_suite,
@@ -166,6 +169,8 @@ enum Command {
     Setup,
     /// Open the preferences window for inspection.
     Menu,
+    /// Gracefully relaunch the packaged app when idle (refuses if busy or downloading).
+    Relaunch,
     /// Gracefully quit the running daemon (with --if-idle, refuse if busy or downloading).
     Quit {
         #[arg(long)]
@@ -257,7 +262,9 @@ enum DaemonEvent {
     Preferences(PreferencesAction),
     Control(ControlRequest),
     AudioDevicesChanged,
+    AccessibilityChanged,
     PermissionsChanged,
+    PermissionsRefresh,
     Audio(AudioEvent),
     Engine(EngineEvent),
     DownloadProgress(u8),
@@ -309,6 +316,12 @@ fn main() -> Result<()> {
     if cli.identity {
         println!("{}", self_identity_json(identity, &exe, &exe_sha256));
         return Ok(());
+    }
+
+    // Standalone unsandboxed Accessibility reset confirmation requested via LaunchServices
+    // (`tccutil` refuses Seatbelt-confined callers). Exits before opening sockets or audio.
+    if cli.command.is_none() && permissions::take_accessibility_repair_request() {
+        return permissions::confirm_accessibility_reset(identity.bundle_id, identity.app_name);
     }
 
     match &cli.command {
@@ -365,6 +378,7 @@ fn main() -> Result<()> {
         Some(Command::Settings) => send_and_print(&cli, identity, "settings"),
         Some(Command::Setup) => send_and_print(&cli, identity, "setup"),
         Some(Command::Menu) => send_and_print(&cli, identity, "menu"),
+        Some(Command::Relaunch) => send_and_print(&cli, identity, "relaunch"),
         Some(Command::Quit { if_idle: false }) => send_and_print(&cli, identity, "quit"),
         Some(Command::Quit { if_idle: true }) => {
             let data_dir = resolve_data_dir(&cli, identity)?;
@@ -395,11 +409,12 @@ fn main() -> Result<()> {
                     let model_dir = resolve_model_dir(&data_dir, cli.model_dir.clone());
                     let model_ok = ModelStore::at_directory(model_dir).state().is_usable();
                     println!(
-                        "{}: model={}, microphone={:?}, accessibility={}, model_ready={}",
+                        "{}: model={}, microphone={:?}, accessibility={}, post_events={}, model_ready={}",
                         identity.app_name,
                         PROFILE_NAME,
                         perms.microphone,
                         perms.accessibility,
+                        perms.post_events,
                         model_ok
                     );
                     Ok(())
@@ -539,7 +554,38 @@ fn run_model_command(cli: &Cli, identity: RuntimeIdentity, action: &ModelCommand
 
 fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: String) -> Result<()> {
     let sandbox_enabled = cli.sandbox_enabled();
-    let data_dir = ensure_data_dir(&resolve_data_dir(&cli, identity)?)?;
+    let relaunch_handoff = permissions::take_relaunch_handoff();
+    let has_env_data_override = env::var_os("NEMO_DATA_DIR")
+        .filter(|v| !v.is_empty())
+        .is_some()
+        || env::var_os("NEMO_TWIN_DATA_DIR")
+            .filter(|v| !v.is_empty())
+            .is_some();
+    let has_env_model_override = env::var_os("NEMO_TWIN_MODEL_DIR")
+        .filter(|v| !v.is_empty())
+        .is_some();
+    let explicit_data_dir = cli.data_dir.clone().or_else(|| {
+        (!has_env_data_override)
+            .then(|| {
+                relaunch_handoff
+                    .as_ref()
+                    .and_then(|handoff| handoff.data_dir.clone())
+            })
+            .flatten()
+    });
+    let explicit_model_dir = cli.model_dir.clone().or_else(|| {
+        (!has_env_model_override)
+            .then(|| {
+                relaunch_handoff
+                    .as_ref()
+                    .and_then(|handoff| handoff.model_dir.clone())
+            })
+            .flatten()
+    });
+    let data_dir = ensure_data_dir(&match explicit_data_dir.clone() {
+        Some(p) => p,
+        None => default_data_dir_for(identity)?,
+    })?;
     let mut settings = Settings::load_from_dir(&data_dir).unwrap_or_default();
 
     // CLI flags override persisted settings for this session without mutating disk.
@@ -560,12 +606,16 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
         settings.preload_model = true;
     }
 
-    let model_dir = resolve_model_dir(&data_dir, cli.model_dir.clone());
+    let model_dir = resolve_model_dir(&data_dir, explicit_model_dir.clone());
     let mut model_state = ModelStore::at_directory(model_dir.clone()).state();
     // If an explicit --model-dir points to a minimal/mock Cohere v2 directory,
     // treat it as usable for isolated/mock runs.
-    let explicit_model_usable = cli.model_dir.is_some() && check_model_dir(&model_dir).is_ok();
+    let explicit_model_usable = explicit_model_dir.is_some() && check_model_dir(&model_dir).is_ok();
     let mut model_ready = model_state.is_usable() || explicit_model_usable;
+    let relaunch_data_dir =
+        (has_env_data_override || explicit_data_dir.is_some()).then(|| data_dir.clone());
+    let relaunch_model_dir =
+        (has_env_model_override || explicit_model_dir.is_some()).then(|| model_dir.clone());
 
     let engine_cmd = match cli.engine_cmd.clone() {
         Some(p) => p,
@@ -684,6 +734,8 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
     )?);
 
     let (mut hotkey_monitor, mut status_note) = try_register_hotkey(&proxy);
+    let mut observed_perms = PermissionsSnapshot::current();
+    let mut permission_recheck = PermissionRecheck::default();
 
     let menu_proxy = proxy.clone();
     MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
@@ -691,6 +743,15 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
     }));
 
     let mtm = MainThreadMarker::new().context("daemon UI must run on the macOS main thread")?;
+
+    // Event-driven macOS Accessibility TCC change observer (zero idle wakeups).
+    let mut accessibility_observer = {
+        let ax_proxy = proxy.clone();
+        AccessibilityObserver::register(mtm, move || {
+            let _ = ax_proxy.send_event(DaemonEvent::AccessibilityChanged);
+        })
+        .ok()
+    };
     let mut inputs = Inputs::current().unwrap_or_default();
     let mut state = DaemonState::new();
     let mut engine_loaded = false;
@@ -702,7 +763,9 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
     let mut test_transcript = String::new();
     let mut settings_message = String::new();
 
-    let app_path_for_reveal = app_bundle_path(&exe).unwrap_or_else(|| exe.clone());
+    let app_bundle = app_bundle_path(&exe);
+    let can_relaunch = app_bundle.as_ref().is_some_and(|p| p.is_dir());
+    let app_path_for_reveal = app_bundle.clone().unwrap_or_else(|| exe.clone());
     let app_path_display = app_path_for_reveal.display().to_string();
 
     let initial_menu = build_menu_snapshot(
@@ -712,6 +775,8 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
         last_dictation.is_available(),
         &settings,
         &inputs,
+        can_relaunch,
+        observed_perms.needs_relaunch_for_paste(),
         status_note.as_deref(),
     );
     let mut tray = TrayController::new(&initial_menu)?;
@@ -729,6 +794,26 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
         let _ = prefs_proxy.send_event(DaemonEvent::Preferences(act));
     })?;
     let prefs_window_id = prefs.window_id();
+
+    // If the user clicked "Relaunch Nemo" from Setup & Repair, reopen Setup & Repair
+    // so they immediately see the updated Shortcut & paste status.
+    if permissions::take_reopen_setup(&data_dir) {
+        prefs.show(Pane::Setup);
+        let setup_snap = build_setup_snapshot(
+            observed_perms,
+            mic_prompt,
+            can_relaunch,
+            model_ready,
+            model_state,
+            downloading,
+            download_progress,
+            engine_loaded,
+            false,
+            &test_transcript,
+            &app_path_display,
+        );
+        let _ = prefs.apply_setup(&setup_snap);
+    }
 
     if settings.preload_model && model_ready {
         engine_handle.send(EngineCmd::Prepare {
@@ -751,8 +836,16 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
             } if window_id == prefs_window_id => {
                 prefs.hide();
             }
+            TaoEvent::WindowEvent {
+                window_id,
+                event: WindowEvent::Focused(true),
+                ..
+            } if window_id == prefs_window_id => {
+                let _ = proxy.send_event(DaemonEvent::PermissionsRefresh);
+            }
             TaoEvent::UserEvent(daemon_ev) => {
                 let mut should_quit = false;
+                let mut should_relaunch = false;
 
                 match daemon_ev {
                     DaemonEvent::Hotkey(HotkeyAction::Toggle) => match state.activity() {
@@ -920,6 +1013,32 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                                 }
                                 MenuAction::OpenSetup => {
                                     prefs.show(Pane::Setup);
+                                    sync_permissions_and_hotkey(
+                                        &mut observed_perms,
+                                        &mut hotkey_monitor,
+                                        &mut status_note,
+                                        &mut permission_recheck,
+                                        &proxy,
+                                        &telemetry,
+                                    );
+                                }
+                                MenuAction::Relaunch => {
+                                    if state.is_busy() || downloading {
+                                        status_note = Some(
+                                            "Finish active dictation or download before relaunching"
+                                                .into(),
+                                        );
+                                    } else if can_relaunch {
+                                        if prefs.is_visible(Pane::Setup) {
+                                            permissions::mark_reopen_setup(&data_dir);
+                                        }
+                                        should_relaunch = true;
+                                        should_quit = true;
+                                    } else {
+                                        status_note = Some(
+                                            "Quit and reopen Nemo to activate auto-paste".into(),
+                                        );
+                                    }
                                 }
                                 MenuAction::Quit => should_quit = true,
                             }
@@ -930,15 +1049,14 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                         match action {
                             PreferencesAction::SelectPane(pane) => {
                                 prefs.select(pane);
-                                if hotkey_monitor.is_none()
-                                    && PermissionsSnapshot::current().accessibility
-                                {
-                                    let (mon, note) = try_register_hotkey(&proxy);
-                                    hotkey_monitor = mon;
-                                    if hotkey_monitor.is_some() {
-                                        status_note = note;
-                                    }
-                                }
+                                sync_permissions_and_hotkey(
+                                    &mut observed_perms,
+                                    &mut hotkey_monitor,
+                                    &mut status_note,
+                                    &mut permission_recheck,
+                                    &proxy,
+                                    &telemetry,
+                                );
                             }
                             PreferencesAction::SelectMicrophone(mic) => {
                                 settings.microphone = mic;
@@ -1027,21 +1145,60 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                             PreferencesAction::OpenAccessibilitySettings => {
                                 permissions::request_accessibility();
                                 permissions::open_accessibility_settings();
+                                permission_recheck.arm(Instant::now());
+                            }
+                            PreferencesAction::RelaunchApp => {
+                                if state.is_busy() || downloading {
+                                    status_note = Some(
+                                        "Finish active dictation or download before relaunching"
+                                            .into(),
+                                    );
+                                } else if can_relaunch {
+                                    permissions::mark_reopen_setup(&data_dir);
+                                    should_relaunch = true;
+                                    should_quit = true;
+                                } else {
+                                    status_note = Some(
+                                        "Quit and reopen Nemo to activate auto-paste".into(),
+                                    );
+                                }
                             }
                             PreferencesAction::ResetAccessibility => {
-                                match permissions::reset_accessibility_for_bundle(
-                                    identity.bundle_id,
-                                ) {
-                                    Ok(()) => {
-                                        permissions::open_accessibility_settings();
-                                        status_note = Some(
-                                            "Accessibility reset; re-enable in System Settings"
-                                                .into(),
-                                        );
+                                if state.is_busy() || downloading {
+                                    status_note = Some(
+                                        "Finish active dictation or download before resetting Accessibility"
+                                            .into(),
+                                    );
+                                } else if let Some(bundle) = app_bundle.as_deref() {
+                                    match permissions::launch_accessibility_repair(bundle) {
+                                        Ok(()) => {
+                                            status_note = Some(
+                                                "Confirm Accessibility reset in the dialog, then re-enable Nemo"
+                                                    .into(),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            status_note = Some(format!(
+                                                "Accessibility reset failed: {err:#}"
+                                            ));
+                                        }
                                     }
-                                    Err(err) => {
-                                        status_note =
-                                            Some(format!("Accessibility reset failed: {err:#}"));
+                                } else {
+                                    match permissions::reset_accessibility_for_bundle(
+                                        identity.bundle_id,
+                                    ) {
+                                        Ok(()) => {
+                                            permissions::open_accessibility_settings();
+                                            status_note = Some(
+                                                "Accessibility reset; re-enable in System Settings"
+                                                    .into(),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            status_note = Some(format!(
+                                                "Accessibility reset failed: {err:#}"
+                                            ));
+                                        }
                                     }
                                 }
                             }
@@ -1178,7 +1335,15 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                             );
                         }
                         ControlCommand::Readiness => {
-                            let perms = PermissionsSnapshot::current();
+                            sync_permissions_and_hotkey(
+                                &mut observed_perms,
+                                &mut hotkey_monitor,
+                                &mut status_note,
+                                &mut permission_recheck,
+                                &proxy,
+                                &telemetry,
+                            );
+                            let perms = observed_perms;
                             let payload = ReadinessJson {
                                 activity: activity_wire_name(state.activity()).into(),
                                 engine_loaded,
@@ -1186,15 +1351,26 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                                 model_ready,
                                 microphone_ready: perms.recording_allowed(),
                                 accessibility_ready: perms.accessibility,
+                                post_events_ready: perms.post_events,
+                                paste_ready: perms.paste_allowed(),
+                                relaunch_required_for_paste: perms.needs_relaunch_for_paste(),
                             };
                             req.respond(
                                 serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into()),
                             );
                         }
                         ControlCommand::Permissions => {
-                            let perms = PermissionsSnapshot::current();
+                            sync_permissions_and_hotkey(
+                                &mut observed_perms,
+                                &mut hotkey_monitor,
+                                &mut status_note,
+                                &mut permission_recheck,
+                                &proxy,
+                                &telemetry,
+                            );
                             req.respond(
-                                serde_json::to_string(&perms).unwrap_or_else(|_| "{}".into()),
+                                serde_json::to_string(&observed_perms)
+                                    .unwrap_or_else(|_| "{}".into()),
                             );
                         }
                         ControlCommand::Start => match state.activity() {
@@ -1304,17 +1480,54 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                         }
                         ControlCommand::Setup => {
                             prefs.show(Pane::Setup);
+                            sync_permissions_and_hotkey(
+                                &mut observed_perms,
+                                &mut hotkey_monitor,
+                                &mut status_note,
+                                &mut permission_recheck,
+                                &proxy,
+                                &telemetry,
+                            );
                             req.respond("ok");
                         }
+                        ControlCommand::Relaunch => {
+                            if state.is_busy() || downloading {
+                                req.respond("ERR:busy");
+                            } else if !can_relaunch {
+                                req.respond("ERR:relaunch requires packaged .app bundle");
+                            } else {
+                                if prefs.is_visible(Pane::Setup) {
+                                    permissions::mark_reopen_setup(&data_dir);
+                                }
+                                req.respond("relaunching");
+                                should_relaunch = true;
+                                should_quit = true;
+                            }
+                        }
                         ControlCommand::UpgradeStatus { .. } => {
-                            let perms = PermissionsSnapshot::current();
+                            sync_permissions_and_hotkey(
+                                &mut observed_perms,
+                                &mut hotkey_monitor,
+                                &mut status_note,
+                                &mut permission_recheck,
+                                &proxy,
+                                &telemetry,
+                            );
+                            let perms = observed_perms;
+                            let suffix = if perms.needs_relaunch_for_paste() {
+                                " (relaunch required for auto-paste)"
+                            } else {
+                                ""
+                            };
                             req.respond(format!(
-                                "{} running (pid {}): microphone={:?}, accessibility={}, model_ready={}",
+                                "{} running (pid {}): microphone={:?}, accessibility={}, post_events={}, model_ready={}{}",
                                 identity.app_name,
                                 std::process::id(),
                                 perms.microphone,
                                 perms.accessibility,
-                                model_ready
+                                perms.post_events,
+                                model_ready,
+                                suffix
                             ));
                         }
                         ControlCommand::Quit => {
@@ -1349,16 +1562,37 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                             );
                         }
                     }
+                    DaemonEvent::AccessibilityChanged => {
+                        permission_recheck.arm(Instant::now());
+                        sync_permissions_and_hotkey(
+                            &mut observed_perms,
+                            &mut hotkey_monitor,
+                            &mut status_note,
+                            &mut permission_recheck,
+                            &proxy,
+                            &telemetry,
+                        );
+                    }
                     DaemonEvent::PermissionsChanged => {
                         mic_prompt.finish();
-                        if hotkey_monitor.is_none() && PermissionsSnapshot::current().accessibility
-                        {
-                            let (mon, note) = try_register_hotkey(&proxy);
-                            hotkey_monitor = mon;
-                            if hotkey_monitor.is_some() {
-                                status_note = note;
-                            }
-                        }
+                        sync_permissions_and_hotkey(
+                            &mut observed_perms,
+                            &mut hotkey_monitor,
+                            &mut status_note,
+                            &mut permission_recheck,
+                            &proxy,
+                            &telemetry,
+                        );
+                    }
+                    DaemonEvent::PermissionsRefresh => {
+                        sync_permissions_and_hotkey(
+                            &mut observed_perms,
+                            &mut hotkey_monitor,
+                            &mut status_note,
+                            &mut permission_recheck,
+                            &proxy,
+                            &telemetry,
+                        );
                     }
                     DaemonEvent::DownloadProgress(pct) => {
                         download_progress = Some(pct);
@@ -1454,10 +1688,21 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                                 }
                                 DeliveryOutcome::CopiedAccessibilityMissing => {
                                     state.record_completed(session_id, "delivered");
-                                    status_note = Some(
-                                        "Copied; enable Accessibility permission to auto-paste"
-                                            .into(),
+                                    sync_permissions_and_hotkey(
+                                        &mut observed_perms,
+                                        &mut hotkey_monitor,
+                                        &mut status_note,
+                                        &mut permission_recheck,
+                                        &proxy,
+                                        &telemetry,
                                     );
+                                    status_note = Some(if observed_perms.needs_relaunch_for_paste()
+                                    {
+                                        "Copied — relaunch Nemo to activate auto-paste".into()
+                                    } else {
+                                        "Copied; enable Accessibility permission to auto-paste"
+                                            .into()
+                                    });
                                     if let Some(text) = last_dictation.get() {
                                         test_transcript = text;
                                     }
@@ -1500,7 +1745,9 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                 }
 
                 if should_quit {
-                    // Drop control server first so no new requests arrive during teardown.
+                    // Drop observers and control server first so no new requests arrive
+                    // and `daemon.lock` is released before any relaunch starts.
+                    let _ = accessibility_observer.take();
                     let _ = control_server.take();
                     download_cancel.store(true, Ordering::Release);
                     if let Ok(mut guard) = reserved_downloader.lock() {
@@ -1512,7 +1759,35 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                     if let Some(mut ew) = engine_worker.take() {
                         ew.shutdown();
                     }
-                    telemetry.emit(None, "daemon_stopped", serde_json::json!({}));
+                    telemetry.emit(
+                        None,
+                        "daemon_stopped",
+                        serde_json::json!({ "relaunch": should_relaunch }),
+                    );
+                    if should_relaunch
+                        && let Some(bundle) = app_bundle.as_deref()
+                    {
+                        let wrote_handoff =
+                            if relaunch_data_dir.is_some() || relaunch_model_dir.is_some() {
+                                permissions::write_relaunch_handoff(&RelaunchHandoff {
+                                    data_dir: relaunch_data_dir.clone(),
+                                    model_dir: relaunch_model_dir.clone(),
+                                })
+                                .is_ok()
+                            } else {
+                                false
+                            };
+                        if let Err(err) = permissions::relaunch_app(bundle) {
+                            if wrote_handoff {
+                                permissions::clear_relaunch_handoff();
+                            }
+                            telemetry.emit(
+                                None,
+                                "relaunch_failed",
+                                serde_json::json!({ "error": format!("{err:#}") }),
+                            );
+                        }
+                    }
                     telemetry.shutdown();
                     *control_flow = ControlFlow::Exit;
                     return;
@@ -1529,6 +1804,8 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                     last_dictation.is_available(),
                     &settings,
                     &inputs,
+                    can_relaunch,
+                    observed_perms.needs_relaunch_for_paste(),
                     status_note.as_deref(),
                 );
                 let _ = tray.apply(&next_menu);
@@ -1548,8 +1825,9 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
 
                 if prefs.is_visible(Pane::Setup) {
                     let setup_snap = build_setup_snapshot(
-                        PermissionsSnapshot::current(),
+                        observed_perms,
                         mic_prompt,
+                        can_relaunch,
                         model_ready,
                         model_state,
                         downloading,
@@ -1570,8 +1848,13 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
             _ => {}
         }
 
+        // Bounded TCC lag follow-up after `com.apple.accessibility.api` (returns to Wait after 1 s).
+        if permission_recheck.poll_due(Instant::now()) {
+            let _ = proxy.send_event(DaemonEvent::PermissionsRefresh);
+        }
+
         // Active-only 30 fps overlay tick (waveform, elapsed timer, transcribing spinner).
-        // When Idle, park indefinitely in ControlFlow::Wait (zero wakeups).
+        // When Idle with no bounded recheck armed, park indefinitely in ControlFlow::Wait.
         if matches!(state.activity(), Activity::Recording | Activity::Transcribing) {
             let now = Instant::now();
             if next_overlay_tick.is_none_or(|deadline| now >= deadline) {
@@ -1582,11 +1865,18 @@ fn run_daemon(cli: Cli, identity: RuntimeIdentity, exe: PathBuf, exe_sha256: Str
                 let _ = overlay.tick(elapsed, rms);
                 next_overlay_tick = Some(now + Duration::from_millis(33));
             }
-            *control_flow = ControlFlow::WaitUntil(next_overlay_tick.unwrap());
         } else {
             next_overlay_tick = None;
-            *control_flow = ControlFlow::Wait;
         }
+        let next_deadline = match (next_overlay_tick, permission_recheck.next_deadline()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        *control_flow = match next_deadline {
+            Some(deadline) => ControlFlow::WaitUntil(deadline),
+            None => ControlFlow::Wait,
+        };
     });
 }
 
@@ -1614,6 +1904,62 @@ fn run_preview_preferences(output_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn sync_permissions_and_hotkey(
+    observed: &mut PermissionsSnapshot,
+    hotkey_monitor: &mut Option<RightOptionMonitor>,
+    status_note: &mut Option<String>,
+    permission_recheck: &mut PermissionRecheck,
+    proxy: &tao::event_loop::EventLoopProxy<DaemonEvent>,
+    telemetry: &Telemetry,
+) {
+    let current = PermissionsSnapshot::current();
+    if hotkey_monitor.is_none() && current.accessibility {
+        let (mon, note) = try_register_hotkey(proxy);
+        *hotkey_monitor = mon;
+        if hotkey_monitor.is_some() {
+            if status_note.as_deref().is_some_and(|s| {
+                s.starts_with("Hotkey inactive:")
+                    || s.starts_with("Copied; enable Accessibility")
+                    || s.starts_with("Accessibility reset")
+                    || s.starts_with("Confirm Accessibility reset")
+            }) {
+                *status_note = note;
+            }
+            telemetry.emit(
+                None,
+                "hotkey_registered",
+                serde_json::json!({
+                    "source": "live_accessibility_update",
+                    "post_events": current.post_events,
+                }),
+            );
+        }
+    } else if hotkey_monitor.is_some() && !current.accessibility {
+        *hotkey_monitor = None;
+        *status_note = Some("Hotkey inactive: Accessibility permission revoked".into());
+        telemetry.emit(None, "hotkey_revoked", serde_json::json!({}));
+    }
+
+    if current != *observed {
+        *observed = current;
+        telemetry.emit(
+            None,
+            "permissions_changed",
+            serde_json::json!({
+                "accessibility": current.accessibility,
+                "post_events": current.post_events,
+                "paste_allowed": current.paste_allowed(),
+                "needs_relaunch_for_paste": current.needs_relaunch_for_paste(),
+                "microphone": current.microphone,
+            }),
+        );
+    }
+
+    if hotkey_monitor.is_some() && current.paste_allowed() {
+        permission_recheck.clear();
+    }
+}
+
 fn try_register_hotkey(
     proxy: &tao::event_loop::EventLoopProxy<DaemonEvent>,
 ) -> (Option<RightOptionMonitor>, Option<String>) {
@@ -1626,6 +1972,7 @@ fn try_register_hotkey(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_menu_snapshot(
     identity: RuntimeIdentity,
     state: &DaemonState,
@@ -1633,6 +1980,8 @@ fn build_menu_snapshot(
     can_copy_last: bool,
     settings: &Settings,
     inputs: &Inputs,
+    can_relaunch: bool,
+    needs_relaunch_for_paste: bool,
     status_note: Option<&str>,
 ) -> MenuSnapshot {
     MenuSnapshot {
@@ -1646,6 +1995,8 @@ fn build_menu_snapshot(
             .resolve(settings.microphone.as_ref())
             .map(|m| m.name.clone()),
         mic_count: inputs.devices.len(),
+        can_relaunch,
+        needs_relaunch_for_paste,
         status_note: status_note.map(str::to_owned),
     }
 }
@@ -1654,6 +2005,7 @@ fn build_menu_snapshot(
 fn build_setup_snapshot(
     perms: PermissionsSnapshot,
     mic_prompt: MicrophonePrompt,
+    can_relaunch: bool,
     model_ready: bool,
     model_state: ProfileState,
     model_downloading: bool,
@@ -1669,8 +2021,10 @@ fn build_setup_snapshot(
         MicrophoneStatus::Denied => "Denied — enable in System Settings".into(),
         MicrophoneStatus::Restricted => "Restricted by system policy".into(),
     };
-    let accessibility_status_text = if perms.accessibility {
+    let accessibility_status_text = if perms.paste_allowed() {
         "Authorized (Right Option hotkey & auto-paste enabled)".into()
+    } else if perms.needs_relaunch_for_paste() {
+        "Right Option active — relaunch Nemo to enable auto-paste".into()
     } else {
         "Enable in Privacy & Security → Accessibility".into()
     };
@@ -1700,6 +2054,8 @@ fn build_setup_snapshot(
         microphone_can_request: perms.microphone == MicrophoneStatus::NotDetermined
             && mic_prompt == MicrophonePrompt::Available,
         accessibility_trusted: perms.accessibility,
+        post_events_allowed: perms.post_events,
+        can_relaunch,
         accessibility_status_text,
         model_ready,
         model_downloading,
@@ -1802,6 +2158,9 @@ mod tests {
 
         assert!(Cli::try_parse_from(["nemo-twin-daemon", "--clean", "--verbatim"]).is_err());
 
+        let relaunch = Cli::try_parse_from(["nemo-twin-daemon", "relaunch"]).unwrap();
+        assert!(matches!(relaunch.command, Some(Command::Relaunch)));
+
         let preview = Cli::try_parse_from([
             "nemo-twin-daemon",
             "preview-preferences",
@@ -1813,5 +2172,79 @@ mod tests {
             preview.command,
             Some(Command::PreviewPreferences { ref output }) if output == Path::new("/tmp/out")
         ));
+    }
+
+    #[test]
+    fn setup_snapshot_distinguishes_missing_ax_stale_post_events_and_ready() {
+        let missing = build_setup_snapshot(
+            PermissionsSnapshot {
+                accessibility: false,
+                post_events: false,
+                microphone: MicrophoneStatus::Authorized,
+            },
+            MicrophonePrompt::Finished,
+            true,
+            true,
+            ProfileState::Verified,
+            false,
+            None,
+            false,
+            false,
+            "",
+            "~/Applications/Nemo.app",
+        );
+        assert!(!missing.shortcut_and_paste_ready());
+        assert!(
+            missing
+                .accessibility_status_text
+                .contains("Privacy & Security")
+        );
+
+        let stale_post = build_setup_snapshot(
+            PermissionsSnapshot {
+                accessibility: true,
+                post_events: false,
+                microphone: MicrophoneStatus::Authorized,
+            },
+            MicrophonePrompt::Finished,
+            true,
+            true,
+            ProfileState::Verified,
+            false,
+            None,
+            false,
+            false,
+            "",
+            "~/Applications/Nemo.app",
+        );
+        assert!(stale_post.accessibility_trusted);
+        assert!(!stale_post.post_events_allowed);
+        assert!(!stale_post.shortcut_and_paste_ready());
+        assert!(stale_post.accessibility_status_text.contains("relaunch"));
+
+        let ready = build_setup_snapshot(
+            PermissionsSnapshot {
+                accessibility: true,
+                post_events: true,
+                microphone: MicrophoneStatus::Authorized,
+            },
+            MicrophonePrompt::Finished,
+            true,
+            true,
+            ProfileState::Verified,
+            false,
+            None,
+            false,
+            false,
+            "",
+            "~/Applications/Nemo.app",
+        );
+        assert!(ready.shortcut_and_paste_ready());
+        assert!(ready.all_ready());
+        assert!(
+            ready
+                .accessibility_status_text
+                .contains("auto-paste enabled")
+        );
     }
 }

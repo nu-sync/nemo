@@ -94,6 +94,7 @@ pub enum RepairAction {
     RequestMicrophone,
     OpenMicrophoneSettings,
     OpenAccessibilitySettings,
+    RelaunchApp,
     DownloadModel,
     CancelDownload,
 }
@@ -104,6 +105,7 @@ impl RepairAction {
             Self::RequestMicrophone => PreferencesAction::RequestMicrophone,
             Self::OpenMicrophoneSettings => PreferencesAction::OpenMicrophoneSettings,
             Self::OpenAccessibilitySettings => PreferencesAction::OpenAccessibilitySettings,
+            Self::RelaunchApp => PreferencesAction::RelaunchApp,
             Self::DownloadModel => PreferencesAction::DownloadModel,
             Self::CancelDownload => PreferencesAction::CancelDownload,
         }
@@ -114,6 +116,7 @@ impl RepairAction {
             Self::RequestMicrophone => "Continue",
             Self::OpenMicrophoneSettings => "Open Microphone Settings",
             Self::OpenAccessibilitySettings => "Open Accessibility Settings",
+            Self::RelaunchApp => "Relaunch Nemo",
             Self::DownloadModel => "Prepare Model",
             Self::CancelDownload => "Cancel Download",
         }
@@ -131,6 +134,8 @@ pub struct SetupSnapshot {
     pub microphone_status_text: String,
     pub microphone_can_request: bool,
     pub accessibility_trusted: bool,
+    pub post_events_allowed: bool,
+    pub can_relaunch: bool,
     pub accessibility_status_text: String,
     pub model_ready: bool,
     pub model_downloading: bool,
@@ -143,11 +148,16 @@ pub struct SetupSnapshot {
 }
 
 impl SetupSnapshot {
-    /// Count of completed required checks (Microphone, Accessibility, Speech model).
+    /// True iff both Accessibility trust and WindowServer `PostEvent` access are active.
+    pub fn shortcut_and_paste_ready(&self) -> bool {
+        self.accessibility_trusted && self.post_events_allowed
+    }
+
+    /// Count of completed required checks (Microphone, Shortcut & paste, Speech model).
     /// Optional dictation test state never contributes to setup progress.
     pub fn ready_count(&self) -> usize {
         usize::from(self.microphone_authorized)
-            + usize::from(self.accessibility_trusted)
+            + usize::from(self.shortcut_and_paste_ready())
             + usize::from(self.model_ready && !self.model_downloading)
     }
 
@@ -171,6 +181,9 @@ impl SetupSnapshot {
         if !self.accessibility_trusted {
             return Some(RepairAction::OpenAccessibilitySettings);
         }
+        if !self.post_events_allowed && self.can_relaunch {
+            return Some(RepairAction::RelaunchApp);
+        }
         if !self.model_ready {
             return Some(RepairAction::DownloadModel);
         }
@@ -182,7 +195,7 @@ impl SetupSnapshot {
             Some(2)
         } else if !self.microphone_authorized {
             Some(0)
-        } else if !self.accessibility_trusted {
+        } else if !self.shortcut_and_paste_ready() {
             Some(1)
         } else if !self.model_ready {
             Some(2)
@@ -229,6 +242,7 @@ pub enum PreferencesAction {
     RequestMicrophone,
     OpenMicrophoneSettings,
     OpenAccessibilitySettings,
+    RelaunchApp,
     ResetAccessibility,
     RevealApp,
     CopyAppPath,
@@ -1063,7 +1077,7 @@ impl SetupViews {
         );
         self.steps[1].render(
             &snapshot.accessibility_status_text,
-            snapshot.accessibility_trusted,
+            snapshot.shortcut_and_paste_ready(),
             active == Some(1),
         );
         self.steps[2].render(
@@ -1099,6 +1113,11 @@ impl SetupViews {
                 "Enable Nemo under Privacy & Security -> Accessibility for Right Option and Auto-Paste."
                     .to_owned(),
             ),
+            Some(RepairAction::RelaunchApp) => (
+                "Relaunch to finish Accessibility setup",
+                "Accessibility is enabled and Right Option works now. macOS requires a quick relaunch to activate auto-paste."
+                    .to_owned(),
+            ),
             Some(RepairAction::DownloadModel) => (
                 "Prepare the speech model",
                 format!(
@@ -1116,6 +1135,11 @@ impl SetupViews {
                 };
                 ("Preparing the speech model", msg)
             }
+            None if !snapshot.shortcut_and_paste_ready() => (
+                "Restart to finish Accessibility setup",
+                "Accessibility is enabled and Right Option works now. Quit and reopen Nemo to activate auto-paste."
+                    .to_owned(),
+            ),
             None => (
                 "All required steps ready",
                 "Nemo is ready for local dictation. Use the helper controls below if macOS permissions ever need repair."
@@ -1447,6 +1471,8 @@ pub fn render_preferences_preview_suite<T>(
         microphone_status_text: "Authorized".into(),
         microphone_can_request: false,
         accessibility_trusted: true,
+        post_events_allowed: true,
+        can_relaunch: true,
         accessibility_status_text: "Authorized (Right Option hotkey & auto-paste enabled)".into(),
         model_ready: true,
         model_downloading: false,
@@ -1457,8 +1483,14 @@ pub fn render_preferences_preview_suite<T>(
         test_transcript: String::new(),
         app_path_display: "~/Applications/Nemo.app".into(),
     };
+    let relaunch_snap = SetupSnapshot {
+        post_events_allowed: false,
+        accessibility_status_text: "Right Option active — relaunch Nemo to enable auto-paste"
+            .into(),
+        ..setup_snap.clone()
+    };
 
-    let mut outputs = Vec::with_capacity(2);
+    let mut outputs = Vec::with_capacity(3);
 
     prefs.select(Pane::Settings);
     prefs.apply_settings(&settings_snap);
@@ -1471,6 +1503,11 @@ pub fn render_preferences_preview_suite<T>(
     let setup_path = output_dir.join("setup-cohere-2b.png");
     prefs.snapshot_png(&setup_path)?;
     outputs.push(setup_path);
+
+    prefs.apply_setup(&relaunch_snap);
+    let relaunch_path = output_dir.join("setup-relaunch-paste.png");
+    prefs.snapshot_png(&relaunch_path)?;
+    outputs.push(relaunch_path);
 
     Ok(outputs)
 }
@@ -1485,6 +1522,8 @@ mod tests {
             microphone_status_text: "Ready".into(),
             microphone_can_request: false,
             accessibility_trusted: true,
+            post_events_allowed: true,
+            can_relaunch: true,
             accessibility_status_text: "Right Option · Automatic paste".into(),
             model_ready: true,
             model_downloading: false,
@@ -1529,6 +1568,8 @@ mod tests {
             microphone_status_text: "Permission needed".into(),
             microphone_can_request: true,
             accessibility_trusted: false,
+            post_events_allowed: false,
+            can_relaunch: true,
             accessibility_status_text: "Accessibility needed".into(),
             model_ready: false,
             model_downloading: false,
@@ -1565,9 +1606,35 @@ mod tests {
             Some(RepairAction::OpenAccessibilitySettings)
         );
 
-        // Once Accessibility is granted, model download is next.
+        // Accessibility flipped live while macOS WindowServer PostEvent cache is still false -> RelaunchApp.
         snap.accessibility_trusted = true;
+        assert_eq!(snap.ready_count(), 1);
+        assert!(!snap.shortcut_and_paste_ready());
+        assert_eq!(snap.active_step_index(), Some(1));
+        assert_eq!(snap.next_repair_action(), Some(RepairAction::RelaunchApp));
+        assert_eq!(
+            RepairAction::RelaunchApp.to_preferences_action(),
+            PreferencesAction::RelaunchApp
+        );
+        assert!(RepairAction::RelaunchApp.is_primary());
+
+        // Without bundle relaunch capability, model download remains actionable.
+        snap.can_relaunch = false;
+        assert_eq!(snap.next_repair_action(), Some(RepairAction::DownloadModel));
+        snap.can_relaunch = true;
+
+        // Active download takes precedence over relaunch so we never interrupt a 4.3 GB transfer.
+        snap.model_downloading = true;
+        assert_eq!(
+            snap.next_repair_action(),
+            Some(RepairAction::CancelDownload)
+        );
+        snap.model_downloading = false;
+
+        // Once PostEvent is active after relaunch, model download is next.
+        snap.post_events_allowed = true;
         assert_eq!(snap.ready_count(), 2);
+        assert!(snap.shortcut_and_paste_ready());
         assert_eq!(snap.next_repair_action(), Some(RepairAction::DownloadModel));
         assert!(RepairAction::DownloadModel.is_primary());
 
