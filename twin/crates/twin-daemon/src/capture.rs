@@ -1,20 +1,28 @@
+#![forbid(unsafe_code)]
 //! Lock-free CoreAudio capture (`cpal`) -> SPSC ring -> persistent audio worker thread.
 //!
-//! Real-time safety contract:
+//! Real-time safety & anti-spying capture contract (`Capture.tla`):
+//! - Opening a live microphone stream requires consuming a linear [`RecordingPermit`]
+//!   minted exclusively by [`crate::state::DaemonState::begin_start`].
+//! - Dropping the underlying OS audio stream (`LiveStream::close`) ALWAYS precedes
+//!   retiring the permit into a [`StreamClosedReceipt`], which unlocks `DaemonState`'s
+//!   return to `Idle`.
 //! - The CoreAudio data callback performs ZERO locks, ZERO heap allocations, ZERO
-//!   channel sends, and ZERO syscalls/logging. It downmixes interleaved input into a
-//!   fixed stack array and pushes into `twin_audio::spsc::Producer<f32>`.
+//!   channel sends, and ZERO syscalls/logging. When `active` is `false` (flipped
+//!   synchronously at Stop/Cancel/Shutdown), incoming frames are dropped immediately.
 //! - The CoreAudio error callback sets only a single `AtomicBool` (no `Mutex<Option<String>>`).
 //! - One persistent `twin-audio-worker` thread lives for the lifetime of the daemon:
 //!   idle when not recording (zero wakeups), draining the SPSC ring every ~20 ms while
 //!   recording, running `StreamingResampler` (48->16 kHz vDSP FIR), tracking peak
 //!   silence & incremental CRC-32, streaming 50 ms `AUDIO_16K` deltas directly to the
-//!   engine worker, and closing `cpal::Stream` AFTER handing off `StopTail` so CoreAudio
-//!   teardown (~18 ms) never sits on the Stop-to-paste critical path.
+//!   engine worker, closing `cpal::Stream` AFTER handing off `StopTail` (so CoreAudio
+//!   teardown ~18 ms never sits on the Stop-to-paste critical path), and then emitting
+//!   `AudioEvent::StreamClosed { receipt }`.
 
 use crate::{
     audio_devices::{Inputs, Microphone},
     engine_worker::{EngineCmd, EngineWorkerHandle},
+    state::{RecordingPermit, StreamClosedReceipt},
     telemetry::Telemetry,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -62,7 +70,7 @@ pub fn rt_push_interleaved<T: Sample>(
 ) where
     f32: FromSample<T>,
 {
-    if !active.load(Ordering::Relaxed) || data.is_empty() {
+    if !active.load(Ordering::Acquire) || data.is_empty() {
         return;
     }
     let ch = channels.max(1);
@@ -108,36 +116,74 @@ pub fn rt_push_interleaved<T: Sample>(
     }
 }
 
-/// An open live audio capture stream. Dropping `_guard` closes the stream.
+/// An open live audio capture stream bound to a unique linear [`RecordingPermit`].
+///
+/// Calling [`LiveStream::close`] drops the underlying OS audio stream FIRST and
+/// only then retires the permit into a [`StreamClosedReceipt`].
 pub struct LiveStream {
     pub sample_rate: u32,
     pub microphone: Microphone,
-    pub _guard: Box<dyn Send>,
+    permit: RecordingPermit,
+    guard: Option<Box<dyn Send>>,
+}
+
+impl LiveStream {
+    pub fn new(
+        permit: RecordingPermit,
+        sample_rate: u32,
+        microphone: Microphone,
+        guard: Box<dyn Send>,
+    ) -> Self {
+        Self {
+            sample_rate,
+            microphone,
+            permit,
+            guard: Some(guard),
+        }
+    }
+
+    pub fn session_id(&self) -> u32 {
+        self.permit.session_id()
+    }
+
+    /// Close the underlying OS audio stream synchronously, then retire the linear
+    /// capability permit and return its [`StreamClosedReceipt`].
+    pub fn close(mut self) -> StreamClosedReceipt {
+        drop(self.guard.take());
+        self.permit.revoke()
+    }
 }
 
 /// Pluggable capture backend (CoreAudio `cpal` in production; synthetic SPSC source in tests).
+///
+/// Opening a stream requires consuming a [`RecordingPermit`]. On error the backend
+/// returns the unconsumed permit so the worker can revoke it cleanly.
 pub trait CaptureBackend: Send + Sync + 'static {
+    #[allow(clippy::too_many_arguments)]
     fn open(
         &self,
+        permit: RecordingPermit,
         selected: Option<&Microphone>,
         producer: Producer<f32>,
         active: Arc<AtomicBool>,
+        canceled: Arc<AtomicBool>,
         dropped: Arc<AtomicU64>,
         stream_error: Arc<AtomicBool>,
-    ) -> Result<LiveStream>;
+    ) -> std::result::Result<LiveStream, (anyhow::Error, RecordingPermit)>;
 }
 
 /// Production macOS CoreAudio capture backend using `cpal` with a wait-free RT callback.
 pub struct CoreAudioCapture;
 
 impl CoreAudioCapture {
-    fn open_device(
+    fn open_device_stream(
         microphone: &Microphone,
         producer: Producer<f32>,
         active: Arc<AtomicBool>,
+        canceled: Arc<AtomicBool>,
         dropped: Arc<AtomicU64>,
         stream_error: Arc<AtomicBool>,
-    ) -> Result<LiveStream> {
+    ) -> Result<(u32, cpal::Stream)> {
         let device = cpal::default_host()
             .device_by_id(&microphone.id.parse()?)
             .context("Microphone disconnected before recording started")?;
@@ -159,6 +205,7 @@ impl CoreAudioCapture {
                 channels,
                 producer,
                 active,
+                canceled,
                 dropped,
                 stream_error,
             )?,
@@ -168,6 +215,7 @@ impl CoreAudioCapture {
                 channels,
                 producer,
                 active,
+                canceled,
                 dropped,
                 stream_error,
             )?,
@@ -177,26 +225,25 @@ impl CoreAudioCapture {
                 channels,
                 producer,
                 active,
+                canceled,
                 dropped,
                 stream_error,
             )?,
             fmt => bail!("Unsupported microphone sample format: {fmt}"),
         };
         stream.play().context("start CoreAudio input stream")?;
-        Ok(LiveStream {
-            sample_rate,
-            microphone: microphone.clone(),
-            _guard: Box::new(stream),
-        })
+        Ok((sample_rate, stream))
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_rt_stream<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     channels: usize,
     producer: Producer<f32>,
     active: Arc<AtomicBool>,
+    canceled: Arc<AtomicBool>,
     dropped: Arc<AtomicU64>,
     stream_error: Arc<AtomicBool>,
 ) -> Result<cpal::Stream>
@@ -208,8 +255,10 @@ where
     let stream = device.build_input_stream(
         config,
         move |data: &[T], _info: &cpal::InputCallbackInfo| {
-            // Strictly wait-free: no locks, no allocations, no channel sends.
-            rt_push_interleaved(data, channels, &active, &producer, &dropped);
+            // Strictly wait-free: monotonic `canceled` veto + Stop `active` gate.
+            if !canceled.load(Ordering::Acquire) {
+                rt_push_interleaved(data, channels, &active, &producer, &dropped);
+            }
         },
         move |_err| {
             // Strictly wait-free: single atomic store.
@@ -223,24 +272,43 @@ where
 impl CaptureBackend for CoreAudioCapture {
     fn open(
         &self,
+        permit: RecordingPermit,
         selected: Option<&Microphone>,
         producer: Producer<f32>,
         active: Arc<AtomicBool>,
+        canceled: Arc<AtomicBool>,
         dropped: Arc<AtomicU64>,
         stream_error: Arc<AtomicBool>,
-    ) -> Result<LiveStream> {
-        let inputs = Inputs::current()?;
-        let mic = inputs
-            .resolve(selected)
-            .context("No microphone available. Connect an input device")?;
-        match Self::open_device(mic, producer, active, dropped, stream_error) {
-            Ok(stream) => Ok(stream),
-            Err(err) => Err(err).with_context(|| format!("Could not open microphone {}", mic.name)),
+    ) -> std::result::Result<LiveStream, (anyhow::Error, RecordingPermit)> {
+        let inputs = match Inputs::current() {
+            Ok(inputs) => inputs,
+            Err(err) => return Err((err, permit)),
+        };
+        let Some(mic) = inputs.resolve(selected) else {
+            return Err((
+                anyhow::anyhow!("No microphone available. Connect an input device"),
+                permit,
+            ));
+        };
+        match Self::open_device_stream(mic, producer, active, canceled, dropped, stream_error) {
+            Ok((sample_rate, stream)) => Ok(LiveStream::new(
+                permit,
+                sample_rate,
+                mic.clone(),
+                Box::new(stream),
+            )),
+            Err(err) => Err((
+                err.context(format!("Could not open microphone {}", mic.name)),
+                permit,
+            )),
         }
     }
 }
 
 /// Notifications emitted by `AudioWorker` back to the UI/control layer.
+///
+/// Every terminal audio event carries the linear [`StreamClosedReceipt`] proving
+/// the OS capture stream is closed (or never opened).
 #[derive(Debug)]
 pub enum AudioEvent {
     Started {
@@ -249,26 +317,30 @@ pub enum AudioEvent {
         sample_rate: u32,
     },
     StartFailed {
-        session_id: u32,
+        receipt: StreamClosedReceipt,
         error: String,
     },
+    /// CoreAudio stream teardown completed after handing off `StopTail`.
+    StreamClosed {
+        receipt: StreamClosedReceipt,
+    },
     FinishedSilence {
-        session_id: u32,
+        receipt: StreamClosedReceipt,
         audio_seconds: f64,
         audio_finalize_ms: f64,
     },
     StreamError {
-        session_id: u32,
+        receipt: StreamClosedReceipt,
         error: String,
     },
     Canceled {
-        session_id: u32,
+        receipt: StreamClosedReceipt,
     },
 }
 
 enum AudioCmd {
     Start {
-        session_id: u32,
+        permit: RecordingPermit,
         selected_mic: Option<Microphone>,
         want_draft: bool,
         canceled: Arc<AtomicBool>,
@@ -286,8 +358,8 @@ enum AudioCmd {
 /// Handle to the single persistent `twin-audio-worker` thread.
 pub struct AudioWorker {
     tx: mpsc::Sender<AudioCmd>,
-    /// Shared active-capture gate flipped immediately at Stop to freeze the audio
-    /// boundary before `cpal::Stream` teardown.
+    /// Shared active-capture gate flipped immediately at Stop/Cancel/Shutdown to
+    /// freeze the audio boundary before `cpal::Stream` teardown.
     active_gate: Arc<AtomicBool>,
     /// Latest drained input RMS level (`f32::to_bits()`) for the live waveform meter.
     /// Updated lock-free every 20 ms while recording; zero overhead while idle.
@@ -334,15 +406,20 @@ impl AudioWorker {
         f32::from_bits(self.live_rms.load(Ordering::Relaxed))
     }
 
+    /// Inspect whether the real-time capture gate is currently open.
+    pub fn is_gate_open(&self) -> bool {
+        self.active_gate.load(Ordering::Acquire)
+    }
+
     pub fn start(
         &self,
-        session_id: u32,
+        permit: RecordingPermit,
         selected_mic: Option<Microphone>,
         want_draft: bool,
         canceled: Arc<AtomicBool>,
     ) {
         let _ = self.tx.send(AudioCmd::Start {
-            session_id,
+            permit,
             selected_mic,
             want_draft,
             canceled,
@@ -360,7 +437,7 @@ impl AudioWorker {
     }
 
     pub fn cancel(&self, session_id: u32) {
-        self.active_gate.store(false, Ordering::Release);
+        self.active_gate.store(false, Ordering::SeqCst);
         let _ = self.tx.send(AudioCmd::Cancel { session_id });
     }
 
@@ -429,22 +506,24 @@ fn run_audio_worker(
                 let sid = sess.session_id;
                 active_gate.store(false, Ordering::Release);
                 live_rms.store(0.0_f32.to_bits(), Ordering::Relaxed);
-                active = None;
+                let sess = active.take().unwrap();
+                let receipt = sess.stream.close();
                 full_16k.clear();
                 engine.send(EngineCmd::DiscardSession { session_id: sid });
                 on_event(AudioEvent::StreamError {
-                    session_id: sid,
+                    receipt,
                     error: format!("{err:#}"),
                 });
             } else if sess.stream_error.load(Ordering::Acquire) {
                 let sid = sess.session_id;
                 active_gate.store(false, Ordering::Release);
                 live_rms.store(0.0_f32.to_bits(), Ordering::Relaxed);
-                active = None;
+                let sess = active.take().unwrap();
+                let receipt = sess.stream.close();
                 full_16k.clear();
                 engine.send(EngineCmd::DiscardSession { session_id: sid });
                 on_event(AudioEvent::StreamError {
-                    session_id: sid,
+                    receipt,
                     error: "CoreAudio input stream reported a hardware error".into(),
                 });
             } else if sess.total_input_samples >= sess.sample_rate as usize * MAX_RECORDING_SECONDS
@@ -471,18 +550,23 @@ fn run_audio_worker(
 
         match cmd {
             AudioCmd::Start {
-                session_id,
+                permit,
                 selected_mic,
                 want_draft,
                 canceled,
             } => {
+                let session_id = permit.session_id();
                 if canceled.load(Ordering::Acquire) {
-                    on_event(AudioEvent::Canceled { session_id });
+                    let receipt = permit.revoke();
+                    on_event(AudioEvent::Canceled { receipt });
                     continue;
                 }
-                // Drop any lingering stream defensively.
+                // Drop any lingering stream defensively (unreachable under single-permit state).
                 active_gate.store(false, Ordering::Release);
-                active = None;
+                if let Some(prev) = active.take() {
+                    let receipt = prev.stream.close();
+                    on_event(AudioEvent::StreamClosed { receipt });
+                }
                 full_16k.clear();
                 if full_16k.capacity() < 16_000 * 16 {
                     full_16k.reserve(16_000 * 16);
@@ -493,12 +577,23 @@ fn run_audio_worker(
                 let (producer, consumer) = spsc::channel::<f32>(SPSC_CAPACITY);
                 let dropped = Arc::new(AtomicU64::new(0));
                 let stream_error = Arc::new(AtomicBool::new(false));
-                active_gate.store(true, Ordering::Release);
+                // Dekker fence with `request_cancel()` + `AudioWorker::cancel()`:
+                // store active_gate first, then re-check monotonic `canceled` so a
+                // concurrent cancel never leaves `active_gate == true` or opens the mic.
+                active_gate.store(true, Ordering::SeqCst);
+                if canceled.load(Ordering::SeqCst) {
+                    active_gate.store(false, Ordering::SeqCst);
+                    let receipt = permit.revoke();
+                    on_event(AudioEvent::Canceled { receipt });
+                    continue;
+                }
 
                 match backend.open(
+                    permit,
                     selected_mic.as_ref(),
                     producer,
                     Arc::clone(&active_gate),
+                    Arc::clone(&canceled),
                     Arc::clone(&dropped),
                     Arc::clone(&stream_error),
                 ) {
@@ -506,8 +601,8 @@ fn run_audio_worker(
                         let open_ms = open_started.elapsed().as_secs_f64() * 1000.0;
                         if canceled.load(Ordering::Acquire) {
                             active_gate.store(false, Ordering::Release);
-                            drop(stream);
-                            on_event(AudioEvent::Canceled { session_id });
+                            let receipt = stream.close();
+                            on_event(AudioEvent::Canceled { receipt });
                             continue;
                         }
                         match StreamingResampler::new_live(stream.sample_rate) {
@@ -545,7 +640,7 @@ fn run_audio_worker(
                             }
                             Err(err) => {
                                 active_gate.store(false, Ordering::Release);
-                                drop(stream);
+                                let receipt = stream.close();
                                 telemetry.emit(
                                     Some(session_id),
                                     "capture_start",
@@ -556,14 +651,15 @@ fn run_audio_worker(
                                     }),
                                 );
                                 on_event(AudioEvent::StartFailed {
-                                    session_id,
+                                    receipt,
                                     error: format!("{err:#}"),
                                 });
                             }
                         }
                     }
-                    Err(err) => {
+                    Err((err, permit)) => {
                         active_gate.store(false, Ordering::Release);
+                        let receipt = permit.revoke();
                         let open_ms = open_started.elapsed().as_secs_f64() * 1000.0;
                         telemetry.emit(
                             Some(session_id),
@@ -575,7 +671,7 @@ fn run_audio_worker(
                             }),
                         );
                         on_event(AudioEvent::StartFailed {
-                            session_id,
+                            receipt,
                             error: format!("{err:#}"),
                         });
                     }
@@ -599,7 +695,7 @@ fn run_audio_worker(
                             &on_event,
                         );
                     } else {
-                        // Put back mismatched session (cannot occur under single-session state).
+                        // Put back mismatched session (unreachable under single-permit state).
                         active = Some(sess);
                     }
                 }
@@ -607,18 +703,18 @@ fn run_audio_worker(
             AudioCmd::Cancel { session_id } => {
                 active_gate.store(false, Ordering::Release);
                 live_rms.store(0.0_f32.to_bits(), Ordering::Relaxed);
-                if let Some(sess) = active.take() {
-                    drop(sess.stream);
-                }
                 full_16k.clear();
                 drain_buf.clear();
                 engine.send(EngineCmd::CancelSession { session_id });
-                on_event(AudioEvent::Canceled { session_id });
+                if let Some(sess) = active.take() {
+                    let receipt = sess.stream.close();
+                    on_event(AudioEvent::Canceled { receipt });
+                }
             }
             AudioCmd::Shutdown => {
                 active_gate.store(false, Ordering::Release);
                 if let Some(sess) = active.take() {
-                    drop(sess.stream);
+                    let _receipt = sess.stream.close();
                 }
                 break;
             }
@@ -697,25 +793,26 @@ fn finalize_session(
 
     if let Err(err) = finish_ok {
         full_16k.clear();
+        let receipt = stream_to_close.close();
         engine.send(EngineCmd::DiscardSession { session_id: sid });
         on_event(AudioEvent::StreamError {
-            session_id: sid,
+            receipt,
             error: format!("{err:#}"),
         });
-        drop(stream_to_close);
         return;
     }
 
     if sess.canceled.load(Ordering::Acquire) {
         full_16k.clear();
+        let receipt = stream_to_close.close();
         engine.send(EngineCmd::CancelSession { session_id: sid });
-        on_event(AudioEvent::Canceled { session_id: sid });
-        drop(stream_to_close);
+        on_event(AudioEvent::Canceled { receipt });
         return;
     }
 
     if full_16k.is_empty() || sess.resampler.peak_abs() < SILENCE_FLOOR {
         full_16k.clear();
+        let receipt = stream_to_close.close();
         engine.send(EngineCmd::DiscardSession { session_id: sid });
         telemetry.emit(
             Some(sid),
@@ -728,11 +825,10 @@ fn finalize_session(
             }),
         );
         on_event(AudioEvent::FinishedSilence {
-            session_id: sid,
+            receipt,
             audio_seconds,
             audio_finalize_ms,
         });
-        drop(stream_to_close);
         return;
     }
 
@@ -755,8 +851,10 @@ fn finalize_session(
         dropped_frames,
     });
 
-    // Teardown CoreAudio stream OFF the Stop-to-paste critical path!
-    drop(stream_to_close);
+    // Teardown CoreAudio stream OFF the Stop-to-paste critical path, then return
+    // the linear receipt unlocking `DaemonState`'s return to `Idle`.
+    let receipt = stream_to_close.close();
+    on_event(AudioEvent::StreamClosed { receipt });
 }
 
 #[cfg(test)]

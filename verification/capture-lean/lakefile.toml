@@ -1,0 +1,6 @@
+name = "capture_proof"
+version = "0.1.0"
+defaultTargets = ["CaptureProof"]
+
+[[lean_lib]]
+name = "CaptureProof"

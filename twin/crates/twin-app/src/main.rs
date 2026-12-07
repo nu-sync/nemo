@@ -194,7 +194,7 @@ fn run_transcribe(args: TranscribeArgs, force_replay: bool) -> Result<()> {
     };
 
     if !args.no_sandbox {
-        sandbox::confine_local_only()?;
+        sandbox::confine_engine_local_only()?;
     }
 
     let cfg = EngineConfig {

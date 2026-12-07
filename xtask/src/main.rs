@@ -553,6 +553,7 @@ fn release_check(root: &Path) -> Result<()> {
         "assets/sounds/Handy-MIT.txt",
         "twin/engine/twin-engine.py.lock",
         "twin/local-only.sb",
+        "twin/engine-local-only.sb",
     ] {
         ensure!(
             root.join(required).is_file(),
