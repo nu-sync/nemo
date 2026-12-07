@@ -144,21 +144,38 @@ print(json.dumps({{'loopback':'passed','external_ipv4_ipv6_errno':denied,'descen
         with tempfile.TemporaryDirectory(prefix='nemo-offline-') as temporary:
             data = pathlib.Path(temporary)
             config_text = subprocess.check_output([str(binary), 'config'], text=True)
-            bundled_runtime = binary.parent.parent / 'Resources/runtime/nemo-speech'
-            if bundled_runtime.is_file():
-                config_text = re.sub(r'^runtime = .*$', 'runtime = ' + json.dumps(str(bundled_runtime)), config_text, flags=re.MULTILINE)
             config = tomllib.loads(config_text)
-            for key in ('model', 'runtime'):
-                if not pathlib.Path(config[key]).is_file():
-                    raise RuntimeError(f'Missing configured {key}; prepare it before verification')
-            report['runtime'] = config['runtime']
-            report['runtime_sha256'] = hashlib.sha256(pathlib.Path(config['runtime']).read_bytes()).hexdigest()
-            (data / 'config.toml').write_text(config_text)
-            manifest = json.loads((ROOT / 'models/manifest.json').read_text())
-            managed = data / 'models' / manifest['revision']
-            managed.mkdir(parents=True)
-            for asset in manifest['files']:
-                (managed / asset['name']).symlink_to(pathlib.Path(config['model']).parent / asset['name'])
+            is_twin = 'model_dir' in config and 'engine_cmd' in config
+            if is_twin:
+                model_dir = pathlib.Path(config['model_dir'])
+                engine_cmd = pathlib.Path(config['engine_cmd'])
+                if not model_dir.is_dir():
+                    raise RuntimeError(f'Missing configured model_dir ({model_dir}); prepare it before verification')
+                if not engine_cmd.is_file():
+                    raise RuntimeError(f'Missing configured engine_cmd ({engine_cmd}); prepare it before verification')
+                report['runtime'] = str(engine_cmd)
+                report['runtime_sha256'] = hashlib.sha256(engine_cmd.read_bytes()).hexdigest()
+                manifest = json.loads((ROOT / 'models/manifest.json').read_text())
+                rev = manifest['profiles']['nemo-fast']['revision']
+                managed_models = data / 'models'
+                managed_models.mkdir(parents=True)
+                (managed_models / rev).symlink_to(model_dir)
+            else:
+                bundled_runtime = binary.parent.parent / 'Resources/runtime/nemo-speech'
+                if bundled_runtime.is_file():
+                    config_text = re.sub(r'^runtime = .*$', 'runtime = ' + json.dumps(str(bundled_runtime)), config_text, flags=re.MULTILINE)
+                config = tomllib.loads(config_text)
+                for key in ('model', 'runtime'):
+                    if not pathlib.Path(config[key]).is_file():
+                        raise RuntimeError(f'Missing configured {key}; prepare it before verification')
+                report['runtime'] = config['runtime']
+                report['runtime_sha256'] = hashlib.sha256(pathlib.Path(config['runtime']).read_bytes()).hexdigest()
+                (data / 'config.toml').write_text(config_text)
+                manifest = json.loads((ROOT / 'models/manifest.json').read_text())
+                managed = data / 'models' / manifest['revision']
+                managed.mkdir(parents=True)
+                for asset in manifest['files']:
+                    (managed / asset['name']).symlink_to(pathlib.Path(config['model']).parent / asset['name'])
             env = os.environ.copy()
             env.update(NEMO_DATA_DIR=str(data), NEMO_APP_PATH=str(data / 'Nemo.app'))
             fixture = output / 'synthetic.wav'
@@ -181,7 +198,7 @@ print(json.dumps({{'loopback':'passed','external_ipv4_ipv6_errno':denied,'descen
             if args.daemon:
                 daemon_journey(binary, sandbox, data, env, report, output)
             assert hashlib.sha256(binary.read_bytes()).hexdigest() == report['binary_sha256'], 'Binary changed during verification'
-            assert hashlib.sha256(pathlib.Path(config['runtime']).read_bytes()).hexdigest() == report['runtime_sha256'], 'Runtime changed during verification'
+            assert hashlib.sha256(pathlib.Path(report['runtime']).read_bytes()).hexdigest() == report['runtime_sha256'], 'Runtime changed during verification'
             report['passed'] = True
         report['isolated_data_removed'] = not data.exists()
     except BaseException as error:

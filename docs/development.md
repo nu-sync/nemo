@@ -126,16 +126,17 @@ Use `nemo transcribe --replay-captured-wav --json <file.wav>` for a finalized Ne
 Requires Apple Silicon, macOS 26+, Rust, Homebrew, and Xcode Command Line Tools. The preferred [Nemo Fast](nemo-fast.md) download is about **15.9 GB**. Allow additional space for dependencies and builds. Fast can stream with the original weights. Its optional [packed expert matrices](nemo-fast.md#how-fast-selects-expert-projections) use about 11 GB of additional memory. The older built-in model downloads about 21.35 GB. This is currently macOS-only.
 
 ```sh
-cargo xtask check          # formatting, Clippy, workspace tests; no microphone or model
-cargo xtask build          # build the release nemo executable
-cargo xtask runtime        # build the pinned native Metal runtime
-cargo xtask package        # create dist/Nemo.app
-cargo xtask install        # build, package, safely install, and confirm the running build
-cargo xtask setup          # prepare native dependencies, model, and app
-cargo xtask download-model # resume model downloads and verify hashes
+cargo xtask check          # formatting, Clippy, and tests across both root and twin workspaces
+cargo xtask build          # build the official promoted twin daemon (pass --legacy for v1)
+cargo xtask package        # create signed official dist/Nemo.app (pass --legacy for v1)
+cargo xtask install        # build, package, safely install ~/Applications/Nemo.app, confirm running build
+cargo xtask upgrade        # fast-forward clean main, sync locked engine env, and safely install
+cargo xtask setup          # prepare locked engine env, download pinned 4-bit model, and install app
+cargo xtask download-model # resume pinned 4-bit model downloads and verify hashes
+cargo xtask runtime        # build the preserved legacy native Metal runtime (v1 rollback only)
 cargo xtask release-check  # inspect release inputs without publishing
 cargo xtask privacy-check --gitleaks /path/to/gitleaks # optional source/history review
-cargo xtask verify         # explicit model test using speech generated to a file
+cargo xtask verify         # run checks and transcribe a generated WAV offline
 ```
 
 `xtask` is a workspace member. The `.cargo/config.toml` alias runs it through Cargo; no separately installed task runner is needed. `crates/nemo-build` owns the native builder, packager, and installer shared by `xtask` and the Cargo bootstrap. The root package remains `nemo-dictate`, and Cargo shares the workspace lockfile and build directory.
