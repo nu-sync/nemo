@@ -89,7 +89,7 @@ def _env_float(
 FIRST_DRAFT_MS = _env_int("NEMO_COHERE_FIRST_DRAFT_MS", 350, minimum=200)
 DRAFT_STEP_MS = _env_int("NEMO_COHERE_DRAFT_STEP_MS", 200, minimum=100)
 PAUSE_DRAFT_STEP_MS = _env_int("NEMO_COHERE_PAUSE_DRAFT_STEP_MS", 150, minimum=100)
-PREVIEW_SYNC_STRIDE = _env_int("NEMO_COHERE_PREVIEW_SYNC_STRIDE", 4, minimum=1)
+PREVIEW_SYNC_STRIDE = _env_int("NEMO_COHERE_PREVIEW_SYNC_STRIDE", 8, minimum=1)
 
 # Pause-coalescing: when a due preview falls close to settling (120..179 ms silent), defer up to
 # 60 ms so we settle cleanly in one shot at SETTLE_SILENCE_MS without stalling short inter-word gaps.
@@ -629,6 +629,9 @@ class CohereRuntime:
             mem, val = self.model.encode(synth_3s)
             _ = self.model.decode_greedy(mem, val, prompt_verb, max_tokens=2)
             _ = self.model.verify_and_continue(mem, val, prompt_clean, sample_draft, max_tokens=2)
+            from . import cohere_kernels
+
+            cohere_kernels.precompile_nax_encoder_kernels()
         else:
             # Warm >96-frame (11 s), 65..96-frame (6 s), 32..64-frame (3 s), and <32-frame (1.5 s)
             # Metal/NAX tile buckets largest-to-smallest so activation buffers stay hot in MLX's
@@ -646,6 +649,9 @@ class CohereRuntime:
             mem, val = self.model.encode(synth_3s)
             _ = self.model.decode_greedy(mem, val, prompt_verb, max_tokens=2)
             _ = self.model.verify_and_continue(mem, val, prompt_clean, sample_draft, max_tokens=2)
+            from . import cohere_kernels
+
+            cohere_kernels.precompile_nax_encoder_kernels()
 
             synth_1_5s = (rng.standard_normal(int(1.5 * SAMPLE_RATE)) * 1e-3).astype(np.float32)
             _ = self.model.encode(synth_1_5s)
