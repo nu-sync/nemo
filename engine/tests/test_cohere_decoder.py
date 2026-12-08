@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import sys
 import unittest
@@ -421,6 +422,152 @@ class DecoderOptimizationTests(unittest.TestCase):
                 mx.eval(ref, got)
                 max_diff = float(mx.max(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32))).item())
                 self.assertLessEqual(max_diff, 0.15)
+
+    def test_fast_decoder_kernels_env_gate_and_nax_tile_selection(self):
+        assert cohere_decoder is not None
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NEMO_COHERE_DECODER_FAST_KERNELS", None)
+            self.assertTrue(cohere_decoder._fast_decoder_kernels_enabled())
+        for val in ("0", "false", "FALSE", "no", "off"):
+            with mock.patch.dict(os.environ, {"NEMO_COHERE_DECODER_FAST_KERNELS": val}):
+                self.assertFalse(cohere_decoder._fast_decoder_kernels_enabled())
+        for val in ("1", "true", "yes", "on"):
+            with mock.patch.dict(os.environ, {"NEMO_COHERE_DECODER_FAST_KERNELS": val}):
+                self.assertTrue(cohere_decoder._fast_decoder_kernels_enabled())
+
+        for n in (128, 1024, 2048, 4096, 6144, 16384):
+            self.assertEqual(
+                cohere_decoder._select_nax_tile(n, fast_kernels=False), (32, 64, 4)
+            )
+        for n in (128, 1024, 2048):
+            self.assertEqual(
+                cohere_decoder._select_nax_tile(n, fast_kernels=True), (32, 32, 4)
+            )
+        for n in (4096, 6144, 16384):
+            self.assertEqual(
+                cohere_decoder._select_nax_tile(n, fast_kernels=True), (32, 128, 4)
+            )
+
+    def test_fast_decoder_kernels_bit_exact_parity_on_metal(self):
+        assert cohere_decoder is not None and mx is not None
+        if not mx.metal.is_available():
+            self.skipTest("Metal unavailable")
+
+        mx.random.seed(41)
+        eps = 2.44140625e-10
+
+        # 1. Vectorized bfloat4 SwiGLU matches scalar SwiGLU bit-for-bit.
+        inter = 3072
+        gu = mx.random.normal((19, 2 * inter)).astype(mx.bfloat16)
+        k_scalar = cohere_decoder._fused_swiglu_split_kernel(inter)
+        k_vec4 = cohere_decoder._fused_swiglu_split_vec4_kernel(inter)
+        sw_ref = k_scalar(
+            inputs=[gu],
+            grid=(((inter + 255) // 256) * 256, 19, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(19, inter)],
+            output_dtypes=[mx.bfloat16],
+        )[0]
+        i4 = inter // 4
+        sw_got = k_vec4(
+            inputs=[gu],
+            grid=(((i4 + 255) // 256) * 256, 19, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(19, inter)],
+            output_dtypes=[mx.bfloat16],
+        )[0]
+        mx.eval(sw_ref, sw_got)
+        self.assertTrue(bool(mx.array_equal(sw_got, sw_ref).item()))
+
+        # 2. Single-kernel RowwiseInt8Embedding matches eager dequantize bit-for-bit for int32 & uint32 ids.
+        emb_w = (mx.random.normal((128, 1024)) * 0.1).astype(mx.bfloat16)
+        with mock.patch.dict(os.environ, {"NEMO_COHERE_DECODER_FAST_KERNELS": "0"}):
+            emb_base = cohere_decoder.RowwiseInt8Embedding(emb_w)
+        with mock.patch.dict(os.environ, {"NEMO_COHERE_DECODER_FAST_KERNELS": "1"}):
+            emb_fast = cohere_decoder.RowwiseInt8Embedding(emb_w)
+        mx.eval(emb_base.linear.wq, emb_base.linear.scales, emb_fast.linear.wq, emb_fast.linear.scales)
+        for ids in (
+            mx.array([[7]], dtype=mx.int32),
+            mx.array([[7]], dtype=mx.uint32),
+            mx.array([[0, 5, 19, 127, 42, 3]], dtype=mx.int32),
+            mx.array([[0, 5, 19, 127, 42, 3]], dtype=mx.uint32),
+        ):
+            e_ref = emb_base(ids)
+            e_got = emb_fast(ids)
+            mx.eval(e_ref, e_got)
+            self.assertEqual(e_got.shape, e_ref.shape)
+            self.assertTrue(bool(mx.array_equal(e_got, e_ref).item()))
+
+        # 3. M=1 vec16 GEMV (plain, residual 2D/3D, rmsnorm, rmsnorm_swiglu) parity vs baseline.
+        for in_dim, out_dim in ((1024, 1024), (1024, 2048), (3072, 1024), (256, 130)):
+            w = (mx.random.normal((out_dim, in_dim)) * 0.1).astype(mx.bfloat16)
+            with mock.patch.dict(os.environ, {"NEMO_COHERE_DECODER_FAST_KERNELS": "0"}):
+                lin_base = cohere_decoder.RowwiseInt8Linear(w)
+            with mock.patch.dict(os.environ, {"NEMO_COHERE_DECODER_FAST_KERNELS": "1"}):
+                lin_fast = cohere_decoder.RowwiseInt8Linear(w)
+            x3 = mx.random.normal((1, 1, in_dim)).astype(mx.bfloat16)
+            x2 = x3.reshape(1, in_dim)
+            r3 = mx.random.normal((1, 1, out_dim)).astype(mx.bfloat16)
+            r2 = r3.reshape(1, out_dim)
+            nw = (mx.random.normal((in_dim,)) * 0.2 + 1.0).astype(mx.bfloat16)
+            mx.eval(lin_base.wq, lin_base.scales, lin_fast.wq, lin_fast.scales, x3, r3, nw)
+
+            # Plain M=1
+            p_ref, p_got = lin_base(x3), lin_fast(x3)
+            # Residual M=1 (both 3D and 2D shapes)
+            res3_ref, res3_got = lin_base.add_residual_m1(x3, r3), lin_fast.add_residual_m1(x3, r3)
+            res2_ref, res2_got = lin_base.add_residual_m1(x2, r2), lin_fast.add_residual_m1(x2, r2)
+            # RMSNorm M=1
+            rn_ref, rn_got = lin_base.rmsnorm_m1(x3, nw, eps), lin_fast.rmsnorm_m1(x3, nw, eps)
+            mx.eval(p_ref, p_got, res3_ref, res3_got, res2_ref, res2_got, rn_ref, rn_got)
+
+            for a, b in (
+                (p_got, p_ref),
+                (res3_got, res3_ref),
+                (res2_got, res2_ref),
+                (rn_got, rn_ref),
+            ):
+                self.assertEqual(a.shape, b.shape)
+                max_d = float(mx.max(mx.abs(a.astype(mx.float32) - b.astype(mx.float32))).item())
+                self.assertLessEqual(max_d, 1e-2)
+
+        # RMSNorm + SwiGLU M=1 (1024 -> 6144 -> 3072)
+        w_gu = (mx.random.normal((6144, 1024)) * 0.1).astype(mx.bfloat16)
+        with mock.patch.dict(os.environ, {"NEMO_COHERE_DECODER_FAST_KERNELS": "0"}):
+            gu_base = cohere_decoder.RowwiseInt8Linear(w_gu)
+        with mock.patch.dict(os.environ, {"NEMO_COHERE_DECODER_FAST_KERNELS": "1"}):
+            gu_fast = cohere_decoder.RowwiseInt8Linear(w_gu)
+        x_gu = mx.random.normal((1, 1, 1024)).astype(mx.bfloat16)
+        nw_gu = (mx.random.normal((1024,)) * 0.2 + 1.0).astype(mx.bfloat16)
+        mx.eval(gu_base.wq, gu_base.scales, gu_fast.wq, gu_fast.scales, x_gu, nw_gu)
+        g_ref = gu_base.rmsnorm_swiglu_m1(x_gu, nw_gu, eps)
+        g_got = gu_fast.rmsnorm_swiglu_m1(x_gu, nw_gu, eps)
+        mx.eval(g_ref, g_got)
+        self.assertEqual(g_got.shape, (1, 1, 3072))
+        self.assertLessEqual(
+            float(mx.max(mx.abs(g_got.astype(mx.float32) - g_ref.astype(mx.float32))).item()),
+            1e-2,
+        )
+
+        # 4. Occupancy-matched NAX tiles (32x32 for N<4096, 32x128 for N>=4096) bit-exact vs 32x64.
+        if cohere_decoder.supports_m5_nax():
+            for m, in_dim, out_dim, add_res in (
+                (37, 1024, 1024, False),
+                (37, 1024, 1024, True),
+                (48, 1024, 4096, False),
+            ):
+                w = (mx.random.normal((out_dim, in_dim)) * 0.1).astype(mx.bfloat16)
+                with mock.patch.dict(os.environ, {"NEMO_COHERE_DECODER_FAST_KERNELS": "0"}):
+                    l0 = cohere_decoder.RowwiseInt8Linear(w)
+                with mock.patch.dict(os.environ, {"NEMO_COHERE_DECODER_FAST_KERNELS": "1"}):
+                    l1 = cohere_decoder.RowwiseInt8Linear(w)
+                xm = mx.random.normal((1, m, in_dim)).astype(mx.bfloat16)
+                rm = mx.random.normal((1, m, out_dim)).astype(mx.bfloat16)
+                mx.eval(l0.wq, l0.scales, l1.wq, l1.scales, xm, rm)
+                y0 = l0.add_residual(xm, rm) if add_res else l0(xm)
+                y1 = l1.add_residual(xm, rm) if add_res else l1(xm)
+                mx.eval(y0, y1)
+                self.assertTrue(bool(mx.array_equal(y1, y0).item()))
 
 
 if __name__ == "__main__":

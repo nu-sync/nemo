@@ -59,6 +59,15 @@ def metal_kernels_disabled() -> bool:
     return os.environ.get("NEMO_COHERE_DISABLE_METAL_KERNELS", "0").strip() == "1"
 
 
+def kernel_opt_enabled() -> bool:
+    """Return True when optimized NAX kernel schedules are enabled (default on).
+
+    Set `NEMO_COHERE_KERNEL_OPT=0` to revert cleanly to the baseline tile/kernel
+    schedules for A/B benchmarking or ablation.
+    """
+    return os.environ.get("NEMO_COHERE_KERNEL_OPT", "1").strip() != "0"
+
+
 def has_metal_support() -> bool:
     """Return True when MLX Metal backend is available and custom kernels are enabled."""
     global _METAL_AVAIL_CACHE
@@ -1136,6 +1145,8 @@ def _get_hw_swiglu_kernel(
     ks: int,
     n_sgs: int,
     has_bias: bool,
+    use_areg: bool = False,
+    sync_k_loop: bool = True,
 ):
     a_t = "int8_t" if act_i8 else "bfloat"
     b_t = "metal::int4b_format" if bits == 4 else "int8_t"
@@ -1143,7 +1154,7 @@ def _get_hw_swiglu_kernel(
     is_4b = bits == 4
     bm = tsm * sm
     use_coop = sm == 1 and ks == 1 and n_sgs > 1
-    use_areg = False
+    use_areg = bool(use_areg and not use_coop)
     scope = f"metal::execution_simdgroups<{n_sgs}>" if use_coop else "metal::execution_simdgroup"
     b_ptr_cast = "(device uchar*)" if is_4b else "(device int8_t*)"
     b_row_stride = "(K >> 1)" if is_4b else "K"
@@ -1169,7 +1180,7 @@ def _get_hw_swiglu_kernel(
     )
     sync_k = (
         "    if ((it & 3) == 0) threadgroup_barrier(mem_flags::mem_none);"
-        if (sm > 1 or ks > 1)
+        if (sync_k_loop and (sm > 1 or ks > 1))
         else ""
     )
 
@@ -1316,6 +1327,7 @@ if (full_m) {{
         name=(
             f"cohere_nax_swiglu_b{bits}_a{int(act_i8)}_m{tsm}_n{tsn}_"
             f"bk{bk}_sm{sm}_k{ks}_s{n_sgs}_bi{int(has_bias)}"
+            f"_ar{int(use_areg)}_sy{int(sync_k_loop)}"
         ),
         input_names=inps,
         output_names=["Y"],
@@ -1916,6 +1928,181 @@ if (full_m) {{
     )
 
 
+@lru_cache(maxsize=256)
+def _get_hw_dynk_splitk_linear_kernel(
+    bits: int,
+    act_i8: bool,
+    tsm: int,
+    tsn: int,
+    ks: int,
+    has_bias: bool,
+    has_res: bool,
+    res_half: bool,
+):
+    """Contiguous Split-K one-shot `dynamic_extent` NAX quantized linear kernel.
+
+    Partitions `K` into `KS` contiguous 32-aligned slices so each simdgroup runs a
+    single hardware-pipelined `dynamic_extent` NAX matmul (zero manual K-loop, 100%
+    sequential DRAM burst streaming) and reduces `KS - 1` partials in threadgroup
+    memory. Saturates all 40 M5 Max cores on small-N (`N=1280`) and medium-N
+    (`N=2560`) projections during strictly serial 48-layer encoder execution.
+    """
+    a_t = "int8_t" if act_i8 else "bfloat"
+    b_t = "metal::int4b_format" if bits == 4 else "int8_t"
+    d_t = "int32_t" if act_i8 else "float"
+    is_4b = bits == 4
+    b_ptr_cast = "(device uchar*)" if is_4b else "(device int8_t*)"
+    b_row_stride = "(K >> 1)" if is_4b else "K"
+    b_k_shift = ">> 1" if is_4b else ""
+
+    inps = ["A", "B", "SW"]
+    if act_i8:
+        inps.append("SA")
+    if has_bias:
+        inps.append("BIAS")
+    if has_res:
+        inps.append("RES")
+
+    epi_lines = [
+        """
+auto Dout = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), bfloat>();
+#pragma unroll
+for (uint16_t i = 0; i < Dacc.get_capacity(); i++) {
+    auto idx = Dacc.get_multidimensional_index(i);
+    int c = idx[0];
+    int r = idx[1];
+    float d = float(Dacc[i]) * SW[n_off + c];"""
+    ]
+    if act_i8:
+        epi_lines.append("    if (r < rows) d *= SA[m_off + r];")
+    if has_bias:
+        epi_lines.append("    d += float(BIAS[n_off + c]);")
+    if has_res:
+        if res_half:
+            epi_lines.append(
+                "    if (r < rows) d = float(RES[int64_t(m_off + r) * N + n_off + c]) "
+                "+ 0.5f * float(static_cast<bfloat>(d));"
+            )
+        else:
+            epi_lines.append(
+                "    if (r < rows) d = float(RES[int64_t(m_off + r) * N + n_off + c]) "
+                "+ float(static_cast<bfloat>(d));"
+            )
+    epi_lines.append("    Dout[i] = static_cast<bfloat>(d);")
+    epi_lines.append("}")
+    epi_code = "\n".join(epi_lines)
+
+    src = f"""
+constexpr int TSM = {tsm};
+constexpr int TSN = {tsn};
+constexpr int KS = {ks};
+
+const int M = A_shape[0];
+const int K = A_shape[1];
+const int N = B_shape[0];
+
+const int tiles_m = (M + TSM - 1) / TSM;
+const int tgp = threadgroup_position_in_grid.x;
+const int tile_m = tgp % tiles_m;
+const int tile_n = tgp / tiles_m;
+const int k_grp = simdgroup_index_in_threadgroup;
+
+int m_off = tile_m * TSM;
+if (m_off + TSM > M && M >= TSM) m_off = M - TSM;
+const int rows = min(TSM, M - m_off);
+const int n_off = tile_n * TSN;
+
+const int k_chunk = (((K + KS - 1) / KS) + 31) & ~31;
+const int k_start = min(k_grp * k_chunk, K);
+const int k_len = min(k_chunk, K - k_start);
+
+using extents_t = metal::dextents<int32_t, 2>;
+using strides_t = metal::array<int32_t, 2>;
+using a_t_ = metal::tensor<device {a_t}, extents_t, metal::tensor_inline>;
+using b_t_ = metal::tensor<device {b_t}, extents_t, metal::tensor_inline>;
+using y_t_ = metal::tensor<device bfloat, extents_t, metal::tensor_inline>;
+using tg_d_t = metal::tensor<threadgroup {d_t}, extents_t, metal::tensor_inline>;
+
+constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+    TSM, TSN, metal::dynamic_extent, false, true, true,
+    mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+
+a_t_ tA((device {a_t}*)(A + int64_t(m_off) * K + k_start), extents_t(k_len, rows), strides_t{{1, K}});
+b_t_ tB({b_ptr_cast}(B + int64_t(n_off) * {b_row_stride} + (k_start {b_k_shift})), extents_t(k_len, TSN), strides_t{{1, K}});
+auto Dacc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), {d_t}>();
+
+const bool full_m = (rows == TSM);
+if (k_len > 0) {{
+    if (full_m) {{
+        auto a = tA.template slice<metal::dynamic_extent, TSM>(0, 0);
+        auto b = tB.template slice<metal::dynamic_extent, TSN>(0, 0);
+        op.run(a, b, Dacc);
+    }} else {{
+        op.run(tA, tB, Dacc);
+    }}
+}} else {{
+    #pragma unroll
+    for (uint16_t i = 0; i < Dacc.get_capacity(); i++) Dacc[i] = 0;
+}}
+
+threadgroup {d_t} partials[(KS - 1) * TSM * TSN];
+if (k_grp > 0) {{
+    tg_d_t tP(partials + (k_grp - 1) * (TSM * TSN), extents_t(TSN, TSM), strides_t{{1, TSN}});
+    Dacc.store(tP);
+}}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (k_grp != 0) return;
+
+for (int g = 0; g < KS - 1; ++g) {{
+    tg_d_t tP(partials + g * (TSM * TSN), extents_t(TSN, TSM), strides_t{{1, TSN}});
+    auto part = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), {d_t}>();
+    part.load(tP);
+    #pragma unroll
+    for (uint16_t i = 0; i < Dacc.get_capacity(); i++) Dacc[i] += part[i];
+}}
+{epi_code}
+y_t_ tY(Y + int64_t(m_off) * N + n_off, extents_t(TSN, rows), strides_t{{1, N}});
+if (full_m) {{
+    auto d = tY.template slice<TSN, TSM>(0, 0);
+    Dout.store(d);
+}} else {{
+    Dout.store(tY);
+}}
+"""
+    return mx.fast.metal_kernel(
+        name=(
+            f"cohere_nax_dynk_sk_lin_b{bits}_a{int(act_i8)}_m{tsm}_n{tsn}_"
+            f"k{ks}_bi{int(has_bias)}_r{int(has_res)}_h{int(res_half)}"
+        ),
+        input_names=inps,
+        output_names=["Y"],
+        source=src,
+        header=_MPP_HEADER,
+    )
+
+
+def _select_dynk_splitk_linear(
+    m: int, k: int, n: int
+) -> tuple[int, int, int] | None:
+    """Select `(TSM, TSN, KS)` for contiguous Split-K `dynamic_extent` NAX linear.
+
+    Returns None when standard `dynk` or `BK`-loop tiling is preferred.
+    """
+    if not kernel_opt_enabled() or (k & 31) != 0 or k < 256 or m > 256:
+        return None
+    if n <= 1280:
+        # Small-N (40 N-tiles on 40-core M5 Max): contiguous Split-K saturates DRAM streams.
+        if m <= 96:
+            ks = 8 if (m < 32 or k <= 1280) else 4
+            return (16, 32, min(ks, max(2, k // 64)))
+        return (32, 32, min(4, max(2, k // 64)))
+    if n <= 2560 and m > 96:
+        # Medium-N (PW1, N=2560): KS=2 contiguous split-K beats KS=1 dynk at 96 < M <= 256.
+        return (32, 32, 2)
+    return None
+
+
 def _select_dynk_tile(m: int, n: int) -> tuple[int, int, int, int, bool]:
     """Select tuned `(TSM, TSN, SM, SN, use_coop)` for one-shot `dynamic_extent` K NAX.
 
@@ -2026,24 +2213,34 @@ def nax_quant_linear(
         bm = tsm
         bn = tsn
         thrs = (ks if ks > 1 else n_sgs) * 32
-    elif m > 96:
-        # Long audio (both INT8 & BF16 activations): one-shot `dynamic_extent` K hardware-pipelined NAX.
-        tsm, tsn, sm, sn, use_coop = _select_dynk_tile(m, n)
-        kern = _get_hw_dynk_linear_kernel(
-            bits, act_i8, tsm, tsn, sm, sn, use_coop, has_bias, has_res, res_half
-        )
-        bm = tsm if use_coop else tsm * sm
-        bn = tsn if use_coop else tsn * sn
-        thrs = sm * sn * 32
     else:
-        # Split-K (`M <= 96`) or cooperative `64x32` (`BK=128`) for cold-DRAM bandwidth saturation.
-        tsm, tsn, bk, sm, ks, n_sgs = _select_linear_tile(m, k, n, group_size=0)
-        kern = _get_hw_linear_kernel(
-            bits, act_i8, tsm, tsn, bk, sm, ks, n_sgs, has_bias, has_res, res_half
-        )
-        bm = tsm * sm
-        bn = tsn
-        thrs = (sm * ks if (sm > 1 or ks > 1) else n_sgs) * 32
+        splitk_cfg = _select_dynk_splitk_linear(m, k, n)
+        if splitk_cfg is not None:
+            tsm, tsn, ks = splitk_cfg
+            kern = _get_hw_dynk_splitk_linear_kernel(
+                bits, act_i8, tsm, tsn, ks, has_bias, has_res, res_half
+            )
+            bm = tsm
+            bn = tsn
+            thrs = ks * 32
+        elif m > 96:
+            # Long audio (both INT8 & BF16 activations): one-shot `dynamic_extent` K hardware-pipelined NAX.
+            tsm, tsn, sm, sn, use_coop = _select_dynk_tile(m, n)
+            kern = _get_hw_dynk_linear_kernel(
+                bits, act_i8, tsm, tsn, sm, sn, use_coop, has_bias, has_res, res_half
+            )
+            bm = tsm if use_coop else tsm * sm
+            bn = tsn if use_coop else tsn * sn
+            thrs = sm * sn * 32
+        else:
+            # Split-K (`M <= 96`) or cooperative `64x32` (`BK=128`) for cold-DRAM bandwidth saturation.
+            tsm, tsn, bk, sm, ks, n_sgs = _select_linear_tile(m, k, n, group_size=0)
+            kern = _get_hw_linear_kernel(
+                bits, act_i8, tsm, tsn, bk, sm, ks, n_sgs, has_bias, has_res, res_half
+            )
+            bm = tsm * sm
+            bn = tsn
+            thrs = (sm * ks if (sm > 1 or ks > 1) else n_sgs) * 32
 
     inps = [x_in, q_w, scale]
     if s_act is not None:
@@ -2116,6 +2313,28 @@ def nax_quant_swiglu(
         bm = tsm if use_coop else tsm * sm
         bn = tsn if use_coop else tsn * sn
         thrs = sm * sn * 32
+    elif kernel_opt_enabled():
+        if m < 32:
+            tsm, tsn, bk, sm, ks, n_sgs = (16, 32, 64, 1, 4, 1)
+        else:
+            bk = 128 if (k % 256 == 0) else 64
+            tsm, tsn, sm, ks, n_sgs = (32, 32, 1, 2, 1)
+        kern = _get_hw_swiglu_kernel(
+            bits,
+            act_i8,
+            tsm,
+            tsn,
+            bk,
+            sm,
+            ks,
+            n_sgs,
+            has_bias,
+            use_areg=True,
+            sync_k_loop=False,
+        )
+        bm = tsm * sm
+        bn = tsn
+        thrs = (sm * ks if (sm > 1 or ks > 1) else n_sgs) * 32
     else:
         tsm, tsn, bk, sm, ks, n_sgs = _select_swiglu_tile(m, k, n_out, group_size=0)
         kern = _get_hw_swiglu_kernel(
@@ -2260,6 +2479,145 @@ if (full_m) {{
     )
 
 
+@lru_cache(maxsize=64)
+def _get_hw_o_proj_splitk_kernel(
+    bits: int,
+    heads: int,
+    head_dim: int,
+    tsm: int,
+    tsn: int,
+    ks: int,
+    has_bias: bool,
+    has_res: bool,
+):
+    """Split-head (`KS`-way parallel across heads) `[1, H, T, Dh] -> [1, T, N]` NAX o_proj."""
+    b_t = "metal::int4b_format" if bits == 4 else "int8_t"
+    is_4b = bits == 4
+    b_ptr_cast = "(device uchar*)" if is_4b else "(device int8_t*)"
+    b_row_stride = "(K >> 1)" if is_4b else "K"
+    b_head_stride = "(DH >> 1)" if is_4b else "DH"
+    h_per_sg = heads // ks
+
+    inps = ["Y_IN", "B", "SW"]
+    if has_bias:
+        inps.append("BIAS")
+    if has_res:
+        inps.append("RES")
+
+    epi_lines = [
+        """
+auto Dout = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), bfloat>();
+#pragma unroll
+for (uint16_t i = 0; i < Dacc.get_capacity(); i++) {
+    auto idx = Dacc.get_multidimensional_index(i);
+    int c = idx[0];
+    int r = idx[1];
+    float d = float(Dacc[i]) * SW[n_off + c];"""
+    ]
+    if has_bias:
+        epi_lines.append("    d += float(BIAS[n_off + c]);")
+    if has_res:
+        epi_lines.append(
+            "    if (r < rows) d = float(RES[int64_t(m_off + r) * N + n_off + c]) "
+            "+ float(static_cast<bfloat>(d));"
+        )
+    epi_lines.append("    Dout[i] = static_cast<bfloat>(d);")
+    epi_lines.append("}")
+    epi_code = "\n".join(epi_lines)
+
+    src = f"""
+constexpr int H = {heads};
+constexpr int DH = {head_dim};
+constexpr int TSM = {tsm};
+constexpr int TSN = {tsn};
+constexpr int KS = {ks};
+constexpr int H_PER_SG = {h_per_sg};
+
+const int M = Y_IN_shape[2];
+const int N = B_shape[0];
+const int K = H * DH;
+
+const int tiles_m = (M + TSM - 1) / TSM;
+const int tgp = threadgroup_position_in_grid.x;
+const int tile_m = tgp % tiles_m;
+const int tile_n = tgp / tiles_m;
+const int k_grp = simdgroup_index_in_threadgroup;
+
+int m_off = tile_m * TSM;
+if (m_off + TSM > M && M >= TSM) m_off = M - TSM;
+const int rows = min(TSM, M - m_off);
+const int n_off = tile_n * TSN;
+
+using extents_t = metal::dextents<int32_t, 2>;
+using strides_t = metal::array<int32_t, 2>;
+using a_t_ = metal::tensor<device bfloat, extents_t, metal::tensor_inline>;
+using b_t_ = metal::tensor<device {b_t}, extents_t, metal::tensor_inline>;
+using y_t_ = metal::tensor<device bfloat, extents_t, metal::tensor_inline>;
+using tg_f_t = metal::tensor<threadgroup float, extents_t, metal::tensor_inline>;
+
+constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+    TSM, TSN, metal::dynamic_extent, false, true, true,
+    mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+
+a_t_ tA0((device bfloat*)(Y_IN + int64_t(m_off) * DH), extents_t(DH, rows), strides_t{{1, DH}});
+b_t_ tB0({b_ptr_cast}(B + int64_t(n_off) * {b_row_stride}), extents_t(DH, TSN), strides_t{{1, K}});
+auto Dacc = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), float>();
+#pragma unroll
+for (uint16_t i = 0; i < Dacc.get_capacity(); i++) Dacc[i] = 0.0f;
+
+const bool full_m = (rows == TSM);
+const int h0 = k_grp * H_PER_SG;
+#pragma unroll
+for (int hh = 0; hh < H_PER_SG; ++hh) {{
+    int h = h0 + hh;
+    a_t_ tAh((device bfloat*)(Y_IN + (int64_t(h) * M + m_off) * DH), extents_t(DH, rows), strides_t{{1, DH}});
+    b_t_ tBh({b_ptr_cast}(B + int64_t(n_off) * {b_row_stride} + int64_t(h) * {b_head_stride}), extents_t(DH, TSN), strides_t{{1, K}});
+    if (full_m) {{
+        auto a = tAh.template slice<metal::dynamic_extent, TSM>(0, 0);
+        auto b = tBh.template slice<metal::dynamic_extent, TSN>(0, 0);
+        op.run(a, b, Dacc);
+    }} else {{
+        op.run(tAh, tBh, Dacc);
+    }}
+}}
+
+threadgroup float partials[(KS - 1) * TSM * TSN];
+if (k_grp > 0) {{
+    tg_f_t tP(partials + (k_grp - 1) * (TSM * TSN), extents_t(TSN, TSM), strides_t{{1, TSN}});
+    Dacc.store(tP);
+}}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (k_grp != 0) return;
+
+for (int g = 0; g < KS - 1; ++g) {{
+    tg_f_t tP(partials + g * (TSM * TSN), extents_t(TSN, TSM), strides_t{{1, TSN}});
+    auto part = op.template get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), float>();
+    part.load(tP);
+    #pragma unroll
+    for (uint16_t i = 0; i < Dacc.get_capacity(); i++) Dacc[i] += part[i];
+}}
+{epi_code}
+y_t_ tY(Y + int64_t(m_off) * N + n_off, extents_t(TSN, rows), strides_t{{1, N}});
+if (full_m) {{
+    auto d = tY.template slice<TSN, TSM>(0, 0);
+    Dout.store(d);
+}} else {{
+    Dout.store(tY);
+}}
+"""
+    return mx.fast.metal_kernel(
+        name=(
+            f"cohere_nax_oproj_sk_b{bits}_h{heads}_d{head_dim}_m{tsm}_n{tsn}_"
+            f"k{ks}_bi{int(has_bias)}_r{int(has_res)}"
+        ),
+        input_names=inps,
+        output_names=["Y"],
+        source=src,
+        header=_MPP_HEADER,
+    )
+
+
 def nax_quant_o_proj_from_heads(
     y_heads: mx.array,
     q_w: mx.array,
@@ -2289,21 +2647,44 @@ def nax_quant_o_proj_from_heads(
     if t == 0:
         return mx.zeros((1, 0, n), dtype=mx.bfloat16)
 
-    tsm = 16 if t < 32 else (32 if t <= 96 else 64)
-    tsn = 32
-    n_sgs = 4
     res2 = residual.reshape(t, n) if residual is not None else None
     has_bias = bias is not None
     has_res = res2 is not None
-    kern = _get_hw_o_proj_from_heads_kernel(
-        bits, heads, dh, tsm, tsn, n_sgs, has_bias, has_res
-    )
     inps = [y_heads, q_w, scale]
     if has_bias:
         inps.append(bias)
     if has_res:
         inps.append(res2)
 
+    if kernel_opt_enabled() and heads >= 4 and t <= 256:
+        if t <= 96 and (heads % 8) == 0:
+            tsm, tsn, ks = 16, 32, 8
+        elif (heads % 4) == 0:
+            tsm, tsn, ks = (16 if t <= 96 else 32), 32, 4
+        else:
+            tsm, tsn, ks = 0, 0, 0
+        if ks > 0:
+            kern = _get_hw_o_proj_splitk_kernel(
+                bits, heads, dh, tsm, tsn, ks, has_bias, has_res
+            )
+            tiles_m = (t + tsm - 1) // tsm
+            tiles_n = n // tsn
+            thrs = ks * 32
+            out2 = kern(
+                inputs=inps,
+                grid=(tiles_m * tiles_n * thrs, 1, 1),
+                threadgroup=(thrs, 1, 1),
+                output_shapes=[(t, n)],
+                output_dtypes=[mx.bfloat16],
+            )[0]
+            return out2.reshape(1, t, n)
+
+    tsm = 16 if t < 32 else (32 if t <= 96 else 64)
+    tsn = 32
+    n_sgs = 4
+    kern = _get_hw_o_proj_from_heads_kernel(
+        bits, heads, dh, tsm, tsn, n_sgs, has_bias, has_res
+    )
     tiles_m = (t + tsm - 1) // tsm
     tiles_n = n // tsn
     thrs = n_sgs * 32

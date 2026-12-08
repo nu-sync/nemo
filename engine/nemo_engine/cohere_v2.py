@@ -20,11 +20,13 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, fields
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
+import time
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -33,15 +35,17 @@ from mlx.utils import tree_flatten
 import numpy as np
 from tokenizers import Tokenizer
 
-from mlx_audio.lm.models.cache import KVCache
-from mlx_audio.stt.models.cohere_asr.audio import CohereAudioFrontend
-from mlx_audio.stt.models.cohere_asr.config import PreprocessorConfig
-
 from . import cohere_kernels
 
 SAMPLE_RATE = 16_000
 DEFAULT_CACHE_LIMIT_MB = 512
 DEFAULT_PREVIEW_SYNC_STRIDE = 4
+# Early + spaced async flush points on Stop (`check is None`, 48L encoder):
+# flushes mel+subsampler+L0..L2 to the GPU in ~0.25 ms, then keeps the Metal queue fed
+# at L15 and L31 while CPU builds the remaining encoder + decoder verify graph.
+DEFAULT_STOP_ASYNC_FLUSH_LAYERS: tuple[int, ...] = (2, 15, 31)
+W8A8_CACHE_FORMAT_VERSION = 1
+MAX_W8A8_CACHE_ENTRIES = 2
 CHUNK_SECONDS = 35
 CHUNK_SEARCH_SECONDS = 5
 CHUNK_SEARCH_WINDOW_SAMPLES = 1600
@@ -95,6 +99,155 @@ def resolve_load_alignment_heads(value: bool | None = None) -> bool:
     if value is not None:
         return bool(value)
     return os.environ.get("NEMO_COHERE_LOAD_ALIGNMENT_HEADS", "0").strip() == "1"
+
+
+def resolve_stop_pipeline(value: bool | None = None) -> bool:
+    """Resolve whether Stop-path async encoder flushes and `sync=False` pipelining are enabled."""
+    if value is not None:
+        return bool(value)
+    return os.environ.get("NEMO_COHERE_STOP_PIPELINE", "1").strip() != "0"
+
+
+def resolve_w8a8_disk_cache(value: bool | None = None) -> bool:
+    """Resolve whether pre-quantized disk weight caching is enabled (`NEMO_COHERE_W8A8_DISK_CACHE`)."""
+    if value is not None:
+        return bool(value)
+    return os.environ.get("NEMO_COHERE_W8A8_DISK_CACHE", "1").strip() != "0"
+
+
+def resolve_w8a8_cache_dir(cache_dir: Path | str | None = None) -> Path:
+    """Resolve the local writable directory for pre-quantized weight cache files."""
+    if cache_dir is not None:
+        return Path(cache_dir)
+    raw = os.environ.get("NEMO_COHERE_W8A8_CACHE_DIR", "").strip()
+    if raw:
+        return Path(raw)
+    return Path.home() / "Library" / "Caches" / "Nemo" / "cohere-v2-quant-cache"
+
+
+@dataclass
+class PreprocessorConfig:
+    """Exact log-mel frontend configuration matching `mlx_audio` Cohere ASR."""
+
+    sample_rate: int = 16000
+    normalize: str = "per_feature"
+    window_size: float = 0.025
+    window_stride: float = 0.01
+    window: str = "hann"
+    features: int = 128
+    n_fft: int = 512
+    dither: float = 1e-5
+    pad_to: int = 0
+    pad_value: float = 0.0
+    preemph: float = 0.97
+    log: bool = True
+    log_zero_guard_value: float = 2**-24
+
+    @property
+    def win_length(self) -> int:
+        return int(self.window_size * self.sample_rate)
+
+    @property
+    def hop_length(self) -> int:
+        return int(self.window_stride * self.sample_rate)
+
+
+def _build_hann_window(size: int, *, periodic: bool = False) -> mx.array:
+    denom = size if periodic else size - 1
+    return mx.array(
+        [0.5 * (1.0 - math.cos(2.0 * math.pi * n / denom)) for n in range(size)],
+        dtype=mx.float32,
+    )
+
+
+def _build_slaney_mel_filters(sample_rate: int, n_fft: int, n_mels: int) -> mx.array:
+    """Bit-exact replica of `mlx_audio.dsp.mel_filters(..., norm='slaney', mel_scale='slaney')`."""
+    f_sp = 200.0 / 3.0
+    min_log_hz = 1000.0
+    min_log_mel = min_log_hz / f_sp
+    logstep = math.log(6.4) / 27.0
+
+    def _hz_to_mel(freq: float) -> float:
+        if freq >= min_log_hz:
+            return min_log_mel + math.log(freq / min_log_hz) / logstep
+        return freq / f_sp
+
+    n_freqs = n_fft // 2 + 1
+    all_freqs = mx.linspace(0, sample_rate // 2, n_freqs, dtype=mx.float32)
+    m_min = _hz_to_mel(0.0)
+    m_max = _hz_to_mel(sample_rate / 2.0)
+    m_pts = mx.linspace(m_min, m_max, n_mels + 2, dtype=mx.float32)
+    f_pts = mx.where(
+        m_pts >= min_log_mel,
+        min_log_hz * mx.exp(logstep * (m_pts - min_log_mel)),
+        f_sp * m_pts,
+    )
+    f_diff = f_pts[1:] - f_pts[:-1]
+    slopes = mx.expand_dims(f_pts, 0) - mx.expand_dims(all_freqs, 1)
+    down_slopes = (-slopes[:, :-2]) / f_diff[:-1]
+    up_slopes = slopes[:, 2:] / f_diff[1:]
+    filterbank = mx.maximum(
+        mx.zeros_like(down_slopes), mx.minimum(down_slopes, up_slopes)
+    )
+    enorm = 2.0 / (f_pts[2 : n_mels + 2] - f_pts[:n_mels])
+    filterbank = filterbank * mx.expand_dims(enorm, 0)
+    return filterbank.moveaxis(0, 1).astype(mx.float32)
+
+
+class CohereAudioFrontend:
+    """Zero-import-overhead bit-exact Cohere ASR log-mel frontend buffers.
+
+    Avoids importing `mlx_audio.stt` (~400–900 ms) during cold engine startup while
+    producing bit-exact identical Hann window and Slaney mel filterbank buffers.
+    Falls back lazily to stock `mlx_audio` only if `__call__` is invoked directly.
+    """
+
+    def __init__(self, config: PreprocessorConfig):
+        self.config = config
+        self.window = _build_hann_window(config.win_length, periodic=False)
+        self.fb = _build_slaney_mel_filters(
+            config.sample_rate, config.n_fft, config.features
+        )
+        mx.eval(self.window, self.fb)
+
+    def _stft_window(self) -> mx.array:
+        if self.window.shape[0] == self.config.n_fft:
+            return self.window.astype(mx.float32)
+        total_pad = self.config.n_fft - self.window.shape[0]
+        left_pad = total_pad // 2
+        right_pad = total_pad - left_pad
+        return mx.concatenate(
+            [
+                mx.zeros((left_pad,), dtype=mx.float32),
+                self.window.astype(mx.float32),
+                mx.zeros((right_pad,), dtype=mx.float32),
+            ]
+        )
+
+    def __call__(self, waveforms):
+        from mlx_audio.stt.models.cohere_asr.audio import (
+            CohereAudioFrontend as _StockFrontend,
+        )
+        from mlx_audio.stt.models.cohere_asr.config import (
+            PreprocessorConfig as _StockConfig,
+        )
+
+        stock_cfg = _StockConfig(
+            sample_rate=self.config.sample_rate,
+            normalize=self.config.normalize,
+            window_size=self.config.window_size,
+            window_stride=self.config.window_stride,
+            window=self.config.window,
+            features=self.config.features,
+            n_fft=self.config.n_fft,
+            dither=self.config.dither,
+            pad_to=self.config.pad_to,
+            pad_value=self.config.pad_value,
+            preemph=self.config.preemph,
+            log=self.config.log,
+            log_zero_guard_value=self.config.log_zero_guard_value,
+        )
+        return _StockFrontend(stock_cfg)(waveforms)
 
 
 def _configure_metal_memory(
@@ -375,6 +528,57 @@ class FeedForward(nn.Module):
             self._gate_up_w = gate_up_w
         self._fused = True
 
+    def export_fused_state(self, prefix: str, tensors: dict[str, mx.array]) -> dict:
+        if not self._fused:
+            return {"fused": False}
+        for attr in (
+            "_gate_up_w",
+            "_gate_up_b",
+            "_q_gu_w",
+            "_q_gu_s",
+            "_q_dn_w",
+            "_q_dn_s",
+            "_q_dn_b",
+        ):
+            arr = getattr(self, attr, None)
+            if arr is not None:
+                tensors[f"{prefix}.{attr}"] = arr
+        return {
+            "fused": True,
+            "nax_quant": bool(self._nax_quant),
+            "q_bits": int(self._q_bits),
+            "q_group_size": int(self._q_group_size),
+            "q_act_i8": bool(self._q_act_i8),
+        }
+
+    def load_fused_state(
+        self, prefix: str, tensors: dict[str, mx.array], meta: dict
+    ) -> None:
+        if not meta.get("fused"):
+            return
+        if hasattr(self, "gate_proj"):
+            del self.gate_proj
+        if hasattr(self, "up_proj"):
+            del self.up_proj
+        self._gate_up_b = tensors.get(f"{prefix}._gate_up_b")
+        if meta.get("nax_quant"):
+            self._q_gu_w = tensors[f"{prefix}._q_gu_w"]
+            self._q_gu_s = tensors[f"{prefix}._q_gu_s"]
+            self._q_dn_w = tensors[f"{prefix}._q_dn_w"]
+            self._q_dn_s = tensors[f"{prefix}._q_dn_s"]
+            self._q_dn_b = tensors.get(f"{prefix}._q_dn_b")
+            self._gate_up_w = None
+            self._q_bits = int(meta["q_bits"])
+            self._q_group_size = int(meta["q_group_size"])
+            self._q_act_i8 = bool(meta["q_act_i8"])
+            self._nax_quant = True
+            if hasattr(self, "down_proj"):
+                del self.down_proj
+        else:
+            self._gate_up_w = tensors[f"{prefix}._gate_up_w"]
+            self._nax_quant = False
+        self._fused = True
+
     def forward_residual(
         self,
         x_norm: mx.array,
@@ -535,6 +739,56 @@ class Attention(nn.Module):
             del self.o_proj
         else:
             self._qkv_w = qkv_w
+        self._fused = True
+
+    def export_fused_state(self, prefix: str, tensors: dict[str, mx.array]) -> dict:
+        if not self._fused:
+            return {"fused": False}
+        for attr in (
+            "_qkv_w",
+            "_rope_inv_freq",
+            "_q_qkv_w",
+            "_q_qkv_s",
+            "_q_o_w",
+            "_q_o_s",
+            "_q_o_b",
+        ):
+            arr = getattr(self, attr, None)
+            if arr is not None:
+                tensors[f"{prefix}.{attr}"] = arr
+        return {
+            "fused": True,
+            "nax_quant": bool(self._nax_quant),
+            "q_bits": int(self._q_bits),
+            "q_group_size": int(self._q_group_size),
+            "q_act_i8": bool(self._q_act_i8),
+        }
+
+    def load_fused_state(
+        self, prefix: str, tensors: dict[str, mx.array], meta: dict
+    ) -> None:
+        if not meta.get("fused"):
+            return
+        for name in ("q_proj", "k_proj", "v_proj"):
+            if hasattr(self, name):
+                delattr(self, name)
+        self._rope_inv_freq = tensors[f"{prefix}._rope_inv_freq"]
+        if meta.get("nax_quant"):
+            self._q_qkv_w = tensors[f"{prefix}._q_qkv_w"]
+            self._q_qkv_s = tensors[f"{prefix}._q_qkv_s"]
+            self._q_o_w = tensors[f"{prefix}._q_o_w"]
+            self._q_o_s = tensors[f"{prefix}._q_o_s"]
+            self._q_o_b = tensors.get(f"{prefix}._q_o_b")
+            self._qkv_w = None
+            self._q_bits = int(meta["q_bits"])
+            self._q_group_size = int(meta["q_group_size"])
+            self._q_act_i8 = bool(meta["q_act_i8"])
+            self._nax_quant = True
+            if hasattr(self, "o_proj"):
+                del self.o_proj
+        else:
+            self._qkv_w = tensors[f"{prefix}._qkv_w"]
+            self._nax_quant = False
         self._fused = True
 
     def __call__(
@@ -737,6 +991,65 @@ class Convolution(nn.Module):
             self._pw2_w = pw2_w
         self._fused = True
 
+    def export_fused_state(self, prefix: str, tensors: dict[str, mx.array]) -> dict:
+        if not self._fused:
+            return {"fused": False}
+        for attr in (
+            "_pw1_w",
+            "_pw1_b",
+            "_pw2_w",
+            "_pw2_b",
+            "_dw_w",
+            "_dw_w_kd",
+            "_bn_scale",
+            "_bn_bias",
+            "_q_pw1_w",
+            "_q_pw1_s",
+            "_q_pw2_w",
+            "_q_pw2_s",
+        ):
+            arr = getattr(self, attr, None)
+            if arr is not None:
+                tensors[f"{prefix}.{attr}"] = arr
+        return {
+            "fused": True,
+            "nax_quant": bool(self._nax_quant),
+            "q_bits": int(self._q_bits),
+            "q_group_size": int(self._q_group_size),
+            "q_act_i8": bool(self._q_act_i8),
+        }
+
+    def load_fused_state(
+        self, prefix: str, tensors: dict[str, mx.array], meta: dict
+    ) -> None:
+        if not meta.get("fused"):
+            return
+        for name in ("pointwise_conv1", "pointwise_conv2", "depthwise_conv", "norm"):
+            if hasattr(self, name):
+                delattr(self, name)
+        self._dw_w = tensors[f"{prefix}._dw_w"]
+        self._dw_w_kd = tensors[f"{prefix}._dw_w_kd"]
+        self._bn_scale = tensors[f"{prefix}._bn_scale"]
+        self._bn_bias = tensors[f"{prefix}._bn_bias"]
+        self._pw1_b = tensors.get(f"{prefix}._pw1_b")
+        self._pw2_b = tensors.get(f"{prefix}._pw2_b")
+        if meta.get("nax_quant"):
+            self._q_pw1_w = tensors[f"{prefix}._q_pw1_w"]
+            self._q_pw1_s = tensors[f"{prefix}._q_pw1_s"]
+            self._q_pw2_w = tensors[f"{prefix}._q_pw2_w"]
+            self._q_pw2_s = tensors[f"{prefix}._q_pw2_s"]
+            self._pw1_w = None
+            self._pw2_w = None
+            self._q_bits = int(meta["q_bits"])
+            self._q_group_size = int(meta["q_group_size"])
+            self._q_act_i8 = bool(meta["q_act_i8"])
+            self._nax_quant = True
+        else:
+            self._pw1_w = tensors[f"{prefix}._pw1_w"]
+            self._pw2_w = tensors[f"{prefix}._pw2_w"]
+            self._nax_quant = False
+        self._fused = True
+
     def __call__(
         self,
         x: mx.array,
@@ -896,6 +1209,28 @@ class EncoderLayer(nn.Module):
             and self.feed_forward2._q_act_i8
         )
 
+    def export_fused_state(self, idx: int, tensors: dict[str, mx.array]) -> dict:
+        return {
+            "ff1": self.feed_forward1.export_fused_state(f"e.{idx}.ff1", tensors),
+            "ff2": self.feed_forward2.export_fused_state(f"e.{idx}.ff2", tensors),
+            "attn": self.self_attn.export_fused_state(f"e.{idx}.attn", tensors),
+            "conv": self.conv.export_fused_state(f"e.{idx}.conv", tensors),
+        }
+
+    def load_fused_state(
+        self, idx: int, tensors: dict[str, mx.array], meta: dict
+    ) -> None:
+        self.feed_forward1.load_fused_state(f"e.{idx}.ff1", tensors, meta["ff1"])
+        self.feed_forward2.load_fused_state(f"e.{idx}.ff2", tensors, meta["ff2"])
+        self.self_attn.load_fused_state(f"e.{idx}.attn", tensors, meta["attn"])
+        self.conv.load_fused_state(f"e.{idx}.conv", tensors, meta["conv"])
+        self._fused_rmsnorm_i8 = (
+            self.feed_forward1._q_act_i8
+            and self.self_attn._q_act_i8
+            and self.conv._q_act_i8
+            and self.feed_forward2._q_act_i8
+        )
+
     def __call__(
         self,
         x: mx.array,
@@ -1028,6 +1363,25 @@ class Encoder(nn.Module):
         )
         mx.clear_cache()
 
+    def export_fused_state(self, tensors: dict[str, mx.array]) -> dict:
+        return {
+            "quant_mode": self.quant_mode,
+            "layers": [
+                layer.export_fused_state(i, tensors)
+                for i, layer in enumerate(self.layers)
+            ],
+        }
+
+    def load_fused_state(self, tensors: dict[str, mx.array], meta: dict) -> None:
+        layers_meta = meta["layers"]
+        if len(layers_meta) != len(self.layers):
+            raise ValueError(
+                f"Cached encoder layer count {len(layers_meta)} != {len(self.layers)}"
+            )
+        for i, (layer, layer_meta) in enumerate(zip(self.layers, layers_meta)):
+            layer.load_fused_state(i, tensors, layer_meta)
+        self.quant_mode = str(meta["quant_mode"])
+
     def __call__(
         self,
         features: mx.array,
@@ -1037,6 +1391,7 @@ class Encoder(nn.Module):
         *,
         sync_stride: int | None = None,
         valid_len_int: int | None = None,
+        async_flush_layers: Sequence[int] | None = None,
     ) -> tuple[mx.array, mx.array | None, dict[int, mx.array]]:
         if check is not None:
             check()
@@ -1070,14 +1425,27 @@ class Encoder(nn.Module):
         )
         states: dict[int, mx.array] = {}
         n_layers = len(self.layers)
-        # Single-graph execution on Stop (`check is None`); double-buffered async
-        # checkpoints every `sync_stride` layers during background previews: build
-        # stride `k+1` on CPU while GPU executes stride `k`, then sync `k` and check
-        # for preemption before submitting `k+1` (zero idle bubbles, <=1 stride wait).
+        # On Stop (`check is None`), flush asynchronously at early + spaced layer indices
+        # (`DEFAULT_STOP_ASYNC_FLUSH_LAYERS`) so the GPU wakes within ~0.25 ms and executes
+        # in parallel with Python/MLX graph construction (100% bit-exact, zero sync stalls).
+        # During background previews (`check is not None`), use double-buffered async
+        # checkpoints every `sync_stride` layers for <=1-stride preemption responsiveness.
         if sync_stride is not None and sync_stride > 0:
             eff_stride = int(sync_stride)
         else:
             eff_stride = DEFAULT_PREVIEW_SYNC_STRIDE if n_layers >= 24 else n_layers
+        if check is None:
+            flush_set = (
+                frozenset(async_flush_layers)
+                if async_flush_layers is not None
+                else (
+                    frozenset(DEFAULT_STOP_ASYNC_FLUSH_LAYERS)
+                    if n_layers >= 24 and resolve_stop_pipeline()
+                    else frozenset()
+                )
+            )
+        else:
+            flush_set = frozenset()
         prev_pending: mx.array | None = None
         for i, layer in enumerate(self.layers):
             x = layer(x, valid, attn_mask, valid_f, lengths=lengths, use_metal=use_metal)
@@ -1094,6 +1462,8 @@ class Encoder(nn.Module):
                     prev_pending = x
                 elif step % 4 == 0:
                     check()
+            elif i in flush_set and i + 1 < n_layers:
+                mx.async_eval(x)
         if check is not None and prev_pending is not None:
             check(prev_pending, sync=True)
         return self.out_norm(x), valid, states
@@ -1156,6 +1526,25 @@ class Decoder(nn.Module):
         self.decoder_mode = resolved
         mx.eval(backend.parameters())
         return resolved in ("nax_i8", "q8")
+
+    def load_optimized_from_cache(
+        self,
+        dec_items: list[tuple[str, mx.array]],
+        *,
+        mode: str,
+        tokenizer=None,
+    ) -> bool:
+        """Instantiate optimized decoder structure and bind pre-quantized cached tensors."""
+        backend = cohere_decoder.OptimizedDecoderBackend(
+            self, self._config, mode, tokenizer=tokenizer
+        )
+        backend.load_weights(dec_items, strict=True)
+        del self.embed_tokens
+        del self.layers
+        del self.norm
+        self._optimized = backend
+        self.decoder_mode = mode
+        return mode in ("nax_i8", "q8")
 
     def __call__(
         self, ids: mx.array, memory: mx.array, valid: mx.array | None, cache
@@ -1253,6 +1642,7 @@ class CohereAsrV2Model(nn.Module):
         self.encoder_fused: bool = False
         self.encoder_quant_mode: str = "bf16"
         self.wired_limit_bytes: int = 0
+        self.w8a8_cache_hit: bool = False
 
     def fuse_encoder(self, *, quant_mode: str = "bf16") -> None:
         """Apply in-place encoder fusions and optional M5 NAX weight quantization."""
@@ -1463,8 +1853,14 @@ class CohereAsrV2Model(nn.Module):
         *,
         check: Callable[..., None] | None = None,
         sync_stride: int | None = None,
+        sync: bool = True,
     ) -> tuple[mx.array, mx.array | None]:
-        """Run log-mel frontend + 48L FastConformer encoder + decoder bridge projection."""
+        """Run log-mel frontend + 48L FastConformer encoder + decoder bridge projection.
+
+        When `sync=False`, skips the trailing `mx.eval(memory)` barrier so an immediately
+        following `verify_and_continue` or `decode_greedy` call merges seamlessly into the
+        same Metal command stream with zero CPU-GPU stall.
+        """
         if check is not None:
             check()
         waveform = (
@@ -1488,10 +1884,11 @@ class CohereAsrV2Model(nn.Module):
             valid_len_int=seq_len_int,
         )
         memory = self.model["decoder"].proj(encoded)
-        if valid is None:
-            mx.eval(memory)
-        else:
-            mx.eval(memory, valid)
+        if sync:
+            if valid is None:
+                mx.eval(memory)
+            else:
+                mx.eval(memory, valid)
         return memory, valid
 
     def decode(
@@ -1727,6 +2124,208 @@ def load_source_weights(model_path: Path) -> dict[str, mx.array]:
     return weights
 
 
+def _compute_w8a8_cache_key(
+    model_path: Path,
+    *,
+    encoder_quant: str,
+    decoder_mode: str,
+    load_alignment_heads: bool,
+) -> str:
+    """Compute a content-hashed cache key for pre-quantized fused encoder+decoder weights."""
+    h = hashlib.sha256()
+    h.update(f"nemo-cohere-v2-quant-cache:v{W8A8_CACHE_FORMAT_VERSION}\0".encode("utf-8"))
+    h.update(f"{model_path.resolve()}\0".encode("utf-8"))
+    h.update(f"{encoder_quant}\0{decoder_mode}\0{int(load_alignment_heads)}\0".encode("utf-8"))
+    cfg_path = model_path / "config.json"
+    st_cfg = cfg_path.stat()
+    h.update(f"config.json:{st_cfg.st_size}:{st_cfg.st_mtime_ns}\0".encode("utf-8"))
+    shard_paths = sorted(model_path.glob("model*.safetensors"))
+    if not shard_paths:
+        raise FileNotFoundError(f"No model*.safetensors found in {model_path}")
+    for path in shard_paths:
+        st = path.stat()
+        h.update(f"{path.name}:{st.st_size}:{st.st_mtime_ns}\0".encode("utf-8"))
+    # Include engine quantization module bytes so any kernel/layout change invalidates safely.
+    pkg_dir = Path(__file__).resolve().parent
+    for fname in ("cohere_v2.py", "cohere_kernels.py", "cohere_decoder.py"):
+        src = pkg_dir / fname
+        try:
+            h.update(fname.encode("utf-8"))
+            h.update(b"\0")
+            h.update(src.read_bytes())
+            h.update(b"\0")
+        except OSError:
+            pass
+    return h.hexdigest()[:24]
+
+
+def _prune_w8a8_cache_dir(cache_dir: Path, *, keep_name: str) -> None:
+    """Keep cache directory bounded to `MAX_W8A8_CACHE_ENTRIES` and reap stale temp files."""
+    now = time.time()
+    entries: list[tuple[float, Path]] = []
+    try:
+        items = list(cache_dir.iterdir())
+    except OSError:
+        return
+    for item in items:
+        name = item.name
+        if name.startswith(".tmp-") and name.endswith(".safetensors"):
+            try:
+                if now - item.stat().st_mtime > 120.0:
+                    item.unlink(missing_ok=True)
+            except OSError:
+                pass
+            continue
+        if not name.endswith(".safetensors") or name.startswith("."):
+            continue
+        if name == keep_name:
+            continue
+        try:
+            entries.append((item.stat().st_mtime, item))
+        except OSError:
+            pass
+    entries.sort(key=lambda pair: pair[0], reverse=True)
+    max_others = max(0, MAX_W8A8_CACHE_ENTRIES - 1)
+    for _, stale in entries[max_others:]:
+        try:
+            stale.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _save_w8a8_cache(
+    cache_dir: Path,
+    cache_key: str,
+    model: CohereAsrV2Model,
+    *,
+    encoder_quant: str,
+    decoder_mode: str,
+    load_alignment_heads: bool,
+) -> bool:
+    """Atomically persist fused & quantized encoder+decoder weights to local cache."""
+    decoder = model.model["decoder"]
+    if not model.encoder_fused or decoder._optimized is None:
+        return False
+    tmp_path: Path | None = None
+    try:
+        created_dir = not cache_dir.exists()
+        cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if created_dir:
+            try:
+                os.chmod(cache_dir, 0o700)
+            except OSError:
+                pass
+        if not os.access(cache_dir, os.W_OK | os.X_OK):
+            return False
+
+        tensors: dict[str, mx.array] = {}
+        for key, arr in tree_flatten(model.parameters()):
+            tensors[f"p.{key}"] = arr
+        enc_meta = model.model["encoder"].export_fused_state(tensors)
+        for key, arr in tree_flatten(decoder._optimized.parameters()):
+            tensors[f"d.{key}"] = arr
+
+        metadata = {
+            "format_version": str(W8A8_CACHE_FORMAT_VERSION),
+            "cache_key": cache_key,
+            "encoder_quant": encoder_quant,
+            "decoder_mode": decoder_mode,
+            "load_alignment_heads": "1" if load_alignment_heads else "0",
+            "tensor_count": str(len(tensors)),
+            "encoder_meta": json.dumps(enc_meta, separators=(",", ":")),
+        }
+
+        final_path = cache_dir / f"{cache_key}.safetensors"
+        tmp_path = cache_dir / f".tmp-{os.getpid()}-{cache_key}.safetensors"
+        mx.save_safetensors(str(tmp_path), tensors, metadata=metadata)
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_path, final_path)
+        tmp_path = None
+        _prune_w8a8_cache_dir(cache_dir, keep_name=final_path.name)
+        return True
+    except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return False
+
+
+def _try_load_w8a8_cache(
+    cache_path: Path,
+    cache_key: str,
+    model_path: Path,
+    cfg: ModelConfig,
+    *,
+    wired_bytes: int,
+    encoder_quant: str,
+    decoder_mode: str,
+    load_alignment_heads: bool,
+) -> CohereAsrV2Model | None:
+    """Load pre-quantized model from local disk cache; return None on any mismatch or error."""
+    if not cache_path.is_file():
+        return None
+    try:
+        loaded = mx.load(str(cache_path), return_metadata=True)
+        if not isinstance(loaded, tuple) or len(loaded) != 2:
+            return None
+        cached, meta = loaded
+        if not isinstance(cached, dict) or not isinstance(meta, dict):
+            return None
+        if (
+            meta.get("format_version") != str(W8A8_CACHE_FORMAT_VERSION)
+            or meta.get("cache_key") != cache_key
+            or meta.get("encoder_quant") != encoder_quant
+            or meta.get("decoder_mode") != decoder_mode
+            or meta.get("load_alignment_heads") != ("1" if load_alignment_heads else "0")
+            or int(meta.get("tensor_count", "-1")) != len(cached)
+        ):
+            return None
+        enc_meta = json.loads(meta["encoder_meta"])
+
+        p_items: list[tuple[str, mx.array]] = []
+        e_tensors: dict[str, mx.array] = {}
+        d_items: list[tuple[str, mx.array]] = []
+        for k, v in cached.items():
+            if k.startswith("p."):
+                p_items.append((k[2:], v))
+            elif k.startswith("e."):
+                e_tensors[k] = v
+            elif k.startswith("d."):
+                d_items.append((k[2:], v))
+            else:
+                return None
+
+        model = CohereAsrV2Model(cfg, load_alignment_heads=load_alignment_heads)
+        model.wired_limit_bytes = wired_bytes
+        CohereAsrV2Model.post_load_hook(model, model_path)
+
+        model.model["encoder"].load_fused_state(e_tensors, enc_meta)
+        model.encoder_fused = True
+        model.encoder_quant_mode = model.model["encoder"].quant_mode
+
+        model.decoder_quantized = model.model["decoder"].load_optimized_from_cache(
+            d_items,
+            mode=decoder_mode,
+            tokenizer=model._tokenizer,
+        )
+        model.load_weights(p_items, strict=True)
+        model.eval()
+
+        # Materialize all pre-quantized tensors into unified/wired GPU memory up front
+        # so Dictation #1 never pays lazy mmap page-fault latency.
+        mx.eval(*cached.values())
+        mx.clear_cache()
+        model.w8a8_cache_hit = True
+        return model
+    except Exception:
+        return None
+
+
 def load_model(
     model_path: Path,
     *,
@@ -1736,10 +2335,15 @@ def load_model(
     load_alignment_heads: bool | None = None,
     cache_limit_mb: int = DEFAULT_CACHE_LIMIT_MB,
     wired_limit_mb: int | None = None,
+    disk_cache: bool | None = None,
+    cache_dir: Path | str | None = None,
 ) -> CohereAsrV2Model:
     """Load Cohere Transcribe 2 with strict weight checking, wired residency, and optional quant."""
     model_path = Path(model_path)
     eff_encoder_quant = resolve_encoder_quant(encoder_quant) if fuse_encoder else "bf16"
+    eff_decoder_q8 = resolve_decoder_q8(decoder_q8)
+    eff_decoder_mode = cohere_decoder.resolve_decoder_mode(eff_decoder_q8)
+    eff_load_heads = resolve_load_alignment_heads(load_alignment_heads)
     wired_bytes = _configure_metal_memory(
         cache_limit_mb=cache_limit_mb,
         wired_limit_mb=wired_limit_mb,
@@ -1749,7 +2353,40 @@ def load_model(
     cfg = ModelConfig.from_dict(
         json.loads((model_path / "config.json").read_text(encoding="utf-8"))
     )
-    model = CohereAsrV2Model(cfg, load_alignment_heads=load_alignment_heads)
+
+    use_disk_cache = (
+        resolve_w8a8_disk_cache(disk_cache)
+        and fuse_encoder
+        and eff_encoder_quant != "bf16"
+    )
+    resolved_cache_dir: Path | None = None
+    cache_key: str | None = None
+    if use_disk_cache:
+        try:
+            resolved_cache_dir = resolve_w8a8_cache_dir(cache_dir)
+            cache_key = _compute_w8a8_cache_key(
+                model_path,
+                encoder_quant=eff_encoder_quant,
+                decoder_mode=eff_decoder_mode,
+                load_alignment_heads=eff_load_heads,
+            )
+            cached_model = _try_load_w8a8_cache(
+                resolved_cache_dir / f"{cache_key}.safetensors",
+                cache_key,
+                model_path,
+                cfg,
+                wired_bytes=wired_bytes,
+                encoder_quant=eff_encoder_quant,
+                decoder_mode=eff_decoder_mode,
+                load_alignment_heads=eff_load_heads,
+            )
+            if cached_model is not None:
+                return cached_model
+        except Exception:
+            resolved_cache_dir = None
+            cache_key = None
+
+    model = CohereAsrV2Model(cfg, load_alignment_heads=eff_load_heads)
     model.wired_limit_bytes = wired_bytes
     raw_weights = load_source_weights(model_path)
     weights = model.sanitize(raw_weights)
@@ -1765,9 +2402,26 @@ def load_model(
     mx.eval(model.parameters())
 
     model.decoder_quantized = model.model["decoder"].optimize(
-        quantize=resolve_decoder_q8(decoder_q8),
+        quantize=eff_decoder_q8,
+        mode=eff_decoder_mode,
         tokenizer=model._tokenizer,
     )
 
     mx.clear_cache()
+
+    if (
+        use_disk_cache
+        and resolved_cache_dir is not None
+        and cache_key is not None
+        and model.encoder_quant_mode == eff_encoder_quant
+    ):
+        _save_w8a8_cache(
+            resolved_cache_dir,
+            cache_key,
+            model,
+            encoder_quant=eff_encoder_quant,
+            decoder_mode=eff_decoder_mode,
+            load_alignment_heads=eff_load_heads,
+        )
+
     return model

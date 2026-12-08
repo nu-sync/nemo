@@ -975,6 +975,50 @@ class ServerGcAndProtocolZeroCopyTests(unittest.TestCase):
                 self.assertGreaterEqual(rcv, server.UDS_SOCKET_BUF_BYTES)
                 self.assertGreaterEqual(snd, server.UDS_SOCKET_BUF_BYTES)
 
+    @unittest.skipUnless(HAS_MLX_DEPS, "requires mlx/numpy nemo-engine environment")
+    def test_encode_pipelined_passes_sync_false_for_cohere_model_and_keeps_mock_compat(self):
+        assert cs is not None and np is not None
+        fake = _FakeModel()
+        rt = _make_mock_runtime(fake)
+        audio = np.zeros(1600, dtype=np.float32)
+
+        # Fake model without `sync` kwarg keeps working.
+        mem, val = rt._encode_pipelined(audio, check=None, sync_stride=None)
+        self.assertEqual(len(fake.encode_calls), 1)
+        self.assertIsNotNone(mem)
+        self.assertEqual(val, len(audio))
+
+        # Real CohereAsrV2Model subclass receives `sync=False`.
+        observed: list[dict] = []
+
+        class _RealLikeModel(cs.cohere_v2.CohereAsrV2Model):
+            def __init__(self):
+                pass
+
+            def encode(self, audio_16k, *, check=None, sync_stride=None, sync=True):
+                observed.append({"check": check, "sync_stride": sync_stride, "sync": sync})
+                return "mem", None
+
+        rt.model = _RealLikeModel()
+        mem2, val2 = rt._encode_pipelined(audio, check=None, sync_stride=4)
+        self.assertEqual((mem2, val2), ("mem", None))
+        # Preemptible preview (`check is not None`) must keep default `sync=True`.
+        sentinel_check = lambda *_a, **_kw: None
+        mem3, val3 = rt._encode_pipelined(audio, check=sentinel_check, sync_stride=4)
+        self.assertEqual((mem3, val3), ("mem", None))
+        # Explicit `NEMO_COHERE_STOP_PIPELINE=0` disables `sync=False` on Stop.
+        with mock.patch.dict(os.environ, {"NEMO_COHERE_STOP_PIPELINE": "0"}, clear=False):
+            mem4, val4 = rt._encode_pipelined(audio, check=None, sync_stride=4)
+            self.assertEqual((mem4, val4), ("mem", None))
+        self.assertEqual(
+            observed,
+            [
+                {"check": None, "sync_stride": 4, "sync": False},
+                {"check": sentinel_check, "sync_stride": 4, "sync": True},
+                {"check": None, "sync_stride": 4, "sync": True},
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
