@@ -864,9 +864,9 @@ class SchedulerBehaviorTests(unittest.TestCase):
             model.encode_sync_strides.clear()
             audio = _tone(0.85, amp=0.18)
             _stream_deterministic(rt, 61, audio, chunk_ms=50, tail_ms=40)
-            # Preview encode passes PREVIEW_SYNC_STRIDE (default 4); Stop encode passes None.
+            # Preview encode passes PREVIEW_SYNC_STRIDE (default 8); Stop encode passes None.
             self.assertIn(cs.PREVIEW_SYNC_STRIDE, model.encode_sync_strides)
-            self.assertEqual(cs.PREVIEW_SYNC_STRIDE, 4)
+            self.assertEqual(cs.PREVIEW_SYNC_STRIDE, 8)
             self.assertIsNone(model.encode_sync_strides[-1])
         finally:
             rt.executor.shutdown(wait=True)

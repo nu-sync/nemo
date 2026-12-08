@@ -589,6 +589,36 @@ class FeedForward(nn.Module):
         out_shape_prefix: tuple[int, ...] | None = None,
     ) -> mx.array:
         if self._nax_quant:
+            if (
+                self._q_act_i8
+                and self._q_bits == 8
+                and self._q_group_size == 0
+                and x_scale is not None
+                and out_shape_prefix is not None
+                and x_norm.shape[0] >= 97
+                and (self._q_gu_w.shape[0] & 63) == 0
+                and cohere_kernels.kernel_opt_enabled()
+            ):
+                hq, hs = cohere_kernels.nax_quant_swiglu_to_i8(
+                    x_norm,
+                    self._q_gu_w,
+                    self._q_gu_s,
+                    self._gate_up_b,
+                    x_scale=x_scale,
+                )
+                return cohere_kernels.nax_quant_linear(
+                    hq,
+                    self._q_dn_w,
+                    self._q_dn_s,
+                    bits=8,
+                    group_size=0,
+                    act_i8=True,
+                    x_scale=hs,
+                    out_shape_prefix=out_shape_prefix,
+                    bias=self._q_dn_b,
+                    residual=residual,
+                    residual_scale=residual_scale,
+                )
             h = cohere_kernels.nax_quant_swiglu(
                 x_norm,
                 self._q_gu_w,
@@ -855,7 +885,17 @@ class Attention(nn.Module):
                 )
                 q = self.rope(q, offset=rope_offset)
                 k = self.rope(k, offset=rope_offset)
-            y = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask)
+            y = (
+                cohere_kernels.nax_flash_attention_dh160(
+                    q, k, v, scale=self.scale, use_metal=use_metal
+                )
+                if mask is None and self.head_dim == 160
+                else None
+            )
+            if y is None:
+                y = mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=self.scale, mask=mask
+                )
             if self._nax_quant:
                 direct = cohere_kernels.nax_quant_o_proj_from_heads(
                     y,

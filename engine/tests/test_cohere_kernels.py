@@ -680,6 +680,114 @@ class CohereKernelUnitTests(unittest.TestCase):
                     diff = float(mx.max(mx.abs(ref.astype(mx.float32) - got.astype(mx.float32))))
                     self.assertLessEqual(diff, 0.02, f"o_proj_sk b={bits} h={heads} t={t} diff={diff}")
 
+    def test_fused_swiglu_quant_i8_and_split_path_parity(self):
+        assert mx is not None and cohere_kernels is not None
+        if not cohere_kernels.has_nax_support():
+            self.skipTest("requires Apple M5+ NAX support")
+        mx.random.seed(53)
+
+        # Test empty + both zero-divergence (3840) and general (512) intermediate widths.
+        q0, s0 = cohere_kernels.fused_swiglu_quant_i8(mx.zeros((0, 7680), dtype=mx.bfloat16))
+        self.assertEqual(q0.shape, (0, 3840))
+        self.assertEqual(s0.shape, (0,))
+
+        for m in (1, 17, 193, 250):
+            for inter in (512, 3840):
+                gu = (mx.random.normal((m, 2 * inter)) * 1.5).astype(mx.bfloat16)
+                mx.eval(gu)
+                q_fused, s_fused = cohere_kernels.fused_swiglu_quant_i8(gu)
+                g = gu[:, :inter].astype(mx.float32)
+                u = gu[:, inter:].astype(mx.float32)
+                h_ref = ((g / (1.0 + mx.exp(-g))) * u).astype(mx.bfloat16)
+                q_ref, s_ref = cohere_kernels.quantize_activations_row_i8(h_ref)
+                mx.eval(q_fused, s_fused, q_ref, s_ref)
+                # Dequantized values must match within 1 quant step (tiny exp rounding only).
+                deq_fused = q_fused.astype(mx.float32) * s_fused[:, None]
+                deq_ref = q_ref.astype(mx.float32) * s_ref[:, None]
+                mx.eval(deq_fused, deq_ref)
+                self.assertLessEqual(float(mx.max(mx.abs(deq_fused - deq_ref))), 0.05)
+
+        # End-to-end parity of `nax_quant_swiglu_to_i8` vs `nax_quant_swiglu + quant_row_i8`.
+        w_gu = (mx.random.normal((7680, 1280)) * 0.03).astype(mx.bfloat16)
+        b_gu = (mx.random.normal((7680,)) * 0.02).astype(mx.bfloat16)
+        q_gu, s_gu = cohere_kernels.quantize_sym_int8_per_channel(w_gu)
+        x = mx.random.normal((193, 1280)).astype(mx.bfloat16)
+        xq, xs = cohere_kernels.quantize_activations_row_i8(x)
+        mx.eval(q_gu, s_gu, b_gu, xq, xs)
+
+        hq_split, hs_split = cohere_kernels.nax_quant_swiglu_to_i8(
+            xq, q_gu, s_gu, b_gu, x_scale=xs
+        )
+        h_ref = cohere_kernels.nax_quant_swiglu(
+            xq, q_gu, s_gu, b_gu, bits=8, act_i8=True, x_scale=xs, out_shape_prefix=(1, 193)
+        )
+        hq_ref, hs_ref = cohere_kernels.quantize_activations_row_i8(h_ref.reshape(193, 3840))
+        mx.eval(hq_split, hs_split, hq_ref, hs_ref)
+        deq_split = hq_split.astype(mx.float32) * hs_split[:, None]
+        deq_ref = hq_ref.astype(mx.float32) * hs_ref[:, None]
+        mx.eval(deq_split, deq_ref)
+        self.assertLessEqual(float(mx.max(mx.abs(deq_split - deq_ref))), 0.05)
+
+    def test_nax_flash_attention_dh160_parity(self):
+        assert mx is not None and cohere_kernels is not None
+        if not cohere_kernels.has_nax_support():
+            self.skipTest("requires Apple M5+ NAX support")
+        mx.random.seed(61)
+        scale = 160.0**-0.5
+
+        # Empty T=0 and fallback checks.
+        q0 = mx.zeros((1, 8, 0, 160), dtype=mx.bfloat16)
+        y0 = cohere_kernels.nax_flash_attention_dh160(q0, q0, q0, scale=scale)
+        self.assertIsNotNone(y0)
+        assert y0 is not None
+        self.assertEqual(y0.shape, (1, 8, 0, 160))
+
+        q128 = mx.zeros((1, 8, 16, 128), dtype=mx.bfloat16)
+        self.assertIsNone(
+            cohere_kernels.nax_flash_attention_dh160(q128, q128, q128, scale=128.0**-0.5)
+        )
+        q16 = mx.zeros((1, 8, 16, 160), dtype=mx.bfloat16)
+        self.assertIsNone(
+            cohere_kernels.nax_flash_attention_dh160(
+                q16, q16, q16, scale=scale, use_metal=False
+            )
+        )
+        with mock.patch.dict(os.environ, {"NEMO_COHERE_KERNEL_OPT": "0"}):
+            self.assertIsNone(
+                cohere_kernels.nax_flash_attention_dh160(q16, q16, q16, scale=scale)
+            )
+
+        # Cover all 4 dispatch tiers (<=64, 65..128, 129..256, >256) and B=2.
+        for b, t in (
+            (1, 1),
+            (1, 15),
+            (1, 16),
+            (1, 38),
+            (1, 64),
+            (1, 65),
+            (1, 125),
+            (1, 128),
+            (1, 129),
+            (1, 188),
+            (1, 256),
+            (1, 257),
+            (1, 300),
+            (2, 37),
+        ):
+            q = mx.random.normal((b, 8, t, 160)).astype(mx.bfloat16)
+            k = mx.random.normal((b, 8, t, 160)).astype(mx.bfloat16)
+            v = mx.random.normal((b, 8, t, 160)).astype(mx.bfloat16)
+            got = cohere_kernels.nax_flash_attention_dh160(q, k, v, scale=scale)
+            self.assertIsNotNone(got)
+            assert got is not None
+            qf, kf, vf = q.astype(mx.float32), k.astype(mx.float32), v.astype(mx.float32)
+            ref = (mx.softmax((qf @ kf.swapaxes(-1, -2)) * scale, axis=-1) @ vf).astype(
+                mx.bfloat16
+            )
+            mx.eval(got, ref)
+            diff = float(mx.max(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32))))
+            self.assertLessEqual(diff, 0.016, f"flash_dh160 b={b} t={t} diff={diff}")
+
 
 if __name__ == "__main__":
     unittest.main()

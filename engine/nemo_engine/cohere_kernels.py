@@ -961,6 +961,7 @@ def _get_hw_linear_kernel(
     has_bias: bool,
     has_res: bool,
     res_half: bool,
+    sync_k_loop: bool = True,
 ):
     a_t = "int8_t" if act_i8 else "bfloat"
     b_t = "metal::int4b_format" if bits == 4 else "int8_t"
@@ -1016,7 +1017,7 @@ def _get_hw_linear_kernel(
 
     sync_k = (
         "    if ((it & 3) == 0) threadgroup_barrier(mem_flags::mem_none);"
-        if (sm > 1 or ks > 1)
+        if (sync_k_loop and (sm > 1 or ks > 1))
         else ""
     )
     if ks == 1:
@@ -1126,6 +1127,7 @@ if (full_m) {{
         name=(
             f"cohere_nax_lin_b{bits}_a{int(act_i8)}_m{tsm}_n{tsn}_bk{bk}_"
             f"sm{sm}_k{ks}_s{n_sgs}_bi{int(has_bias)}_r{int(has_res)}_h{int(res_half)}"
+            f"_sy{int(sync_k_loop)}"
         ),
         input_names=inps,
         output_names=["Y"],
@@ -2106,9 +2108,12 @@ def _select_dynk_splitk_linear(
 def _select_dynk_tile(m: int, n: int) -> tuple[int, int, int, int, bool]:
     """Select tuned `(TSM, TSN, SM, SN, use_coop)` for one-shot `dynamic_extent` K NAX.
 
-    Uses cooperative 64x32 (`execution_simdgroups<4>`) so `tiles_n = N/32 >= 40` keeps
-    all 40 M5 Max cores saturated even on `N = 1280` projections streaming cold DRAM weights.
+    Uses cooperative `64x64` (`execution_simdgroups<4>`) on long clips (`M >= 193`) with
+    large `N >= 3840` (`N % 64 == 0`) for 2x higher `A`-tile reuse while keeping
+    `>= 240` threadgroups across 40 M5 Max cores; uses `64x32` otherwise.
     """
+    if kernel_opt_enabled() and m >= 193 and n >= 3840 and (n & 63) == 0:
+        return (64, 64, 2, 2, True)
     return (64, 32, 2, 2, True)
 
 
@@ -2235,8 +2240,22 @@ def nax_quant_linear(
         else:
             # Split-K (`M <= 96`) or cooperative `64x32` (`BK=128`) for cold-DRAM bandwidth saturation.
             tsm, tsn, bk, sm, ks, n_sgs = _select_linear_tile(m, k, n, group_size=0)
+            use_fast_lin = kernel_opt_enabled()
+            if use_fast_lin and bk == 64 and (k % (128 * ks) == 0):
+                bk = 128
             kern = _get_hw_linear_kernel(
-                bits, act_i8, tsm, tsn, bk, sm, ks, n_sgs, has_bias, has_res, res_half
+                bits,
+                act_i8,
+                tsm,
+                tsn,
+                bk,
+                sm,
+                ks,
+                n_sgs,
+                has_bias,
+                has_res,
+                res_half,
+                sync_k_loop=not use_fast_lin,
             )
             bm = tsm * sm
             bn = tsn
@@ -2360,6 +2379,142 @@ def nax_quant_swiglu(
         output_dtypes=[mx.bfloat16],
     )[0]
     return out2.reshape(*prefix, n_out)
+
+
+@lru_cache(maxsize=16)
+def _get_fused_swiglu_quant_i8_kernel(inter: int):
+    """Single-pass vectorized `silu(gate) * up` + per-row dynamic symmetric INT8 quantization.
+
+    Reads `[M, 2 * inter]` BF16 (`gate` in first `inter` cols, `up` in second `inter` cols)
+    once into registers, computes exact BF16-rounded SwiGLU + rowwise absmax, and writes
+    `[M, inter]` INT8 + `[M]` float32 scales directly for `down_proj`.
+    """
+    i4 = inter // 4
+    # Exact 6-simdgroup divisor (192 threads, 5 bfloat4/thr, 0 branch divergence) for inter=3840.
+    n_sgs = 6 if (i4 % 192 == 0) else 8
+    tg = n_sgs * 32
+    iters4 = (i4 + tg - 1) // tg
+    exact_div = (i4 % tg) == 0
+    g_open = "" if exact_div else "if (idx < I4) {"
+    g_close = "" if exact_div else "}"
+    sg_max_expr = "sg_max[0]"
+    for idx_sg in range(1, n_sgs):
+        sg_max_expr = f"max({sg_max_expr}, sg_max[{idx_sg}])"
+    source = f"""
+constexpr int I = {inter};
+constexpr int I4 = {i4};
+constexpr int TG = {tg};
+constexpr int ITERS4 = {iters4};
+
+const int row = threadgroup_position_in_grid.x;
+const int tid = thread_position_in_threadgroup.x;
+const int lane = thread_index_in_simdgroup;
+const int sg = simdgroup_index_in_threadgroup;
+
+const device bfloat4* gr4 = reinterpret_cast<const device bfloat4*>(GU + int64_t(row) * (2 * I));
+const device bfloat4* ur4 = reinterpret_cast<const device bfloat4*>(GU + int64_t(row) * (2 * I) + I);
+device char4* qr4 = reinterpret_cast<device char4*>(Q + int64_t(row) * I);
+
+float4 vals[ITERS4];
+float local_max = 0.0f;
+#pragma unroll
+for (int j = 0; j < ITERS4; ++j) {{
+    int idx = tid + j * TG;
+    {g_open}
+        float4 g = float4(gr4[idx]);
+        float4 u = float4(ur4[idx]);
+        float4 s = float4(static_cast<bfloat4>((g / (1.0f + metal::exp(-g))) * u));
+        vals[j] = s;
+        float4 av = fabs(s);
+        local_max = max(local_max, max(max(av.x, av.y), max(av.z, av.w)));
+    {g_close}
+}}
+local_max = simd_max(local_max);
+threadgroup float sg_max[{n_sgs}];
+if (lane == 0) sg_max[sg] = local_max;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float rmax = {sg_max_expr};
+float sc = max(rmax / 127.0f, 1e-8f);
+float inv_sc = 1.0f / sc;
+if (tid == 0) S[row] = sc;
+
+#pragma unroll
+for (int j = 0; j < ITERS4; ++j) {{
+    int idx = tid + j * TG;
+    {g_open}
+        float4 qf = clamp(rint(vals[j] * inv_sc), -127.0f, 127.0f);
+        qr4[idx] = char4(
+            static_cast<int8_t>(qf.x),
+            static_cast<int8_t>(qf.y),
+            static_cast<int8_t>(qf.z),
+            static_cast<int8_t>(qf.w)
+        );
+    {g_close}
+}}
+"""
+    return (
+        mx.fast.metal_kernel(
+            name=f"cohere_fused_swiglu_quant_i8_{inter}_sg{n_sgs}",
+            input_names=["GU"],
+            output_names=["Q", "S"],
+            source=source,
+        ),
+        tg,
+    )
+
+
+def fused_swiglu_quant_i8(gu: mx.array) -> tuple[mx.array, mx.array]:
+    """Compute `silu(gate) * up` and rowwise symmetric INT8 quantize in a single Metal pass."""
+    m, two_i = gu.shape
+    inter = two_i >> 1
+    if m == 0:
+        return mx.zeros((0, inter), dtype=mx.int8), mx.zeros((0,), dtype=mx.float32)
+    if (inter & 3) != 0:
+        g = gu[:, :inter].astype(mx.float32)
+        u = gu[:, inter:].astype(mx.float32)
+        h = ((g / (1.0 + mx.exp(-g))) * u).astype(mx.bfloat16)
+        return quantize_activations_row_i8(h)
+    kern, tg = _get_fused_swiglu_quant_i8_kernel(inter)
+    q, s = kern(
+        inputs=[gu],
+        grid=(m * tg, 1, 1),
+        threadgroup=(tg, 1, 1),
+        output_shapes=[(m, inter), (m,)],
+        output_dtypes=[mx.int8, mx.float32],
+    )
+    return q, s
+
+
+def nax_quant_swiglu_to_i8(
+    x_i8: mx.array,
+    q_gu: mx.array,
+    scale_gu: mx.array,
+    bias_gu: mx.array | None,
+    *,
+    x_scale: mx.array,
+) -> tuple[mx.array, mx.array]:
+    """Mid/long-audio (`M >= 97`) split `gate_up` cooperative 64x64 NAX linear + fused SwiGLU->INT8.
+
+    Halves register pressure vs dual-accumulator `dynk_swiglu` (`Dgate`+`Dup`) and eliminates
+    the separate `quantize_activations_row_i8` launch before `down_proj`.
+    """
+    m = x_i8.shape[0]
+    n_tot = q_gu.shape[0]
+    has_bias = bias_gu is not None
+    kern = _get_hw_dynk_linear_kernel(8, True, 64, 64, 2, 2, True, has_bias, False, False)
+    inps = [x_i8, q_gu, scale_gu, x_scale]
+    if has_bias:
+        inps.append(bias_gu)
+    tiles_m = (m + 63) // 64
+    tiles_n = n_tot // 64
+    gu = kern(
+        inputs=inps,
+        grid=(tiles_m * tiles_n * 128, 1, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(m, n_tot)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    return fused_swiglu_quant_i8(gu)
 
 
 @lru_cache(maxsize=64)
@@ -2696,3 +2851,393 @@ def nax_quant_o_proj_from_heads(
         output_dtypes=[mx.bfloat16],
     )[0]
     return out2.reshape(1, t, n)
+
+
+@lru_cache(maxsize=16)
+def _get_nax_flash_attn_dh160_kernel(
+    bq: int,
+    bk: int,
+    n_sgs: int,
+    single_pass: bool,
+    scale_bits: float,
+):
+    """Metal 4 NAX bidirectional FlashAttention for head_dim=160 (zero padding).
+
+    Eliminates MLX's silent 4-kernel unfused fallback on head_dim=160 (192 launches
+    + 48 `[1, 8, T, T]` score buffers per 48-layer encoder pass -> 48 fused NAX
+    launches with zero score buffers).
+    """
+    rows_per_sg = bq // n_sgs
+    bk_iters = bk // 32
+    scale_log2 = float(scale_bits) * 1.4426950408889634
+
+    if single_pass:
+        s_loads = "\n".join(
+            f"        float s{j} = ((lane + {j * 32}) < T) ? (S_tg[r * BK + lane + {j * 32}] * SCALE_LOG2) : -INFINITY;"
+            for j in range(bk_iters)
+        )
+        max_expr = "s0"
+        for j in range(1, bk_iters):
+            max_expr = f"max({max_expr}, s{j})"
+        p_comp = "\n".join(
+            f"        float p{j} = ((lane + {j * 32}) < T) ? metal::exp2(s{j} - rmax) : 0.0f;"
+            for j in range(bk_iters)
+        )
+        sum_expr = " + ".join(f"p{j}" for j in range(bk_iters))
+        p_stores = "\n".join(
+            f"        P_tg[r * BK + lane + {j * 32}] = static_cast<bfloat>(p{j} * inv_sum);"
+            for j in range(bk_iters)
+        )
+        p_zeros = "\n".join(
+            f"        P_tg[r * BK + lane + {j * 32}] = bfloat(0.0f);"
+            for j in range(bk_iters)
+        )
+        src = f"""
+constexpr int BQ = {bq};
+constexpr int BK = {bk};
+constexpr int N_SGS = {n_sgs};
+constexpr int ROWS_PER_SG = {rows_per_sg};
+constexpr float SCALE_LOG2 = {scale_log2!r}f;
+
+const int H = Q_shape[1];
+const int T = Q_shape[2];
+
+const int q_tile = threadgroup_position_in_grid.x;
+const int h = threadgroup_position_in_grid.y;
+const int b = threadgroup_position_in_grid.z;
+const int sg = simdgroup_index_in_threadgroup;
+const int lane = thread_index_in_simdgroup;
+
+const int q_off = q_tile * BQ;
+const int rows = min(BQ, T - q_off);
+const bool full_q = (rows == BQ);
+const int64_t head_base = (int64_t(b) * H + h) * T * 160;
+
+threadgroup float S_tg[BQ * BK];
+threadgroup bfloat P_tg[BQ * BK];
+
+using extents_t = metal::dextents<int32_t, 2>;
+using strides_t = metal::array<int32_t, 2>;
+using qk_t = metal::tensor<device bfloat, extents_t, metal::tensor_inline>;
+using tg_s_t = metal::tensor<threadgroup float, extents_t, metal::tensor_inline>;
+using a_p_t = metal::tensor<threadgroup bfloat, extents_t, metal::tensor_inline>;
+using b_v_t = metal::tensor<device bfloat, extents_t, metal::tensor_inline>;
+using out_t = metal::tensor<device bfloat, extents_t, metal::tensor_inline>;
+
+constexpr auto desc_qk = mpp::tensor_ops::matmul2d_descriptor(
+    BQ, BK, 160, false, true, true,
+    mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+mpp::tensor_ops::matmul2d<desc_qk, metal::execution_simdgroups<N_SGS>> op_qk;
+
+constexpr auto desc_pv = mpp::tensor_ops::matmul2d_descriptor(
+    BQ, 160, BK, false, false, true,
+    mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+mpp::tensor_ops::matmul2d<desc_pv, metal::execution_simdgroups<N_SGS>> op_pv;
+
+qk_t tQ((device bfloat*)(Q + head_base + int64_t(q_off) * 160), extents_t(160, rows), strides_t{{1, 160}});
+qk_t tK((device bfloat*)(K + head_base), extents_t(160, T), strides_t{{1, 160}});
+tg_s_t tS(S_tg, extents_t(BK, BQ), strides_t{{1, BK}});
+
+auto D_s = op_qk.template get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
+op_qk.run(tQ, tK, D_s);
+D_s.store(tS);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+const int r_start = sg * ROWS_PER_SG;
+const int r_end = r_start + ROWS_PER_SG;
+for (int r = r_start; r < r_end; ++r) {{
+    if (r < rows) {{
+{s_loads}
+        float rmax = simd_max({max_expr});
+{p_comp}
+        float inv_sum = 1.0f / simd_sum({sum_expr});
+{p_stores}
+    }} else {{
+{p_zeros}
+    }}
+}}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+a_p_t tP(P_tg, extents_t(BK, BQ), strides_t{{1, BK}});
+b_v_t tV((device bfloat*)(V + head_base), extents_t(160, T), strides_t{{1, 160}});
+auto D_o = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tV), float>();
+op_pv.run(tP, tV, D_o);
+auto Dout = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tV), bfloat>();
+#pragma unroll
+for (uint16_t i = 0; i < D_o.get_capacity(); ++i) Dout[i] = static_cast<bfloat>(D_o[i]);
+out_t tO((device bfloat*)(O + head_base + int64_t(q_off) * 160), extents_t(160, rows), strides_t{{1, 160}});
+if (full_q) {{
+    auto o_s = tO.template slice<160, BQ>(0, 0);
+    Dout.store(o_s);
+}} else {{
+    Dout.store(tO);
+}}
+"""
+    else:
+        s_loads = "\n".join(
+            f"            float s{j} = ((k_off + lane + {j * 32}) < T) ? (S_tg[r * BK + lane + {j * 32}] * SCALE_LOG2) : -INFINITY;"
+            for j in range(bk_iters)
+        )
+        max_expr = "s0"
+        for j in range(1, bk_iters):
+            max_expr = f"max({max_expr}, s{j})"
+        p_comp = "\n".join(
+            f"            float p{j} = ((k_off + lane + {j * 32}) < T) ? metal::exp2(s{j} - m_new) : 0.0f;"
+            for j in range(bk_iters)
+        )
+        sum_expr = " + ".join(f"p{j}" for j in range(bk_iters))
+        p_stores = "\n".join(
+            f"            P_tg[r * BK + lane + {j * 32}] = static_cast<bfloat>(p{j});"
+            for j in range(bk_iters)
+        )
+        p_zeros = "\n".join(
+            f"            P_tg[r * BK + lane + {j * 32}] = bfloat(0.0f);"
+            for j in range(bk_iters)
+        )
+        src = f"""
+constexpr int BQ = {bq};
+constexpr int BK = {bk};
+constexpr int N_SGS = {n_sgs};
+constexpr int ROWS_PER_SG = {rows_per_sg};
+constexpr float SCALE_LOG2 = {scale_log2!r}f;
+
+const int H = Q_shape[1];
+const int T = Q_shape[2];
+
+const int q_tile = threadgroup_position_in_grid.x;
+const int h = threadgroup_position_in_grid.y;
+const int b = threadgroup_position_in_grid.z;
+const int sg = simdgroup_index_in_threadgroup;
+const int lane = thread_index_in_simdgroup;
+const int tid = thread_position_in_threadgroup.x;
+
+const int q_off = q_tile * BQ;
+const int rows = min(BQ, T - q_off);
+const bool full_q = (rows == BQ);
+const int64_t head_base = (int64_t(b) * H + h) * T * 160;
+
+threadgroup float S_tg[BQ * BK];
+threadgroup bfloat P_tg[BQ * BK];
+threadgroup float m_tg[BQ];
+threadgroup float l_tg[BQ];
+threadgroup float alpha_tg[BQ];
+
+if (tid < BQ) {{
+    m_tg[tid] = -INFINITY;
+    l_tg[tid] = 0.0f;
+    alpha_tg[tid] = 0.0f;
+}}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+using extents_t = metal::dextents<int32_t, 2>;
+using strides_t = metal::array<int32_t, 2>;
+using qk_t = metal::tensor<device bfloat, extents_t, metal::tensor_inline>;
+using tg_s_t = metal::tensor<threadgroup float, extents_t, metal::tensor_inline>;
+using a_p_t = metal::tensor<threadgroup bfloat, extents_t, metal::tensor_inline>;
+using b_v_t = metal::tensor<device bfloat, extents_t, metal::tensor_inline>;
+using out_t = metal::tensor<device bfloat, extents_t, metal::tensor_inline>;
+
+constexpr auto desc_qk = mpp::tensor_ops::matmul2d_descriptor(
+    BQ, BK, 160, false, true, true,
+    mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+mpp::tensor_ops::matmul2d<desc_qk, metal::execution_simdgroups<N_SGS>> op_qk;
+
+constexpr auto desc_pv = mpp::tensor_ops::matmul2d_descriptor(
+    BQ, 160, BK, false, false, true,
+    mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+mpp::tensor_ops::matmul2d<desc_pv, metal::execution_simdgroups<N_SGS>> op_pv;
+
+qk_t tQ((device bfloat*)(Q + head_base + int64_t(q_off) * 160), extents_t(160, rows), strides_t{{1, 160}});
+tg_s_t tS(S_tg, extents_t(BK, BQ), strides_t{{1, BK}});
+a_p_t tP0(P_tg, extents_t(BK, BQ), strides_t{{1, BK}});
+b_v_t tV0((device bfloat*)(V + head_base), extents_t(160, min(BK, T)), strides_t{{1, 160}});
+auto O0 = op_pv.template get_destination_cooperative_tensor<decltype(tP0), decltype(tV0), float>();
+#pragma unroll
+for (uint16_t i = 0; i < O0.get_capacity(); ++i) O0[i] = 0.0f;
+
+const int r_start = sg * ROWS_PER_SG;
+const int r_end = r_start + ROWS_PER_SG;
+
+for (int k_off = 0; k_off < T; k_off += BK) {{
+    const int k_rows = min(BK, T - k_off);
+    qk_t tK((device bfloat*)(K + head_base + int64_t(k_off) * 160), extents_t(160, k_rows), strides_t{{1, 160}});
+    auto D_s = op_qk.template get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
+    if (full_q && k_rows == BK) {{
+        auto q_s = tQ.template slice<160, BQ>(0, 0);
+        auto k_s = tK.template slice<160, BK>(0, 0);
+        op_qk.run(q_s, k_s, D_s);
+    }} else {{
+        op_qk.run(tQ, tK, D_s);
+    }}
+    D_s.store(tS);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int r = r_start; r < r_end; ++r) {{
+        if (r < rows) {{
+{s_loads}
+            float rmax = simd_max({max_expr});
+            float m_old = m_tg[r];
+            float m_new = max(m_old, rmax);
+            float alpha = (k_off == 0) ? 0.0f : metal::exp2(m_old - m_new);
+{p_comp}
+            float rsum = simd_sum({sum_expr});
+            if (lane == 0) {{
+                m_tg[r] = m_new;
+                l_tg[r] = (k_off == 0) ? rsum : fma(l_tg[r], alpha, rsum);
+                alpha_tg[r] = alpha;
+            }}
+{p_stores}
+        }} else {{
+{p_zeros}
+        }}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (k_off > 0) {{
+        #pragma unroll
+        for (uint16_t i = 0; i < O0.get_capacity(); ++i) {{
+            auto idx = O0.get_multidimensional_index(i);
+            O0[i] *= alpha_tg[idx[1]];
+        }}
+    }}
+    b_v_t tV((device bfloat*)(V + head_base + int64_t(k_off) * 160), extents_t(160, k_rows), strides_t{{1, 160}});
+    if (k_rows == BK) {{
+        auto p_s = tP0.template slice<BK, BQ>(0, 0);
+        auto v_s = tV.template slice<160, BK>(0, 0);
+        op_pv.run(p_s, v_s, O0);
+    }} else {{
+        op_pv.run(tP0, tV, O0);
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}}
+
+if (tid < rows) {{
+    l_tg[tid] = 1.0f / l_tg[tid];
+}}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+auto Dout0 = op_pv.template get_destination_cooperative_tensor<decltype(tP0), decltype(tV0), bfloat>();
+#pragma unroll
+for (uint16_t i = 0; i < O0.get_capacity(); ++i) {{
+    auto idx = O0.get_multidimensional_index(i);
+    Dout0[i] = static_cast<bfloat>(O0[i] * l_tg[idx[1]]);
+}}
+out_t tO((device bfloat*)(O + head_base + int64_t(q_off) * 160), extents_t(160, rows), strides_t{{1, 160}});
+if (full_q) {{
+    auto o_s = tO.template slice<160, BQ>(0, 0);
+    Dout0.store(o_s);
+}} else {{
+    Dout0.store(tO);
+}}
+"""
+    return mx.fast.metal_kernel(
+        name=f"cohere_nax_flash_d160_q{bq}_k{bk}_s{n_sgs}_sp{int(single_pass)}",
+        input_names=["Q", "K", "V"],
+        output_names=["O"],
+        source=src,
+        header=_MPP_HEADER,
+    )
+
+
+def nax_flash_attention_dh160(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    *,
+    scale: float,
+    use_metal: bool | None = None,
+) -> mx.array | None:
+    """Fused M5 NAX bidirectional FlashAttention for `[B, H, T, 160]` BF16 inputs.
+
+    Returns None when Metal/NAX is unavailable, `kernel_opt_enabled()` is False, or
+    shapes/dtypes do not match the unmasked bidirectional `head_dim=160` fast path.
+    """
+    if not kernel_opt_enabled():
+        return None
+    if use_metal is False or not has_nax_support():
+        return None
+    if (
+        q.ndim != 4
+        or k.shape != q.shape
+        or v.shape != q.shape
+        or q.shape[3] != 160
+        or q.dtype != mx.bfloat16
+        or k.dtype != mx.bfloat16
+        or v.dtype != mx.bfloat16
+    ):
+        return None
+    b, h, t, dh = q.shape
+    if b == 0 or h == 0 or t == 0:
+        return mx.zeros_like(q)
+
+    if t <= 64:
+        bq, bk, n_sgs, single_pass = 16, 64, 2, True
+    elif t <= 128:
+        bq, bk, n_sgs, single_pass = 32, 128, 4, True
+    elif t <= 256:
+        bq, bk, n_sgs, single_pass = 16, 256, 4, True
+    else:
+        bq, bk, n_sgs, single_pass = 32, 128, 4, False
+
+    kern = _get_nax_flash_attn_dh160_kernel(bq, bk, n_sgs, single_pass, float(scale))
+    tiles_q = (t + bq - 1) // bq
+    thrs = n_sgs * 32
+    return kern(
+        inputs=[q, k, v],
+        grid=(tiles_q * thrs, h, b),
+        threadgroup=(thrs, 1, 1),
+        output_shapes=[(b, h, t, dh)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+
+
+def precompile_nax_encoder_kernels() -> None:
+    """Eagerly compile deferred NAX Metal pipelines on tiny dummy tensors during warmup.
+
+    Prevents first-use Metal JIT compilation spikes (+3–10 ms) when the first real
+    dictation crosses a sequence-length tier boundary (`T=65`, `T=97`, `T=129`, `T=257`).
+    """
+    if not (kernel_opt_enabled() and has_nax_support()):
+        return
+    scale = 160.0**-0.5
+    q = mx.zeros((1, 1, 1, 160), dtype=mx.bfloat16)
+    outs = []
+    for bq, bk, n_sgs, single_pass in (
+        (16, 64, 2, True),
+        (32, 128, 4, True),
+        (16, 256, 4, True),
+        (32, 128, 4, False),
+    ):
+        kern = _get_nax_flash_attn_dh160_kernel(bq, bk, n_sgs, single_pass, scale)
+        thrs = n_sgs * 32
+        outs.append(
+            kern(
+                inputs=[q, q, q],
+                grid=(thrs, 1, 1),
+                threadgroup=(thrs, 1, 1),
+                output_shapes=[(1, 1, 1, 160)],
+                output_dtypes=[mx.bfloat16],
+            )[0]
+        )
+    gu = mx.zeros((1, 7680), dtype=mx.bfloat16)
+    q_sw, s_sw = fused_swiglu_quant_i8(gu)
+    outs.extend((q_sw, s_sw))
+    # Precompile split gate_up (has_bias=True) and long-audio QKV (has_bias=False) 64x64 NAX kernels.
+    x_i8 = mx.zeros((1, 64), dtype=mx.int8)
+    w_i8 = mx.zeros((64, 64), dtype=mx.int8)
+    s_w = mx.ones((64,), dtype=mx.float32)
+    s_a = mx.ones((1,), dtype=mx.float32)
+    b_bf = mx.zeros((64,), dtype=mx.bfloat16)
+    for has_bias in (True, False):
+        lin_k = _get_hw_dynk_linear_kernel(8, True, 64, 64, 2, 2, True, has_bias, False, False)
+        inps = [x_i8, w_i8, s_w, s_a, b_bf] if has_bias else [x_i8, w_i8, s_w, s_a]
+        outs.append(
+            lin_k(
+                inputs=inps,
+                grid=(128, 1, 1),
+                threadgroup=(128, 1, 1),
+                output_shapes=[(1, 64)],
+                output_dtypes=[mx.bfloat16],
+            )[0]
+        )
+    mx.eval(*outs)
