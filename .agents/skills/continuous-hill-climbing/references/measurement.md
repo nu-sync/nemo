@@ -1,42 +1,53 @@
 # Choose a measurement that covers the change
 
+Use measurements matched to **Cohere Transcribe 2 (2B)** (`engine/` + Rust
+workspace) and the actual stage you changed.
+
 | Question | Starting point |
 | --- | --- |
-| Where does a live delay occur? | Match the installed identity to [telemetry](../../read-nemo-telemetry/SKILL.md). Trace one slow dictation and a nearby normal one from capture to delivery. |
-| Does a Nemo Fast change help? | Use [packaged paced replay](../../../../docs/nemo-fast.md#measure-the-right-interval). Compare two verified Fast builds. The small example also exercises a legacy engine and is only a smoke test. |
-| What about quality, longer speech and cost? | Adapt the [larger paired comparison](../../../../docs/nemo-fast.md#reproduce-the-projection-comparison) and [long recordings](../../../../docs/nemo-fast.md#paced-long-recordings). Match energy windows, power conditions, model state and workload. |
-| Did capture, cancellation or delivery improve? | Exercise the app state transitions and controlled failures. With explicit live authorization use [installed verification](../../verify-nemo/SKILL.md) and the [scratch editor](../../operate-nemo/SKILL.md#verify-stop-to-paste-in-a-scratch-editor). Keep pending checks visible. |
+| Where does a live delay occur? | Match `$HOME/Applications/Nemo.app/Contents/MacOS/nemo identity` to `uv run --no-project scripts/telemetry-report.py --by build`, `--tail`, and `--previews` ([read-nemo-telemetry](../../read-nemo-telemetry/SKILL.md)). Trace one slow dictation and a nearby normal one from capture to delivery. |
+| Does an engine or daemon change pass correctness + fast screen? | Run `.agents/skills/use-mbx/scripts/xtask check --require-mlx` (Rust workspace + locked MLX `engine/tests`), then wrap `scripts/qualify-candidate.py --mode screen` with [while_idle.py](../scripts/while_idle.py) (`screen`, 60 s budget). |
+| Does a candidate qualify on latency, accuracy, RAM, and energy? | Wrap `scripts/qualify-candidate.py --mode full` with `while_idle.py checkpoint --reason qualification --seconds 900` (host guardrails + paired ABBA `stop-workload` `n=24` normal & abrupt 50 ms + LibriSpeech-150 `n=150` + peak `phys_footprint` + SoC GPU+DRAM Joules). |
+| Did capture, cancellation, or delivery improve? | Exercise the Rust app state transitions and controlled failure tests (`xtask check --require-mlx`). With explicit live authorization use [verify-nemo](../../verify-nemo/SKILL.md) and the [scratch editor](../../operate-nemo/SKILL.md#verify-stop-to-paste-in-a-scratch-editor). Keep pending live checks visible. |
+| Is a newly installed `Nemo.app` healthy? | Use `.agents/skills/use-mbx/scripts/xtask install --verify-or-rollback` (runs `codesign`, build SHA, `sandbox: true`, `engine_loaded: true`, `model_ready: true`, `accessibility_ready: true`, `paste_ready: true`, `relaunch_required_for_paste: false`, and self-confined `nemo transcribe --json` exact match, rolling back automatically on failure). |
 
-The examples compare modes within a bundle. For a source change, run each
-packaged build separately on identical inputs and settings, with distinct
-output directories. Confirm both arms actually used Nemo Fast.
+## Keep comparisons honest
 
-Replay ends at formatted text. It cannot establish paste latency or visible
-insertion. For example, if the worker finishes early but dispatch is late,
-measure the handoff through the event loop and delivery thread. A faster
-decoder cannot explain that gap. If the request itself dominates, separate
-preview wait from final scoring before tuning either.
+- **Measure the actual interval.** Paced replay (`nemo-replay` inside
+  `scripts/qualify-candidate.py`) ends at formatted text; it does not establish
+  clipboard write, Cmd+V dispatch, or visible insertion. If the engine finishes
+  early (`encode_ms` + `score_ms` small) but live `stop_to_dispatch_ms` is late,
+  measure the event-loop and delivery handoff ([delivery latency](../../../../docs/delivery-latency.md))
+  rather than tuning inference.
+- **Separate stages inside Stop.** Distinguish `pending_ms` (waiting on a
+  running rolling preview), `encode_ms` (48-layer FastConformer), `score_ms`
+  (`verify_and_continue` + tail decode), and `delivery_ms`. Confirm `Decision`
+  counts (`speaker` fast-accept vs. `score`) in both arms.
+- **Verify identical controls.** Run control and candidate from separate
+  isolated worktrees/bundles with matching model files (`models/manifest.json`,
+  `cohere-transcribe-2`), settings (`clean_transcript`), audio inputs, and Stop
+  boundaries. Use original 48 kHz recordings once through capture resampling.
+  Re-measure uninstrumented timings after profiling.
+- **Protect accuracy beyond aggregate WER.** An unchanged aggregate WER can
+  still hide a changed name, number, punctuation mark, or dropped ending.
+  Always inspect exact raw and formatted match counts on both `stop-workload`
+  and LibriSpeech-150; any transcript diff (`>=1`) prevents `PASS_EXACT` and
+  routes to `PASS_NEEDS_REVIEW` (or `REJECT` if WER regresses past `+0.05 pp`).
+- **Keep tails, cold starts, and contention visible.** Report p50, p95, and p99
+  alongside sample counts, 95% confidence intervals, and repeat spread. Keep
+  cold starts and long (>20 s / >35 s chunk-split) clips identifiable. Serialize
+  GPU benchmarks on one Mac and treat `while_idle.py` exit `75`, budget exit
+  `124`, battery power, or thermal throttling as `INCONCLUSIVE`.
 
-Use original recorder inputs once through capture conversion. Verify the
-actual executable, bundled helper, model, route and settings in both arms.
-Check fallback counts. Compare uninstrumented timings after profiling.
-Keep cold and warm results identifiable in the overall distribution. Break out
-shorter and longer recordings. Report distinct clips and requests, sparse tails
-and repeat variation. An unchanged aggregate word error rate can hide a changed
-name, number or ending.
+## Related references
 
-## Specialized tools
-
-- [Inference profiling](../../optimize-nemo-inference/SKILL.md) covers Apple
-  Silicon costs. Check that a profiler exercises the selected engine.
-- [MLX Audio Stop benchmark](../../fast-benchmark-nemo/SKILL.md) and its
-  [ledger](../../fast-benchmark-nemo/references/ledger.md) apply to the older
-  helper. Its request timings cannot qualify Nemo Fast.
-- For explicit Rust/Metal port work, resume the [native checkpoint](../../../../docs/rust-metal-dec02-checkpoint.md).
-  Follow the [native qualification protocol](../../drive-mlx-rust-port/SKILL.md),
-  including calibrated screens, fixed controls, exactness and holdouts. Use the
-  [experiment clock](../../measure-experiment-cycle/SKILL.md) for native campaigns
-  or when comparing development throughput. Its GPU queue coordinates cooperating
-  benchmarks. The daily app can start recording independently.
-- See [benchmarking](../../../../docs/benchmarking.md) for corpus and harness
-  details. Preserve existing protocol-specific deadlines inside the session.
+- [Cohere Transcribe 2 architecture & benchmarks](../../../../docs/cohere-transcribe-2-prototype.md)
+  for current engine internals, tile buckets, and baseline numbers.
+- [Encoder windowing postmortem](../../../../docs/next-optimization-encoder-windowing.md)
+  for why approximate bidirectional windowing failed and which exact follow-ups
+  remain open.
+- [Inference profiling](../../optimize-nemo-inference/SKILL.md) for Apple
+  Silicon Metal/MLX profiling on the M5 Max reference laptop.
+- [Benchmarking guide](../../../../docs/benchmarking.md) and
+  [dictation spec](../../../../docs/dictation-spec.md#acceptance-checks-for-streaming-changes)
+  for corpus definitions, harness mechanics, and streaming acceptance cases.

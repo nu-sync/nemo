@@ -1,108 +1,204 @@
 ---
 name: continuous-hill-climbing
-description: Start or resume an autonomous Nemo performance session while the maintainer uses the app. Use live evidence to choose, implement and test improvements across capture, Nemo Fast, delivery, reliability and resource use. Keep improving the slow tail after the 50 ms goal holds.
+description: >-
+  Start or resume an autonomous Nemo performance session on the Cohere
+  Transcribe 2 streaming MLX engine. Supports safe local-only interactive runs
+  (default) and explicitly authorized overnight autopilot loops with automated
+  qualification and rollback-protected installs. Don't use for one-off log
+  reads (use read-nemo-telemetry) or live acoustic checks (use verify-nemo).
 ---
 
-# Improve Nemo while the maintainer keeps dictating
+# Continuous hill-climbing for Nemo
 
-Run the experiments yourself. A bare `$continuous-hill-climbing` resumes local
-work for up to one hour. Honor a requested duration, focus or stopping condition.
-For a timed session, keep choosing useful work while time remains. Reserve time
-for cleanup and handoff. For “overnight”, state the assumed local end time.
-A new invocation can pick up where this one ends.
+Improve Stop-to-paste latency, slow tails, reliability, memory, and energy on
+**Cohere Transcribe 2 (2B)** (`engine/` + Rust workspace) while keeping the
+daily `Nemo.app` safe and available.
 
-Read the [dictation spec](../../../docs/dictation-spec.md) and
-[performance mapping](../../../docs/performance-mapping.md). Follow the
-[repository approval rules](../../../AGENTS.md). The maintainer likes how Nemo
-works today. Preserve that experience.
+Read the [dictation spec](../../../docs/dictation-spec.md),
+[performance mapping](../../../docs/performance-mapping.md),
+[Cohere Transcribe 2 engine docs](../../../docs/cohere-transcribe-2-prototype.md),
+and [repository approval rules](../../../AGENTS.md).
 
-## Find what matters now
+## Modes: Interactive vs. Overnight Autopilot
 
-Read the last local handoff (below) and check which changes actually reached the
-installed app. Use [ordinary dictations](../read-nemo-telemetry/SKILL.md) and
-[performance history](../../../docs/performance.md) to choose the next question.
-Start with Nemo Fast and the whole interaction. Follow the evidence into any
-component. If field data is sparse, use isolated replay and label the uncertainty.
+| Aspect | Standard Interactive Mode (default) | Overnight Autopilot Mode (explicit opt-in) |
+| --- | --- | --- |
+| Trigger | Bare `$continuous-hill-climbing` or any timed local session | Explicit user authorization (e.g. `/goal` overnight while sleeping) granting commit, PR, squash-merge, and `--verify-or-rollback` install authority |
+| Duration | Up to 1 hour unless specified | Honored end time or duration (state assumed local end time for "overnight"); reserve final 15 min for cleanup and handoff |
+| On `PASS_EXACT` | Park locally for review; **never** commit, push, merge, or reinstall | Open PR, squash-merge to `main`, fast-forward `main`, run `xtask install --verify-or-rollback` |
+| On `PASS_NEEDS_REVIEW` | Park locally with diffs for review | Open a **Draft PR** with every differing transcript, changed default, or RAM/energy delta; **never** merge or install |
 
-- For 5–15 s recordings, track live Stop to automatic paste dispatch at p50,
-  p95 and p99, sample count and share over 50 ms. Separate builds, routes and
-  outcomes. Some logs count clipboard-only success as delivered. Say when
-  dispatch is uncertain. Inspect individual misses, including time between stages.
-- Work on unmet goals first. Once all three percentiles reliably meet 50 ms,
-  preserve them and reduce the frequency and severity of remaining delays.
-  Look beyond typical clips at abrupt endings, long speech, cold starts and retries.
-- Watch for lost words, duplicate delivery, failures, slow microphone opening
-  and slow return to ready. Consider energy during speech, peak memory and idle
-  cost. Choose by impact and frequency. Improve measurement when it would
-  change the decision.
+Never infer Overnight Autopilot permission from a bare invocation or a passing
+benchmark.
 
-## Keep the daily app available
+## The 5-stage monotonic ratchet loop
 
-Use a separate checkout or snapshot, build outputs, app bundle and data directory.
-Preserve uncommitted work when choosing the control. Set absolute `NEMO_APP_PATH`
-and `NEMO_DATA_DIR` for test processes only. Replay saved speech silently.
-Keep opted-in recordings and their results private. Leave the installed process,
-settings, microphone, speakers, focus, shortcuts and clipboard alone.
+```mermaid
+flowchart TD
+    S1["1. Observe & Rank: current.md, experiments.md, telemetry"] --> S2["2. Hypothesize & Implement: fresh worktree + subagent"]
+    S2 --> S3["3. Fast Screen (<60s): xtask check --require-mlx + qualify --mode screen"]
+    S3 -->|"REJECT / fail"| R1["Discard worktree, log REJECT"]
+    S3 -->|"INCONCLUSIVE / exit 75"| I1["Retry once if transient; else defer to CPU work"]
+    S3 -->|"Screen pass"| S4["4. Full Qualification (~15-20m): while_idle + qualify --mode full"]
+    S4 -->|"REJECT (exit 1)"| R2["Discard worktree, log REJECT"]
+    S4 -->|"INCONCLUSIVE (exit 2)"| I2["Retry once if transient; else defer"]
+    S4 -->|"PASS_NEEDS_REVIEW (exit 0)"| D1["Interactive: park locally / Autopilot: open Draft PR"]
+    S4 -->|"PASS_EXACT (exit 0)"| P1{"Mode?"}
+    P1 -->|"Interactive"| P2["Park locally for review"]
+    P1 -->|"Autopilot"| P3["PR (pr-body.sh) -> squash-merge -> ff main"]
+    P3 --> P4["xtask install --verify-or-rollback"]
+    P4 -->|"Health gate PASS"| S1
+    P4 -->|"Rollback triggered"| H1["Halt auto-install for night; park future winners as PRs"]
+    R1 --> S1
+    R2 --> S1
+    D1 --> S1
+```
 
-Use the [idle guard](scripts/while_idle.py) for competing benchmark work on the
-daily Mac. From the repo root, wrap the entire comparison, including cleanup.
+### Stage 1 — Observe & Rank
+1. Read `artifacts/performance/hill-climbing/current.md` and recent entries in
+   `experiments.md` (in the primary checkout: first line of `git worktree list`).
+2. Check installed identity and live dictations via
+   [read-nemo-telemetry](../read-nemo-telemetry/SKILL.md):
+   ```sh
+   "$HOME/Applications/Nemo.app/Contents/MacOS/nemo" identity
+   uv run --no-project scripts/telemetry-report.py --by build
+   ```
+3. Pick the highest-leverage untested hypothesis from the orthogonal backlog
+   (full details in [autopilot reference](references/autopilot.md)):
+   1. **Tail latency & dispatch** (`mx.compile`, Metal kernels, incremental cross-KV, exact dispatch cuts)
+   2. **Preview GPU energy & duty cycle**
+   3. **Cold start & `microphone_start_ms`**
+   4. **Memory & idle cost**
+   5. **Measurement & test fidelity**
+4. Never retry a `REJECT`ed idea from `experiments.md` without new evidence.
+   In particular, bidirectional cached-prefix encoder windowing was already
+   evaluated and `REJECT`ed on `d16fbbc` (see
+   [encoder windowing postmortem](../../../docs/next-optimization-encoder-windowing.md)).
+
+### Stage 2 — Hypothesize & Implement
+- Implement **one focused hypothesis** per fresh isolated `git worktree`
+  branched from current `main`, with its own build target (use
+  [mbx](../use-mbx/SKILL.md) locally when available) and temporary absolute
+  `NEMO_APP_PATH` and `NEMO_DATA_DIR` for test processes only.
+- On multi-hour sessions, delegate each hypothesis to a **fresh subagent or
+  worker** so coordinator context stays lean across the full run.
+
+### Stage 3 — Fast Screen (< 60 s)
+1. Run full Rust + locked MLX Python tests (Apple Silicon macOS):
+   ```sh
+   .agents/skills/use-mbx/scripts/xtask check --require-mlx
+   ```
+   (Use `cargo xtask check --require-mlx` if `mbx` is unavailable; `--skip-mlx`
+   exists only for non-Apple-Silicon hosts.)
+2. Run the idle-guarded screen via `scripts/qualify-candidate.py` (pass
+   `--skip-tests` when `xtask check --require-mlx` just ran so locked
+   `engine/tests` do not consume the 60 s screen budget):
+   ```sh
+   guard=.agents/skills/continuous-hill-climbing/scripts/while_idle.py
+   uv run --no-project "$guard" screen -- \
+     uv run --no-project scripts/qualify-candidate.py \
+       --control-dir <control-dir> --candidate-dir <candidate-dir> \
+       --mode screen --skip-tests --output <screen.json>
+   ```
+3. Kill losers immediately: remove the worktree and append `REJECT` to
+   `experiments.md`.
+
+### Stage 4 — Full Qualification (~15–20 min)
+Run the idle-guarded deterministic judge (`n=24` paired ABBA `stop-workload`
+normal ~7.5 min + abrupt 50 ms ~7.5 min + `n=150` LibriSpeech-150 ~2 min,
+peak RAM, SoC GPU+DRAM Joules, and host guardrails):
 
 ```sh
 guard=.agents/skills/continuous-hill-climbing/scripts/while_idle.py
-uv run --no-project "$guard" screen -- COMMAND ARGS...
-uv run --no-project "$guard" checkpoint --reason qualification --seconds 900 -- COMMAND ARGS...
+uv run --no-project "$guard" checkpoint --reason qualification --seconds 1800 -- \
+  uv run --no-project scripts/qualify-candidate.py \
+    --control-dir <control-dir> --candidate-dir <candidate-dir> \
+    --mode full --output <qualify.json> --markdown-out <qualify.md>
 ```
 
-Replace `scripts/frontier_budget.py` in existing examples with the guard. It
-invokes that supervisor itself. If a clean worktree lacks the skill, use the
-guard's absolute path in the primary checkout. An ordinary built candidate
-gets 60 seconds total across visits and retries. Budget longer qualification,
-regression diagnosis or promotion explicitly within the session. Treat timeout,
-overlap and interrupted trials as inconclusive. Repeat cleanly when feasible.
-Exit 75 from the guard invalidates the visit even if the inner command succeeded.
-Exit 124 means the budget expired. Use foreground commands that clean up on
-interruption. Verify separately grouped helpers retired before resuming.
-For a custom live data directory pass `--live-data-dir PATH` before the mode.
+Pass `--declared-default-change` whenever a default setting or mode changes.
+**Let `scripts/qualify-candidate.py` — never self-judgment — emit the verdict:**
 
-Polling can miss brief activity and the GPU and memory are shared. Check for
-overlap in the log, serialize heavy work and defer it under pressure. If live
-activity cannot be observed, work on analysis, tests or instrumentation instead.
+- `PASS_EXACT` (exit `0`): 100% raw & formatted transcript match on
+  `stop-workload` + LibriSpeech-150, 95% CI excludes zero on target metric,
+  zero regression at p50/p95/p99/RAM/Joules, all tests green.
+- `PASS_NEEDS_REVIEW` (exit `0`): wins without tail regression, but has `>=1`
+  transcript diff (`<= +0.05 pp` WER), changed default, `>+32 MiB` RAM, or
+  `>+3%` Joules.
+- `REJECT` (exit `1`): test failure, WER regression, or tail regression.
+- `INCONCLUSIVE` (exit `2`): battery power, thermal throttling, GPU contention,
+  idle-guard exit `75`, or noisy CI crossing zero.
 
-## Test an improvement and decide
+### Stage 5 — Ratchet & Ship (Autopilot) or Park
+- **Interactive Mode:** Keep qualified changes in their local worktree and
+  record evidence in `artifacts/performance/hill-climbing/`. Stop before commit,
+  PR, merge, or install.
+- **Overnight Autopilot Mode:**
+  - `PASS_EXACT` -> Commit cleanly, open a PR using the judge's `--markdown-out`
+    table verified by `pr-body.sh` (see [benchmarks](references/benchmarks.md) —
+    zero local paths or private recordings), squash-merge to `main`,
+    fast-forward local `main`, and install with automatic rollback protection:
+    ```sh
+    .agents/skills/use-mbx/scripts/xtask install --verify-or-rollback
+    ```
+    If a rollback triggers, **halt auto-installing for the rest of the night**,
+    park remaining `PASS_EXACT` winners as PRs, and record the incident in
+    `current.md`.
+  - `PASS_NEEDS_REVIEW` -> Open a **Draft PR** with every differing transcript,
+    changed default, or RAM/energy delta table for morning review. Do **not**
+    merge or install.
+  - `REJECT` -> Discard the worktree and log why in `experiments.md`.
+  - `INCONCLUSIVE` -> Retry once if transient (e.g. brief GPU contention or
+    exit `75`), otherwise defer and switch to CPU/analysis/test work.
 
-Pick a measurable hypothesis, predict the effect and run the cheapest useful
-comparison with an affected case and a regression check. Implement promising
-changes. Revisit the evidence after each decision and continue with the best
-remaining opportunity. Follow the [measurement guide](references/measurement.md) for the
-actual route. Keep the same model, recordings, Stop boundaries and settings
-unless a setting is the variable. Revisit rejected ideas only with new evidence.
+## Idle guard & hard guardrails
 
-Confirm gains against a matched control, including independent cases and both
-visit orders where timing matters. Check the combined candidate if stacking
-changes. Protect the median and both tails. A noisy or incomplete comparison
-stays provisional. Compare exact raw and formatted text on the frozen corpus,
-score word errors against human references and exercise affected spec cases.
-Any changed transcript needs the maintainer's decision.
+- Wrap every competing GPU benchmark with [while_idle.py](scripts/while_idle.py)
+  (pass `--live-data-dir PATH` before the mode if non-default). Exit `75`
+  invalidates the visit even if the inner command exited `0`; exit `124` means
+  the budget expired. Never touch the installed app, settings, microphone,
+  speakers, focus, shortcuts, or clipboard outside `xtask install --verify-or-rollback`.
+- **Time budget & wind-down:** Honor the requested duration/end time and
+  reserve the **final 15 minutes** to prune dead worktrees, retire subagents,
+  verify `main` is clean, and write the morning handoff in `current.md`.
+- **Circuit breakers:**
+  1. **Rollback halt:** Any install rollback stops auto-installing for the rest
+     of the session (keep ratcheting via PRs only).
+  2. **Battery or thermal throttling:** Pause GPU qualification and pivot to
+     CPU-only work (tests, telemetry analysis, instrumentation, code prep).
+  3. **Consecutive failures:** Stop looping after **3 consecutive failed
+     hypotheses** or when only blocked/uninformative work remains.
+  4. **Never** force-push, touch signing keys/keychain, or publish private
+     recordings, private transcripts, or local `/Users/...` paths.
 
-Keep qualified changes locally for review. Park decisions requiring approval
-and continue independent work. Never infer permission to commit, publish, merge,
-install or change the daily app from a successful test. Distinguish replay gains,
-authorized live checks and results actually observed on the installed build.
+## Persistent handoff (`artifacts/performance/hill-climbing/`)
 
-## Leave the next session a starting point
+Store all session state in `artifacts/performance/hill-climbing/` inside the
+primary checkout (outside version control):
 
-Use `artifacts/performance/hill-climbing/` in the primary checkout (first entry
-of `git worktree list`) across worktrees. Create it on first use. Keep private
-evidence there, outside version control.
+- Append every attempt to `experiments.md` (hypothesis, control/candidate SHAs,
+  commands, judge verdict & metrics, evidence paths).
+- Refresh `current.md` with installed vs. tested baselines, merged PRs, Draft
+  PRs awaiting review, any rollback incidents, and the strongest next question.
 
-- Append each decision to `experiments.md` as you go. Include the hypothesis,
-  control and candidate identities, commands, results, costs and evidence path.
-  Record advances, drops and inconclusive attempts. Preserve the reproducible
-  patch or working directory for pending candidates.
-- Refresh `current.md` with installed versus tested baselines, outstanding
-  checks, pending decisions and the strongest next question. Verify saved paths
-  on resume. Keep previous evidence when the baseline changes.
+## Example overnight invocation
 
-Stop early if only blocked or uninformative work remains. Retire only your own
-workers. Report what improved, what remains uncertain, where to resume and any
-decision needed. See the [reporting example](references/benchmarks.md).
+```text
+/goal Run $continuous-hill-climbing in Overnight Autopilot mode for 10 hours
+(until 08:00 local time) while I sleep. You are explicitly authorized to commit,
+open PRs, squash-merge PASS_EXACT winners to main, and run
+`.agents/skills/use-mbx/scripts/xtask install --verify-or-rollback` after each
+merged win. Open Draft PRs for PASS_NEEDS_REVIEW candidates without merging or
+installing. Reserve the final 15 minutes for cleanup and a morning handoff in
+artifacts/performance/hill-climbing/current.md.
+```
+
+## References
+
+- Read [autopilot runbook](references/autopilot.md) before starting an
+  Overnight Autopilot session (idea backlog, judge verdict matrix, rollback
+  health gates, subagent/worktree hygiene, and morning handoff format).
+- Read [measurement guide](references/measurement.md) when choosing what to
+  measure, diagnosing live telemetry vs. replay, or profiling Cohere Transcribe 2.
+- Read [benchmark PR format](references/benchmarks.md) before opening a PR or
+  Draft PR (`--markdown-out`, `pr-body.sh` checks, and required tables).

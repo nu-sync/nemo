@@ -1,4 +1,5 @@
 mod privacy;
+mod rollback;
 mod signing;
 mod upgrade;
 
@@ -23,7 +24,14 @@ struct Cli {
 #[derive(Subcommand)]
 enum Task {
     /// Run formatting, Clippy, Rust tests, and Python unit tests across the workspace.
-    Check,
+    Check {
+        /// Skip the locked MLX/Metal `engine/tests` pass (run only zero-dependency Python tests).
+        #[arg(long, conflicts_with = "require_mlx")]
+        skip_mlx: bool,
+        /// Fail if Apple Silicon or the offline locked MLX `engine/tests` environment is unavailable.
+        #[arg(long, conflicts_with = "skip_mlx")]
+        require_mlx: bool,
+    },
     /// Build the release executable (`nemo-daemon`).
     Build,
     /// Build a signed Nemo.app bundle without installing it.
@@ -39,6 +47,9 @@ enum Task {
         allow_permission_reset: bool,
         #[arg(long)]
         no_launch: bool,
+        /// Snapshot the existing app, run post-install health gates, and roll back automatically on failure.
+        #[arg(long, conflicts_with = "no_launch")]
+        verify_or_rollback: bool,
     },
     /// Fast-forward a clean main checkout, then build, install and check the running app.
     Upgrade {
@@ -87,7 +98,10 @@ fn execute() -> Result<()> {
     let root = workspace_root()?;
     env::set_current_dir(&root)?;
     match cli.command {
-        Task::Check => check(&root),
+        Task::Check {
+            skip_mlx,
+            require_mlx,
+        } => check(&root, MlxTestMode::from_flags(skip_mlx, require_mlx)),
         Task::Build => {
             let binary = timed("Build", || build_daemon(&root))?;
             println!("{}", binary.display());
@@ -109,9 +123,14 @@ fn execute() -> Result<()> {
             destination: requested,
             allow_permission_reset,
             no_launch,
+            verify_or_rollback,
         } => {
             let dest = destination(requested)?;
-            install_checkout(&root, dest, allow_permission_reset, !no_launch)
+            if verify_or_rollback {
+                rollback::install_with_verify_or_rollback(&root, dest, allow_permission_reset)
+            } else {
+                install_checkout(&root, dest, allow_permission_reset, !no_launch)
+            }
         }
         Task::Upgrade {
             allow_permission_reset,
@@ -292,7 +311,127 @@ fn built_executable_named(messages: &str, name: &str) -> Result<PathBuf> {
         .with_context(|| format!("Cargo did not report the {name} executable"))
 }
 
-fn check(_root: &Path) -> Result<()> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MlxTestMode {
+    Auto,
+    Skip,
+    Require,
+}
+
+impl MlxTestMode {
+    fn from_flags(skip_mlx: bool, require_mlx: bool) -> Self {
+        if skip_mlx {
+            Self::Skip
+        } else if require_mlx {
+            Self::Require
+        } else {
+            Self::Auto
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MlxTestOutcome {
+    Ran,
+    Skipped(String),
+}
+
+fn probe_locked_mlx_python(uv_bin: &Path, script: &Path) -> Result<PathBuf> {
+    let sync = Command::new(uv_bin)
+        .args(["sync", "--quiet", "--offline", "--locked", "--script"])
+        .arg(script)
+        .output()
+        .with_context(|| format!("Cannot start {}", uv_bin.display()))?;
+    ensure!(
+        sync.status.success(),
+        "uv sync --offline --locked --script {} failed ({}): {}",
+        script.display(),
+        sync.status,
+        String::from_utf8_lossy(&sync.stderr).trim()
+    );
+    let find = Command::new(uv_bin)
+        .args(["python", "find", "--script"])
+        .arg(script)
+        .output()
+        .with_context(|| format!("Cannot start {}", uv_bin.display()))?;
+    ensure!(
+        find.status.success(),
+        "uv python find --script {} failed ({}): {}",
+        script.display(),
+        find.status,
+        String::from_utf8_lossy(&find.stderr).trim()
+    );
+    let python = String::from_utf8(find.stdout)?.trim().to_owned();
+    ensure!(
+        !python.is_empty(),
+        "uv python find --script {} returned an empty path",
+        script.display()
+    );
+    Ok(PathBuf::from(python))
+}
+
+fn run_locked_mlx_engine_tests_with<FProbe, FRun>(
+    root: &Path,
+    mode: MlxTestMode,
+    is_apple_silicon_macos: bool,
+    probe: FProbe,
+    run_tests: FRun,
+) -> Result<MlxTestOutcome>
+where
+    FProbe: FnOnce(&Path) -> Result<PathBuf>,
+    FRun: FnOnce(&Path, &Path) -> Result<()>,
+{
+    if mode == MlxTestMode::Skip {
+        eprintln!("Skipping locked MLX engine/tests (--skip-mlx).");
+        return Ok(MlxTestOutcome::Skipped("skipped via --skip-mlx".into()));
+    }
+
+    if !is_apple_silicon_macos {
+        let reason = "locked MLX engine/tests require Apple Silicon macOS";
+        if mode == MlxTestMode::Require {
+            anyhow::bail!("{reason} (--require-mlx)");
+        }
+        eprintln!("Warning: skipping {reason}.");
+        return Ok(MlxTestOutcome::Skipped(reason.into()));
+    }
+
+    let script = root.join("engine/nemo-engine.py");
+    let python = match probe(&script) {
+        Ok(python) => python,
+        Err(err) => {
+            if mode == MlxTestMode::Require {
+                return Err(
+                    err.context("Locked MLX engine/tests environment unavailable (--require-mlx)")
+                );
+            }
+            let reason = format!("{err:#}");
+            eprintln!(
+                "Warning: skipping locked MLX engine/tests ({reason}). Pass --require-mlx to treat this as an error."
+            );
+            return Ok(MlxTestOutcome::Skipped(reason));
+        }
+    };
+
+    run_tests(&python, Path::new("engine/tests"))?;
+    Ok(MlxTestOutcome::Ran)
+}
+
+fn run_locked_mlx_engine_tests(root: &Path, mode: MlxTestMode) -> Result<MlxTestOutcome> {
+    run_locked_mlx_engine_tests_with(
+        root,
+        mode,
+        cfg!(all(target_os = "macos", target_arch = "aarch64")),
+        |script| probe_locked_mlx_python(Path::new("uv"), script),
+        |python, tests_dir| {
+            run(Command::new(python)
+                .args(["-B", "-m", "unittest", "discover", "-s"])
+                .arg(tests_dir)
+                .arg("-v"))
+        },
+    )
+}
+
+fn check(root: &Path, mlx_mode: MlxTestMode) -> Result<()> {
     let temporary = tempfile::tempdir()?;
     run(cargo().args(["fmt", "--all", "--check"]))?;
     run(Command::new("uv")
@@ -323,6 +462,7 @@ fn check(_root: &Path) -> Result<()> {
         "-s",
         "engine/tests",
     ]))?;
+    run_locked_mlx_engine_tests(root, mlx_mode)?;
     run(cargo().args([
         "clippy",
         "--workspace",
@@ -418,7 +558,7 @@ fn confirm_running(binary: &Path, app: &Path) -> Result<()> {
 }
 
 fn verify(root: &Path) -> Result<()> {
-    check(root)?;
+    check(root, MlxTestMode::Auto)?;
     let binary = timed("Build", || build_daemon(root))?;
     let temporary = tempfile::tempdir()?;
     let phrase = "The quick brown fox jumps over the lazy dog. This is a local speech recognition test on my laptop.";
@@ -597,5 +737,151 @@ mod tests {
         .unwrap_err();
         let message = format!("{error:#}");
         assert!(message.contains("brew install uv"), "{message}");
+    }
+
+    #[test]
+    fn check_and_install_cli_flags_parse_and_enforce_conflicts() {
+        let check_default = Cli::try_parse_from(["xtask", "check"]).unwrap();
+        assert!(matches!(
+            check_default.command,
+            Task::Check {
+                skip_mlx: false,
+                require_mlx: false,
+            }
+        ));
+
+        let check_skip = Cli::try_parse_from(["xtask", "check", "--skip-mlx"]).unwrap();
+        assert!(matches!(
+            check_skip.command,
+            Task::Check {
+                skip_mlx: true,
+                require_mlx: false,
+            }
+        ));
+
+        let check_require = Cli::try_parse_from(["xtask", "check", "--require-mlx"]).unwrap();
+        assert!(matches!(
+            check_require.command,
+            Task::Check {
+                skip_mlx: false,
+                require_mlx: true,
+            }
+        ));
+
+        assert!(Cli::try_parse_from(["xtask", "check", "--skip-mlx", "--require-mlx"]).is_err());
+
+        let install_default = Cli::try_parse_from(["xtask", "install"]).unwrap();
+        assert!(matches!(
+            install_default.command,
+            Task::Install {
+                destination: None,
+                allow_permission_reset: false,
+                no_launch: false,
+                verify_or_rollback: false,
+            }
+        ));
+
+        let install_rollback =
+            Cli::try_parse_from(["xtask", "install", "--verify-or-rollback"]).unwrap();
+        assert!(matches!(
+            install_rollback.command,
+            Task::Install {
+                destination: None,
+                allow_permission_reset: false,
+                no_launch: false,
+                verify_or_rollback: true,
+            }
+        ));
+
+        assert!(
+            Cli::try_parse_from(["xtask", "install", "--verify-or-rollback", "--no-launch"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn locked_mlx_engine_test_modes_handle_skip_auto_and_require() {
+        let root = Path::new("/tmp/repo");
+
+        // --skip-mlx never probes or runs tests.
+        let skipped = run_locked_mlx_engine_tests_with(
+            root,
+            MlxTestMode::Skip,
+            true,
+            |_| panic!("probe must not run under --skip-mlx"),
+            |_, _| panic!("tests must not run under --skip-mlx"),
+        )
+        .unwrap();
+        assert!(matches!(skipped, MlxTestOutcome::Skipped(_)));
+
+        // Non-Apple Silicon warns and skips in Auto mode, fails loudly under --require-mlx.
+        let auto_non_arm = run_locked_mlx_engine_tests_with(
+            root,
+            MlxTestMode::Auto,
+            false,
+            |_| panic!("probe must not run off Apple Silicon"),
+            |_, _| panic!("tests must not run off Apple Silicon"),
+        )
+        .unwrap();
+        assert!(matches!(auto_non_arm, MlxTestOutcome::Skipped(_)));
+        assert!(
+            run_locked_mlx_engine_tests_with(
+                root,
+                MlxTestMode::Require,
+                false,
+                |_| Ok(PathBuf::from("/fake/python")),
+                |_, _| Ok(()),
+            )
+            .is_err()
+        );
+
+        // Missing offline MLX venv warns and skips in Auto mode, fails loudly under --require-mlx.
+        let auto_no_cache = run_locked_mlx_engine_tests_with(
+            root,
+            MlxTestMode::Auto,
+            true,
+            |_| anyhow::bail!("offline cache empty"),
+            |_, _| panic!("tests must not run without locked python"),
+        )
+        .unwrap();
+        assert!(matches!(auto_no_cache, MlxTestOutcome::Skipped(_)));
+
+        let require_no_cache = run_locked_mlx_engine_tests_with(
+            root,
+            MlxTestMode::Require,
+            true,
+            |_| anyhow::bail!("offline cache empty"),
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(format!("{require_no_cache:#}").contains("--require-mlx"));
+
+        // Available locked MLX venv runs tests and propagates real test failures.
+        let ran = run_locked_mlx_engine_tests_with(
+            root,
+            MlxTestMode::Auto,
+            true,
+            |script| {
+                assert_eq!(script, root.join("engine/nemo-engine.py"));
+                Ok(PathBuf::from("/fake/mlx-python"))
+            },
+            |python, tests_dir| {
+                assert_eq!(python, Path::new("/fake/mlx-python"));
+                assert_eq!(tests_dir, Path::new("engine/tests"));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(ran, MlxTestOutcome::Ran);
+
+        let failed_test = run_locked_mlx_engine_tests_with(
+            root,
+            MlxTestMode::Auto,
+            true,
+            |_| Ok(PathBuf::from("/fake/mlx-python")),
+            |_, _| anyhow::bail!("unit test failed"),
+        )
+        .unwrap_err();
+        assert!(format!("{failed_test:#}").contains("unit test failed"));
     }
 }
