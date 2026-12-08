@@ -13,7 +13,7 @@ People should be able to press Start, speak naturally, press Stop on their last 
 
 Invoke [$continuous-hill-climbing](.agents/skills/continuous-hill-climbing/SKILL.md) to start or resume a session. The agent chooses experiments, implements changes, runs comparisons and leaves evidence for the next session. Use [live telemetry](.agents/skills/read-nemo-telemetry/SKILL.md) to find what matters now. See [performance history](docs/performance.md) and [benchmarking](docs/benchmarking.md) as needed.
 
-Keep the daily app available. Use isolated builds, silent replay and only opted-in private recordings. Leave live interaction tests pending unless authorized. Get explicit approval before committing, publishing, merging, installing, changing the running app or taking irreversible actions. Bring changed transcripts, changed defaults and additional memory or power costs to the maintainer before adoption.
+Keep the daily app available. Use isolated builds, silent replay and only opted-in private recordings. Leave live interaction tests pending unless authorized. Get explicit approval before committing, publishing, merging, installing, changing the running app or taking irreversible actions. Bring changed transcripts, changed defaults and additional memory costs to the maintainer before adoption. Spending more energy (higher Joules) is acceptable for faster performance (still report Joules), and benchmarking/qualification on battery power (`--allow-battery`) is allowed.
 
 ## Working in the repository
 

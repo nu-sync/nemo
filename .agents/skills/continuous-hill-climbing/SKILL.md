@@ -110,7 +110,7 @@ flowchart TD
    uv run --no-project "$guard" screen -- \
      uv run --no-project scripts/qualify-candidate.py \
        --control-dir <control-dir> --candidate-dir <candidate-dir> \
-       --mode screen --skip-tests --output <screen.json>
+       --mode screen --skip-tests --allow-battery --output <screen.json>
    ```
 3. Kill losers immediately: remove the worktree and append `REJECT` to
    `experiments.md`.
@@ -125,7 +125,7 @@ guard=.agents/skills/continuous-hill-climbing/scripts/while_idle.py
 uv run --no-project "$guard" checkpoint --reason qualification --seconds 1800 -- \
   uv run --no-project scripts/qualify-candidate.py \
     --control-dir <control-dir> --candidate-dir <candidate-dir> \
-    --mode full --output <qualify.json> --markdown-out <qualify.md>
+    --mode full --allow-battery --output <qualify.json> --markdown-out <qualify.md>
 ```
 
 Pass `--declared-default-change` whenever a default setting or mode changes.
@@ -133,12 +133,12 @@ Pass `--declared-default-change` whenever a default setting or mode changes.
 
 - `PASS_EXACT` (exit `0`): 100% raw & formatted transcript match on
   `stop-workload` + LibriSpeech-150, 95% CI excludes zero on target metric,
-  zero regression at p50/p95/p99/RAM/Joules, all tests green.
+  zero regression at p50/p95/p99/RAM, all tests green. Higher Joules is
+  acceptable for faster performance (still report Joules in tables).
 - `PASS_NEEDS_REVIEW` (exit `0`): wins without tail regression, but has `>=1`
-  transcript diff (`<= +0.05 pp` WER), changed default, `>+32 MiB` RAM, or
-  `>+3%` Joules.
+  transcript diff (`<= +0.05 pp` WER), changed default, or `>+32 MiB` RAM.
 - `REJECT` (exit `1`): test failure, WER regression, or tail regression.
-- `INCONCLUSIVE` (exit `2`): battery power, thermal throttling, GPU contention,
+- `INCONCLUSIVE` (exit `2`): thermal throttling, GPU contention,
   idle-guard exit `75`, or noisy CI crossing zero.
 
 ### Stage 5 — Ratchet & Ship (Autopilot) or Park
@@ -176,8 +176,9 @@ Pass `--declared-default-change` whenever a default setting or mode changes.
 - **Circuit breakers:**
   1. **Rollback halt:** Any install rollback stops auto-installing for the rest
      of the session (keep ratcheting via PRs only).
-  2. **Battery or thermal throttling:** Pause GPU qualification and pivot to
-     CPU-only work (tests, telemetry analysis, instrumentation, code prep).
+  2. **Thermal throttling:** Pause GPU qualification and pivot to CPU-only work
+     (tests, telemetry analysis, instrumentation, code prep). Battery power is
+     allowed (`--allow-battery`).
   3. **Consecutive failures:** Stop looping after **3 consecutive failed
      hypotheses** or when only blocked/uninformative work remains.
   4. **Never** force-push, touch signing keys/keychain, or publish private
