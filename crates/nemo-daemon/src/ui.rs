@@ -436,6 +436,9 @@ const MAX_DRAFT_TEXT_HEIGHT: f64 = DRAFT_LINE_HEIGHT * 9.0;
 const TOP_FADE_HEIGHT: f64 = 24.0;
 const WAVE_BARS: usize = 34;
 const SLOW_MIC_WAVE_BARS: usize = 24;
+const WARMUP_WAVE_BARS: usize = 21;
+const WARMUP_SLOW_MIC_WAVE_BARS: usize = 13;
+const WARMUP_WAVE_RIGHT: f64 = 232.0;
 const STATUS_UPDATING_LABEL_WIDTH: f64 = 56.0;
 const STATUS_LISTENING_LABEL_WIDTH: f64 = 126.0;
 
@@ -447,7 +450,7 @@ const EXIT_SLIDE_OFFSET: f64 = -4.0;
 const SLOW_MIC_LABEL_DELAY_SECS: f64 = 0.250;
 const TRANSCRIBING_LABEL_DELAY_SECS: f64 = 0.120;
 const HEIGHT_TAU_SECS: f64 = 0.046;
-const DRAFT_REVEAL_SECS: f64 = 0.120;
+const DRAFT_REVEAL_SECS: f64 = 0.060;
 const STOP_ALPHA_TAU_SECS: f64 = 0.036;
 const UPDATING_HOLD_SECS: f64 = 1.10;
 const STOP_ALPHA_STARTING: f64 = 0.42;
@@ -1103,10 +1106,20 @@ pub struct OverlaySnapshot {
     pub phase: OverlayPhase,
     pub status_label: &'static str,
     pub draft_text: String,
+    pub warming_up: bool,
 }
 
 impl OverlaySnapshot {
     pub fn from_state(activity: Activity, drafts_enabled: bool, latest_draft: &str) -> Self {
+        Self::from_state_with_warmup(activity, drafts_enabled, latest_draft, false)
+    }
+
+    pub fn from_state_with_warmup(
+        activity: Activity,
+        drafts_enabled: bool,
+        latest_draft: &str,
+        engine_warming_up: bool,
+    ) -> Self {
         match activity {
             // Show compact non-red capsule immediately while CoreAudio opens the mic (180-337 ms)
             // so short dictations and quick stops never appear invisible. Per dictation-spec.md,
@@ -1115,26 +1128,38 @@ impl OverlaySnapshot {
                 phase: OverlayPhase::Starting,
                 status_label: "Opening mic…",
                 draft_text: String::new(),
+                warming_up: engine_warming_up,
             },
-            Activity::Recording => Self {
-                phase: OverlayPhase::Recording,
-                status_label: "Recording",
-                draft_text: if drafts_enabled {
-                    latest_draft.trim().to_owned()
-                } else {
-                    String::new()
-                },
-            },
+            Activity::Recording => {
+                let trimmed = latest_draft.trim();
+                let warming_up = engine_warming_up && trimmed.is_empty();
+                Self {
+                    phase: OverlayPhase::Recording,
+                    status_label: if warming_up {
+                        "Warming up…"
+                    } else {
+                        "Recording"
+                    },
+                    draft_text: if drafts_enabled {
+                        trimmed.to_owned()
+                    } else {
+                        String::new()
+                    },
+                    warming_up,
+                }
+            }
             // Per dictation-spec.md: clear draft and show Transcribing while work remains.
             Activity::Transcribing => Self {
                 phase: OverlayPhase::Transcribing,
                 status_label: "Transcribing…",
                 draft_text: String::new(),
+                warming_up: false,
             },
             Activity::Idle | Activity::Canceling => Self {
                 phase: OverlayPhase::Hidden,
                 status_label: "",
                 draft_text: String::new(),
+                warming_up: false,
             },
         }
     }
@@ -1712,6 +1737,7 @@ struct CanvasState {
     palette: Rc<CachedPalette>,
     glow_rep: Option<Retained<NSBitmapImageRep>>,
     footer_mode: FooterVisualMode,
+    warming_up: bool,
     levels: VecDeque<f32>,
     smoothed_rms: f64,
     pulse_phase: f64,
@@ -1738,6 +1764,7 @@ impl CanvasState {
             palette,
             glow_rep,
             footer_mode: FooterVisualMode::Hidden,
+            warming_up: false,
             levels: VecDeque::from(vec![0.0; WAVE_BARS]),
             smoothed_rms: 0.0,
             pulse_phase: 0.0,
@@ -1902,8 +1929,17 @@ define_class!(
 
                     let slow = state.footer_mode == FooterVisualMode::StartingSlowLabel;
                     let left = if slow { 142.0 } else { 92.0 };
-                    let right = w - 142.0;
-                    let count = if slow { SLOW_MIC_WAVE_BARS } else { WAVE_BARS };
+                    let right = if state.warming_up {
+                        WARMUP_WAVE_RIGHT
+                    } else {
+                        w - 142.0
+                    };
+                    let count = match (slow, state.warming_up) {
+                        (false, false) => WAVE_BARS,
+                        (true, false) => SLOW_MIC_WAVE_BARS,
+                        (false, true) => WARMUP_WAVE_BARS,
+                        (true, true) => WARMUP_SLOW_MIC_WAVE_BARS,
+                    };
                     let step = (right - left) / (count - 1) as f64;
                     let bar_w = 2.4;
                     let quiet_path = NSBezierPath::bezierPath();
@@ -1984,11 +2020,23 @@ define_class!(
                         .fill();
                     }
 
-                    // Quiet slate-to-cobalt scrolling live waveform (x = 92..322),
+                    // Quiet slate-to-cobalt scrolling live waveform (x = 92..322, or 92..232 while warming up),
                     // batching adjacent bars that share the same cached color bucket.
+                    let show_warmup =
+                        state.warming_up && state.footer_mode == FooterVisualMode::RecordingLive;
                     let left = 92.0;
-                    let right = w - 142.0;
-                    let count = state.levels.len().max(2);
+                    let right = if show_warmup {
+                        WARMUP_WAVE_RIGHT
+                    } else {
+                        w - 142.0
+                    };
+                    let visible_bars = if show_warmup {
+                        WARMUP_WAVE_BARS.min(state.levels.len())
+                    } else {
+                        state.levels.len()
+                    };
+                    let skip = state.levels.len().saturating_sub(visible_bars);
+                    let count = visible_bars.max(2);
                     let step = (right - left) / (count - 1) as f64;
                     let bar_w = 2.4;
                     let mut batch_key: Option<(u8, usize)> = None;
@@ -2004,7 +2052,7 @@ define_class!(
                             p.fill();
                         }
                     };
-                    for (i, &level) in state.levels.iter().enumerate() {
+                    for (i, &level) in state.levels.iter().skip(skip).enumerate() {
                         let age = i as f64 / (count - 1) as f64;
                         let lv = f64::from(level);
                         let x = left + i as f64 * step;
@@ -2102,6 +2150,7 @@ pub struct OverlayController {
     draft_top_fade: Retained<DraftTopFadeView>,
     timer_label: Retained<NSTextField>,
     compact_status_label: Retained<NSTextField>,
+    warmup_label: Retained<NSTextField>,
     stop_button: Retained<PillButton>,
     cancel_button: Retained<PillButton>,
     anchor: NSPoint,
@@ -2111,6 +2160,8 @@ pub struct OverlayController {
     motion: OverlayMotion,
     draft_layout: OverlayLayout,
     cached_reduce_motion: bool,
+    warming_up: bool,
+    last_warming_up: bool,
     last_panel_alpha: f64,
     last_stop_alpha: f64,
     last_tick_at: Option<Instant>,
@@ -2256,6 +2307,20 @@ impl OverlayController {
         compact_status_label.setHidden(true);
         canvas.addSubview(&compact_status_label);
 
+        let warmup_label = NSTextField::labelWithString(&NSString::from_str("Warming up…"), mtm);
+        warmup_label.setFrame(NSRect::new(
+            NSPoint::new(236.0, 14.0),
+            NSSize::new(94.0, 17.0),
+        ));
+        warmup_label.setFont(Some(&NSFont::systemFontOfSize_weight(12.0, unsafe {
+            NSFontWeightMedium
+        })));
+        warmup_label.setTextColor(Some(&palette.ink_muted));
+        warmup_label.setAlignment(NSTextAlignment::Right);
+        warmup_label.setAccessibilityLabel(Some(&NSString::from_str("Speech engine warming up")));
+        warmup_label.setHidden(true);
+        canvas.addSubview(&warmup_label);
+
         // Stationary bottom-right controls (Voice Coral full-pill Stop + circular Cancel)
         let shared_cb: Rc<dyn Fn(OverlayAction)> = Rc::new(on_action);
         let stop_button = PillButton::new(
@@ -2294,6 +2359,7 @@ impl OverlayController {
             draft_top_fade,
             timer_label,
             compact_status_label,
+            warmup_label,
             stop_button,
             cancel_button,
             anchor,
@@ -2303,6 +2369,8 @@ impl OverlayController {
             motion: OverlayMotion::new(reduce_motion),
             draft_layout: compute_overlay_layout(false, 0.0),
             cached_reduce_motion: reduce_motion,
+            warming_up: false,
+            last_warming_up: false,
             last_panel_alpha: 1.0,
             last_stop_alpha: STOP_ALPHA_STARTING,
             last_tick_at: None,
@@ -2357,6 +2425,7 @@ impl OverlayController {
         let reduce_motion = self.cached_reduce_motion;
 
         if next.phase == OverlayPhase::Hidden {
+            self.warming_up = false;
             // Immediately become click-through on frame 0 so the user can click through the dissolve.
             self.panel.setIgnoresMouseEvents(true);
             self.stop_button.setEnabled(false);
@@ -2425,6 +2494,7 @@ impl OverlayController {
                 self.last_elapsed_text = String::from("0.0s");
             }
 
+            self.warming_up = next.warming_up;
             self.sync_controls_for_mode(true);
             self.sync_draft_subviews();
             self.apply_panel_frame_and_alpha(force_reposition);
@@ -2555,11 +2625,14 @@ impl OverlayController {
         self.motion.reset_hidden();
         self.last_tick_at = None;
         self.last_footer_mode = FooterVisualMode::Hidden;
+        self.warming_up = false;
+        self.last_warming_up = false;
         self.last_draft_updating = None;
         self.draft_layout = compute_overlay_layout(false, 0.0);
         {
             let mut cs = self.canvas.ivars().borrow_mut();
             cs.footer_mode = FooterVisualMode::Hidden;
+            cs.warming_up = false;
             cs.has_draft = false;
             cs.draft_reveal_alpha = 0.0;
             cs.draft_updating = false;
@@ -2574,6 +2647,7 @@ impl OverlayController {
         self.draft_top_fade.setHidden(true);
         self.timer_label.setHidden(true);
         self.compact_status_label.setHidden(true);
+        self.warmup_label.setHidden(true);
         self.stop_button.setHidden(true);
         self.stop_button.setEnabled(false);
         self.cancel_button.setHidden(true);
@@ -2600,18 +2674,33 @@ impl OverlayController {
         }
     }
 
+    fn show_warmup_for_mode(&self, mode: FooterVisualMode) -> bool {
+        self.warming_up
+            && !self.motion.exiting
+            && matches!(
+                mode,
+                FooterVisualMode::StartingShimmer
+                    | FooterVisualMode::StartingSlowLabel
+                    | FooterVisualMode::RecordingLive
+            )
+    }
+
     fn sync_controls_for_mode(&mut self, force: bool) {
         let mode = self.motion.footer_mode();
+        let show_warmup = self.show_warmup_for_mode(mode);
         {
             let mut cs = self.canvas.ivars().borrow_mut();
             cs.footer_mode = mode;
+            cs.warming_up = show_warmup;
             cs.shimmer_pos = self.motion.shimmer_pos;
         }
-        if !force && mode == self.last_footer_mode {
+        if !force && mode == self.last_footer_mode && show_warmup == self.last_warming_up {
             self.set_stop_alpha_if_changed(self.motion.current_stop_alpha);
             return;
         }
         self.last_footer_mode = mode;
+        self.last_warming_up = show_warmup;
+        self.warmup_label.setHidden(!show_warmup);
         let interactive = !self.motion.exiting;
 
         match mode {
@@ -2956,7 +3045,19 @@ pub fn render_overlay_preview_suite(
     overlay.snapshot_png(&p0)?;
     outputs.push(p0);
 
+    // 0a-cold. Starting while cold engine is loading: calm muted "Warming up…" cue
+    overlay.apply(&OverlaySnapshot::from_state_with_warmup(
+        Activity::Starting,
+        true,
+        "",
+        true,
+    ));
+    let p0_warm = output_dir.join("00a-starting-warming-up.png");
+    overlay.snapshot_png(&p0_warm)?;
+    outputs.push(p0_warm);
+
     // 0b. Slow mic (> 250 ms): in-place "Opening mic…" label inside the exact same 464 pt dock
+    overlay.apply(&OverlaySnapshot::from_state(Activity::Starting, true, ""));
     for _ in 0..8 {
         let _ = overlay.tick_with_dt(0.030, Duration::ZERO, 0.0);
     }
@@ -2970,6 +3071,18 @@ pub fn render_overlay_preview_suite(
     let p1 = output_dir.join("02-recording-listening.png");
     overlay.snapshot_png(&p1)?;
     outputs.push(p1);
+
+    // 1b. Fresh recording while cold engine is still warming up (live red mic dot + waveform + "Warming up…")
+    overlay.apply(&OverlaySnapshot::from_state_with_warmup(
+        Activity::Recording,
+        true,
+        "",
+        true,
+    ));
+    let _ = overlay.tick_with_dt(0.033, Duration::from_millis(1400), 0.042);
+    let p1_warm = output_dir.join("02a-recording-warming-up.png");
+    overlay.snapshot_png(&p1_warm)?;
+    outputs.push(p1_warm);
 
     // 2. Single-line draft expanding smoothly upwards (active "Updating" dot-matrix)
     overlay.apply(&OverlaySnapshot::from_state(
@@ -3591,5 +3704,83 @@ mod tests {
             m.advance(0.020);
         }
         assert_eq!(m.tick_interval(), Some(Duration::from_millis(40)));
+    }
+
+    #[test]
+    fn overlay_snapshot_warming_up_clears_on_model_loaded_or_first_draft() {
+        // Cold engine in Starting & Recording shows warming_up cue.
+        let cold_start =
+            OverlaySnapshot::from_state_with_warmup(Activity::Starting, true, "", true);
+        assert!(cold_start.warming_up);
+        assert_eq!(cold_start.phase, OverlayPhase::Starting);
+
+        let cold_rec = OverlaySnapshot::from_state_with_warmup(Activity::Recording, true, "", true);
+        assert!(cold_rec.warming_up);
+        assert_eq!(cold_rec.status_label, "Warming up…");
+        assert_eq!(cold_rec.display_text(), "Warming up…");
+
+        // ModelLoaded arrives while still recording with no draft -> clears warming_up with repaint.
+        let warm_rec =
+            OverlaySnapshot::from_state_with_warmup(Activity::Recording, true, "", false);
+        assert!(!warm_rec.warming_up);
+        assert_eq!(warm_rec.status_label, "Recording");
+        let diff_loaded = OverlayDiff::compute(Some(&cold_rec), &warm_rec);
+        assert!(!diff_loaded.visibility_changed);
+        assert!(diff_loaded.content_changed);
+        assert!(diff_loaded.needs_repaint());
+
+        // First non-empty draft clears warming_up immediately even if engine flag hasn't flipped yet.
+        let first_draft =
+            OverlaySnapshot::from_state_with_warmup(Activity::Recording, true, "Hello world", true);
+        assert!(!first_draft.warming_up);
+        assert_eq!(first_draft.draft_text, "Hello world");
+        assert_eq!(first_draft.status_label, "Recording");
+        assert!(OverlayDiff::compute(Some(&cold_rec), &first_draft).content_changed);
+
+        // Even with drafts hidden, a non-empty draft clears warming_up.
+        let hidden_draft = OverlaySnapshot::from_state_with_warmup(
+            Activity::Recording,
+            false,
+            "Hello world",
+            true,
+        );
+        assert!(!hidden_draft.warming_up);
+        assert_eq!(hidden_draft.draft_text, "");
+
+        // Transcribing and Idle never show warming_up.
+        assert!(
+            !OverlaySnapshot::from_state_with_warmup(Activity::Transcribing, true, "", true)
+                .warming_up
+        );
+        assert!(
+            !OverlaySnapshot::from_state_with_warmup(Activity::Idle, true, "", true).warming_up
+        );
+    }
+
+    #[test]
+    fn draft_reveal_completes_in_60ms_and_snaps_under_reduce_motion() {
+        assert!((DRAFT_REVEAL_SECS - 0.060).abs() < 1e-9);
+
+        let mut m = OverlayMotion::new(false);
+        m.begin_visible(OverlayPhase::Recording, false, false);
+        for _ in 0..8 {
+            m.advance(0.020);
+        }
+        m.set_recording_draft(true, 115.0, true);
+        assert_eq!(m.draft_reveal_alpha, 0.0);
+
+        // Halfway (30 ms): smoothly fading in at 0.5.
+        m.advance(0.030);
+        assert!((m.draft_reveal_alpha - 0.5).abs() < 1e-6);
+
+        // Full 60 ms: crisply revealed at 1.0.
+        m.advance(0.030);
+        assert!((m.draft_reveal_alpha - 1.0).abs() < 1e-6);
+
+        // Reduce Motion snaps immediately to 1.0 on frame 0.
+        let mut rm = OverlayMotion::new(true);
+        rm.begin_visible(OverlayPhase::Recording, false, true);
+        rm.set_recording_draft(true, 115.0, true);
+        assert_eq!(rm.draft_reveal_alpha, 1.0);
     }
 }

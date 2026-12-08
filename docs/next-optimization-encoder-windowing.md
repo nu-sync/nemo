@@ -1,7 +1,7 @@
 # Next Optimization: Cached Left-Prefix + Trailing Overlap Encoder Windowing
 
-> **Status: Proposed next optimization (not implemented in this PR).**  
-> This document specifies the next performance step after cutting Nemo over to **Cohere Transcribe 2 (2B)** (`CohereLabs/cohere-transcribe-2.0`). Target: shave **15–25 ms** off `Decision.SCORE` Stop latency on Apple Silicon so both normal-pause and abrupt-stop 5–15 s dictations stay comfortably under Nemo's **50 ms** Stop-to-dispatch budget at p50, p95, and p99.
+> **Status: Evaluated and REJECTED on `d16fbbc` (not merged).**  
+> After Wave 1 (`d16fbbc`, PR #79) brought `w8a8` encoder + `nax_i8` decoder Stop latency down to **26.6 / 33.4 / 36.2 ms** even on abrupt 50 ms endings, full-prefix + trailing-overlap encoder windowing was implemented and evaluated on Apple M5 Max against Section 5's gates. Every config failed LibriSpeech-150 accuracy by **12×–588×** (`+0.59 to +29.39 pp` WER) while delivering statistically insignificant Stop latency savings (**-1.13 ms** p50, **+0.03 ms** p95). See [Section 6](#6-qualification-result-rejected-on-d16fbbc).
 
 ---
 
@@ -127,7 +127,46 @@ Run paired A/B comparisons (`unwindowed control` vs `windowed candidate`, sweepi
 
 ---
 
-## 6. Secondary Follow-Up Optimizations (After Encoder Windowing)
+## 6. Qualification Result (Rejected on `d16fbbc`)
+
+Evaluated on Apple M5 Max (128 GB, AC power, single-GPU serialized, `w8a8` encoder + `nax_i8` decoder) with exact full-audio `per_feature` mel normalization before slicing, bit-exact 3× stride-2 subsampler left-halo alignment (`mel_start = 8*(T_win - 1)`, `trim_left_frames = 1`), `rope_offset = T_win` across fused Metal and fallback paths, and exact incremental cross-KV caching.
+
+### LibriSpeech-150 Paced Sweep (`n=150`, 3,539 words, 48->16 kHz `StreamingResampler`, Clean Mode)
+
+Every Stop-only (`PREVIEW=0`) configuration failed the Section 5 accuracy gate (**≤ +0.05 pp** / ≤ +1–2 errors) by **12×–588×**:
+
+| Config (`PREVIEW=0`) | WER (Errors / 3,539) | Delta vs Control | `dev-clean` / `dev-other` WER | Exact Raw / Fmt | Window Hits | Hits Differing | Mean `encode_ms` / `score_ms` on Hits |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Control (`WINDOW_ENABLE=0`)** | **1.921% (68)** | — | 1.605% (30) / 2.275% (38) | 150 / 150 | 0 / 150 (`score:46, speaker:104`) | — | 19.34 / 3.46 ms |
+| `L40_R20_B0` (most conservative) | **4.719% (167)** | **+2.797 pp (+99)** | 5.297% (99) / 4.072% (68) | 136 / 136 | 34 / 150 | 14/34 (**41.2%**) | 16.72 (-3.30) / 7.57 (+4.11) ms |
+| `L32_R16_B0` (default) | **3.673% (130)** | **+1.752 pp (+62)** | 2.247% (42) / 5.269% (88) | 135 / 135 | 45 / 150 | 15/45 (**33.3%**) | 16.28 (-3.15) / 4.38 (+0.92) ms |
+| `L40_R16_B8` (cross-fade `blend=8`) | **2.769% (98)** | **+0.848 pp (+30)** | 2.515% (47) / 3.054% (51) | 140 / 140 | 38 / 150 | 10/38 (**26.3%**) | 16.51 (-3.23) / 3.49 (-0.08) ms |
+| `L40_R16_B16` (best of failed lot) | **2.515% (89)** | **+0.593 pp (+21)** | 2.301% (43) / 2.754% (46) | 143 / 143 | 38 / 150 | 7/38 (**18.4%**) | 16.28 (-3.47) / 2.84 (-0.72) ms |
+| `L24_R12_B0` (tighter) | **31.308% (1,108)** | **+29.387 pp (+1,040)** | 1.980% (37) / 64.132% (1,071) | 140 / 140 | 45 / 150 | 10/45 (**22.2%**) | 16.15 (-3.27) / 20.61 (+17.15) ms |
+
+**Root cause — 48-layer full-bidirectional self-attention seam shift:** Stitching frozen `[0, T_commit)` with re-encoded `[T_win, T_final)` produced three systematic failure modes even when subsampling and RoPE phases matched identically:
+1. **Seam word/phrase duplications and runaway decoder loops** (dominant at `BLEND=0`; e.g., `+48` errors on `dev-clean-2078-142845-0034` in `L40_R20_B0`, `+1,009` errors on `dev-other-7697-105815-0008` in `L24_R12_B0`).
+2. **Premature EOS / entire final-clause deletion at `T_commit`** (persisted even with `BLEND=16`; e.g., dropped final 7–8 word clauses on `dev-clean-5895-34629-0030` and `dev-clean-6345-93306-0017`).
+3. **Frozen-prefix retro-drift and punctuation/hyphen shifts** (persisted in every config, including all 7/7 differing hits of `L40_R16_B16`, where an early preview error frozen inside `[0, T_commit)` could no longer be revised by full-utterance Stop context).
+
+### Paired ABBA `stop-workload` Abrupt 50 ms (`n=24`, typical 5–15 s, 577 words, real 1× paced `nemo-replay`)
+
+Control (`WINDOW_ENABLE=0`) vs best Stage 1 config (`L40_R16_B16`, `PREVIEW=0`, `window_used=14/24` scored clips, mean `102.6 -> 58.9` frames):
+
+| Metric (`n=24`, 100% `score`) | Control (`WINDOW_ENABLE=0`) | Candidate (`L40_R16_B16`) | Paired Delta (`cand - base`) + 95% CI |
+| --- | ---: | ---: | ---: |
+| `stop_to_text_ms` **p50** | **26.6 ms** | **25.5 ms** | **-1.13 ms** `[-5.08, +1.59]` (n.s.) |
+| `stop_to_text_ms` **p95** | **33.4 ms** | **33.4 ms** | **+0.03 ms** `[-5.95, +3.94]` (n.s.) |
+| `stop_to_text_ms` **p99** | **36.2 ms** | **36.4 ms** | **+0.14 ms** `[-5.95, +3.18]` (n.s.) |
+| `encode_ms` mean / p50 / p95 | 23.10 / 22.88 / 30.29 ms | 21.68 / 21.57 / 27.26 ms | -1.42 / -1.31 / -3.03 ms |
+| `score_ms` mean / p50 / p95 | 3.65 / 2.80 / 8.85 ms | 3.07 / 2.76 / 4.92 ms | -0.58 / -0.04 / -3.93 ms |
+| SoC `gpu+dram` Joules / Peak RAM | 1,708.1 J / 3.08 GiB | 1,637.2 J / 3.04 GiB | -70.9 J (-4.15%) / -0.04 GiB |
+
+**Takeaway:** Wave 1's `w8a8` encoder (`d16fbbc`) already brought unwindowed abrupt-50 ms Stop latency from `44.0 / 76.6 / 89.3 ms` down to **`26.6 / 33.4 / 36.2 ms`** (clearing `<50 ms` across p50/p95/p99 with ~14 ms headroom). At `w8a8` speeds, per-layer Metal dispatch and weight reads dominate over sequence length (`59` vs `103` frames), so approximate encoder windowing yields only `~1.1–1.4 ms` median savings (not statistically significant) at an unacceptable `+0.59 to +29.39 pp` WER cost. Future Stop-latency work should stick to **mathematically exact** optimizations (Section 7).
+
+---
+
+## 7. Secondary Follow-Up Optimizations (Mathematically Exact)
 
 Ordered by expected return on complexity:
 

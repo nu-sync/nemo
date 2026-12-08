@@ -458,6 +458,22 @@ pub enum EngineEvent {
     },
 }
 
+fn create_nonblocking_pipe() -> Result<(RawFd, RawFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error()).context("create engine wake pipe");
+    }
+    for &fd in &fds {
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+            libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+        }
+    }
+    Ok((fds[0], fds[1]))
+}
+
 /// Self-pipe wakeup primitive (`pipe(2)`) so cancellation interrupts `poll(2)` immediately
 /// without polling loops or extra threads.
 struct WakePipe {
@@ -467,28 +483,18 @@ struct WakePipe {
 
 impl WakePipe {
     fn new() -> Result<Self> {
-        let mut fds = [0 as libc::c_int; 2];
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error()).context("create engine wake pipe");
-        }
-        for &fd in &fds {
-            unsafe {
-                let flags = libc::fcntl(fd, libc::F_GETFL);
-                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-                let fd_flags = libc::fcntl(fd, libc::F_GETFD);
-                libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
-            }
-        }
-        Ok(Self {
-            read_fd: fds[0],
-            write_fd: fds[1],
-        })
+        let (read_fd, write_fd) = create_nonblocking_pipe()?;
+        Ok(Self { read_fd, write_fd })
     }
 
     fn wake(&self) {
         let byte: u8 = 1;
-        unsafe {
-            let _ = libc::write(self.write_fd, (&byte as *const u8).cast(), 1);
+        loop {
+            let rc = unsafe { libc::write(self.write_fd, (&byte as *const u8).cast(), 1) };
+            if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
         }
     }
 
@@ -496,7 +502,13 @@ impl WakePipe {
         let mut buf = [0u8; 64];
         loop {
             let n = unsafe { libc::read(self.read_fd, buf.as_mut_ptr().cast(), buf.len()) };
-            if n <= 0 {
+            if n < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if n == 0 {
                 break;
             }
         }
@@ -512,10 +524,103 @@ impl Drop for WakePipe {
     }
 }
 
+/// Write-half of the coalesced command wakeup self-pipe shared across `EngineWorkerHandle`s.
+///
+/// Separate from `WakePipe` (cancellation) so command sends never wake `poll_fd_or_cancel`,
+/// and dropping the last `EngineWorkerHandle` closes `write_fd` (`POLLHUP` on `read_fd`).
+struct CmdWakeSender {
+    write_fd: RawFd,
+    pending: Arc<AtomicBool>,
+}
+
+impl CmdWakeSender {
+    fn notify(&self) {
+        // `SeqCst` RMW pairs with `CmdWakeReceiver::drain_and_arm`'s `swap(false, SeqCst)`:
+        // if a sender observes `pending == true` and skips `write(2)`, its preceding
+        // `mpsc::Sender::send` formally synchronizes-with and happens-before `rx.try_recv()`.
+        if !self.pending.swap(true, Ordering::SeqCst) {
+            let byte: u8 = 1;
+            loop {
+                let rc = unsafe { libc::write(self.write_fd, (&byte as *const u8).cast(), 1) };
+                if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+}
+
+impl Drop for CmdWakeSender {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.write_fd);
+        }
+    }
+}
+
+/// Read-half of the coalesced command wakeup self-pipe owned exclusively by `nemo-engine-worker`.
+struct CmdWakeReceiver {
+    read_fd: RawFd,
+    pending: Arc<AtomicBool>,
+}
+
+impl CmdWakeReceiver {
+    fn drain_and_arm(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            let n = unsafe { libc::read(self.read_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if n == 0 {
+                break;
+            }
+        }
+        // Clear `pending` *after* draining pipe bytes and *before* checking `rx.try_recv()`
+        // using an Acquire-Release `SeqCst` RMW (`swap`) so it reads from the release
+        // sequence of any sender's `swap(true, SeqCst)`: every sender that observed `true`
+        // and skipped `write(2)` formally happens-before `rx.try_recv()`, and any sender
+        // after this swap observes `false` and writes 1 byte after the drain, waking `poll(2)`.
+        let _ = self.pending.swap(false, Ordering::SeqCst);
+    }
+
+    #[inline]
+    fn read_fd(&self) -> RawFd {
+        self.read_fd
+    }
+}
+
+impl Drop for CmdWakeReceiver {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.read_fd);
+        }
+    }
+}
+
+fn create_cmd_wake_pair() -> Result<(CmdWakeSender, CmdWakeReceiver)> {
+    let (read_fd, write_fd) = create_nonblocking_pipe()?;
+    let pending = Arc::new(AtomicBool::new(false));
+    Ok((
+        CmdWakeSender {
+            write_fd,
+            pending: Arc::clone(&pending),
+        },
+        CmdWakeReceiver { read_fd, pending },
+    ))
+}
+
 /// Cloneable handle to send commands or immediate cancellation wakeups to `EngineWorker`.
 #[derive(Clone)]
 pub struct EngineWorkerHandle {
+    // Field drop order matters: `tx` drops before `cmd_wake`, so when the last handle drops,
+    // `rx` is already disconnected by the time `cmd_wake`'s `write_fd` closes (`POLLHUP`).
     tx: mpsc::Sender<EngineCmd>,
+    cmd_wake: Arc<CmdWakeSender>,
     wake: Arc<WakePipe>,
     shutting_down: Arc<AtomicBool>,
     active_helpers: Arc<AtomicUsize>,
@@ -524,7 +629,9 @@ pub struct EngineWorkerHandle {
 
 impl EngineWorkerHandle {
     pub fn send(&self, cmd: EngineCmd) {
-        let _ = self.tx.send(cmd);
+        if self.tx.send(cmd).is_ok() {
+            self.cmd_wake.notify();
+        }
     }
 
     /// Wake the engine worker immediately if it is blocked inside `poll(2)` on READY or UDS.
@@ -597,6 +704,7 @@ impl EngineWorker {
         on_event: Arc<dyn Fn(EngineEvent) + Send + Sync>,
     ) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
+        let (cmd_wake_tx, cmd_wake_rx) = create_cmd_wake_pair()?;
         let wake = Arc::new(WakePipe::new()?);
         let shutting_down = Arc::new(AtomicBool::new(false));
         let active_helpers = Arc::new(AtomicUsize::new(0));
@@ -604,6 +712,7 @@ impl EngineWorker {
 
         let handle = EngineWorkerHandle {
             tx,
+            cmd_wake: Arc::new(cmd_wake_tx),
             wake: Arc::clone(&wake),
             shutting_down: Arc::clone(&shutting_down),
             active_helpers: Arc::clone(&active_helpers),
@@ -618,6 +727,7 @@ impl EngineWorker {
                     launcher,
                     python_cache_file,
                     rx,
+                    cmd_wake_rx,
                     wake,
                     shutting_down,
                     active_helpers,
@@ -643,7 +753,7 @@ impl EngineWorker {
     pub fn shutdown(&mut self) {
         self.handle.shutting_down.store(true, Ordering::Release);
         self.handle.wake_cancel();
-        let _ = self.handle.tx.send(EngineCmd::Shutdown);
+        self.handle.send(EngineCmd::Shutdown);
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -1288,6 +1398,16 @@ impl EngineSupervisor {
         true
     }
 
+    fn uds_fd(&self) -> Option<RawFd> {
+        self.live.as_ref().map(|live| live.stream.as_raw_fd())
+    }
+
+    fn has_buffered_uds_bytes(&self) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|live| live.reader.has_buffered())
+    }
+
     /// Non-blocking drain of any already-buffered `Op::DraftEvent` frames on the UDS socket.
     /// Returns `Ok(true)` if at least one matching draft for `active_session_id` was emitted.
     fn drain_drafts(
@@ -1309,7 +1429,23 @@ impl EngineSupervisor {
                     revents: 0,
                 };
                 let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
-                if rc <= 0 || (pfd.revents & libc::POLLIN == 0) {
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err).context("poll engine UDS for drafts");
+                }
+                if rc == 0 {
+                    break;
+                }
+                if pfd.revents & libc::POLLIN == 0 {
+                    if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                        bail!(
+                            "engine UDS socket closed or errored while draining drafts (revents=0x{:x})",
+                            pfd.revents
+                        );
+                    }
                     break;
                 }
             }
@@ -1399,12 +1535,217 @@ fn prune_canceled_sessions(canceled_sessions: &mut HashSet<u32>, current_session
     }
 }
 
+struct ActiveSession {
+    session_id: u32,
+    canceled: Arc<AtomicBool>,
+}
+
+enum ChannelDrain {
+    HasCommands,
+    Empty,
+    Disconnected,
+}
+
+fn drain_channel_into_pending(
+    rx: &mpsc::Receiver<EngineCmd>,
+    pending_cmds: &mut VecDeque<EngineCmd>,
+) -> ChannelDrain {
+    let mut disconnected = false;
+    loop {
+        match rx.try_recv() {
+            Ok(cmd) => pending_cmds.push_back(cmd),
+            Err(mpsc::TryRecvError::Empty) => break,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                disconnected = true;
+                break;
+            }
+        }
+    }
+    if !pending_cmds.is_empty() {
+        ChannelDrain::HasCommands
+    } else if disconnected {
+        ChannelDrain::Disconnected
+    } else {
+        ChannelDrain::Empty
+    }
+}
+
+enum NextCmd {
+    Cmd(EngineCmd),
+    IdleTimeout,
+    Disconnected,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wait_next_cmd(
+    rx: &mpsc::Receiver<EngineCmd>,
+    cmd_wake: &CmdWakeReceiver,
+    pending_cmds: &mut VecDeque<EngineCmd>,
+    sup: &mut EngineSupervisor,
+    active_session: Option<&ActiveSession>,
+    idle_unload: Duration,
+    last_draft_at: &mut Option<(u32, Instant)>,
+    on_event: &Arc<dyn Fn(EngineEvent) + Send + Sync>,
+) -> NextCmd {
+    if let Some(queued) = pending_cmds.pop_front() {
+        return NextCmd::Cmd(queued);
+    }
+
+    // While a recording session is active and the engine UDS socket is open, multiplex
+    // the coalesced command wakeup pipe and the UDS socket in a single zero-timer `poll(2)`
+    // (`timeout = -1`) so live `DraftEvent`s reach the UI immediately (<1 ms) instead of
+    // waiting up to 50 ms for the next `AudioChunk`.
+    if let Some(active) = active_session {
+        loop {
+            // Drain any pending command wake byte, re-arm `pending = false`, and check `rx`
+            // before sleeping so commands (`StopTail`, `CancelSession`, `AudioChunk`) are
+            // never lost or starved.
+            cmd_wake.drain_and_arm();
+            match drain_channel_into_pending(rx, pending_cmds) {
+                ChannelDrain::HasCommands => {
+                    return NextCmd::Cmd(pending_cmds.pop_front().unwrap());
+                }
+                ChannelDrain::Disconnected => return NextCmd::Disconnected,
+                ChannelDrain::Empty => {}
+            }
+
+            let Some(uds_fd) = sup.uds_fd() else {
+                break;
+            };
+
+            if sup.has_buffered_uds_bytes() {
+                match sup.drain_drafts(active.session_id, &active.canceled, on_event) {
+                    Ok(true) => *last_draft_at = Some((active.session_id, Instant::now())),
+                    Ok(false) => {}
+                    Err(_) => {
+                        let _ = sup.force_reap();
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            let mut fds = [
+                libc::pollfd {
+                    fd: cmd_wake.read_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: uds_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+
+            let cmd_revents = fds[0].revents;
+            let uds_revents = fds[1].revents;
+            const ERR_MASK: libc::c_short = libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
+
+            // Check commands first when both fds fire together so `StopTail` dispatch has
+            // zero extra UDS syscalls/latency (<0.05 ms) and `AudioChunk`/`CancelSession`
+            // are never starved by draft traffic. On `StopTail`/`StopTailSliced`,
+            // `DaemonState` is already in `Transcribing` (late drafts are ignored) and
+            // `execute_stop_tail` skips `Op::DraftEvent`, so only drain alongside active
+            // non-stop, non-cancel commands (e.g. `AudioChunk`).
+            if cmd_revents & (libc::POLLIN | ERR_MASK) != 0 {
+                cmd_wake.drain_and_arm();
+                match drain_channel_into_pending(rx, pending_cmds) {
+                    ChannelDrain::HasCommands => {
+                        let skip_draft_drain = matches!(
+                            pending_cmds.front(),
+                            Some(
+                                EngineCmd::StopTail { .. }
+                                    | EngineCmd::StopTailSliced { .. }
+                                    | EngineCmd::CancelSession { .. }
+                                    | EngineCmd::DiscardSession { .. }
+                                    | EngineCmd::Shutdown
+                            )
+                        );
+                        if !skip_draft_drain && uds_revents & (libc::POLLIN | ERR_MASK) != 0 {
+                            let uds_closed = uds_revents & ERR_MASK != 0;
+                            match sup.drain_drafts(active.session_id, &active.canceled, on_event) {
+                                Ok(true) => {
+                                    *last_draft_at = Some((active.session_id, Instant::now()));
+                                    if uds_closed {
+                                        let _ = sup.force_reap();
+                                    }
+                                }
+                                Ok(false) => {
+                                    if uds_closed {
+                                        let _ = sup.force_reap();
+                                    }
+                                }
+                                Err(_) => {
+                                    let _ = sup.force_reap();
+                                }
+                            }
+                        }
+                        return NextCmd::Cmd(pending_cmds.pop_front().unwrap());
+                    }
+                    ChannelDrain::Disconnected => return NextCmd::Disconnected,
+                    ChannelDrain::Empty => {
+                        if cmd_revents & ERR_MASK != 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if uds_revents & (libc::POLLIN | ERR_MASK) != 0 {
+                let uds_closed = uds_revents & ERR_MASK != 0;
+                match sup.drain_drafts(active.session_id, &active.canceled, on_event) {
+                    Ok(true) => {
+                        *last_draft_at = Some((active.session_id, Instant::now()));
+                        if uds_closed {
+                            let _ = sup.force_reap();
+                            break;
+                        }
+                    }
+                    Ok(false) => {
+                        if uds_closed {
+                            let _ = sup.force_reap();
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = sup.force_reap();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Idle (or active session without a live UDS socket): pure blocking receive with zero
+    // timer polling or idle wakeups.
+    let recv = if sup.is_loaded() && !idle_unload.is_zero() && active_session.is_none() {
+        rx.recv_timeout(idle_unload)
+    } else {
+        rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+    };
+    match recv {
+        Ok(cmd) => NextCmd::Cmd(cmd),
+        Err(mpsc::RecvTimeoutError::Timeout) => NextCmd::IdleTimeout,
+        Err(mpsc::RecvTimeoutError::Disconnected) => NextCmd::Disconnected,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_engine_worker(
     cfg: EngineWorkerConfig,
     launcher: Option<EngineLauncher>,
     python_cache_file: Option<PathBuf>,
     rx: mpsc::Receiver<EngineCmd>,
+    cmd_wake: CmdWakeReceiver,
     wake: Arc<WakePipe>,
     shutting_down: Arc<AtomicBool>,
     active_helpers: Arc<AtomicUsize>,
@@ -1433,7 +1774,7 @@ fn run_engine_worker(
         Arc::clone(&shutting_down),
     );
     let mut canceled_sessions: HashSet<u32> = HashSet::new();
-    let mut session_in_progress = false;
+    let mut active_session: Option<ActiveSession> = None;
     let mut pending_cmds: VecDeque<EngineCmd> = VecDeque::new();
     let mut last_draft_at: Option<(u32, Instant)> = None;
     let mut last_chunk_at: Option<(u32, Instant)> = None;
@@ -1441,26 +1782,26 @@ fn run_engine_worker(
     let mut last_recycle_pool: Option<Arc<Mutex<Option<Vec<f32>>>>> = None;
 
     loop {
-        let cmd = if let Some(queued) = pending_cmds.pop_front() {
-            queued
-        } else {
-            let recv = if sup.is_loaded() && !idle_unload.is_zero() && !session_in_progress {
-                rx.recv_timeout(idle_unload)
-            } else {
-                rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
-            };
-            match recv {
-                Ok(cmd) => cmd,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    release_recycle_pool(&mut last_recycle_pool);
-                    if sup.unload_graceful() {
-                        telemetry.emit(None, "model_unload", serde_json::json!({"reason": "idle"}));
-                        on_event(EngineEvent::Unloaded { reason: "idle" });
-                    }
-                    continue;
+        let cmd = match wait_next_cmd(
+            &rx,
+            &cmd_wake,
+            &mut pending_cmds,
+            &mut sup,
+            active_session.as_ref(),
+            idle_unload,
+            &mut last_draft_at,
+            &on_event,
+        ) {
+            NextCmd::Cmd(cmd) => cmd,
+            NextCmd::IdleTimeout => {
+                release_recycle_pool(&mut last_recycle_pool);
+                if sup.unload_graceful() {
+                    telemetry.emit(None, "model_unload", serde_json::json!({"reason": "idle"}));
+                    on_event(EngineEvent::Unloaded { reason: "idle" });
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                continue;
             }
+            NextCmd::Disconnected => break,
         };
 
         match cmd {
@@ -1524,7 +1865,10 @@ fn run_engine_worker(
                 if canceled_sessions.contains(&session_id) || canceled.load(Ordering::Acquire) {
                     continue;
                 }
-                session_in_progress = true;
+                active_session = Some(ActiveSession {
+                    session_id,
+                    canceled: Arc::clone(&canceled),
+                });
                 let freshly_spawned_here = match sup.ensure_loaded(&canceled) {
                     Ok(Some(SpawnOutcome::Ready(tel))) => {
                         emit_model_load(&telemetry, Some(session_id), sup.cfg.sandbox, tel);
@@ -1536,7 +1880,7 @@ fn run_engine_worker(
                     Ok(Some(SpawnOutcome::Canceled)) => {
                         canceled_sessions.insert(session_id);
                         prune_canceled_sessions(&mut canceled_sessions, session_id);
-                        session_in_progress = false;
+                        active_session = None;
                         on_event(EngineEvent::SessionCanceled {
                             session_id,
                             engine_reaped: true,
@@ -1683,7 +2027,7 @@ fn run_engine_worker(
                         }) => {
                             handle_stop_tail(
                                 &mut sup,
-                                &mut session_in_progress,
+                                &mut active_session,
                                 &mut canceled_sessions,
                                 &mut last_draft_at,
                                 &mut last_chunk_at,
@@ -1727,7 +2071,7 @@ fn run_engine_worker(
                             let tail = &full_16k[tail_offset.min(full_16k.len())..];
                             handle_stop_tail(
                                 &mut sup,
-                                &mut session_in_progress,
+                                &mut active_session,
                                 &mut canceled_sessions,
                                 &mut last_draft_at,
                                 &mut last_chunk_at,
@@ -1806,7 +2150,7 @@ fn run_engine_worker(
             } => {
                 handle_stop_tail(
                     &mut sup,
-                    &mut session_in_progress,
+                    &mut active_session,
                     &mut canceled_sessions,
                     &mut last_draft_at,
                     &mut last_chunk_at,
@@ -1850,7 +2194,7 @@ fn run_engine_worker(
                 let tail = &full_16k[tail_offset.min(full_16k.len())..];
                 handle_stop_tail(
                     &mut sup,
-                    &mut session_in_progress,
+                    &mut active_session,
                     &mut canceled_sessions,
                     &mut last_draft_at,
                     &mut last_chunk_at,
@@ -1880,7 +2224,7 @@ fn run_engine_worker(
                 recycle_full_16k(full_16k, recycle_pool, &mut last_recycle_pool);
             }
             EngineCmd::CancelSession { session_id } => {
-                session_in_progress = false;
+                active_session = None;
                 // Avoid double-emitting if StopTail/Prepare already handled this session.
                 if canceled_sessions.remove(&session_id) {
                     continue;
@@ -1903,7 +2247,7 @@ fn run_engine_worker(
                 });
             }
             EngineCmd::DiscardSession { session_id } => {
-                session_in_progress = false;
+                active_session = None;
                 canceled_sessions.insert(session_id);
                 prune_canceled_sessions(&mut canceled_sessions, session_id);
                 let _ = sup.cancel_warm_session(session_id);
@@ -1989,7 +2333,7 @@ fn release_recycle_pool(last_pool: &mut Option<Arc<Mutex<Option<Vec<f32>>>>>) {
 #[allow(clippy::too_many_arguments)]
 fn handle_stop_tail(
     sup: &mut EngineSupervisor,
-    session_in_progress: &mut bool,
+    active_session: &mut Option<ActiveSession>,
     canceled_sessions: &mut HashSet<u32>,
     last_draft_at: &mut Option<(u32, Instant)>,
     last_chunk_at: &mut Option<(u32, Instant)>,
@@ -2016,7 +2360,7 @@ fn handle_stop_tail(
     audio_seconds: f64,
     dropped_frames: u64,
 ) {
-    *session_in_progress = false;
+    *active_session = None;
     if canceled_sessions.remove(&session_id) || canceled.load(Ordering::Acquire) {
         let reaped = sup.cancel_warm_session(session_id);
         on_event(EngineEvent::SessionCanceled {
@@ -2657,5 +3001,65 @@ mod tests {
         let huge = Vec::with_capacity(MAX_RECYCLED_FULL_16K_CAP + 1024);
         recycle_full_16k(huge, Some(Arc::clone(&pool)), &mut last_pool);
         assert!(pool.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn cmd_wake_pipe_coalesces_writes_and_signals_hup_on_drop() {
+        let (tx, rx) = create_cmd_wake_pair().unwrap();
+
+        // Repeated notifies coalesce into a single 1-byte write(2).
+        for _ in 0..16 {
+            tx.notify();
+        }
+        assert!(tx.pending.load(Ordering::SeqCst));
+
+        let mut buf = [0u8; 8];
+        let first_read = unsafe { libc::read(rx.read_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        assert_eq!(
+            first_read, 1,
+            "coalesced notifies must write exactly 1 byte"
+        );
+        let second_read = unsafe { libc::read(rx.read_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        assert_eq!(second_read, -1);
+        assert_eq!(io::Error::last_os_error().kind(), io::ErrorKind::WouldBlock);
+
+        // `drain_and_arm` resets `pending` so the next cross-thread `notify` wakes `poll(2)`.
+        rx.drain_and_arm();
+        assert!(!tx.pending.load(Ordering::SeqCst));
+
+        let tx_arc = Arc::new(tx);
+        let tx_bg = Arc::clone(&tx_arc);
+        let notifier = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            tx_bg.notify();
+        });
+
+        let started = Instant::now();
+        let mut pfd = libc::pollfd {
+            fd: rx.read_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 2_000) };
+        assert_eq!(rc, 1);
+        assert_ne!(pfd.revents & libc::POLLIN, 0);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "poll should wake promptly on notify"
+        );
+        notifier.join().unwrap();
+
+        rx.drain_and_arm();
+        drop(tx_arc);
+
+        // Dropping the last sender closes `write_fd`, causing immediate `POLLHUP`.
+        let mut hup_pfd = libc::pollfd {
+            fd: rx.read_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut hup_pfd, 1, 1_000) };
+        assert_eq!(rc, 1);
+        assert_ne!(hup_pfd.revents & libc::POLLHUP, 0);
     }
 }

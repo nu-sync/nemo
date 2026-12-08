@@ -845,7 +845,6 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
     };
     let mut inputs = Inputs::current().unwrap_or_default();
     let mut state = DaemonState::new();
-    let mut engine_loaded = false;
     let mut unloaded_status_hint = false;
     let mut mic_prompt = MicrophonePrompt::default();
     let mut downloading = false;
@@ -862,7 +861,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
 
     let initial_menu = build_menu_snapshot(
         &state,
-        engine_loaded,
+        state.engine_loaded(),
         last_dictation.is_available(),
         &settings,
         &inputs,
@@ -901,7 +900,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                 model_state,
                 downloading,
                 download_progress,
-                engine_loaded,
+                state.engine_loaded(),
                 false,
                 &test_transcript,
                 &app_path_display,
@@ -1118,7 +1117,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                     let _ = settings.save_to_dir(&data_dir);
                                 }
                                 MenuAction::ToggleModel => {
-                                    if engine_loaded {
+                                    if state.engine_loaded() {
                                         engine_handle.send(EngineCmd::Unload);
                                     } else if model_ready {
                                         engine_handle.send(EngineCmd::Prepare {
@@ -1436,7 +1435,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                 "Downloading model"
                             } else {
                                 match state.activity() {
-                                    Activity::Idle if engine_loaded => "Model loaded",
+                                    Activity::Idle if state.engine_loaded() => "Model loaded",
                                     Activity::Idle if unloaded_status_hint => "Model unloaded",
                                     Activity::Idle => "Idle",
                                     Activity::Starting => "Opening microphone",
@@ -1470,7 +1469,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                             let perms = observed_perms;
                             let payload = ReadinessJson {
                                 activity: activity_wire_name(state.activity()).into(),
-                                engine_loaded,
+                                engine_loaded: state.engine_loaded(),
                                 engine_pid: engine_handle.engine_pid(),
                                 model_ready,
                                 microphone_ready: perms.recording_allowed(),
@@ -1856,11 +1855,11 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                     },
                     DaemonEvent::Engine(engine_ev) => match engine_ev {
                         EngineEvent::Loaded { .. } => {
-                            engine_loaded = true;
+                            state.set_engine_loaded(true);
                             unloaded_status_hint = false;
                         }
                         EngineEvent::Unloaded { .. } => {
-                            engine_loaded = false;
+                            state.set_engine_loaded(false);
                             unloaded_status_hint = true;
                         }
                         EngineEvent::Draft {
@@ -1922,7 +1921,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                             engine_reaped,
                         } => {
                             if engine_reaped {
-                                engine_loaded = false;
+                                state.set_engine_loaded(false);
                             }
                             if state.on_session_finished(session_id)
                                 == SessionFinishTransition::BecameIdle
@@ -1931,7 +1930,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                             }
                         }
                         EngineEvent::SessionFailed { session_id, error } => {
-                            engine_loaded = engine_handle.active_helpers() > 0;
+                            state.set_engine_loaded(engine_handle.active_helpers() > 0);
                             if state.on_session_finished(session_id)
                                 != SessionFinishTransition::Ignored
                             {
@@ -1940,7 +1939,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                             }
                         }
                         EngineEvent::PrepareFailed { error } => {
-                            engine_loaded = false;
+                            state.set_engine_loaded(false);
                             status_note = Some(format!("Model load failed: {error}"));
                         }
                     },
@@ -2007,7 +2006,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                 if impact.menu {
                     let next_menu = build_menu_snapshot(
                         &state,
-                        engine_loaded,
+                        state.engine_loaded(),
                         last_dictation.is_available(),
                         &settings,
                         &inputs,
@@ -2025,10 +2024,11 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                         recording_started_at = None;
                     }
 
-                    let next_overlay = OverlaySnapshot::from_state(
+                    let next_overlay = OverlaySnapshot::from_state_with_warmup(
                         state.activity(),
                         settings.show_live_draft,
                         state.latest_draft(),
+                        state.is_warming_up(),
                     );
                     let _ = overlay.apply(&next_overlay);
                 }
@@ -2046,7 +2046,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                             model_state,
                             downloading,
                             download_progress,
-                            engine_loaded,
+                            state.engine_loaded(),
                             state.activity() == Activity::Recording,
                             &test_transcript,
                             &app_path_display,

@@ -2244,3 +2244,379 @@ fn coalesces_stale_audio_chunks_into_stop_tail_and_emits_forensics_telemetry() {
     assert_eq!(deliv_ev2["need_full_fallback"], false);
     assert!(deliv_ev2.get("time_since_last_dictation_ms").is_some());
 }
+
+#[test]
+fn event_driven_uds_drains_async_drafts_without_waiting_for_next_audio_chunk() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("mock-async-draft-engine.py");
+    let model_dir = dir.path().join("model");
+    fs::create_dir_all(&model_dir).unwrap();
+    fs::write(
+        model_dir.join("config.json"),
+        br#"{"model_type":"cohere_asr_v2"}"#,
+    )
+    .unwrap();
+    fs::write(model_dir.join("model.safetensors"), b"mock-weights").unwrap();
+
+    fs::write(
+        &script,
+        r#"#!/usr/bin/env python3
+import argparse
+import os
+import socket
+import struct
+import sys
+import threading
+import time
+import zlib
+
+MAGIC = b"NTM2"
+HEADER = struct.Struct("<4sBBHII")
+METRICS = struct.Struct("<7fIIBB2xII")
+OP_AUDIO_16K = 0x01
+OP_STOP_TAIL = 0x02
+OP_DRAFT_EVENT = 0x04
+OP_FINAL_TEXT = 0x05
+OP_ACK = 0x08
+OP_UNLOAD = 0x0A
+FLAG_WANT_DRAFT = 1 << 0
+
+def recv_exact(conn, n):
+    buf = bytearray(n)
+    view = memoryview(buf)
+    got = 0
+    while got < n:
+        r = conn.recv_into(view[got:])
+        if r == 0:
+            return None if got == 0 else (_ for _ in ()).throw(EOFError())
+        got += r
+    return bytes(buf)
+
+def read_frame(conn):
+    hdr = recv_exact(conn, HEADER.size)
+    if hdr is None:
+        return None
+    magic, op, flags, _res, sid, plen = HEADER.unpack(hdr)
+    assert magic == MAGIC
+    payload = recv_exact(conn, plen) if plen else b""
+    return op, flags, sid, payload
+
+def write_frame(conn, lock, op, sid, payload=b""):
+    frame = HEADER.pack(MAGIC, op, 0, 0, sid, len(payload)) + payload
+    with lock:
+        conn.sendall(frame)
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--model-dir", required=True)
+ap.add_argument("--socket", required=True)
+args = ap.parse_args()
+
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(args.socket)
+os.chmod(args.socket, 0o600)
+srv.listen(2)
+sys.stdout.write("READY\n")
+sys.stdout.flush()
+
+conn, _ = srv.accept()
+send_lock = threading.Lock()
+sessions = {}
+with conn:
+    while True:
+        frame = read_frame(conn)
+        if frame is None:
+            break
+        op, flags, sid, payload = frame
+        if op == OP_AUDIO_16K:
+            (offset,) = struct.unpack_from("<Q", payload, 0)
+            buf = sessions.setdefault(sid, bytearray())
+            if offset * 4 == len(buf):
+                buf.extend(payload[8:])
+            if flags & FLAG_WANT_DRAFT:
+                def emit_delayed_drafts(session_id=sid):
+                    time.sleep(0.03)
+                    write_frame(
+                        conn,
+                        send_lock,
+                        OP_DRAFT_EVENT,
+                        session_id,
+                        struct.pack("<I", 1) + b"Async draft one",
+                    )
+                    time.sleep(0.025)
+                    write_frame(
+                        conn,
+                        send_lock,
+                        OP_DRAFT_EVENT,
+                        session_id,
+                        struct.pack("<I", 2) + b"Async draft two",
+                    )
+                threading.Thread(target=emit_delayed_drafts, daemon=True).start()
+        elif op == OP_STOP_TAIL:
+            total, expected_crc = struct.unpack_from("<QI", payload, 0)
+            buf = sessions.pop(sid, bytearray())
+            buf.extend(payload[12:])
+            assert len(buf) == total * 4 and (zlib.crc32(buf) & 0xFFFFFFFF) == expected_crc
+            raw = b"Event driven drafts work."
+            metrics = METRICS.pack(0.5, 0.2, 0.5, 0.1, 1.3, 1.0, 64.0, 2, 1, 1, 1, 4, total)
+            write_frame(conn, send_lock, OP_FINAL_TEXT, sid, struct.pack("<I", len(raw)) + raw + metrics)
+        elif op == OP_UNLOAD:
+            write_frame(conn, send_lock, OP_ACK, sid)
+            break
+srv.close()
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let sink = Arc::new(DryRunDeliverySink::new(true));
+    let (ev_tx, ev_rx) = mpsc::channel::<EngineEvent>();
+    let mut engine = EngineWorker::spawn(
+        base_cfg(
+            &script,
+            &model_dir,
+            false,
+            vec![],
+            Duration::from_millis(200),
+        ),
+        Arc::clone(&sink) as Arc<dyn DeliverySink>,
+        LastDictation::default(),
+        Telemetry::noop(),
+        Arc::new(move |ev| {
+            let _ = ev_tx.send(ev);
+        }),
+    )
+    .unwrap();
+    let ehandle = engine.handle();
+    let canceled = Arc::new(AtomicBool::new(false));
+
+    // Preload warm engine.
+    ehandle.send(EngineCmd::Prepare {
+        session_id: Some(1),
+        canceled: Arc::clone(&canceled),
+    });
+    assert!(matches!(
+        ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        EngineEvent::Loaded { .. }
+    ));
+
+    // Send a single AudioChunk and NO further AudioChunks or StopTail.
+    // Both delayed async drafts MUST arrive via event-driven UDS poll(2).
+    let pcm: Vec<f32> = (0..1600).map(|i| ((i as f32) * 0.02).sin() * 0.2).collect();
+    let mut crc = nemo_protocol::Crc32::new();
+    crc.update_f32(&pcm);
+    let digest = crc.finalize();
+
+    let chunk_sent = Instant::now();
+    ehandle.send(EngineCmd::AudioChunk {
+        session_id: 1,
+        sample_offset: 0,
+        samples: pcm[..800].to_vec(),
+        want_draft: true,
+        canceled: Arc::clone(&canceled),
+    });
+
+    match ev_rx.recv_timeout(Duration::from_millis(500)).unwrap() {
+        EngineEvent::Draft {
+            session_id,
+            revision,
+            text,
+        } => {
+            assert_eq!(session_id, 1);
+            assert_eq!(revision, 1);
+            assert_eq!(text, "Async draft one");
+        }
+        other => panic!("expected first async Draft, got {other:?}"),
+    }
+    let rev1_at = Instant::now();
+    // Mock sleeps 30 ms before rev 1; verify prompt event-driven wakeup (< 250 ms total).
+    assert!(
+        chunk_sent.elapsed() < Duration::from_millis(250),
+        "rev 1 draft took too long: {:?}",
+        chunk_sent.elapsed()
+    );
+
+    match ev_rx.recv_timeout(Duration::from_millis(500)).unwrap() {
+        EngineEvent::Draft {
+            session_id,
+            revision,
+            text,
+        } => {
+            assert_eq!(session_id, 1);
+            assert_eq!(revision, 2);
+            assert_eq!(text, "Async draft two");
+        }
+        other => panic!("expected second async Draft, got {other:?}"),
+    }
+    // Mock sleeps 25 ms between rev 1 and rev 2; verify < 50 ms delivery overhead.
+    assert!(
+        rev1_at.elapsed() < Duration::from_millis(75),
+        "rev 2 draft waited too long after rev 1: {:?}",
+        rev1_at.elapsed()
+    );
+
+    // Now send StopTail and confirm ultra-fast Stop dispatch + clean delivery.
+    let stop_sent = Instant::now();
+    ehandle.send(EngineCmd::StopTail {
+        session_id: 1,
+        total_samples: pcm.len() as u64,
+        crc32: digest,
+        tail: pcm[800..].to_vec(),
+        full_16k: pcm,
+        canceled,
+        stopped_at: stop_sent,
+        audio_finalize_ms: 0.05,
+        audio_seconds: 0.1,
+        dropped_frames: 0,
+    });
+    match ev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+        EngineEvent::Delivered {
+            session_id,
+            outcome,
+            metrics,
+            ..
+        } => {
+            assert_eq!(session_id, 1);
+            assert_eq!(outcome, DeliveryOutcome::Pasted);
+            assert_eq!(metrics.streamed, 1);
+        }
+        other => panic!("expected Delivered after StopTail, got {other:?}"),
+    }
+    assert_eq!(sink.pasted(), vec!["Event driven drafts work"]);
+
+    // Verify idle mode transitions back cleanly to blocking `idle_unload` and shuts down.
+    assert!(
+        ev_rx.recv_timeout(Duration::from_millis(60)).is_err(),
+        "must not spuriously unload or emit events while idle before timeout"
+    );
+    assert!(matches!(
+        ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        EngineEvent::Unloaded { reason: "idle" }
+    ));
+
+    engine.shutdown();
+    assert_eq!(ehandle.active_helpers(), 0);
+}
+
+#[test]
+fn active_session_uds_hup_reaps_without_busy_spin_and_recovers_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("mock-hup-engine.py");
+    let model_dir = dir.path().join("model");
+    fs::create_dir_all(&model_dir).unwrap();
+    fs::write(
+        model_dir.join("config.json"),
+        br#"{"model_type":"cohere_asr_v2"}"#,
+    )
+    .unwrap();
+    fs::write(model_dir.join("model.safetensors"), b"mock-weights").unwrap();
+
+    fs::write(
+        &script,
+        r#"#!/usr/bin/env python3
+import argparse
+import os
+import socket
+import struct
+import sys
+import time
+
+HEADER = struct.Struct("<4sBBHII")
+
+def recv_exact(conn, n):
+    buf = bytearray(n)
+    view = memoryview(buf)
+    got = 0
+    while got < n:
+        r = conn.recv_into(view[got:])
+        if r == 0:
+            return None
+        got += r
+    return bytes(buf)
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--model-dir", required=True)
+ap.add_argument("--socket", required=True)
+args = ap.parse_args()
+
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(args.socket)
+os.chmod(args.socket, 0o600)
+srv.listen(2)
+sys.stdout.write("READY\n")
+sys.stdout.flush()
+
+conn, _ = srv.accept()
+hdr = recv_exact(conn, HEADER.size)
+if hdr is not None:
+    _m, _op, _f, _r, _sid, plen = HEADER.unpack(hdr)
+    if plen:
+        recv_exact(conn, plen)
+time.sleep(0.015)
+conn.close()
+srv.close()
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let sink = Arc::new(DryRunDeliverySink::new(true));
+    let (ev_tx, ev_rx) = mpsc::channel::<EngineEvent>();
+    let mut engine = EngineWorker::spawn(
+        base_cfg(&script, &model_dir, false, vec![], Duration::from_secs(60)),
+        Arc::clone(&sink) as Arc<dyn DeliverySink>,
+        LastDictation::default(),
+        Telemetry::noop(),
+        Arc::new(move |ev| {
+            let _ = ev_tx.send(ev);
+        }),
+    )
+    .unwrap();
+    let ehandle = engine.handle();
+    let canceled = Arc::new(AtomicBool::new(false));
+
+    ehandle.send(EngineCmd::Prepare {
+        session_id: Some(1),
+        canceled: Arc::clone(&canceled),
+    });
+    assert!(matches!(
+        ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        EngineEvent::Loaded { .. }
+    ));
+    let child_pid = ehandle.engine_pid().unwrap();
+    assert_eq!(ehandle.active_helpers(), 1);
+
+    // Send a single chunk; the mock engine closes the UDS socket 15 ms later without any
+    // further commands from the daemon. The poll(2) loop must detect POLLHUP, reap cleanly,
+    // and fall back to blocking rx.recv() instead of busy-spinning.
+    ehandle.send(EngineCmd::AudioChunk {
+        session_id: 1,
+        sample_offset: 0,
+        samples: vec![0.1f32; 800],
+        want_draft: true,
+        canceled,
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && ehandle.active_helpers() != 0 {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        ehandle.active_helpers(),
+        0,
+        "POLLHUP during active session must reap the closed engine helper promptly"
+    );
+    assert!(wait_until_dead(child_pid));
+
+    // Worker must still respond cleanly to commands and shut down without hanging.
+    ehandle.send(EngineCmd::CancelSession { session_id: 1 });
+    assert!(matches!(
+        ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        EngineEvent::SessionCanceled {
+            session_id: 1,
+            engine_reaped: false,
+        }
+    ));
+
+    engine.shutdown();
+    assert_eq!(ehandle.active_helpers(), 0);
+}

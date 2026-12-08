@@ -84,6 +84,11 @@ def serve(model_dir: Path, sock_path: Path) -> None:
     sys.stdout.write("READY\n")
     sys.stdout.flush()
 
+    # Warm remaining non-critical tile buckets lazily after READY; yields immediately on session.
+    start_lazy_warm = getattr(runtime, "start_lazy_warm", None)
+    if callable(start_lazy_warm):
+        start_lazy_warm()
+
     try:
         while not stop_flag.is_set():
             try:
@@ -167,6 +172,9 @@ def serve(model_dir: Path, sock_path: Path) -> None:
                 if callable(cancel_all):
                     cancel_all()
     finally:
+        cancel_all = getattr(runtime, "cancel_all", None)
+        if callable(cancel_all):
+            cancel_all()
         try:
             srv.close()
         except OSError:
