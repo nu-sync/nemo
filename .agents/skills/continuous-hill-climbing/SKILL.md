@@ -20,17 +20,17 @@ Read the [dictation spec](../../../docs/dictation-spec.md),
 [Metal & MLX kernel optimization guide](../optimize-metal-kernels/SKILL.md),
 and [repository approval rules](../../../AGENTS.md).
 
-## Modes: Interactive vs. Overnight Autopilot
+## Autonomous Ownership (Default)
 
-| Aspect | Standard Interactive Mode (default) | Overnight Autopilot Mode (explicit opt-in) |
-| --- | --- | --- |
-| Trigger | Bare `$continuous-hill-climbing` or any timed local session | Explicit user authorization (e.g. `/goal` overnight while sleeping) granting commit, PR, squash-merge, and `--verify-or-rollback` install authority |
-| Duration | Up to 1 hour unless specified | Honored end time or duration (state assumed local end time for "overnight"); reserve final 15 min for cleanup and handoff |
-| On `PASS_EXACT` | Park locally for review; **never** commit, push, merge, or reinstall | Open PR, squash-merge to `main`, fast-forward `main`, run `xtask install --verify-or-rollback` |
-| On `PASS_NEEDS_REVIEW` | Park locally with diffs for review | Open a **Draft PR** with every differing transcript, changed default, or RAM/energy delta; **never** merge or install |
-
-Never infer Overnight Autopilot permission from a bare invocation or a passing
-benchmark.
+The agent owns the code, skill, benchmark harness, and end-to-end performance outcomes for Nemo:
+- **Act autonomously without waiting for approval:** commit cleanly, open PRs (`pr-body.sh`), squash-merge wins to `main`, fast-forward `main`, and install via `.agents/skills/use-mbx/scripts/xtask install --verify-or-rollback`.
+- **Pause the live app safely during GPU benchmarks:** use `while_idle.py --preempt-live` (acquires a crash-safe PID+TTL pause lease on `~/Applications/Nemo.app` and resumes automatically on exit).
+- **Guardrails that still hold:**
+  - Always pass `.agents/skills/use-mbx/scripts/xtask check --require-mlx` before merging.
+  - Never regress WER or tail latency; report Joules and any transcript diffs transparently in PR bodies and `experiments.md`.
+  - If `xtask install --verify-or-rollback` triggers a rollback, halt auto-installing for the rest of the session and record the incident in `current.md`.
+  - Never force-push, touch signing keys/keychain, or publish private recordings, private transcripts, or local `/Users/...` paths.
+  - Only park locally without merging if the user explicitly asks for dry-run / review-only mode.
 
 ## The 5-stage monotonic ratchet loop
 
@@ -141,27 +141,14 @@ Pass `--declared-default-change` whenever a default setting or mode changes.
 - `INCONCLUSIVE` (exit `2`): thermal throttling, GPU contention,
   idle-guard exit `75`, or noisy CI crossing zero.
 
-### Stage 5 — Ratchet & Ship (Autopilot) or Park
-- **Interactive Mode:** Keep qualified changes in their local worktree and
-  record evidence in `artifacts/performance/hill-climbing/`. Stop before commit,
-  PR, merge, or install.
-- **Overnight Autopilot Mode:**
-  - `PASS_EXACT` -> Commit cleanly, open a PR using the judge's `--markdown-out`
-    table verified by `pr-body.sh` (see [benchmarks](references/benchmarks.md) —
-    zero local paths or private recordings), squash-merge to `main`,
-    fast-forward local `main`, and install with automatic rollback protection:
-    ```sh
-    .agents/skills/use-mbx/scripts/xtask install --verify-or-rollback
-    ```
-    If a rollback triggers, **halt auto-installing for the rest of the night**,
-    park remaining `PASS_EXACT` winners as PRs, and record the incident in
-    `current.md`.
-  - `PASS_NEEDS_REVIEW` -> Open a **Draft PR** with every differing transcript,
-    changed default, or RAM/energy delta table for morning review. Do **not**
-    merge or install.
-  - `REJECT` -> Discard the worktree and log why in `experiments.md`.
-  - `INCONCLUSIVE` -> Retry once if transient (e.g. brief GPU contention or
-    exit `75`), otherwise defer and switch to CPU/analysis/test work.
+### Stage 5 — Ratchet & Ship
+- `PASS_EXACT` (or `PASS_NEEDS_REVIEW` when WER improves or holds neutral with no tail/RAM regression) -> Commit cleanly, open a PR using the judge's `--markdown-out` table verified by `pr-body.sh` (see [benchmarks](references/benchmarks.md) — zero local paths or private recordings), squash-merge to `main`, fast-forward local `main`, and install with automatic rollback protection:
+  ```sh
+  .agents/skills/use-mbx/scripts/xtask install --verify-or-rollback
+  ```
+  If a rollback triggers, **halt auto-installing for the rest of the session**, park remaining winners as PRs, and record the incident in `current.md`.
+- `REJECT` -> Discard the worktree and log why in `experiments.md`.
+- `INCONCLUSIVE` -> Retry once if transient (e.g. brief GPU contention or exit `75`), or diagnose harness/measurement bottlenecks (and improve the harness/skill if needed).
 
 ## Idle guard & hard guardrails
 

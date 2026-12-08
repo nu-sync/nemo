@@ -1605,6 +1605,8 @@ def run_replay_suite(
         base_cmd.extend(["--abrupt-ms", str(abrupt_ms)])
     if librispeech_dir is not None:
         base_cmd.extend(["--librispeech-dir", str(librispeech_dir)])
+    if suite == "librispeech-150":
+        base_cmd.append("--unpaced")
     if verbatim:
         base_cmd.append("--verbatim")
 

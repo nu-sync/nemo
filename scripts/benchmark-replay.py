@@ -813,6 +813,7 @@ def run_replay_arm(
     *,
     engine_cmd: Path | None = None,
     verbatim: bool = False,
+    unpaced: bool = False,
     privacy_hash_only: bool = False,
     omit_raw_text: bool = False,
     run_tag: str = "candidate",
@@ -822,11 +823,14 @@ def run_replay_arm(
         str(replay_bin.resolve()),
         "transcribe",
         "--json",
-        "--replay-recording",
+    ]
+    if not unpaced:
+        cmd.append("--replay-recording")
+    cmd.extend([
         "--keep-period",
         "--model-dir",
         str(model_rev_dir.resolve()),
-    ]
+    ])
     if engine_cmd is not None:
         cmd.extend(["--engine-cmd", str(engine_cmd.resolve())])
     if verbatim:
@@ -1314,6 +1318,7 @@ def main() -> int:
     )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--verbatim", action="store_true")
+    parser.add_argument("--unpaced", action="store_true")
     parser.add_argument("--bootstrap-iters", type=int, default=10_000)
     args = parser.parse_args()
 
@@ -1385,6 +1390,7 @@ def main() -> int:
                     t_out,
                     engine_cmd=args.baseline_engine,
                     verbatim=args.verbatim,
+                    unpaced=args.unpaced,
                     privacy_hash_only=privacy_hash_only,
                     omit_raw_text=omit_raw_text,
                     run_tag=tag,
@@ -1399,6 +1405,7 @@ def main() -> int:
                 t_out,
                 engine_cmd=args.candidate_engine,
                 verbatim=args.verbatim,
+                unpaced=args.unpaced,
                 privacy_hash_only=privacy_hash_only,
                 omit_raw_text=omit_raw_text,
                 run_tag=tag,
