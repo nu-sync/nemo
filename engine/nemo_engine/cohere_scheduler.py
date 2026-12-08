@@ -669,6 +669,7 @@ class CohereRuntime:
             "decoder_mode": getattr(decoder_mod, "decoder_mode", "unknown"),
             "encoder_fused": self.model.encoder_fused,
             "encoder_quant": getattr(self.model, "encoder_quant_mode", "bf16"),
+            "w8a8_cache_hit": bool(getattr(self.model, "w8a8_cache_hit", False)),
             "wired_limit_mb": round(self.wired_limit_bytes / (1024.0 * 1024.0), 1),
             "phys_footprint_mb": round(phys_footprint_mb(), 1),
         }
@@ -1088,6 +1089,30 @@ class CohereRuntime:
         prefix_spans = [(fc.start, fc.end) for fc in valid_frozen] + shifted_tail[:-1]
         return prefix_spans, shifted_tail[-1]
 
+    def _encode_pipelined(
+        self,
+        audio: np.ndarray,
+        *,
+        check=None,
+        sync_stride: int | None = None,
+    ):
+        """Encode audio without a trailing sync barrier on non-preemptible Stop paths.
+
+        When `check is not None` (preemptible background previews), keeps the trailing
+        `mx.eval(memory)` sync so Stop can preempt cleanly between encoder and decoder
+        without waiting for an in-flight decoder Pass 1 command buffer.
+        """
+        assert self.model is not None
+        if (
+            check is None
+            and isinstance(self.model, cohere_v2.CohereAsrV2Model)
+            and cohere_v2.resolve_stop_pipeline()
+        ):
+            return self.model.encode(
+                audio, check=None, sync_stride=sync_stride, sync=False
+            )
+        return self.model.encode(audio, check=check, sync_stride=sync_stride)
+
     def _run_preview_on_gpu(
         self,
         sess: CohereSession,
@@ -1157,7 +1182,7 @@ class CohereRuntime:
                 prev_tokens = prev_draft.tokens
 
             ran_gpu = True
-            mem, val = self.model.encode(
+            mem, val = self._encode_pipelined(
                 active_audio, check=check, sync_stride=PREVIEW_SYNC_STRIDE
             )
             if prev_tokens:
@@ -1264,7 +1289,7 @@ class CohereRuntime:
                 text = ""
             else:
                 t_e0 = perf_counter()
-                mem, val = self.model.encode(
+                mem, val = self._encode_pipelined(
                     chunk_audio,
                     check=check,
                     sync_stride=PREVIEW_SYNC_STRIDE if check is not None else None,
@@ -1519,7 +1544,7 @@ class CohereRuntime:
                 streamed = 1
             else:
                 t_e0 = perf_counter()
-                mem, val = self.model.encode(active_audio, check=None)
+                mem, val = self._encode_pipelined(active_audio, check=None)
                 encode_ms += (perf_counter() - t_e0) * 1000.0
 
                 t_s0 = perf_counter()

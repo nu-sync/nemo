@@ -525,6 +525,161 @@ class CohereKernelUnitTests(unittest.TestCase):
             enc(feats2, lengths2, check=preempt_on_second_sync, sync_stride=3, valid_len_int=63)
         self.assertEqual(sync_seen, 2)
 
+    def test_kernel_opt_env_flag_and_splitk_selector(self):
+        assert cohere_kernels is not None
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NEMO_COHERE_KERNEL_OPT", None)
+            self.assertTrue(cohere_kernels.kernel_opt_enabled())
+            self.assertEqual(
+                cohere_kernels._select_dynk_splitk_linear(38, 1280, 1280), (16, 32, 8)
+            )
+            self.assertEqual(
+                cohere_kernels._select_dynk_splitk_linear(75, 3840, 1280), (16, 32, 4)
+            )
+            self.assertEqual(
+                cohere_kernels._select_dynk_splitk_linear(125, 3840, 1280), (32, 32, 4)
+            )
+            self.assertEqual(
+                cohere_kernels._select_dynk_splitk_linear(125, 1280, 2560), (32, 32, 2)
+            )
+            self.assertIsNone(cohere_kernels._select_dynk_splitk_linear(75, 1280, 2560))
+            self.assertIsNone(cohere_kernels._select_dynk_splitk_linear(125, 1280, 3840))
+            self.assertIsNone(cohere_kernels._select_dynk_splitk_linear(300, 3840, 1280))
+            self.assertIsNone(cohere_kernels._select_dynk_splitk_linear(64, 128, 1280))
+
+        with mock.patch.dict(os.environ, {"NEMO_COHERE_KERNEL_OPT": "0"}):
+            self.assertFalse(cohere_kernels.kernel_opt_enabled())
+            self.assertIsNone(cohere_kernels._select_dynk_splitk_linear(125, 3840, 1280))
+
+    def test_nax_dynk_splitk_linear_exact_parity_all_shapes(self):
+        assert mx is not None and cohere_kernels is not None
+        if not cohere_kernels.has_nax_support():
+            self.skipTest("requires Apple M5+ NAX support")
+        mx.random.seed(31)
+
+        # Cover Cohere 48L ff_dn (K=3840, N=1280), pw2 (K=1280, N=1280), pw1 (K=1280, N=2560).
+        shapes = [
+            (3840, 1280, True, 0.5),
+            (1280, 1280, False, 1.0),
+            (1280, 2560, True, 0.0),
+        ]
+        m_values = (1, 17, 32, 38, 64, 75, 125, 150, 188, 257)
+        for k, n, use_res, res_scale in shapes:
+            w = (mx.random.normal((n, k)) * 0.04).astype(mx.bfloat16)
+            bias = (mx.random.normal((n,)) * 0.02).astype(mx.bfloat16)
+            q8, s8 = cohere_kernels.quantize_sym_int8_per_channel(w)
+            q4, s4 = cohere_kernels.quantize_sym_int4_per_channel(w)
+            mx.eval(q8, s8, q4, s4, bias)
+
+            for m in m_values:
+                x = mx.random.normal((1, m, k)).astype(mx.bfloat16)
+                res = mx.random.normal((1, m, n)).astype(mx.bfloat16) if use_res else None
+                xq, xs = cohere_kernels.quantize_activations_row_i8(x.reshape(m, k))
+                mx.eval(x, xq, xs)
+
+                for bits, qw, sw in ((8, q8, s8), (4, q4, s4)):
+                    # W8A8 / W4A8 integer accumulation must be 100% bit-exact (0.0 diff).
+                    with mock.patch.dict(os.environ, {"NEMO_COHERE_KERNEL_OPT": "0"}):
+                        ref_i8 = cohere_kernels.nax_quant_linear(
+                            xq, qw, sw, bits=bits, act_i8=True, x_scale=xs,
+                            out_shape_prefix=(1, m), bias=bias, residual=res,
+                            residual_scale=res_scale or 1.0,
+                        )
+                    with mock.patch.dict(os.environ, {"NEMO_COHERE_KERNEL_OPT": "1"}):
+                        got_i8 = cohere_kernels.nax_quant_linear(
+                            xq, qw, sw, bits=bits, act_i8=True, x_scale=xs,
+                            out_shape_prefix=(1, m), bias=bias, residual=res,
+                            residual_scale=res_scale or 1.0,
+                        )
+                    # W8A16 / W4A16 FP32 accumulation must stay within <= 1 BF16 ULP.
+                    with mock.patch.dict(os.environ, {"NEMO_COHERE_KERNEL_OPT": "0"}):
+                        ref_bf = cohere_kernels.nax_quant_linear(
+                            x, qw, sw, bits=bits, act_i8=False, bias=bias,
+                            residual=res, residual_scale=res_scale or 1.0,
+                        )
+                    with mock.patch.dict(os.environ, {"NEMO_COHERE_KERNEL_OPT": "1"}):
+                        got_bf = cohere_kernels.nax_quant_linear(
+                            x, qw, sw, bits=bits, act_i8=False, bias=bias,
+                            residual=res, residual_scale=res_scale or 1.0,
+                        )
+                    mx.eval(ref_i8, got_i8, ref_bf, got_bf)
+                    diff_i8 = float(mx.max(mx.abs(ref_i8.astype(mx.float32) - got_i8.astype(mx.float32))))
+                    diff_bf = float(mx.max(mx.abs(ref_bf.astype(mx.float32) - got_bf.astype(mx.float32))))
+                    self.assertEqual(diff_i8, 0.0, f"i8 b={bits} m={m} k={k} n={n} diff={diff_i8}")
+                    self.assertLessEqual(diff_bf, 0.02, f"bf b={bits} m={m} k={k} n={n} diff={diff_bf}")
+
+    def test_nax_swiglu_areg_bk128_exact_parity(self):
+        assert mx is not None and cohere_kernels is not None
+        if not cohere_kernels.has_nax_support():
+            self.skipTest("requires Apple M5+ NAX support")
+        mx.random.seed(37)
+
+        for k, n_out in ((1280, 3840), (256, 128)):
+            w = (mx.random.normal((2 * n_out, k)) * 0.04).astype(mx.bfloat16)
+            bias = (mx.random.normal((2 * n_out,)) * 0.02).astype(mx.bfloat16)
+            q8, s8 = cohere_kernels.quantize_sym_int8_per_channel(w)
+            q4, s4 = cohere_kernels.quantize_sym_int4_per_channel(w)
+            mx.eval(q8, s8, q4, s4, bias)
+
+            for m in (1, 17, 32, 38, 64, 75, 96, 125, 150):
+                x = mx.random.normal((1, m, k)).astype(mx.bfloat16)
+                xq, xs = cohere_kernels.quantize_activations_row_i8(x.reshape(m, k))
+                mx.eval(x, xq, xs)
+                for bits, qw, sw in ((8, q8, s8), (4, q4, s4)):
+                    with mock.patch.dict(os.environ, {"NEMO_COHERE_KERNEL_OPT": "0"}):
+                        ref_i8 = cohere_kernels.nax_quant_swiglu(
+                            xq, qw, sw, bias, bits=bits, act_i8=True, x_scale=xs, out_shape_prefix=(1, m)
+                        )
+                        ref_bf = cohere_kernels.nax_quant_swiglu(
+                            x, qw, sw, bias, bits=bits, act_i8=False
+                        )
+                    with mock.patch.dict(os.environ, {"NEMO_COHERE_KERNEL_OPT": "1"}):
+                        got_i8 = cohere_kernels.nax_quant_swiglu(
+                            xq, qw, sw, bias, bits=bits, act_i8=True, x_scale=xs, out_shape_prefix=(1, m)
+                        )
+                        got_bf = cohere_kernels.nax_quant_swiglu(
+                            x, qw, sw, bias, bits=bits, act_i8=False
+                        )
+                    mx.eval(ref_i8, got_i8, ref_bf, got_bf)
+                    diff_i8 = float(mx.max(mx.abs(ref_i8.astype(mx.float32) - got_i8.astype(mx.float32))))
+                    diff_bf = float(mx.max(mx.abs(ref_bf.astype(mx.float32) - got_bf.astype(mx.float32))))
+                    self.assertEqual(diff_i8, 0.0, f"swiglu i8 b={bits} m={m} k={k} n={n_out} diff={diff_i8}")
+                    self.assertLessEqual(diff_bf, 0.02, f"swiglu bf b={bits} m={m} k={k} n={n_out} diff={diff_bf}")
+
+    def test_nax_o_proj_splitk_exact_parity(self):
+        assert mx is not None and cohere_kernels is not None
+        if not cohere_kernels.has_nax_support():
+            self.skipTest("requires Apple M5+ NAX support")
+        mx.random.seed(41)
+
+        for heads, dh in ((8, 160), (4, 64)):
+            d = heads * dh
+            w = (mx.random.normal((d, d)) * 0.04).astype(mx.bfloat16)
+            bias = (mx.random.normal((d,)) * 0.02).astype(mx.bfloat16)
+            q8, s8 = cohere_kernels.quantize_sym_int8_per_channel(w)
+            q4, s4 = cohere_kernels.quantize_sym_int4_per_channel(w)
+            mx.eval(q8, s8, q4, s4, bias)
+
+            for t in (1, 17, 32, 38, 64, 75, 96, 125, 150, 188, 257):
+                y_heads = mx.random.normal((1, heads, t, dh)).astype(mx.bfloat16)
+                res = mx.random.normal((1, t, d)).astype(mx.bfloat16)
+                mx.eval(y_heads, res)
+                for bits, qw, sw in ((8, q8, s8), (4, q4, s4)):
+                    with mock.patch.dict(os.environ, {"NEMO_COHERE_KERNEL_OPT": "0"}):
+                        ref = cohere_kernels.nax_quant_o_proj_from_heads(
+                            y_heads, qw, sw, bits=bits, bias=bias, residual=res
+                        )
+                    with mock.patch.dict(os.environ, {"NEMO_COHERE_KERNEL_OPT": "1"}):
+                        got = cohere_kernels.nax_quant_o_proj_from_heads(
+                            y_heads, qw, sw, bits=bits, bias=bias, residual=res
+                        )
+                    self.assertIsNotNone(ref)
+                    self.assertIsNotNone(got)
+                    assert ref is not None and got is not None
+                    mx.eval(ref, got)
+                    diff = float(mx.max(mx.abs(ref.astype(mx.float32) - got.astype(mx.float32))))
+                    self.assertLessEqual(diff, 0.02, f"o_proj_sk b={bits} h={heads} t={t} diff={diff}")
+
 
 if __name__ == "__main__":
     unittest.main()

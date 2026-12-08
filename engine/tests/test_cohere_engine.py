@@ -539,6 +539,382 @@ class ProtocolAndDispatchTests(unittest.TestCase):
         finally:
             mx.set_default_device(prev_dev)
 
+    @unittest.skipUnless(HAS_MLX_DEPS, "requires mlx/numpy nemo-engine environment")
+    def test_encoder_stop_async_flush_and_encode_sync_false_bit_exact(self):
+        assert mx is not None and np is not None and cohere_v2 is not None
+        prev_dev = mx.default_device()
+        mx.set_default_device(mx.cpu)
+        try:
+            cfg = cohere_v2.ModelConfig(
+                encoder_config={
+                    "hidden_size": 32,
+                    "intermediate_size": 64,
+                    "num_hidden_layers": 6,
+                    "num_attention_heads": 2,
+                    "head_dim": 16,
+                    "attention_bias": False,
+                    "mlp_bias": False,
+                    "conv_kernel_size": 9,
+                    "convolution_bias": False,
+                    "rms_norm_eps": 1e-6,
+                    "rope_parameters": {"rope_theta": 10000.0},
+                    "subsampling_conv_kernel_size": 3,
+                    "subsampling_conv_stride": 2,
+                    "subsampling_conv_channels": 16,
+                    "subsampling_factor": 8,
+                    "num_mel_bins": 128,
+                },
+                decoder_config={
+                    "hidden_size": 32,
+                    "encoder_hidden_size": 32,
+                    "intermediate_size": 64,
+                    "num_hidden_layers": 2,
+                    "num_attention_heads": 2,
+                    "num_key_value_heads": 2,
+                    "head_dim": 16,
+                    "attention_bias": False,
+                    "mlp_bias": False,
+                    "rms_norm_eps": 1e-6,
+                    "rope_parameters": {"rope_theta": 10000.0},
+                    "vocab_size": 64,
+                    "max_position_embeddings": 128,
+                },
+                vocab_size=64,
+                tie_word_embeddings=True,
+                eos_token_id=3,
+                decoder_start_token_id=4,
+            )
+            mx.random.seed(7)
+            m = cohere_v2.CohereAsrV2Model(cfg)
+            m.eval()
+            mx.eval(m.parameters())
+
+            audio = np.random.default_rng(7).standard_normal(16_000).astype(np.float32) * 0.05
+            wf = mx.array(audio, dtype=mx.float32)
+            feats, lengths, seq_len_int = m._extract_features_fast(wf)
+            feats = feats.astype(m._encoder_dtype())
+            enc = m.model["encoder"]
+
+            # 1. Custom async_flush_layers flushes at requested layer indices on Stop (`check=None`)
+            #    and produces bit-exact identical output to `async_flush_layers=()`.
+            flushed: list[int] = []
+            real_async_eval = mx.async_eval
+
+            def spy_async_eval(*args, **kwargs):
+                flushed.append(len(args))
+                return real_async_eval(*args, **kwargs)
+
+            with mock.patch.object(cohere_v2.mx, "async_eval", side_effect=spy_async_eval):
+                out_none, val_none, _ = enc(
+                    feats, lengths, valid_len_int=seq_len_int, async_flush_layers=()
+                )
+                mx.eval(out_none)
+                self.assertEqual(len(flushed), 0)
+
+                out_flushed, val_flushed, _ = enc(
+                    feats, lengths, valid_len_int=seq_len_int, async_flush_layers=(1, 3)
+                )
+                mx.eval(out_flushed)
+                self.assertEqual(len(flushed), 2)
+
+            self.assertIsNone(val_none)
+            self.assertIsNone(val_flushed)
+            self.assertTrue(bool(mx.array_equal(out_none, out_flushed).item()))
+
+            # 2. `encode(..., sync=False)` skips trailing `mx.eval(memory)` and pipelines
+            #    bit-exact identically into `decode_greedy` and `verify_and_continue`.
+            eval_calls = 0
+            real_eval = mx.eval
+
+            def spy_eval(*args, **kwargs):
+                nonlocal eval_calls
+                eval_calls += 1
+                return real_eval(*args, **kwargs)
+
+            with mock.patch.object(cohere_v2.mx, "eval", side_effect=spy_eval):
+                mem_sync, val_sync = m.encode(audio, sync=True)
+                self.assertEqual(eval_calls, 1)
+                eval_calls = 0
+                mem_nosync, val_nosync = m.encode(audio, sync=False)
+                self.assertEqual(eval_calls, 0)
+
+            self.assertIsNone(val_sync)
+            self.assertIsNone(val_nosync)
+            prompt = [4, 5, 6]
+            ref_toks = m.decode_greedy(mem_sync, val_sync, prompt, max_tokens=10)
+            pipe_toks = m.decode_greedy(mem_nosync, val_nosync, prompt, max_tokens=10)
+            self.assertEqual(pipe_toks, ref_toks)
+            mem_nosync2, val_nosync2 = m.encode(audio, sync=False)
+            self.assertEqual(
+                m.verify_and_continue(mem_nosync2, val_nosync2, prompt, ref_toks[:3], max_tokens=10),
+                ref_toks,
+            )
+            mx.eval(mem_nosync)
+            self.assertTrue(bool(mx.array_equal(mem_sync, mem_nosync).item()))
+        finally:
+            mx.set_default_device(prev_dev)
+
+    @unittest.skipUnless(HAS_MLX_DEPS, "requires mlx/numpy nemo-engine environment")
+    def test_stop_pipeline_env_gate_and_inline_frontend_bit_exact(self):
+        assert mx is not None and cohere_v2 is not None
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NEMO_COHERE_STOP_PIPELINE", None)
+            self.assertTrue(cohere_v2.resolve_stop_pipeline())
+            os.environ["NEMO_COHERE_STOP_PIPELINE"] = "0"
+            self.assertFalse(cohere_v2.resolve_stop_pipeline())
+            os.environ["NEMO_COHERE_STOP_PIPELINE"] = "1"
+            self.assertTrue(cohere_v2.resolve_stop_pipeline())
+
+        # Verify self-contained CohereAudioFrontend matches stock mlx_audio bit-for-bit.
+        from mlx_audio.stt.models.cohere_asr.audio import (
+            CohereAudioFrontend as StockFrontend,
+        )
+        from mlx_audio.stt.models.cohere_asr.config import (
+            PreprocessorConfig as StockConfig,
+        )
+
+        ref = StockFrontend(StockConfig())
+        got = cohere_v2.CohereAudioFrontend(cohere_v2.PreprocessorConfig())
+        ref_win, got_win = ref._stft_window(), got._stft_window()
+        mx.eval(ref_win, got_win, ref.fb, got.fb)
+        self.assertTrue(bool(mx.array_equal(ref_win, got_win).item()))
+        self.assertTrue(bool(mx.array_equal(ref.fb, got.fb).item()))
+
+    @unittest.skipUnless(HAS_MLX_DEPS, "requires mlx/numpy nemo-engine environment")
+    def test_w8a8_disk_cache_write_hit_parity_corrupt_stale_prune_and_readonly_fallback(self):
+        assert mx is not None and np is not None and cohere_v2 is not None
+        from mlx.utils import tree_flatten
+        from tokenizers import Tokenizer, models
+
+        from nemo_engine import cohere_kernels
+
+        if not cohere_kernels.has_nax_support():
+            self.skipTest("requires M5+ NAX hardware for w8a8 quantization")
+
+        cfg_dict = {
+            "model_type": "cohere_asr_v2",
+            "encoder_config": {
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 2,
+                "head_dim": 32,
+                "attention_bias": False,
+                "mlp_bias": False,
+                "conv_kernel_size": 9,
+                "convolution_bias": False,
+                "rms_norm_eps": 1e-6,
+                "rope_parameters": {"rope_theta": 10000.0},
+                "subsampling_conv_kernel_size": 3,
+                "subsampling_conv_stride": 2,
+                "subsampling_conv_channels": 16,
+                "subsampling_factor": 8,
+                "num_mel_bins": 128,
+            },
+            "decoder_config": {
+                "hidden_size": 64,
+                "encoder_hidden_size": 64,
+                "intermediate_size": 128,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "head_dim": 32,
+                "attention_bias": False,
+                "mlp_bias": False,
+                "rms_norm_eps": 1e-6,
+                "rope_parameters": {"rope_theta": 10000.0},
+                "vocab_size": 64,
+                "max_position_embeddings": 128,
+            },
+            "vocab_size": 64,
+            "tie_word_embeddings": True,
+            "eos_token_id": 3,
+            "decoder_start_token_id": 4,
+        }
+
+        def _collect_all(model):
+            out = {f"p.{k}": v for k, v in tree_flatten(model.parameters())}
+            model.model["encoder"].export_fused_state(out)
+            for k, v in tree_flatten(model.model["decoder"]._optimized.parameters()):
+                out[f"d.{k}"] = v
+            return out
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            model_dir = root / "model"
+            cache_dir = root / "cache"
+            model_dir.mkdir()
+
+            (model_dir / "config.json").write_text(json.dumps(cfg_dict), encoding="utf-8")
+            vocab = {
+                "<|startofcontext|>": 0,
+                "<|startoftranscript|>": 1,
+                "<|pnc|>": 2,
+                "<|endoftext|>": 3,
+                "<|bos|>": 4,
+                "<|clean|>": 5,
+                "<|verbatim|>": 6,
+                "<|en|>": 7,
+                "hello": 8,
+            }
+            tok = Tokenizer(models.WordLevel(vocab=vocab, unk_token="hello"))
+            tok.save(str(model_dir / "tokenizer.json"))
+
+            mx.random.seed(123)
+            src_model = cohere_v2.CohereAsrV2Model(cfg_dict)
+            src_weights = {
+                k: v.astype(mx.bfloat16) for k, v in tree_flatten(src_model.parameters())
+            }
+            mx.eval(src_weights)
+            mx.save_safetensors(str(model_dir / "model.safetensors"), src_weights)
+            del src_model, src_weights
+
+            # 1. Uncached reference load
+            ref_model = cohere_v2.load_model(
+                model_dir,
+                encoder_quant="w8a8",
+                decoder_q8=True,
+                disk_cache=False,
+                wired_limit_mb=0,
+            )
+            self.assertFalse(ref_model.w8a8_cache_hit)
+            self.assertEqual(ref_model.encoder_quant_mode, "w8a8")
+
+            # 2. Cold miss populates cache atomically + prunes stale files beyond bound
+            cache_dir.mkdir()
+            for idx in range(4):
+                stale = cache_dir / f"stale{idx}.safetensors"
+                stale.write_bytes(b"stale")
+                os.utime(stale, (1_000 + idx, 1_000 + idx))
+            old_tmp = cache_dir / ".tmp-99999-old.safetensors"
+            old_tmp.write_bytes(b"tmp")
+            os.utime(old_tmp, (1_000, 1_000))
+
+            miss_model = cohere_v2.load_model(
+                model_dir,
+                encoder_quant="w8a8",
+                decoder_q8=True,
+                disk_cache=True,
+                cache_dir=cache_dir,
+                wired_limit_mb=0,
+            )
+            self.assertFalse(miss_model.w8a8_cache_hit)
+            self.assertFalse(old_tmp.exists())
+            cached_files = [
+                p for p in cache_dir.glob("*.safetensors") if not p.name.startswith(".")
+            ]
+            self.assertEqual(len(cached_files), cohere_v2.MAX_W8A8_CACHE_ENTRIES)
+
+            # 3. Warm hit loads bit-exact identical weights & outputs
+            hit_model = cohere_v2.load_model(
+                model_dir,
+                encoder_quant="w8a8",
+                decoder_q8=True,
+                disk_cache=True,
+                cache_dir=cache_dir,
+                wired_limit_mb=0,
+            )
+            self.assertTrue(hit_model.w8a8_cache_hit)
+            self.assertEqual(hit_model.encoder_quant_mode, "w8a8")
+            ref_all = _collect_all(ref_model)
+            hit_all = _collect_all(hit_model)
+            self.assertEqual(set(ref_all.keys()), set(hit_all.keys()))
+            for k in ref_all:
+                self.assertEqual(ref_all[k].dtype, hit_all[k].dtype, k)
+                self.assertEqual(ref_all[k].shape, hit_all[k].shape, k)
+                self.assertTrue(bool(mx.array_equal(ref_all[k], hit_all[k]).item()), k)
+
+            audio = np.random.default_rng(9).standard_normal(16_000).astype(np.float32) * 0.05
+            prompt = [4, 0, 1, 2, 5, 7]
+            mem_ref, val_ref = ref_model.encode(audio, sync=True)
+            mem_hit, val_hit = hit_model.encode(audio, sync=True)
+            self.assertTrue(bool(mx.array_equal(mem_ref, mem_hit).item()))
+            self.assertEqual(
+                hit_model.decode_greedy(mem_hit, val_hit, prompt, max_tokens=8),
+                ref_model.decode_greedy(mem_ref, val_ref, prompt, max_tokens=8),
+            )
+
+            # 4. Env gate disables cache cleanly
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "NEMO_COHERE_W8A8_DISK_CACHE": "0",
+                    "NEMO_COHERE_W8A8_CACHE_DIR": str(cache_dir),
+                },
+                clear=False,
+            ):
+                env_off = cohere_v2.load_model(
+                    model_dir,
+                    encoder_quant="w8a8",
+                    decoder_q8=True,
+                    wired_limit_mb=0,
+                )
+                self.assertFalse(env_off.w8a8_cache_hit)
+
+            # 5. Corrupt cache file falls back cleanly and refreshes valid cache
+            cache_key = cohere_v2._compute_w8a8_cache_key(
+                model_dir,
+                encoder_quant="w8a8",
+                decoder_mode=ref_model.model["decoder"].decoder_mode,
+                load_alignment_heads=False,
+            )
+            cache_file = cache_dir / f"{cache_key}.safetensors"
+            self.assertTrue(cache_file.is_file())
+            cache_file.write_bytes(b"corrupted-safetensors-payload")
+            recovered = cohere_v2.load_model(
+                model_dir,
+                encoder_quant="w8a8",
+                decoder_q8=True,
+                disk_cache=True,
+                cache_dir=cache_dir,
+                wired_limit_mb=0,
+            )
+            self.assertFalse(recovered.w8a8_cache_hit)
+            rehit = cohere_v2.load_model(
+                model_dir,
+                encoder_quant="w8a8",
+                decoder_q8=True,
+                disk_cache=True,
+                cache_dir=cache_dir,
+                wired_limit_mb=0,
+            )
+            self.assertTrue(rehit.w8a8_cache_hit)
+
+            # 6. Stale format_version metadata falls back cleanly
+            mx.save_safetensors(
+                str(cache_file),
+                {"dummy": mx.zeros((1,), dtype=mx.float32)},
+                metadata={"format_version": "999", "cache_key": cache_key},
+            )
+            stale_fallback = cohere_v2.load_model(
+                model_dir,
+                encoder_quant="w8a8",
+                decoder_q8=True,
+                disk_cache=True,
+                cache_dir=cache_dir,
+                wired_limit_mb=0,
+            )
+            self.assertFalse(stale_fallback.w8a8_cache_hit)
+
+            # 7. Read-only cache directory gracefully falls back without error or chmod
+            ro_dir = root / "readonly_cache"
+            ro_dir.mkdir(mode=0o500)
+            os.chmod(ro_dir, 0o500)
+            try:
+                ro_model = cohere_v2.load_model(
+                    model_dir,
+                    encoder_quant="w8a8",
+                    decoder_q8=True,
+                    disk_cache=True,
+                    cache_dir=ro_dir,
+                    wired_limit_mb=0,
+                )
+                self.assertFalse(ro_model.w8a8_cache_hit)
+                self.assertEqual(list(ro_dir.iterdir()), [])
+                self.assertEqual(ro_dir.stat().st_mode & 0o777, 0o500)
+            finally:
+                os.chmod(ro_dir, 0o700)
+
 
 @unittest.skipUnless(
     HAS_MLX_DEPS and (DEFAULT_COHERE_SNAPSHOT / "model.safetensors").is_file(),

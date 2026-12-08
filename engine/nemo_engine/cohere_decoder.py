@@ -59,6 +59,25 @@ _MPP_SUPPORTED_CACHE: bool | None = None
 _KERNEL_CACHE: dict[str, Any] = {}
 
 
+def _fast_decoder_kernels_enabled() -> bool:
+    """Env gate for exact M5 decoder kernel optimizations (default enabled; set '0' for baseline)."""
+    return os.environ.get("NEMO_COHERE_DECODER_FAST_KERNELS", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _select_nax_tile(out_dim: int, *, fast_kernels: bool) -> tuple[int, int, int]:
+    """Select exact NAX matmul2d (bm, bn, nsg) tile maximizing M5 40-core occupancy."""
+    if not fast_kernels:
+        return 32, 64, 4
+    if out_dim >= 4096:
+        return 32, 128, 4
+    return 32, 32, 4
+
+
 class FastKVCache:
     """Zero-allocation prefill KV cache; grows progressively (32 -> 128 -> 256) on continuation."""
 
@@ -733,6 +752,357 @@ def _fused_cross_kv_split_kernel(n_layers: int, heads: int, head_dim: int, eps: 
     return _get_kernel(key, _build), heads * 32
 
 
+def _i8_gemv_rmsnorm_v16_kernel(
+    eps: float, *, swiglu: bool = False, k_max: int = 1024
+):
+    """Fused RMSNorm + 16-byte (int4) coalesced rowwise-INT8 GEMV (+ optional SwiGLU) for M=1."""
+    tg_vecs = 256 if k_max <= 1024 else 768
+    key = f"i8_gv_rn_v16_{int(swiglu)}_{tg_vecs}_{eps:.12e}"
+
+    def _build():
+        rps = 2 if swiglu else 4
+        nsg = 8
+        if swiglu:
+            body = f"""
+            constexpr int RPS = {rps};
+            constexpr int NSG = {nsg};
+            const int K = x_shape[1];
+            const int I = wq_shape[0] >> 1;
+            const int tid = int(thread_index_in_threadgroup);
+            const int sgid = int(simdgroup_index_in_threadgroup);
+            const int lane = int(thread_index_in_simdgroup);
+            const int base_n = (int(threadgroup_position_in_grid.x) * NSG + sgid) * RPS;
+
+            threadgroup bfloat4 x_tg[{tg_vecs}];
+            threadgroup float sg_ss[NSG];
+            const int K4 = K >> 2;
+            const device bfloat4* xp = reinterpret_cast<const device bfloat4*>(x);
+            const device bfloat4* nwp = reinterpret_cast<const device bfloat4*>(nw);
+
+            float local_ss = 0.0f;
+            for (int k = tid; k < K4; k += NSG * 32) {{
+                float4 xv = float4(xp[k]);
+                local_ss += dot(xv, xv);
+                x_tg[k] = xp[k];
+            }}
+            float sg_s = simd_sum(local_ss);
+            if (lane == 0) sg_ss[sgid] = sg_s;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float tot_ss = 0.0f;
+            #pragma clang loop unroll(full)
+            for (int s = 0; s < NSG; ++s) tot_ss += sg_ss[s];
+            float inv_rms = rsqrt(tot_ss / float(K) + {eps:.16e}f);
+            for (int k = tid; k < K4; k += NSG * 32) {{
+                x_tg[k] = bfloat4(float4(x_tg[k]) * inv_rms * float4(nwp[k]));
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (base_n >= I) return;
+            float4 ag[RPS], au[RPS];
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPS; ++r) {{ ag[r] = 0.0f; au[r] = 0.0f; }}
+            const device int4* wg[RPS];
+            const device int4* wu[RPS];
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPS; ++r) {{
+                int rn = min(base_n + r, I - 1);
+                wg[r] = reinterpret_cast<const device int4*>(wq + int64_t(rn) * K);
+                wu[r] = reinterpret_cast<const device int4*>(wq + int64_t(rn + I) * K);
+            }}
+            const int K16 = K >> 4;
+            for (int k = lane; k < K16; k += 32) {{
+                int k4 = k << 2;
+                float4 x0 = float4(x_tg[k4]);
+                float4 x1 = float4(x_tg[k4 + 1]);
+                float4 x2 = float4(x_tg[k4 + 2]);
+                float4 x3 = float4(x_tg[k4 + 3]);
+                #pragma clang loop unroll(full)
+                for (int r = 0; r < RPS; ++r) {{
+                    int4 g16 = wg[r][k];
+                    int4 u16 = wu[r][k];
+                    ag[r] = fma(x0, float4(as_type<char4>(g16.x)), ag[r]);
+                    ag[r] = fma(x1, float4(as_type<char4>(g16.y)), ag[r]);
+                    ag[r] = fma(x2, float4(as_type<char4>(g16.z)), ag[r]);
+                    ag[r] = fma(x3, float4(as_type<char4>(g16.w)), ag[r]);
+                    au[r] = fma(x0, float4(as_type<char4>(u16.x)), au[r]);
+                    au[r] = fma(x1, float4(as_type<char4>(u16.y)), au[r]);
+                    au[r] = fma(x2, float4(as_type<char4>(u16.z)), au[r]);
+                    au[r] = fma(x3, float4(as_type<char4>(u16.w)), au[r]);
+                }}
+            }}
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPS; ++r) {{
+                int rn = base_n + r;
+                float g = simd_sum(ag[r].x + ag[r].y + ag[r].z + ag[r].w) * scales[min(rn, I - 1)];
+                float u = simd_sum(au[r].x + au[r].y + au[r].z + au[r].w) * scales[min(rn, I - 1) + I];
+                if (lane == 0 && rn < I) {{
+                    out[rn] = bfloat((g / (1.0f + exp(-g))) * u);
+                }}
+            }}
+            """
+        else:
+            body = f"""
+            constexpr int RPS = {rps};
+            constexpr int NSG = {nsg};
+            const int K = x_shape[1];
+            const int N = wq_shape[0];
+            const int tid = int(thread_index_in_threadgroup);
+            const int sgid = int(simdgroup_index_in_threadgroup);
+            const int lane = int(thread_index_in_simdgroup);
+            const int base_n = (int(threadgroup_position_in_grid.x) * NSG + sgid) * RPS;
+
+            threadgroup bfloat4 x_tg[{tg_vecs}];
+            threadgroup float sg_ss[NSG];
+            const int K4 = K >> 2;
+            const device bfloat4* xp = reinterpret_cast<const device bfloat4*>(x);
+            const device bfloat4* nwp = reinterpret_cast<const device bfloat4*>(nw);
+
+            float local_ss = 0.0f;
+            for (int k = tid; k < K4; k += NSG * 32) {{
+                float4 xv = float4(xp[k]);
+                local_ss += dot(xv, xv);
+                x_tg[k] = xp[k];
+            }}
+            float sg_s = simd_sum(local_ss);
+            if (lane == 0) sg_ss[sgid] = sg_s;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float tot_ss = 0.0f;
+            #pragma clang loop unroll(full)
+            for (int s = 0; s < NSG; ++s) tot_ss += sg_ss[s];
+            float inv_rms = rsqrt(tot_ss / float(K) + {eps:.16e}f);
+            for (int k = tid; k < K4; k += NSG * 32) {{
+                x_tg[k] = bfloat4(float4(x_tg[k]) * inv_rms * float4(nwp[k]));
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (base_n >= N) return;
+            float4 acc[RPS];
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPS; ++r) acc[r] = 0.0f;
+            const device int4* wp[RPS];
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPS; ++r) {{
+                int rn = min(base_n + r, N - 1);
+                wp[r] = reinterpret_cast<const device int4*>(wq + int64_t(rn) * K);
+            }}
+            const int K16 = K >> 4;
+            for (int k = lane; k < K16; k += 32) {{
+                int k4 = k << 2;
+                float4 x0 = float4(x_tg[k4]);
+                float4 x1 = float4(x_tg[k4 + 1]);
+                float4 x2 = float4(x_tg[k4 + 2]);
+                float4 x3 = float4(x_tg[k4 + 3]);
+                #pragma clang loop unroll(full)
+                for (int r = 0; r < RPS; ++r) {{
+                    int4 w16 = wp[r][k];
+                    acc[r] = fma(x0, float4(as_type<char4>(w16.x)), acc[r]);
+                    acc[r] = fma(x1, float4(as_type<char4>(w16.y)), acc[r]);
+                    acc[r] = fma(x2, float4(as_type<char4>(w16.z)), acc[r]);
+                    acc[r] = fma(x3, float4(as_type<char4>(w16.w)), acc[r]);
+                }}
+            }}
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPS; ++r) {{
+                float tot = simd_sum(acc[r].x + acc[r].y + acc[r].z + acc[r].w);
+                int rn = base_n + r;
+                if (lane == 0 && rn < N) {{
+                    out[rn] = bfloat(tot * scales[rn]);
+                }}
+            }}
+            """
+        return mx.fast.metal_kernel(
+            name=f"nemo_dec_i8_rn_v16_{int(swiglu)}_{tg_vecs}",
+            input_names=["x", "nw", "wq", "scales"],
+            output_names=["out"],
+            header=_HDR_STD,
+            source=body,
+        )
+
+    return _get_kernel(key, _build)
+
+
+def _i8_gemv_res_v16_kernel():
+    """Zero-TG-memory, 16-byte (int4) coalesced rowwise-INT8 GEMV + residual add for M=1."""
+
+    def _build():
+        src = """
+        constexpr int RPS = 2;
+        constexpr int NSG = 8;
+        const int K = x_shape[1];
+        const int N = wq_shape[0];
+        const int sgid = int(simdgroup_index_in_threadgroup);
+        const int lane = int(thread_index_in_simdgroup);
+        const int base_n = (int(threadgroup_position_in_grid.x) * NSG + sgid) * RPS;
+        if (base_n >= N) return;
+
+        const int K16 = K >> 4;
+        const device bfloat4* xp = reinterpret_cast<const device bfloat4*>(x);
+
+        float4 acc[RPS];
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < RPS; ++r) acc[r] = 0.0f;
+
+        const device int4* wp[RPS];
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < RPS; ++r) {
+            int rn = min(base_n + r, N - 1);
+            wp[r] = reinterpret_cast<const device int4*>(wq + int64_t(rn) * K);
+        }
+
+        for (int k = lane; k < K16; k += 32) {
+            int k4 = k << 2;
+            float4 x0 = float4(xp[k4]);
+            float4 x1 = float4(xp[k4 + 1]);
+            float4 x2 = float4(xp[k4 + 2]);
+            float4 x3 = float4(xp[k4 + 3]);
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPS; ++r) {
+                int4 w16 = wp[r][k];
+                acc[r] = fma(x0, float4(as_type<char4>(w16.x)), acc[r]);
+                acc[r] = fma(x1, float4(as_type<char4>(w16.y)), acc[r]);
+                acc[r] = fma(x2, float4(as_type<char4>(w16.z)), acc[r]);
+                acc[r] = fma(x3, float4(as_type<char4>(w16.w)), acc[r]);
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < RPS; ++r) {
+            float tot = simd_sum(acc[r].x + acc[r].y + acc[r].z + acc[r].w);
+            int rn = base_n + r;
+            if (lane == 0 && rn < N) {
+                out[rn] = bfloat(fma(tot, scales[rn], float(res[rn])));
+            }
+        }
+        """
+        return mx.fast.metal_kernel(
+            name="nemo_dec_i8_res_v16",
+            input_names=["x", "res", "wq", "scales"],
+            output_names=["out"],
+            header=_HDR_STD,
+            source=src,
+        )
+
+    return _get_kernel("i8_gv_res_v16", _build)
+
+
+def _i8_gemv_plain_v16_kernel():
+    """Zero-TG-memory, 16-byte (int4) coalesced rowwise-INT8 GEMV for M=1."""
+
+    def _build():
+        src = """
+        constexpr int RPS = 2;
+        constexpr int NSG = 8;
+        const int K = x_shape[1];
+        const int N = wq_shape[0];
+        const int sgid = int(simdgroup_index_in_threadgroup);
+        const int lane = int(thread_index_in_simdgroup);
+        const int base_n = (int(threadgroup_position_in_grid.x) * NSG + sgid) * RPS;
+        if (base_n >= N) return;
+
+        const int K16 = K >> 4;
+        const device bfloat4* xp = reinterpret_cast<const device bfloat4*>(x);
+
+        float4 acc[RPS];
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < RPS; ++r) acc[r] = 0.0f;
+
+        const device int4* wp[RPS];
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < RPS; ++r) {
+            int rn = min(base_n + r, N - 1);
+            wp[r] = reinterpret_cast<const device int4*>(wq + int64_t(rn) * K);
+        }
+
+        for (int k = lane; k < K16; k += 32) {
+            int k4 = k << 2;
+            float4 x0 = float4(xp[k4]);
+            float4 x1 = float4(xp[k4 + 1]);
+            float4 x2 = float4(xp[k4 + 2]);
+            float4 x3 = float4(xp[k4 + 3]);
+            #pragma clang loop unroll(full)
+            for (int r = 0; r < RPS; ++r) {
+                int4 w16 = wp[r][k];
+                acc[r] = fma(x0, float4(as_type<char4>(w16.x)), acc[r]);
+                acc[r] = fma(x1, float4(as_type<char4>(w16.y)), acc[r]);
+                acc[r] = fma(x2, float4(as_type<char4>(w16.z)), acc[r]);
+                acc[r] = fma(x3, float4(as_type<char4>(w16.w)), acc[r]);
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < RPS; ++r) {
+            float tot = simd_sum(acc[r].x + acc[r].y + acc[r].z + acc[r].w);
+            int rn = base_n + r;
+            if (lane == 0 && rn < N) {
+                out[rn] = bfloat(tot * scales[rn]);
+            }
+        }
+        """
+        return mx.fast.metal_kernel(
+            name="nemo_dec_i8_plain_v16",
+            input_names=["x", "wq", "scales"],
+            output_names=["out"],
+            header=_HDR_STD,
+            source=src,
+        )
+
+    return _get_kernel("i8_gv_plain_v16", _build)
+
+
+def _i8_embed_kernel():
+    """Single-kernel rowwise-INT8 embedding lookup + dequantization for any batch/seq length."""
+
+    def _build():
+        src = """
+        const int n_tok = ids_shape[0];
+        const int D = wq_shape[1];
+        const int tok_idx = int(threadgroup_position_in_grid.y);
+        const int d4 = int(thread_position_in_grid.x);
+        const int D4 = D >> 2;
+        if (tok_idx >= n_tok || d4 >= D4) return;
+        const int id = int(ids[tok_idx]);
+        const float sc = scales[id];
+        const device char4* wp = reinterpret_cast<const device char4*>(wq + int64_t(id) * D);
+        device bfloat4* op = reinterpret_cast<device bfloat4*>(out + int64_t(tok_idx) * D);
+        op[d4] = bfloat4(float4(wp[d4]) * sc);
+        """
+        return mx.fast.metal_kernel(
+            name="nemo_dec_i8_embed",
+            input_names=["ids", "wq", "scales"],
+            output_names=["out"],
+            header=_HDR_STD,
+            source=src,
+        )
+
+    return _get_kernel("i8_embed", _build)
+
+
+def _fused_swiglu_split_vec4_kernel(inter: int):
+    key = f"swiglu_split_v4_{inter}"
+
+    def _build():
+        src = f"""
+        const int M = gu_shape[0];
+        const int idx4 = int(thread_position_in_grid.x);
+        const int m = int(thread_position_in_grid.y);
+        constexpr int I4 = {inter // 4};
+        if (idx4 >= I4 || m >= M) return;
+        const device bfloat4* gp = reinterpret_cast<const device bfloat4*>(gu + m * {2 * inter});
+        const device bfloat4* up = reinterpret_cast<const device bfloat4*>(gu + m * {2 * inter} + {inter});
+        device bfloat4* op = reinterpret_cast<device bfloat4*>(out + m * {inter});
+        float4 g = float4(gp[idx4]);
+        float4 u = float4(up[idx4]);
+        op[idx4] = bfloat4((g / (1.0f + exp(-g))) * u);
+        """
+        return mx.fast.metal_kernel(
+            name=f"nemo_dec_swiglu_v4_{inter}",
+            input_names=["gu"],
+            output_names=["out"],
+            header=_HDR_STD,
+            source=src,
+        )
+
+    return _get_kernel(key, _build)
+
+
 def _fused_swiglu_split_kernel(inter: int):
     key = f"swiglu_split_{inter}"
 
@@ -775,6 +1145,29 @@ class RowwiseInt8Linear(nn.Module):
         self._fast_gemv = (
             self.in_dim >= 256 and self.in_dim <= 3072 and (self.in_dim % 256 == 0)
         )
+        self._fast_kernels = _fast_decoder_kernels_enabled()
+        self._nax_bm, self._nax_bn, self._nax_nsg = _select_nax_tile(
+            self.out_dim, fast_kernels=self._fast_kernels
+        )
+        self._nax_tg = self._nax_nsg * 32
+        self._nax_gx = ((self.out_dim + self._nax_bn - 1) // self._nax_bn) * self._nax_tg
+        self._gx_m1_r4 = ((self.out_dim + 31) // 32) * 256
+        self._gx_m1_r2 = ((self.out_dim + 15) // 16) * 256
+        self._gx_swiglu_m1 = ((self.out_dim // 2 + 15) // 16) * 256
+        self._k_plain_m1 = (
+            _i8_gemv_plain_v16_kernel()
+            if (self._fast_kernels and self._fast_gemv)
+            else _i8_gemv_plain_kernel()
+        )
+        self._k_res_m1 = (
+            _i8_gemv_res_v16_kernel()
+            if (self._fast_kernels and self._fast_gemv)
+            else _i8_gemv_res_kernel()
+        )
+        self._k_nax = _nax_i8_kernel(
+            add_res=False, bm=self._nax_bm, bn=self._nax_bn, nsg=self._nax_nsg
+        )
+        self._k_nax_res: Any | None = None
         self.wq, self.scales = _quantize_rowwise_i8(weight_bf16)
 
     def _fallback_bf16(self, x: mx.array) -> mx.array:
@@ -790,26 +1183,22 @@ class RowwiseInt8Linear(nn.Module):
             return self._fallback_bf16(x)
         x2 = x.reshape(m, self.in_dim)
         if m == 1:
-            k = _i8_gemv_plain_kernel()
-            gx = ((self.out_dim + 31) // 32) * 256
-            out = k(
+            gx = self._gx_m1_r2 if self._fast_kernels else self._gx_m1_r4
+            return self._k_plain_m1(
                 inputs=[x2, self.wq, self.scales],
                 grid=(gx, 1, 1),
                 threadgroup=(256, 1, 1),
-                output_shapes=[(1, self.out_dim)],
+                output_shapes=[(*orig[:-1], self.out_dim)],
                 output_dtypes=[mx.bfloat16],
             )[0]
-        else:
-            k = _nax_i8_kernel(add_res=False, bm=32, bn=64, nsg=4)
-            gx = ((self.out_dim + 63) // 64) * 128
-            gy = (m + 31) // 32
-            out = k(
-                inputs=[x2, self.wq, self.scales],
-                grid=(gx, gy, 1),
-                threadgroup=(128, 1, 1),
-                output_shapes=[(m, self.out_dim)],
-                output_dtypes=[mx.bfloat16],
-            )[0]
+        gy = (m + self._nax_bm - 1) // self._nax_bm
+        out = self._k_nax(
+            inputs=[x2, self.wq, self.scales],
+            grid=(self._nax_gx, gy, 1),
+            threadgroup=(self._nax_tg, 1, 1),
+            output_shapes=[(m, self.out_dim)],
+            output_dtypes=[mx.bfloat16],
+        )[0]
         return out.reshape(*orig[:-1], self.out_dim)
 
     def add_residual(self, x: mx.array, res: mx.array) -> mx.array:
@@ -822,60 +1211,73 @@ class RowwiseInt8Linear(nn.Module):
         x2 = x.reshape(m, self.in_dim)
         r2 = res.reshape(m, self.out_dim)
         if m == 1:
-            k = _i8_gemv_res_kernel()
-            gx = ((self.out_dim + 31) // 32) * 256
-            out = k(
+            gx = self._gx_m1_r2 if self._fast_kernels else self._gx_m1_r4
+            return self._k_res_m1(
                 inputs=[x2, r2, self.wq, self.scales],
                 grid=(gx, 1, 1),
                 threadgroup=(256, 1, 1),
-                output_shapes=[(1, self.out_dim)],
+                output_shapes=[(*orig[:-1], self.out_dim)],
                 output_dtypes=[mx.bfloat16],
             )[0]
-        else:
-            k = _nax_i8_kernel(add_res=True, bm=32, bn=64, nsg=4)
-            gx = ((self.out_dim + 63) // 64) * 128
-            gy = (m + 31) // 32
-            out = k(
-                inputs=[x2, r2, self.wq, self.scales],
-                grid=(gx, gy, 1),
-                threadgroup=(128, 1, 1),
-                output_shapes=[(m, self.out_dim)],
-                output_dtypes=[mx.bfloat16],
-            )[0]
+        gy = (m + self._nax_bm - 1) // self._nax_bm
+        if self._k_nax_res is None:
+            self._k_nax_res = _nax_i8_kernel(
+                add_res=True, bm=self._nax_bm, bn=self._nax_bn, nsg=self._nax_nsg
+            )
+        out = self._k_nax_res(
+            inputs=[x2, r2, self.wq, self.scales],
+            grid=(self._nax_gx, gy, 1),
+            threadgroup=(self._nax_tg, 1, 1),
+            output_shapes=[(m, self.out_dim)],
+            output_dtypes=[mx.bfloat16],
+        )[0]
         return out.reshape(*orig[:-1], self.out_dim)
 
     def rmsnorm_m1(self, x: mx.array, nw: mx.array, eps: float) -> mx.array:
         if not self._fast_gemv:
             return self._fallback_bf16(mx.fast.rms_norm(x, nw, eps))
-        k = _i8_gemv_rmsnorm_kernel(eps, swiglu=False)
-        gx = ((self.out_dim + 31) // 32) * 256
-        out = k(
+        k = (
+            _i8_gemv_rmsnorm_v16_kernel(eps, swiglu=False, k_max=self.in_dim)
+            if self._fast_kernels
+            else _i8_gemv_rmsnorm_kernel(eps, swiglu=False)
+        )
+        return k(
             inputs=[x.reshape(1, self.in_dim), nw, self.wq, self.scales],
-            grid=(gx, 1, 1),
+            grid=(self._gx_m1_r4, 1, 1),
             threadgroup=(256, 1, 1),
-            output_shapes=[(1, self.out_dim)],
+            output_shapes=[(1, 1, self.out_dim)],
             output_dtypes=[mx.bfloat16],
         )[0]
-        return out.reshape(1, 1, self.out_dim)
 
     def rmsnorm_swiglu_m1(self, x: mx.array, nw: mx.array, eps: float) -> mx.array:
         inter = self.out_dim // 2
         if not self._fast_gemv:
             gu = self._fallback_bf16(mx.fast.rms_norm(x, nw, eps))
             return _SWIGLU_FN(gu[..., :inter], gu[..., inter:])
-        k = _i8_gemv_rmsnorm_kernel(eps, swiglu=True)
-        gx = ((inter + 15) // 16) * 256
-        out = k(
+        k = (
+            _i8_gemv_rmsnorm_v16_kernel(eps, swiglu=True, k_max=self.in_dim)
+            if self._fast_kernels
+            else _i8_gemv_rmsnorm_kernel(eps, swiglu=True)
+        )
+        return k(
             inputs=[x.reshape(1, self.in_dim), nw, self.wq, self.scales],
-            grid=(gx, 1, 1),
+            grid=(self._gx_swiglu_m1, 1, 1),
             threadgroup=(256, 1, 1),
-            output_shapes=[(1, inter)],
+            output_shapes=[(1, 1, inter)],
             output_dtypes=[mx.bfloat16],
         )[0]
-        return out.reshape(1, 1, inter)
 
     def add_residual_m1(self, x: mx.array, res: mx.array) -> mx.array:
-        return self.add_residual(x, res)
+        if not self._fast_gemv:
+            return res + self._fallback_bf16(x)
+        gx = self._gx_m1_r2 if self._fast_kernels else self._gx_m1_r4
+        return self._k_res_m1(
+            inputs=[x.reshape(1, self.in_dim), res.reshape(1, self.out_dim), self.wq, self.scales],
+            grid=(gx, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(*x.shape[:-1], self.out_dim)],
+            output_dtypes=[mx.bfloat16],
+        )[0]
 
 
 class RowwiseInt8Embedding(nn.Module):
@@ -886,8 +1288,26 @@ class RowwiseInt8Embedding(nn.Module):
         self.vocab_size = int(weight_bf16.shape[0])
         self.hidden_size = int(weight_bf16.shape[1])
         self.linear = RowwiseInt8Linear(weight_bf16)
+        self._fast_embed = (
+            self.linear._fast_kernels
+            and self.hidden_size >= 4
+            and (self.hidden_size % 4 == 0)
+        )
+        self._k_embed = _i8_embed_kernel() if self._fast_embed else None
+        d4 = self.hidden_size >> 2
+        self._emb_tg = min(256, max(1, d4))
+        self._emb_gx = ((d4 + self._emb_tg - 1) // self._emb_tg) * self._emb_tg
 
     def __call__(self, ids: mx.array) -> mx.array:
+        if self._k_embed is not None and ids.size > 0:
+            n_tok = int(ids.size)
+            return self._k_embed(
+                inputs=[ids.reshape(n_tok), self.linear.wq, self.linear.scales],
+                grid=(self._emb_gx, n_tok, 1),
+                threadgroup=(self._emb_tg, 1, 1),
+                output_shapes=[(*ids.shape, self.hidden_size)],
+                output_dtypes=[mx.bfloat16],
+            )[0]
         rows = self.linear.wq[ids].astype(mx.float32)
         sc = self.linear.scales[ids][..., None]
         return (rows * sc).astype(mx.bfloat16)
@@ -1129,6 +1549,43 @@ class OptimizedDecoderBackend(nn.Module):
         self.use_fused_metal = (
             self.head_dim == 128 and (self.heads + 2 * self.kv_heads) <= 32
         )
+        self._fast_kernels = _fast_decoder_kernels_enabled()
+        self._pos_table_len = (
+            int(getattr(c, "max_position_embeddings", 4096))
+            if (self.use_fused_metal and self._fast_kernels)
+            else 0
+        )
+        self._pos_table = (
+            mx.arange(self._pos_table_len, dtype=mx.int32)
+            if self._pos_table_len > 0
+            else None
+        )
+        if self.use_fused_metal:
+            self._qkv_nr_kern, self._qkv_nr_tg = _fused_qkv_norm_rope_kernel(
+                self.heads, self.kv_heads, self.head_dim, self.eps
+            )
+            self._cq_nt_kern, self._cq_nt_tg = _fused_cq_norm_transpose_kernel(
+                self.heads, self.head_dim, self.eps
+            )
+            self._ckv_split_kern, self._ckv_split_tg = _fused_cross_kv_split_kernel(
+                self.n_layers, self.heads, self.head_dim, self.eps
+            )
+            if self._fast_kernels and (self.inter % 4 == 0):
+                self._swiglu_kern = _fused_swiglu_split_vec4_kernel(self.inter)
+                i4 = self.inter >> 2
+                self._swiglu_tg = min(256, i4)
+                self._swiglu_gx = ((i4 + self._swiglu_tg - 1) // self._swiglu_tg) * self._swiglu_tg
+            else:
+                self._swiglu_kern = _fused_swiglu_split_kernel(self.inter)
+                self._swiglu_tg = min(256, self.inter)
+                self._swiglu_gx = (
+                    (self.inter + self._swiglu_tg - 1) // self._swiglu_tg
+                ) * self._swiglu_tg
+        else:
+            self._qkv_nr_kern = self._qkv_nr_tg = None
+            self._cq_nt_kern = self._cq_nt_tg = None
+            self._ckv_split_kern = self._ckv_split_tg = None
+            self._swiglu_kern = self._swiglu_tg = self._swiglu_gx = None
 
         self.norm_w = decoder.norm.weight
         emb_w = decoder.embed_tokens.weight
@@ -1178,9 +1635,7 @@ class OptimizedDecoderBackend(nn.Module):
     ) -> tuple[mx.array, mx.array, mx.array]:
         b, t, _ = qkv.shape
         if self.use_fused_metal and b == 1 and t > 0:
-            kern, tg = _fused_qkv_norm_rope_kernel(
-                self.heads, self.kv_heads, self.head_dim, self.eps
-            )
+            kern, tg = self._qkv_nr_kern, self._qkv_nr_tg
             off_arr = (
                 offset.reshape(1)
                 if isinstance(offset, mx.array)
@@ -1222,7 +1677,7 @@ class OptimizedDecoderBackend(nn.Module):
     def _apply_cq_norm_transpose(self, cq_raw: mx.array, ld: _FusedLayerWeights) -> mx.array:
         b, t, _ = cq_raw.shape
         if self.use_fused_metal and b == 1 and t > 0:
-            kern, tg = _fused_cq_norm_transpose_kernel(self.heads, self.head_dim, self.eps)
+            kern, tg = self._cq_nt_kern, self._cq_nt_tg
             return kern(
                 inputs=[cq_raw, ld.cq_norm_w],
                 grid=(t * tg, 1, 1),
@@ -1239,9 +1694,7 @@ class OptimizedDecoderBackend(nn.Module):
         b, s, _ = memory.shape
         kv_all = self.cross_kv_mega(memory)
         if self.use_fused_metal and b == 1 and s > 0:
-            kern, tg = _fused_cross_kv_split_kernel(
-                self.n_layers, self.heads, self.head_dim, self.eps
-            )
+            kern, tg = self._ckv_split_kern, self._ckv_split_tg
             k_all, v_all = kern(
                 inputs=[kv_all, self.ck_norm_w_all],
                 grid=(s * tg, self.n_layers, 1),
@@ -1275,16 +1728,13 @@ class OptimizedDecoderBackend(nn.Module):
     def _swiglu_multi(self, gu: mx.array) -> mx.array:
         b, t, _ = gu.shape
         if self.use_fused_metal and b == 1 and t > 0:
-            kern = _fused_swiglu_split_kernel(self.inter)
-            tg = min(256, self.inter)
-            gx = ((self.inter + tg - 1) // tg) * tg
-            return kern(
+            return self._swiglu_kern(
                 inputs=[gu.reshape(t, 2 * self.inter)],
-                grid=(gx, t, 1),
-                threadgroup=(tg, 1, 1),
-                output_shapes=[(t, self.inter)],
+                grid=(self._swiglu_gx, t, 1),
+                threadgroup=(self._swiglu_tg, 1, 1),
+                output_shapes=[(1, t, self.inter)],
                 output_dtypes=[mx.bfloat16],
-            )[0].reshape(1, t, self.inter)
+            )[0]
         n = self.inter
         return _SWIGLU_FN(gu[..., :n], gu[..., n:])
 
@@ -1313,11 +1763,13 @@ class OptimizedDecoderBackend(nn.Module):
         is_nax = self.mode == "nax_i8"
         is_m1_nax = is_nax and b == 1 and t == 1
         base_offset = cache[0]["self"].offset
-        shared_off_arr = (
-            mx.array([int(base_offset)], dtype=mx.int32)
-            if (self.use_fused_metal and b == 1 and t > 0)
-            else None
-        )
+        if self.use_fused_metal and b == 1 and t > 0:
+            if self._pos_table is not None and 0 <= base_offset < self._pos_table_len:
+                shared_off_arr: mx.array | None = self._pos_table[base_offset : base_offset + 1]
+            else:
+                shared_off_arr = mx.array([int(base_offset)], dtype=mx.int32)
+        else:
+            shared_off_arr = None
 
         for ld, layer_cache in zip(self.layers, cache):
             kv = layer_cache["self"]
