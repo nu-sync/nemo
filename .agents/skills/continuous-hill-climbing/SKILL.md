@@ -17,6 +17,7 @@ daily `Nemo.app` safe and available.
 Read the [dictation spec](../../../docs/dictation-spec.md),
 [performance mapping](../../../docs/performance-mapping.md),
 [Cohere Transcribe 2 engine docs](../../../docs/cohere-transcribe-2-prototype.md),
+[Metal & MLX kernel optimization guide](../optimize-metal-kernels/SKILL.md),
 and [repository approval rules](../../../AGENTS.md).
 
 ## Modes: Interactive vs. Overnight Autopilot
@@ -35,7 +36,7 @@ benchmark.
 
 ```mermaid
 flowchart TD
-    S1["1. Observe & Rank: current.md, experiments.md, telemetry"] --> S2["2. Hypothesize & Implement: fresh worktree + subagent"]
+    S1["1. Observe, Roofline & Rank: telemetry + $optimize-metal-kernels bound/IR"] --> S2["2. Hypothesize & Implement: fresh worktree + cold-SLC microbench"]
     S2 --> S3["3. Fast Screen (<60s): xtask check --require-mlx + qualify --mode screen"]
     S3 -->|"REJECT / fail"| R1["Discard worktree, log REJECT"]
     S3 -->|"INCONCLUSIVE / exit 75"| I1["Retry once if transient; else defer to CPU work"]
@@ -63,14 +64,21 @@ flowchart TD
    "$HOME/Applications/Nemo.app/Contents/MacOS/nemo" identity
    uv run --no-project scripts/telemetry-report.py --by build
    ```
-3. Pick the highest-leverage untested hypothesis from the orthogonal backlog
+3. **Mandatory GPU Speed-of-Light & IR gate (`$optimize-metal-kernels`):**
+   Before creating a worktree for any inference, kernel, or MLX dispatch
+   hypothesis, load [optimize-metal-kernels](../optimize-metal-kernels/SKILL.md),
+   compute the Speed-of-Light floor (`max(DRAM_bytes/BW, FLOPs/C_peak)`), and
+   verify library fusion/dispatch with `mx.export_to_dot` or Metal profiling.
+   Reject any idea whose theoretical ceiling is `< 1 ms` end-to-end without
+   writing code.
+4. Pick the highest-leverage untested hypothesis from the orthogonal backlog
    (full details in [autopilot reference](references/autopilot.md)):
-   1. **Tail latency & dispatch** (`mx.compile`, Metal kernels, incremental cross-KV, exact dispatch cuts)
+   1. **Tail latency & dispatch** (SDPA `head_dim=160` fusion, Metal NAX kernels, hidden MLX runtime flags, `mx.compile`, exact dispatch cuts)
    2. **Preview GPU energy & duty cycle**
    3. **Cold start & `microphone_start_ms`**
    4. **Memory & idle cost**
    5. **Measurement & test fidelity**
-4. Never retry a `REJECT`ed idea from `experiments.md` without new evidence.
+5. Never retry a `REJECT`ed idea from `experiments.md` without new evidence.
    In particular, bidirectional cached-prefix encoder windowing was already
    evaluated and `REJECT`ed on `d16fbbc` (see
    [encoder windowing postmortem](../../../docs/next-optimization-encoder-windowing.md)).
@@ -80,6 +88,10 @@ flowchart TD
   branched from current `main`, with its own build target (use
   [mbx](../use-mbx/SKILL.md) locally when available) and temporary absolute
   `NEMO_APP_PATH` and `NEMO_DATA_DIR` for test processes only.
+- For GPU kernel, fusion, or MLX runtime-flag hypotheses, follow
+  [optimize-metal-kernels](../optimize-metal-kernels/SKILL.md): verify edge-case
+  correctness and run an interleaved **read-only `> 128 MB` SLC-evicting**
+  isolated microbenchmark before spending GPU qualification budget.
 - On multi-hour sessions, delegate each hypothesis to a **fresh subagent or
   worker** so coordinator context stays lean across the full run.
 
@@ -195,6 +207,10 @@ artifacts/performance/hill-climbing/current.md.
 
 ## References
 
+- Read [Metal & MLX kernel optimization guide](../optimize-metal-kernels/SKILL.md)
+  **before** selecting, profiling, or implementing any GPU/MLX/Metal hypothesis
+  (Speed-of-Light roofline gate, IR inspection, GPU counters, read-only SLC
+  eviction, and audited `mlx==0.32.4` flags).
 - Read [autopilot runbook](references/autopilot.md) before starting an
   Overnight Autopilot session (idea backlog, judge verdict matrix, rollback
   health gates, subagent/worktree hygiene, and morning handoff format).

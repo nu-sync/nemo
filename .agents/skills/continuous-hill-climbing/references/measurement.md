@@ -5,6 +5,7 @@ workspace) and the actual stage you changed.
 
 | Question | Starting point |
 | --- | --- |
+| Is a GPU kernel near hardware Speed-of-Light, or silently falling back / stalled in Metal? | Load [optimize-metal-kernels](../../optimize-metal-kernels/SKILL.md): check Speed-of-Light roofline, inspect MLX IR (`mx.export_to_dot`), capture `Metal System Trace` / `.gputrace`, and benchmark with read-only `> 128 MB` SLC eviction before changing code. |
 | Where does a live delay occur? | Match `$HOME/Applications/Nemo.app/Contents/MacOS/nemo identity` to `uv run --no-project scripts/telemetry-report.py --by build`, `--tail`, and `--previews` ([read-nemo-telemetry](../../read-nemo-telemetry/SKILL.md)). Trace one slow dictation and a nearby normal one from capture to delivery. |
 | Does an engine or daemon change pass correctness + fast screen? | Run `.agents/skills/use-mbx/scripts/xtask check --require-mlx` (Rust workspace + locked MLX `engine/tests`), then wrap `scripts/qualify-candidate.py --mode screen` with [while_idle.py](../scripts/while_idle.py) (`screen`, 60 s budget). |
 | Does a candidate qualify on latency, accuracy, RAM, and energy? | Wrap `scripts/qualify-candidate.py --mode full` with `while_idle.py checkpoint --reason qualification --seconds 900` (host guardrails + paired ABBA `stop-workload` `n=24` normal & abrupt 50 ms + LibriSpeech-150 `n=150` + peak `phys_footprint` + SoC GPU+DRAM Joules). |
@@ -28,6 +29,12 @@ workspace) and the actual stage you changed.
   `cohere-transcribe-2`), settings (`clean_transcript`), audio inputs, and Stop
   boundaries. Use original 48 kHz recordings once through capture resampling.
   Re-measure uninstrumented timings after profiling.
+- **Avoid SLC-warm microbenchmark bias.** One Cohere encoder layer (`41 MB`)
+  fits in Apple Silicon SLC while 48 layers (`1.97 GB`) stream cold from DRAM.
+  In isolated kernel/layer benches, evict SLC with a **read-only** reduction
+  over a `> 128 MB` buffer before each timed sample—never write-evict (dirty
+  writebacks pollute DRAM counters). See
+  [optimize-metal-kernels](../../optimize-metal-kernels/references/metal-profiling-and-mlx-flags.md).
 - **Protect accuracy beyond aggregate WER.** An unchanged aggregate WER can
   still hide a changed name, number, punctuation mark, or dropped ending.
   Always inspect exact raw and formatted match counts on both `stop-workload`
@@ -41,6 +48,9 @@ workspace) and the actual stage you changed.
 
 ## Related references
 
+- [Metal & MLX kernel optimization guide](../../optimize-metal-kernels/SKILL.md)
+  for Speed-of-Light roofline gating, zero-GPU IR checks, Metal traces/counters,
+  read-only SLC eviction, and audited `mlx==0.32.4` runtime flags.
 - [Cohere Transcribe 2 architecture & benchmarks](../../../../docs/cohere-transcribe-2-prototype.md)
   for current engine internals, tile buckets, and baseline numbers.
 - [Encoder windowing postmortem](../../../../docs/next-optimization-encoder-windowing.md)

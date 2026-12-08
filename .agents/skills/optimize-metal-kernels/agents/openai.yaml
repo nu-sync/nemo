@@ -1,0 +1,4 @@
+interface:
+  display_name: "Optimize Metal & MLX kernels"
+  short_description: "Roofline bounds, IR/GPU counter profiling, cold-SLC benches, and NAX/MLX tuning"
+  default_prompt: "Use $optimize-metal-kernels to compute the Speed-of-Light roofline, inspect MLX/Metal IR and counters, and identify the highest-leverage kernel or runtime-flag optimization for Nemo."

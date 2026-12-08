@@ -10,14 +10,31 @@ Baseline (`main` on Cohere Transcribe 2, `w8a8` encoder + `nax_i8` decoder,
 at **26.6 / 33.4 / 36.2 ms** (p50/p95/p99), clearing `<50 ms`. Pick the
 highest-leverage untested hypothesis from live telemetry and these five tracks:
 
+**Mandatory gate:** For any Track 1 GPU/engine hypothesis, load
+[optimize-metal-kernels](../../optimize-metal-kernels/SKILL.md) first to verify
+its Speed-of-Light ceiling (`>= 1 ms` possible end-to-end gain) and check MLX IR
+(`mx.export_to_dot`) or Metal captures before creating a worktree.
+
 1. **Tail latency, encoder dispatch, `mx.compile` & Metal kernels**
-   - Tile-bucketed `mx.compile` on `EncoderLayer` (e.g. 32 / 48 / 64 / 96
-     frames) to eliminate Python dispatch overhead across 48 layers with exact
-     mathematical parity.
-   - Incremental cross-attention KV cache append in `Decoder` so
-     `verify_and_continue` projects only new frames `[T_commit, T_final)`.
-   - Exact Metal kernel / fusion or scheduler handoff cuts targeting remaining
-     `score_ms` or `encode_ms` tails.
+   - **Command-buffer & hidden MLX runtime flags:** Test
+     `MLX_MAX_OPS_PER_BUFFER`, `MLX_MAX_MB_PER_BUFFER`, and
+     `MLX_METAL_FAST_SYNCH=1` (alone and alongside `mx.async_eval` Stop
+     pipelining) — zero-code runtime levers audited in
+     [optimize-metal-kernels](../../optimize-metal-kernels/references/metal-profiling-and-mlx-flags.md).
+   - **Fix the silent 48-layer `head_dim=160` SDPA fallback (`cohere_v2.py:604`):**
+     Eliminate 144 extra launches + 48 `[1,8,T,T]` DRAM score buffers via
+     zero-copy `dh=192` + `force_fused=True` (in `fused_qkv_norm_rope` /
+     `nax_quant_o_proj_from_heads`) or a custom M5 NAX `dh=160` FlashAttention
+     kernel; sweep `T ∈ {37, 62, 125, 187, 375}`.
+   - **Encoder NAX kernel & fusion audit (`cohere_kernels.py`, `cohere_v2.py`):**
+     Audit the 96 extra `quantize_activations_row_i8` launches on `down_proj`
+     (`T >= 64`), `nax_quant_swiglu` dual-accumulator occupancy, and `m_off`
+     tile overlap / low TG-per-core at `M=97..128` using `.gputrace` counters
+     and read-only SLC-evicting microbenchmarks.
+   - **Tile-bucketed `mx.compile` on `EncoderLayer`:** Verify via
+     `mx.export_to_dot` and `Metal System Trace` that opaque
+     `mx.fast.metal_kernel` nodes do not fragment graphs or underperform
+     lighter `mx.async_eval` / `MLX_MAX_OPS_PER_BUFFER` tuning.
 2. **Preview GPU energy & duty cycle**
    - Adaptive preview cadence, early pause settling, or eliminating redundant
      rolling preview passes while preserving exact Stop transcripts and `<50 ms`
@@ -39,6 +56,11 @@ highest-leverage untested hypothesis from live telemetry and these five tracks:
   12x–588x (`+0.59 to +29.39 pp` WER) due to 48-layer bidirectional
   self-attention seam shifts while saving only `-1.13 ms` p50 (not significant).
   See [encoder windowing postmortem](../../../../docs/next-optimization-encoder-windowing.md).
+- **Incremental cross-attention KV cache append (de-prioritized by roofline):**
+  `compute_cross_kv` already stacks all 8 layers into one `16.8 MB`
+  `cross_kv_mega` GEMM (`0.032 ms` Speed-of-Light floor, `< 0.3 ms` ceiling on
+  M5 Max). Do not spend overnight iterations here while the 48-layer encoder
+  sits `~3.6–4.6x` above its `~4.4–5.3 ms` Speed-of-Light floor.
 
 ## Deterministic qualification judge (`scripts/qualify-candidate.py`)
 
