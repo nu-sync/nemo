@@ -32,7 +32,10 @@ use nemo_daemon::{
     settings::{Settings, SoundPack},
     sounds::{Cue, SoundPlayer},
     startup,
-    state::{Activity, AudioCloseTransition, CancelTarget, DaemonState, SessionFinishTransition},
+    state::{
+        Activity, AudioCloseTransition, CancelTarget, DaemonState, PauseLease,
+        SessionFinishTransition,
+    },
     telemetry::Telemetry,
     transcribe::{TranscribeConfig, transcribe_wavs},
     ui::{
@@ -155,6 +158,23 @@ enum Command {
     Stop,
     /// Cancel active dictation or transcription.
     Cancel,
+    /// Temporarily pause dictation (e.g. while GPU benchmarks run) with an auto-expiring lease.
+    Pause {
+        /// Lease TTL in seconds (clamped to 1..=86400).
+        #[arg(long, default_value_t = 1800)]
+        seconds: u64,
+        /// Optional holder PID; if that process exits, the pause lease expires automatically.
+        #[arg(long)]
+        pid: Option<u32>,
+        /// Cancel any active recording/transcription and play the warning cue immediately.
+        #[arg(long)]
+        preempt: bool,
+        /// Optional human-readable reason shown in status.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Clear an active pause lease and allow dictation immediately.
+    Resume,
     /// Copy the most recent finalized dictation to the clipboard.
     CopyLast,
     /// Preload the speech model in the running daemon.
@@ -445,6 +465,35 @@ fn main() -> Result<()> {
         Some(Command::Start) => send_and_print(&cli, "start"),
         Some(Command::Stop) => send_and_print(&cli, "stop"),
         Some(Command::Cancel) => send_and_print(&cli, "cancel"),
+        Some(Command::Pause {
+            seconds,
+            pid,
+            preempt,
+            reason,
+        }) => {
+            let mut cmd = format!("pause --seconds {seconds}");
+            if let Some(holder_pid) = pid {
+                cmd.push_str(&format!(" --pid {holder_pid}"));
+            }
+            if *preempt {
+                cmd.push_str(" --preempt");
+            }
+            if let Some(text) = reason {
+                let clean = text.trim();
+                if !clean.is_empty() {
+                    cmd.push_str(&format!(" --reason {clean}"));
+                }
+            }
+            let data_dir = resolve_data_dir(&cli)?;
+            let reply = control::send(&data_dir, &cmd)?;
+            if let Some(err) = reply.strip_prefix("ERR:") {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+            println!("{reply}");
+            Ok(())
+        }
+        Some(Command::Resume) => send_and_print(&cli, "resume"),
         Some(Command::CopyLast) => {
             let data_dir = resolve_data_dir(&cli)?;
             let reply = control::send(&data_dir, "copy-last")?;
@@ -964,7 +1013,12 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                 match daemon_ev {
                     DaemonEvent::Hotkey(HotkeyAction::Toggle) => match state.activity() {
                         Activity::Idle => {
-                            if !model_ready {
+                            if state.is_paused(Instant::now(), pid_is_alive) {
+                                if let Some(sp) = sound_player.as_ref() {
+                                    sp.play_warning();
+                                }
+                                status_note = Some(pause_status_note(&state));
+                            } else if !model_ready {
                                 status_note =
                                     Some("Speech model not ready — open Setup & Repair".into());
                                 ensure_prefs_show(&mut prefs, Pane::Setup);
@@ -1040,7 +1094,11 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                             match action {
                                 MenuAction::Toggle => match state.activity() {
                                     Activity::Idle => {
-                                        if !model_ready {
+                                        if state.is_paused(Instant::now(), pid_is_alive) {
+                                            // Manual menu-bar override clears pause immediately.
+                                            state.clear_pause_lease();
+                                            status_note = None;
+                                        } else if !model_ready {
                                             status_note = Some(
                                                 "Speech model not ready — open Setup & Repair"
                                                     .into(),
@@ -1433,6 +1491,10 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                         ControlCommand::Status => {
                             let label = if downloading {
                                 "Downloading model"
+                            } else if state.activity() == Activity::Idle
+                                && state.is_paused(Instant::now(), pid_is_alive)
+                            {
+                                "Paused"
                             } else {
                                 match state.activity() {
                                     Activity::Idle if state.engine_loaded() => "Model loaded",
@@ -1498,7 +1560,13 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                         }
                         ControlCommand::Start => match state.activity() {
                             Activity::Idle => {
-                                if !model_ready {
+                                if state.is_paused(Instant::now(), pid_is_alive) {
+                                    if let Some(sp) = sound_player.as_ref() {
+                                        sp.play_warning();
+                                    }
+                                    status_note = Some(pause_status_note(&state));
+                                    req.respond("ERR:paused");
+                                } else if !model_ready {
                                     req.respond("ERR:model not ready");
                                 } else if let Some((handle, permit)) = state.begin_start() {
                                     status_note = None;
@@ -1672,6 +1740,49 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                             engine_handle.send(EngineCmd::SetCleanTranscript(clean));
                             let _ = settings.save_to_dir(&data_dir);
                             req.respond(if clean { "clean" } else { "verbatim" });
+                        }
+                        ControlCommand::Pause {
+                            seconds,
+                            pid,
+                            preempt,
+                            ref reason,
+                        } => {
+                            let ttl = Duration::from_secs(seconds.clamp(1, 86_400));
+                            let lease = PauseLease {
+                                expires_at: Instant::now() + ttl,
+                                holder_pid: pid,
+                                reason: reason.clone(),
+                            };
+                            if state.is_busy() {
+                                if !preempt {
+                                    req.respond("ERR:busy");
+                                } else {
+                                    let _ = trigger_cancel(
+                                        &mut state,
+                                        audio_worker.as_ref(),
+                                        &engine_handle,
+                                    );
+                                    if let Some(sp) = sound_player.as_ref() {
+                                        sp.play_warning();
+                                    }
+                                    state.set_pause_lease(lease);
+                                    status_note = Some(pause_status_note(&state));
+                                    req.respond("paused:preempted");
+                                }
+                            } else {
+                                state.set_pause_lease(lease);
+                                status_note = Some(pause_status_note(&state));
+                                req.respond("paused");
+                            }
+                        }
+                        ControlCommand::Resume => {
+                            let was_paused = state.clear_pause_lease();
+                            if was_paused {
+                                status_note = None;
+                                req.respond("resumed");
+                            } else {
+                                req.respond("already-active");
+                            }
                         }
                         ControlCommand::Unknown(_) => {
                             req.respond("unknown command");
@@ -2368,6 +2479,26 @@ fn trigger_cancel(
         }
     }
     target
+}
+
+fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+fn pause_status_note(state: &DaemonState) -> String {
+    match state.pause_reason() {
+        Some(reason) if !reason.trim().is_empty() => {
+            format!("Paused ({}) — click menu to resume", reason.trim())
+        }
+        _ => "Paused — click menu to resume".into(),
+    }
 }
 
 #[cfg(test)]

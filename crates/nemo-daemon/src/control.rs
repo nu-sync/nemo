@@ -68,7 +68,16 @@ pub enum ControlCommand {
     Quit,
     QuitIfIdle,
     SetClean(bool),
-    UpgradeStatus { deferred: bool },
+    UpgradeStatus {
+        deferred: bool,
+    },
+    Pause {
+        seconds: u64,
+        pid: Option<u32>,
+        preempt: bool,
+        reason: Option<String>,
+    },
+    Resume,
     Unknown(String),
 }
 
@@ -76,10 +85,59 @@ impl ControlCommand {
     /// Parse one trimmed command line received over `control.sock`.
     pub fn parse(line: &str) -> Self {
         let trimmed = line.trim();
-        let mut parts = trimmed.split_whitespace();
-        let first = parts.next();
-        let second = parts.next();
-        let third = parts.next();
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        if tokens.first().copied() == Some("pause") {
+            let mut seconds: u64 = 1800;
+            let mut pid: Option<u32> = None;
+            let mut preempt = false;
+            let mut reason: Option<String> = None;
+            let mut i = 1;
+            while i < tokens.len() {
+                match tokens[i] {
+                    "--seconds" => {
+                        let Some(val) = tokens.get(i + 1).and_then(|s| s.parse::<u64>().ok())
+                        else {
+                            return Self::Unknown(trimmed.to_owned());
+                        };
+                        seconds = val;
+                        i += 2;
+                    }
+                    "--pid" => {
+                        let Some(val) = tokens.get(i + 1).and_then(|s| s.parse::<u32>().ok())
+                        else {
+                            return Self::Unknown(trimmed.to_owned());
+                        };
+                        pid = Some(val);
+                        i += 2;
+                    }
+                    "--preempt" => {
+                        preempt = true;
+                        i += 1;
+                    }
+                    "--reason" => {
+                        let rest = &tokens[i + 1..];
+                        if rest.is_empty() {
+                            return Self::Unknown(trimmed.to_owned());
+                        }
+                        reason = Some(rest.join(" "));
+                        break;
+                    }
+                    _ => return Self::Unknown(trimmed.to_owned()),
+                }
+            }
+            return Self::Pause {
+                seconds,
+                pid,
+                preempt,
+                reason,
+            };
+        }
+        let first = tokens.first().copied();
+        let second = tokens.get(1).copied();
+        let third = tokens.get(2).copied();
+        if tokens.len() > 3 {
+            return Self::Unknown(trimmed.to_owned());
+        }
         match (first, second, third) {
             (Some("identity"), None, None) => Self::Identity,
             (Some("status"), None, None) => Self::Status,
@@ -111,6 +169,7 @@ impl ControlCommand {
             (Some("upgrade-status"), Some("--deferred"), None) => {
                 Self::UpgradeStatus { deferred: true }
             }
+            (Some("resume"), None, None) => Self::Resume,
             _ => Self::Unknown(trimmed.to_owned()),
         }
     }
@@ -624,5 +683,34 @@ mod tests {
         let server2 = ControlServer::bind(tmp.path(), |req| req.respond("rebound")).unwrap();
         assert_eq!(send(tmp.path(), "status").unwrap(), "rebound");
         drop(server2);
+    }
+
+    #[test]
+    fn parses_pause_and_resume_commands() {
+        assert_eq!(
+            ControlCommand::parse("pause"),
+            ControlCommand::Pause {
+                seconds: 1800,
+                pid: None,
+                preempt: false,
+                reason: None,
+            }
+        );
+        assert_eq!(
+            ControlCommand::parse(
+                "pause --seconds 600 --pid 1234 --preempt --reason benchmarks running"
+            ),
+            ControlCommand::Pause {
+                seconds: 600,
+                pid: Some(1234),
+                preempt: true,
+                reason: Some("benchmarks running".into()),
+            }
+        );
+        assert_eq!(ControlCommand::parse("resume"), ControlCommand::Resume);
+        assert!(matches!(
+            ControlCommand::parse("pause --seconds nope"),
+            ControlCommand::Unknown(_)
+        ));
     }
 }

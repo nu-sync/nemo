@@ -23,6 +23,7 @@ pub enum Cue {
     Start,
     Stop,
     Complete,
+    Blocked,
 }
 
 struct Cues {
@@ -48,7 +49,7 @@ impl Cues {
         match cue {
             Cue::Start => &self.start,
             Cue::Stop => &self.stop,
-            Cue::Complete => &self.complete,
+            Cue::Complete | Cue::Blocked => &self.complete,
         }
     }
 
@@ -105,7 +106,7 @@ impl SoundPlayer {
                         if worker_closing.load(Ordering::Acquire) {
                             break;
                         }
-                        if request.pack == SoundPack::Off {
+                        if request.pack == SoundPack::Off && request.cue != Cue::Blocked {
                             continue;
                         }
                         if request
@@ -148,6 +149,15 @@ impl SoundPlayer {
             canceled: Some(canceled),
         });
     }
+
+    /// Play a non-cancelable warning cue (e.g. dictation blocked or preempted by benchmarks).
+    pub fn play_warning(&self) {
+        let _ = self.requests.send(Request {
+            pack: SoundPack::MacosRecording,
+            cue: Cue::Blocked,
+            canceled: None,
+        });
+    }
 }
 
 impl Drop for SoundPlayer {
@@ -162,6 +172,7 @@ struct SoundBank {
     macos: Option<Option<Cues>>,
     minimal: Option<Cues>,
     chime: Option<Cues>,
+    blocked: Option<Option<Retained<NSSound>>>,
 }
 
 impl SoundBank {
@@ -221,6 +232,18 @@ impl SoundBank {
         macos
     }
 
+    fn load_blocked() -> Option<Retained<NSSound>> {
+        let load_system = |path: &str| {
+            NSSound::initWithContentsOfFile_byReference(
+                NSSound::alloc(),
+                &NSString::from_str(path),
+                false,
+            )
+        };
+        load_system("/System/Library/Sounds/Basso.aiff")
+            .or_else(|| load_system("/System/Library/Sounds/Funk.aiff"))
+    }
+
     fn stop(&self) {
         for cues in [
             self.marimba.as_ref(),
@@ -233,10 +256,22 @@ impl SoundBank {
         {
             cues.stop();
         }
+        if let Some(Some(sound)) = self.blocked.as_ref() {
+            sound.stop();
+        }
     }
 
     fn play(&mut self, pack: SoundPack, cue: Cue) {
         self.stop();
+        if cue == Cue::Blocked {
+            if self.blocked.is_none() {
+                self.blocked = Some(Self::load_blocked());
+            }
+            if let Some(Some(sound)) = self.blocked.as_ref() {
+                let _ = sound.play();
+                return;
+            }
+        }
         let Some(cues) = self.cues(pack) else {
             return;
         };

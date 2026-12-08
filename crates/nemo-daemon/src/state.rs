@@ -144,11 +144,22 @@ pub enum Phase {
     },
 }
 
+/// Crash-safe lease pausing new live dictations (e.g. during GPU benchmarks).
+///
+/// Automatically expires when `expires_at` passes or when `holder_pid` is no longer alive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PauseLease {
+    pub expires_at: Instant,
+    pub holder_pid: Option<u32>,
+    pub reason: Option<String>,
+}
+
 pub struct DaemonState {
     next_session_id: u32,
     phase: Phase,
     last_completed: Option<CompletedResult>,
     engine_loaded: bool,
+    pause_lease: Option<PauseLease>,
 }
 
 impl Default for DaemonState {
@@ -164,7 +175,37 @@ impl DaemonState {
             phase: Phase::Idle,
             last_completed: None,
             engine_loaded: false,
+            pause_lease: None,
         }
+    }
+
+    /// Install or refresh a pause lease.
+    pub fn set_pause_lease(&mut self, lease: PauseLease) {
+        self.pause_lease = Some(lease);
+    }
+
+    /// Clear any active pause lease; returns `true` if a lease was active.
+    pub fn clear_pause_lease(&mut self) -> bool {
+        self.pause_lease.take().is_some()
+    }
+
+    /// Returns `true` if an unexpired pause lease with a live holder is active,
+    /// lazily reaping expired TTL or dead-PID leases so Nemo can never get stuck paused.
+    pub fn is_paused(&mut self, now: Instant, pid_alive: impl Fn(u32) -> bool) -> bool {
+        let still_valid = match self.pause_lease.as_ref() {
+            None => false,
+            Some(lease) => now < lease.expires_at && lease.holder_pid.is_none_or(pid_alive),
+        };
+        if !still_valid {
+            self.pause_lease = None;
+        }
+        still_valid
+    }
+
+    pub fn pause_reason(&self) -> Option<&str> {
+        self.pause_lease
+            .as_ref()
+            .and_then(|lease| lease.reason.as_deref())
     }
 
     pub fn engine_loaded(&self) -> bool {
@@ -956,5 +997,43 @@ mod tests {
             st.on_session_finished(h3.session_id),
             SessionFinishTransition::BecameIdle
         );
+    }
+
+    #[test]
+    fn pause_lease_reaps_expired_ttl_and_dead_holder_pid() {
+        let mut st = DaemonState::new();
+        let t0 = Instant::now();
+        assert!(!st.is_paused(t0, |_| true));
+
+        st.set_pause_lease(PauseLease {
+            expires_at: t0 + std::time::Duration::from_secs(60),
+            holder_pid: Some(4242),
+            reason: Some("benchmarks running".into()),
+        });
+        assert!(st.is_paused(t0, |pid| pid == 4242));
+        assert_eq!(st.pause_reason(), Some("benchmarks running"));
+
+        // Dead holder PID auto-reaps immediately (crash safety).
+        assert!(!st.is_paused(t0, |_| false));
+        assert_eq!(st.pause_reason(), None);
+
+        // Expired TTL auto-reaps immediately.
+        st.set_pause_lease(PauseLease {
+            expires_at: t0 + std::time::Duration::from_secs(10),
+            holder_pid: None,
+            reason: None,
+        });
+        assert!(st.is_paused(t0 + std::time::Duration::from_secs(5), |_| true));
+        assert!(!st.is_paused(t0 + std::time::Duration::from_secs(10), |_| true));
+
+        // Explicit resume clears active lease.
+        st.set_pause_lease(PauseLease {
+            expires_at: t0 + std::time::Duration::from_secs(60),
+            holder_pid: None,
+            reason: None,
+        });
+        assert!(st.clear_pause_lease());
+        assert!(!st.clear_pause_lease());
+        assert!(!st.is_paused(t0, |_| true));
     }
 }
