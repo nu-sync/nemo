@@ -83,6 +83,54 @@ class DecoderOptimizationTests(unittest.TestCase):
             self.assertEqual(kv.keys.shape[2], 426)
             self.assertEqual(float(rk3[0, 0, 170, 0].item()), 6.0)
 
+    def test_fast_kv_cache_trim_then_grow_past_cap_matches_naive_concat(self):
+        assert cohere_decoder is not None and mx is not None
+        mx.random.seed(123)
+        with mx.stream(mx.cpu):
+            # Case 1: Exact LS-150 crash shape (`cap=40`, trim to `prev=5`, append `seq_len=36` -> `new_offset=41 > cap`).
+            # Previously computed `pad_len = 32` from `new_offset - cap = 1`, slicing `[:5] + zeros(32) = 37 < 41`.
+            kv = cohere_decoder.FastKVCache()
+            k0 = mx.random.normal((1, 4, 40, 128)).astype(mx.bfloat16)
+            v0 = mx.random.normal((1, 4, 40, 128)).astype(mx.bfloat16)
+            kv.update_and_fetch(k0, v0)
+            self.assertEqual(kv.trim(35), 35)
+            self.assertEqual(kv.size(), 5)
+
+            k1 = mx.random.normal((1, 4, 36, 128)).astype(mx.bfloat16)
+            v1 = mx.random.normal((1, 4, 36, 128)).astype(mx.bfloat16)
+            rk, rv = kv.update_and_fetch(k1, v1)
+            ref_k = mx.concatenate([k0[:, :, :5, :], k1], axis=2)
+            ref_v = mx.concatenate([v0[:, :, :5, :], v1], axis=2)
+            mx.eval(rk, rv, ref_k, ref_v)
+            self.assertEqual(rk.shape, (1, 4, 41, 128))
+            self.assertTrue(bool(mx.array_equal(rk, ref_k).item()))
+            self.assertTrue(bool(mx.array_equal(rv, ref_v).item()))
+
+            # Case 2: Multiple trim + grow cycles (including `cap=32` -> trim to 28 -> append 8 -> trim to 0 -> append 40).
+            kv2 = cohere_decoder.FastKVCache()
+            seq_k = mx.random.normal((1, 4, 32, 128)).astype(mx.bfloat16)
+            seq_v = mx.random.normal((1, 4, 32, 128)).astype(mx.bfloat16)
+            kv2.update_and_fetch(seq_k, seq_v)
+
+            ops = [
+                (4, 8),    # prev=28 < cap=32, append 8 -> new_offset=36 > 32
+                (30, 58),  # prev=6 < cap=60, append 58 -> new_offset=64 > 60 (seq_len=58 > 32)
+                (64, 40),  # prev=0 < cap, append 40
+                (35, 130), # triggers larger step schedule after trim
+            ]
+            for trim_n, add_n in ops:
+                self.assertEqual(kv2.trim(trim_n), trim_n)
+                keep = seq_k.shape[2] - trim_n
+                ka = mx.random.normal((1, 4, add_n, 128)).astype(mx.bfloat16)
+                va = mx.random.normal((1, 4, add_n, 128)).astype(mx.bfloat16)
+                got_k, got_v = kv2.update_and_fetch(ka, va)
+                seq_k = ka if keep == 0 else mx.concatenate([seq_k[:, :, :keep, :], ka], axis=2)
+                seq_v = va if keep == 0 else mx.concatenate([seq_v[:, :, :keep, :], va], axis=2)
+                mx.eval(got_k, got_v, seq_k, seq_v)
+                self.assertEqual(kv2.size(), int(seq_k.shape[2]))
+                self.assertTrue(bool(mx.array_equal(got_k, seq_k).item()))
+                self.assertTrue(bool(mx.array_equal(got_v, seq_v).item()))
+
     def test_in_loop_post_eos_guard_skips_wasted_step_after_sentence_end(self):
         assert cohere_decoder is not None and mx is not None
         eos_id = 3

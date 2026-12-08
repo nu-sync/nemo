@@ -92,11 +92,16 @@ class FastKVCache:
                 min(self._grow_count, len(self._step_schedule) - 1)
             ]
             self._grow_count += 1
-            n_steps = (cur_step + new_offset - cap - 1) // cur_step
+            # Because we slice to `:prev` when `prev < cap`, we need at least `seq_len`
+            # (`new_offset - prev`) fresh slots, not `new_offset - cap`.
+            n_steps = (cur_step + seq_len - 1) // cur_step
             pad_len = n_steps * cur_step
             new_k = mx.zeros((b, n_kv_heads, pad_len, k_dim), keys.dtype)
             new_v = mx.zeros((b, n_kv_heads, pad_len, v_dim), values.dtype)
-            if prev < cap:
+            if prev == 0:
+                self.keys = new_k
+                self.values = new_v
+            elif prev < cap:
                 self.keys = mx.concatenate([self.keys[..., :prev, :], new_k], axis=2)
                 self.values = mx.concatenate([self.values[..., :prev, :], new_v], axis=2)
             else:

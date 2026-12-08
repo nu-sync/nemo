@@ -148,6 +148,7 @@ pub struct DaemonState {
     next_session_id: u32,
     phase: Phase,
     last_completed: Option<CompletedResult>,
+    engine_loaded: bool,
 }
 
 impl Default for DaemonState {
@@ -162,6 +163,32 @@ impl DaemonState {
             next_session_id: 1,
             phase: Phase::Idle,
             last_completed: None,
+            engine_loaded: false,
+        }
+    }
+
+    pub fn engine_loaded(&self) -> bool {
+        self.engine_loaded
+    }
+
+    pub fn set_engine_loaded(&mut self, loaded: bool) {
+        self.engine_loaded = loaded;
+    }
+
+    /// True while the overlay should display the cold-engine `"Warming up…"` cue:
+    /// startup or active recording while the speech engine is still loading/warming up
+    /// and no non-empty live draft has arrived yet.
+    pub fn is_warming_up(&self) -> bool {
+        if self.engine_loaded {
+            return false;
+        }
+        match &self.phase {
+            Phase::Starting { .. } => true,
+            Phase::Recording { latest_draft, .. } => latest_draft.trim().is_empty(),
+            Phase::Idle
+            | Phase::Transcribing { .. }
+            | Phase::ClosingAudio { .. }
+            | Phase::Canceling { .. } => false,
         }
     }
 
@@ -854,6 +881,80 @@ mod tests {
                 id: 1,
                 outcome: "delivered".into()
             })
+        );
+    }
+
+    #[test]
+    fn warming_up_tracks_cold_engine_and_clears_on_model_loaded_or_first_draft() {
+        let mut st = DaemonState::new();
+        assert!(!st.engine_loaded());
+        assert!(!st.is_warming_up(), "idle never shows warming up");
+
+        // Cold engine: Starting and Recording without draft show warming up.
+        let (h1, permit1) = st.begin_start().unwrap();
+        assert!(st.is_warming_up());
+        assert!(st.on_recording_started(h1.session_id, Instant::now()));
+        assert!(st.is_warming_up());
+
+        // Engine finishes loading -> clears warming up immediately.
+        st.set_engine_loaded(true);
+        assert!(st.engine_loaded());
+        assert!(!st.is_warming_up());
+
+        // Stop and finish session while warm.
+        st.begin_stop(Instant::now()).unwrap();
+        assert!(!st.is_warming_up());
+        assert_eq!(
+            st.on_stream_closed(permit1.revoke(), Instant::now()),
+            AudioCloseTransition::StillBusy
+        );
+        assert_eq!(
+            st.on_session_finished(h1.session_id),
+            SessionFinishTransition::BecameIdle
+        );
+
+        // Next session while engine is already warm -> never shows warming up.
+        let (h2, permit2) = st.begin_start().unwrap();
+        assert!(!st.is_warming_up());
+        assert!(st.on_recording_started(h2.session_id, Instant::now()));
+        assert!(!st.is_warming_up());
+        st.begin_stop(Instant::now()).unwrap();
+        assert_eq!(
+            st.on_stream_closed(permit2.revoke(), Instant::now()),
+            AudioCloseTransition::StillBusy
+        );
+        assert_eq!(
+            st.on_session_finished(h2.session_id),
+            SessionFinishTransition::BecameIdle
+        );
+
+        // After idle unload / error reap -> cold again; first non-empty draft clears warming up.
+        st.set_engine_loaded(false);
+        let (h3, permit3) = st.begin_start().unwrap();
+        assert!(st.is_warming_up());
+        assert!(st.on_recording_started(h3.session_id, Instant::now()));
+        assert!(st.is_warming_up());
+        assert!(st.on_draft(h3.session_id, "   ".into()));
+        assert!(
+            st.is_warming_up(),
+            "whitespace-only draft does not clear warming up"
+        );
+        assert!(st.on_draft(h3.session_id, "Hello".into()));
+        assert!(
+            !st.is_warming_up(),
+            "first non-empty draft clears warming up immediately"
+        );
+
+        // Stop while still marked unloaded -> Transcribing never shows warming up.
+        st.begin_stop(Instant::now()).unwrap();
+        assert!(!st.is_warming_up());
+        assert_eq!(
+            st.on_stream_closed(permit3.revoke(), Instant::now()),
+            AudioCloseTransition::StillBusy
+        );
+        assert_eq!(
+            st.on_session_finished(h3.session_id),
+            SessionFinishTransition::BecameIdle
         );
     }
 }

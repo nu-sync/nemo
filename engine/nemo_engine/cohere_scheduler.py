@@ -6,10 +6,13 @@ Provides the UDS runtime interface (`warm`, `push_audio`,
 - Single-active-session isolation and immediate preemption on Stop/Cancel
 - Zero-copy growable audio backing store and incremental 20 ms frame RMS tracking
 - Bounded Apple Silicon wired memory residency (`mx.set_wired_limit`) and warm-cache retention
-- DVFS-aware rolling background drafts (`300 ms` active cadence, `500 ms` first draft) that stay
+- DVFS-aware rolling background drafts (`200 ms` active cadence, `350 ms` first draft) that stay
   inside Apple Silicon CLPC's peak-clock window during speech while using zero idle power
-- Immediate pause settling (`180 ms` silence), pause-coalescing deferral to prevent late-pause
-  preemption stalls, and stationary room noise-floor adaptation for real MacBook microphones
+- Immediate pause settling (`180 ms` silence), bounded pause-coalescing deferral (`120..179 ms`,
+  <=60 ms) to prevent late-pause preemption stalls, quiet-resumption waking, and stationary room
+  noise-floor adaptation for real MacBook microphones
+- Split cold warmup: fast pre-`READY` core `3 s` bucket followed by cooperatively preemptible
+  post-`READY` lazy warmup of remaining tile buckets (`11 s`, `6 s`, `1.5 s`)
 - Safe sentence-boundary prefix freezing on completed `.`/`?`/`!` utterances separated by clear
   `>=600 ms` inter-sentence pauses, keeping active Stop chunks short and cutting preview GPU churn
 - Sub-50 ms Stop finalization:
@@ -67,16 +70,40 @@ def _env_flag(name: str, default: bool = True) -> bool:
     return raw not in ("0", "false", "no", "off")
 
 
-# Rolling preview cadence (M5 Max CLPC holds P13 across <=300-350 ms active intervals)
-FIRST_DRAFT_MS = _env_int("NEMO_COHERE_FIRST_DRAFT_MS", 500, minimum=200)
-DRAFT_STEP_MS = _env_int("NEMO_COHERE_DRAFT_STEP_MS", 300, minimum=100)
-PAUSE_DRAFT_STEP_MS = 220
+def _env_float(
+    name: str, default: float, *, minimum: float = 0.0, maximum: float = 1.0
+) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        if not np.isfinite(val):
+            return default
+        return min(maximum, max(minimum, val))
+    except ValueError:
+        return default
+
+
+# Rolling preview cadence (50 ms-aligned; M5 Max CLPC holds P13 across <=300 ms active intervals)
+FIRST_DRAFT_MS = _env_int("NEMO_COHERE_FIRST_DRAFT_MS", 350, minimum=200)
+DRAFT_STEP_MS = _env_int("NEMO_COHERE_DRAFT_STEP_MS", 200, minimum=100)
+PAUSE_DRAFT_STEP_MS = _env_int("NEMO_COHERE_PAUSE_DRAFT_STEP_MS", 150, minimum=100)
 PREVIEW_SYNC_STRIDE = _env_int("NEMO_COHERE_PREVIEW_SYNC_STRIDE", 4, minimum=1)
 
-# Pause-coalescing: when a regular preview falls mid-pause (60..179 ms silent), defer briefly
-# so we either settle cleanly in 1 shot at SETTLE_SILENCE_MS or avoid stalling an imminent Stop.
-PAUSE_COALESCE_MIN_SILENCE_MS = 60
-PAUSE_COALESCE_MAX_DEFER_MS = 120
+# Pause-coalescing: when a due preview falls close to settling (120..179 ms silent), defer up to
+# 60 ms so we settle cleanly in one shot at SETTLE_SILENCE_MS without stalling short inter-word gaps.
+PAUSE_COALESCE_MIN_SILENCE_MS = _env_int("NEMO_COHERE_PAUSE_COALESCE_MIN_MS", 120, minimum=0)
+PAUSE_COALESCE_MAX_DEFER_MS = _env_int("NEMO_COHERE_PAUSE_COALESCE_MAX_DEFER_MS", 60, minimum=0)
+
+# Quiet-resumption waking: after a settled pause on a quiet mic, wake on soft resumed speech down
+# to `QUIET_RESUME_RATIO * thresh` while staying >=2x above the measured pause floor to avoid
+# false wakeups on stationary room noise.
+QUIET_RESUME_RATIO = _env_float("NEMO_COHERE_QUIET_RESUME_RATIO", 0.6, minimum=0.2, maximum=1.0)
+
+# Split cold warmup: warm core 3 s bucket synchronously before READY, then warm remaining tile
+# buckets (11 s, 6 s, 1.5 s) lazily in the background with immediate preemption on SessionStart.
+LAZY_WARMUP_ENABLED = _env_flag("NEMO_COHERE_LAZY_WARMUP", True)
 
 # Silence thresholds (conservative against quiet voices: LS-150 min peak RMS is 0.0256)
 WHOLE_SILENCE_RMS = 0.0005  # -66 dBFS: digital / muted silence
@@ -271,6 +298,30 @@ def _frame_rms_slice(
     return frame_rms_values(audio[start_sample:end_sample])
 
 
+def _quiet_resume_threshold(
+    audio: np.ndarray,
+    active_start: int,
+    draft_samples: int,
+    thresh: float,
+    full_rms: np.ndarray | None = None,
+) -> float:
+    """Compute settled-pause wake threshold for quiet speech resumption.
+
+    Catches soft resumed speech on quiet mics down to `QUIET_RESUME_RATIO * thresh` while staying
+    >=2x above the settled pause floor so stationary room noise never triggers false wakeups.
+    """
+    pause_start = max(
+        active_start,
+        draft_samples - (SETTLE_SILENCE_MS * SAMPLE_RATE) // 1000,
+    )
+    pause_rms = _frame_rms_slice(audio, pause_start, draft_samples, full_rms)
+    pause_peak = float(np.max(pause_rms)) if pause_rms.size else thresh
+    return min(
+        thresh,
+        max(WHOLE_SILENCE_RMS * 2.0, thresh * QUIET_RESUME_RATIO, pause_peak * 2.0),
+    )
+
+
 def can_fast_accept_draft(
     *,
     draft: DraftState | None,
@@ -317,7 +368,10 @@ def can_fast_accept_draft(
     tail_peak = float(np.max(tail_rms)) if tail_rms.size else 0.0
     peak_rms = max(draft.peak_rms, tail_peak)
     thresh = adaptive_silence_threshold(peak_rms, active_rms)
-    if tail_peak >= thresh:
+    wake_thresh = _quiet_resume_threshold(
+        audio, active_start, draft.audio_samples, thresh, full_rms
+    )
+    if tail_peak >= wake_thresh:
         return False
     # Re-verify the last SETTLE_SILENCE_MS inside the draft against the final clip threshold
     # in case peak_rms or noise floor was updated.
@@ -478,6 +532,10 @@ class CohereRuntime:
         self.sessions: dict[int, CohereSession] = {}
         self.model: cohere_v2.CohereAsrV2Model | None = None
         self.wired_limit_bytes: int = 0
+        self._lazy_warm_stop = threading.Event()
+        self._lazy_warm_done = threading.Event()
+        self._lazy_warm_pending: bool = False
+        self._lazy_warm_started: bool = False
         # MLX streams are thread-local: initialize and warm on the GPU worker thread.
         self.executor.submit(self._init_on_gpu).result()
 
@@ -518,11 +576,41 @@ class CohereRuntime:
 
         mx.synchronize()
 
-    def warm(self) -> dict:
-        """Warm encoder, greedy decode, and 1-pass verify_and_continue Metal kernels."""
-        return self.executor.submit(self._warm_on_gpu).result()
+    def warm(self, *, lazy: bool | None = None) -> dict:
+        """Warm encoder, greedy decode, and 1-pass verify_and_continue Metal kernels.
 
-    def _warm_on_gpu(self) -> dict:
+        When `lazy` is True (default via `LAZY_WARMUP_ENABLED`), warms the core `3 s` bucket
+        (covering both prompt caches, `32..96` encoder tiles, `decode_greedy`, and
+        `verify_and_continue`) synchronously before `READY` and marks the remaining tile buckets
+        (`11 s`, `6 s`, `1.5 s`) for preemptible background warmup via `start_lazy_warm()`.
+        """
+        use_lazy = LAZY_WARMUP_ENABLED if lazy is None else bool(lazy)
+        with self.lock:
+            self._lazy_warm_stop.clear()
+            self._lazy_warm_done.clear()
+            self._lazy_warm_pending = use_lazy
+            self._lazy_warm_started = False
+        return self.executor.submit(self._warm_on_gpu, use_lazy).result()
+
+    def start_lazy_warm(self) -> None:
+        """Start post-`READY` background warmup of deferred tile buckets (preempts on session)."""
+        with self.lock:
+            if (
+                not self._lazy_warm_pending
+                or self._lazy_warm_started
+                or self._lazy_warm_stop.is_set()
+                or self.sessions
+            ):
+                return
+            self._lazy_warm_started = True
+        self.executor.submit(self._warm_lazy_on_gpu)
+
+    def _cancel_lazy_warm(self) -> None:
+        """Signal any pending or in-flight post-`READY` lazy warmup to yield immediately."""
+        if not self._lazy_warm_stop.is_set():
+            self._lazy_warm_stop.set()
+
+    def _warm_on_gpu(self, use_lazy: bool = False) -> dict:
         assert self.model is not None
         t0 = perf_counter()
         rng = np.random.default_rng(0)
@@ -533,27 +621,38 @@ class CohereRuntime:
             "Please save a seat near the window.", add_special_tokens=False
         ).ids
 
-        # Warm >96-frame (11 s), 65..96-frame (6 s), 32..64-frame (3 s), and <32-frame (1.5 s)
-        # Metal/NAX tile buckets largest-to-smallest so activation buffers stay hot in MLX's
-        # bounded cache for Dictation #1. `max_tokens=2` suffices to warm M>=2 verify and M=1
-        # greedy kernels without wasting ~20-40 ms decoding random noise.
-        synth_11s = (rng.standard_normal(11 * SAMPLE_RATE) * 1e-3).astype(np.float32)
-        mem3, val3 = self.model.encode(synth_11s)
-        _ = self.model.verify_and_continue(mem3, val3, prompt_clean, sample_draft, max_tokens=2)
+        if use_lazy:
+            # Eagerly warm the core 3 s bucket (32..96 encoder tile, bucket-64 decoder, greedy +
+            # verify kernels, and both prompt caches) so READY fires fast while Dictation #1 stays
+            # well under 50 ms even if it starts 0 ms after READY.
+            synth_3s = (rng.standard_normal(3 * SAMPLE_RATE) * 1e-3).astype(np.float32)
+            mem, val = self.model.encode(synth_3s)
+            _ = self.model.decode_greedy(mem, val, prompt_verb, max_tokens=2)
+            _ = self.model.verify_and_continue(mem, val, prompt_clean, sample_draft, max_tokens=2)
+        else:
+            # Warm >96-frame (11 s), 65..96-frame (6 s), 32..64-frame (3 s), and <32-frame (1.5 s)
+            # Metal/NAX tile buckets largest-to-smallest so activation buffers stay hot in MLX's
+            # bounded cache for Dictation #1. `max_tokens=2` suffices to warm M>=2 verify and M=1
+            # greedy kernels without wasting ~20-40 ms decoding random noise.
+            synth_11s = (rng.standard_normal(11 * SAMPLE_RATE) * 1e-3).astype(np.float32)
+            mem3, val3 = self.model.encode(synth_11s)
+            _ = self.model.verify_and_continue(mem3, val3, prompt_clean, sample_draft, max_tokens=2)
 
-        synth_6s = (rng.standard_normal(6 * SAMPLE_RATE) * 1e-3).astype(np.float32)
-        mem2, val2 = self.model.encode(synth_6s)
-        _ = self.model.verify_and_continue(mem2, val2, prompt_clean, sample_draft, max_tokens=2)
+            synth_6s = (rng.standard_normal(6 * SAMPLE_RATE) * 1e-3).astype(np.float32)
+            mem2, val2 = self.model.encode(synth_6s)
+            _ = self.model.verify_and_continue(mem2, val2, prompt_clean, sample_draft, max_tokens=2)
 
-        synth_3s = (rng.standard_normal(3 * SAMPLE_RATE) * 1e-3).astype(np.float32)
-        mem, val = self.model.encode(synth_3s)
-        _ = self.model.decode_greedy(mem, val, prompt_verb, max_tokens=2)
-        _ = self.model.verify_and_continue(mem, val, prompt_clean, sample_draft, max_tokens=2)
+            synth_3s = (rng.standard_normal(3 * SAMPLE_RATE) * 1e-3).astype(np.float32)
+            mem, val = self.model.encode(synth_3s)
+            _ = self.model.decode_greedy(mem, val, prompt_verb, max_tokens=2)
+            _ = self.model.verify_and_continue(mem, val, prompt_clean, sample_draft, max_tokens=2)
 
-        synth_1_5s = (rng.standard_normal(int(1.5 * SAMPLE_RATE)) * 1e-3).astype(np.float32)
-        _ = self.model.encode(synth_1_5s)
+            synth_1_5s = (rng.standard_normal(int(1.5 * SAMPLE_RATE)) * 1e-3).astype(np.float32)
+            _ = self.model.encode(synth_1_5s)
 
         self.sync()
+        if not use_lazy:
+            self._lazy_warm_done.set()
         # Intentionally retain MLX's bounded (512 MB) buffer cache after warmup so Dictation #1
         # does not pay first-use Metal buffer re-allocation / page-fault latency.
         decoder_mod = (
@@ -564,6 +663,7 @@ class CohereRuntime:
         info = {
             "event": "cohere_engine_warm",
             "warm_ms": round((perf_counter() - t0) * 1000.0, 1),
+            "warm_mode": "eager_3s" if use_lazy else "full",
             "language": self.language,
             "decoder_q8": self.model.decoder_quantized,
             "decoder_mode": getattr(decoder_mod, "decoder_mode", "unknown"),
@@ -574,6 +674,73 @@ class CohereRuntime:
         }
         print(json.dumps(info), file=sys.stderr, flush=True)
         return info
+
+    def _warm_lazy_on_gpu(self) -> None:
+        """Warm deferred tile buckets (11 s, 6 s, 1.5 s) after READY; yields on session start."""
+        import mlx.core as mx
+
+        assert self.model is not None
+        if self._lazy_warm_stop.is_set():
+            self._lazy_warm_done.set()
+            return
+        t0 = perf_counter()
+        rng = np.random.default_rng(1)
+        prompt_clean = self.model.prompt_tokens(self.language, "clean")
+        sample_draft = self.model._tokenizer.encode(
+            "Please save a seat near the window.", add_special_tokens=False
+        ).ids
+        buckets_done: list[str] = []
+        interrupted = False
+
+        def check(*pending, sync: bool = False):
+            if self._lazy_warm_stop.is_set():
+                raise Interrupted
+            if sync:
+                if pending:
+                    mx.eval(*pending)
+                else:
+                    self.sync()
+                if self._lazy_warm_stop.is_set():
+                    raise Interrupted
+
+        try:
+            for label, secs, run_verify in (
+                ("11s", 11.0, True),
+                ("6s", 6.0, True),
+                ("1.5s", 1.5, False),
+            ):
+                if self._lazy_warm_stop.is_set():
+                    interrupted = True
+                    break
+                synth = (rng.standard_normal(int(secs * SAMPLE_RATE)) * 1e-3).astype(np.float32)
+                mem, val = self.model.encode(
+                    synth, check=check, sync_stride=PREVIEW_SYNC_STRIDE
+                )
+                if run_verify:
+                    _ = self.model.verify_and_continue(
+                        mem, val, prompt_clean, sample_draft, max_tokens=2, check=check
+                    )
+                buckets_done.append(label)
+            if not interrupted and not self._lazy_warm_stop.is_set():
+                self.sync()
+        except Interrupted:
+            interrupted = True
+        except Exception as exc:
+            print(
+                f"cohere lazy warm warning: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+        finally:
+            self._lazy_warm_pending = False
+            self._lazy_warm_done.set()
+            info = {
+                "event": "cohere_engine_warm_lazy",
+                "status": "preempted" if interrupted else "done",
+                "buckets_done": buckets_done,
+                "lazy_warm_ms": round((perf_counter() - t0) * 1000.0, 1),
+            }
+            print(json.dumps(info), file=sys.stderr, flush=True)
 
     def _get_or_create(
         self, session_id: int, want_draft: bool, clean_mode: bool
@@ -702,16 +869,16 @@ class CohereRuntime:
             return trailing_silence_ms_from_rms(rms_arr, th)
 
         if sess.draft is None:
+            active_peak = float(np.max(active_rms)) if active_rms.size else 0.0
+            if active_peak < WHOLE_SILENCE_RMS:
+                return False, active_start, 0
             if sess.frozen_chunks:
                 # Newly opened chunk after a frozen sentence: wait for meaningful speech duration.
                 if active_elapsed_ms < DRAFT_STEP_MS:
                     return False, active_start, 0
-                active_peak = float(np.max(active_rms)) if active_rms.size else 0.0
-                if active_peak < WHOLE_SILENCE_RMS:
-                    return False, active_start, 0
                 return True, active_start, _trail_sil_for(active_rms, peak=active_peak)
             if gap_ms >= DRAFT_STEP_MS or sess.last_draft_sched_ms == 0:
-                return True, active_start, _trail_sil_for(active_rms)
+                return True, active_start, _trail_sil_for(active_rms, peak=active_peak)
             return False, active_start, 0
 
         # If the previous draft already settled into silence, stay idle while silence continues
@@ -723,10 +890,15 @@ class CohereRuntime:
             tail_peak = float(np.max(tail_rms)) if tail_rms.size else 0.0
             peak_rms = max(sess.draft.peak_rms, tail_peak)
             thresh = adaptive_silence_threshold(peak_rms, active_rms)
-            if tail_rms.size == 0 or tail_peak < thresh:
+            wake_thresh = _quiet_resume_threshold(
+                audio_view, active_start, sess.draft.audio_samples, thresh, full_rms
+            )
+            if tail_rms.size == 0 or tail_peak < wake_thresh:
                 return False, active_start, 0
             # New speech energy arrived after a settled pause!
-            if self._maybe_freeze_settled_sentence(sess, active_rms, active_start, thresh):
+            if tail_peak >= thresh and self._maybe_freeze_settled_sentence(
+                sess, active_rms, active_start, thresh
+            ):
                 # Completed sentence frozen; wait until new chunk accumulates enough speech.
                 new_start = sess.active_chunk_start()
                 new_active_ms = ((sess.sample_count - new_start) * 1000) // SAMPLE_RATE
@@ -755,10 +927,11 @@ class CohereRuntime:
             return False, active_start, 0
 
         if gap_ms >= DRAFT_STEP_MS:
-            # Pause coalescing: if speaker is freshly pausing (60..179 ms), defer up to 120 ms
-            # so we either settle in one shot at SETTLE_SILENCE_MS or avoid stalling an imminent Stop.
+            # Pause coalescing: if speaker is close to settling (120..179 ms), defer up to 60 ms
+            # so we settle in one shot at SETTLE_SILENCE_MS without stalling short inter-word gaps.
             if (
-                PAUSE_COALESCE_MIN_SILENCE_MS <= tsil_now < SETTLE_SILENCE_MS
+                PAUSE_COALESCE_MAX_DEFER_MS > 0
+                and PAUSE_COALESCE_MIN_SILENCE_MS <= tsil_now < SETTLE_SILENCE_MS
                 and gap_ms < DRAFT_STEP_MS + PAUSE_COALESCE_MAX_DEFER_MS
             ):
                 return False, active_start, 0
@@ -837,6 +1010,7 @@ class CohereRuntime:
         clean_mode: bool = False,
     ) -> None:
         """Append 16 kHz float32 samples and schedule a rolling draft preview if GPU is idle."""
+        self._cancel_lazy_warm()
         sess = self._get_or_create(session_id, want_draft, clean_mode)
         with self.lock:
             if sess.closed or sess.stop_event.is_set():
@@ -1142,6 +1316,7 @@ class CohereRuntime:
         Returns `(None, None)` on sample-count or CRC-32 mismatch (caller sends `NEED_FULL`).
         """
         t_queued = perf_counter()
+        self._cancel_lazy_warm()
         with self.lock:
             sess = self.sessions.get(session_id)
             if sess is None:
@@ -1207,6 +1382,7 @@ class CohereRuntime:
     ) -> tuple[str, FinalMetrics]:
         """Authoritative whole-audio transcription (used after `NEED_FULL` or direct CLI)."""
         t_queued = perf_counter()
+        self._cancel_lazy_warm()
         if len(full_bytes) // 4 != total_samples or crc32_bytes(full_bytes) != expected_crc:
             raise ValueError("FullAudio CRC or length mismatch")
         with self.lock:
@@ -1232,6 +1408,7 @@ class CohereRuntime:
 
     def cancel(self, session_id: int) -> None:
         """Immediately cancel and clean up an active recording session."""
+        self._cancel_lazy_warm()
         with self.lock:
             sess = self.sessions.pop(session_id, None)
             if sess is not None:
@@ -1240,6 +1417,7 @@ class CohereRuntime:
 
     def cancel_all(self) -> None:
         """Cancel and release all open recording sessions (e.g. on UDS disconnect)."""
+        self._cancel_lazy_warm()
         with self.lock:
             sessions = list(self.sessions.values())
             self.sessions.clear()

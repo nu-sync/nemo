@@ -320,14 +320,37 @@ class SchedulerBehaviorTests(unittest.TestCase):
         finally:
             rt.executor.shutdown(wait=True)
 
-    def test_pause_coalescing_defers_mid_pause_draft(self):
-        # Verify `_should_schedule_preview` defers a regular draft when freshly pausing (60..179 ms).
+    def test_pause_coalescing_defers_near_settle_only_and_not_short_gaps(self):
+        # Verify `_should_schedule_preview`:
+        # 1) Does NOT defer short inter-word pauses (< PAUSE_COALESCE_MIN_SILENCE_MS = 120 ms).
+        # 2) Defers near-settle pauses (120..179 ms) up to PAUSE_COALESCE_MAX_DEFER_MS (60 ms).
+        # 3) Releases deferral once gap reaches DRAFT_STEP_MS + PAUSE_COALESCE_MAX_DEFER_MS.
+        # 4) Fires immediately once silence reaches SETTLE_SILENCE_MS (180 ms).
         model = _FakeModel(text_fn=lambda a, m: "Draft text")
         rt = _make_mock_runtime(model, sentence_freeze=False)
         try:
+            # Case 1: 100 ms silence (< 120 ms) -> must fire immediately at DRAFT_STEP_MS!
+            sess_short = rt._get_or_create(112, True, False)
+            audio_short = np.concatenate([_tone(1.0, amp=0.18), _silence(0.10)])
+            sess_short.append_f32_bytes(memoryview(audio_short.tobytes()))
+            sess_short.draft = cs.DraftState(
+                chunk_start=0,
+                audio_samples=int(0.8 * cs.SAMPLE_RATE),
+                tokens=(1, 2),
+                text="Draft text",
+                clean_mode=False,
+                language="en",
+                peak_rms=0.12,
+                trailing_silence_ms=0,
+                settled=False,
+            )
+            elapsed_short = (sess_short.sample_count * 1000) // cs.SAMPLE_RATE
+            sess_short.last_draft_sched_ms = elapsed_short - cs.DRAFT_STEP_MS
+            self.assertTrue(rt._should_schedule_preview(sess_short, elapsed_short))
+
+            # Case 2: 140 ms silence (inside [120, 180) coalesce window) -> must DEFER at DRAFT_STEP_MS.
             sess = rt._get_or_create(12, True, False)
-            # 1.0 s speech + 0.10 s silence (100 ms silence: inside [60, 180) coalesce window).
-            audio = np.concatenate([_tone(1.0, amp=0.18), _silence(0.10)])
+            audio = np.concatenate([_tone(1.0, amp=0.18), _silence(0.14)])
             sess.append_f32_bytes(memoryview(audio.tobytes()))
             sess.draft = cs.DraftState(
                 chunk_start=0,
@@ -340,15 +363,116 @@ class SchedulerBehaviorTests(unittest.TestCase):
                 trailing_silence_ms=0,
                 settled=False,
             )
-            # Set gap_ms == DRAFT_STEP_MS (300 ms): should DEFER because silence is 100 ms.
             elapsed_ms = (sess.sample_count * 1000) // cs.SAMPLE_RATE
             sess.last_draft_sched_ms = elapsed_ms - cs.DRAFT_STEP_MS
             self.assertFalse(rt._should_schedule_preview(sess, elapsed_ms))
 
-            # Once silence reaches SETTLE_SILENCE_MS (180 ms), immediate settle MUST fire!
-            sess.append_f32_bytes(memoryview(_silence(0.10).tobytes()))
+            # Case 3: Once gap reaches DRAFT_STEP_MS + PAUSE_COALESCE_MAX_DEFER_MS (260 ms), must fire.
+            sess.last_draft_sched_ms = elapsed_ms - (
+                cs.DRAFT_STEP_MS + cs.PAUSE_COALESCE_MAX_DEFER_MS
+            )
+            self.assertTrue(rt._should_schedule_preview(sess, elapsed_ms))
+
+            # Case 4: Reset gap to DRAFT_STEP_MS and push silence past SETTLE_SILENCE_MS (180 ms)
+            # -> immediate settle MUST fire!
+            sess.last_draft_sched_ms = elapsed_ms - cs.DRAFT_STEP_MS
+            sess.append_f32_bytes(memoryview(_silence(0.06).tobytes()))
             elapsed_ms2 = (sess.sample_count * 1000) // cs.SAMPLE_RATE
             self.assertTrue(rt._should_schedule_preview(sess, elapsed_ms2))
+        finally:
+            rt.executor.shutdown(wait=True)
+
+    def test_tuned_cadence_defaults_and_silent_start_does_not_lock_out_first_draft(self):
+        self.assertEqual(cs.FIRST_DRAFT_MS, 350)
+        self.assertEqual(cs.DRAFT_STEP_MS, 200)
+        self.assertEqual(cs.PAUSE_DRAFT_STEP_MS, 150)
+        self.assertEqual(cs.PAUSE_COALESCE_MIN_SILENCE_MS, 120)
+        self.assertEqual(cs.PAUSE_COALESCE_MAX_DEFER_MS, 60)
+        self.assertEqual(cs.SETTLE_SILENCE_MS, 180)
+        self.assertAlmostEqual(cs.QUIET_RESUME_RATIO, 0.6, places=6)
+        self.assertTrue(cs.LAZY_WARMUP_ENABLED)
+
+        model = _FakeModel(text_fn=lambda a, m: "First words.")
+        rt = _make_mock_runtime(model, sentence_freeze=False)
+        try:
+            # Push 0.45 s of pure leading silence (>= FIRST_DRAFT_MS): must NOT schedule a GPU no-op
+            # or burn `last_draft_sched_ms`.
+            lead_sil = _silence(0.45)
+            rt.push_audio(113, 0, memoryview(lead_sil.tobytes()), True, None)
+            rt.executor.submit(lambda: None).result()
+            sess = rt.sessions[113]
+            self.assertEqual(sess.last_draft_sched_ms, 0)
+            self.assertEqual(len(model.encode_calls), 0)
+
+            # Next 0.05 s chunk contains speech -> must schedule IMMEDIATELY with zero lockout!
+            speech = _tone(0.05, amp=0.18)
+            rt.push_audio(113, len(lead_sil), memoryview(speech.tobytes()), True, None)
+            rt.executor.submit(lambda: None).result()
+            self.assertEqual(len(model.encode_calls), 1)
+            self.assertIsNotNone(sess.draft)
+        finally:
+            rt.executor.shutdown(wait=True)
+
+    def test_quiet_resumption_wakes_on_soft_speech_without_waking_on_room_noise(self):
+        model = _FakeModel(text_fn=lambda a, m: "Before pause.")
+        rt = _make_mock_runtime(model, sentence_freeze=False)
+        try:
+            # 1. Clean mic: loud speech (0.20) + clean pause (0.24 s zeros) -> settled draft.
+            sess = rt._get_or_create(114, True, False)
+            clean_prefix = np.concatenate([_tone(0.60, amp=0.20), _silence(0.24)])
+            sess.append_f32_bytes(memoryview(clean_prefix.tobytes()))
+            sess.draft = cs.DraftState(
+                chunk_start=0,
+                audio_samples=len(clean_prefix),
+                tokens=(1, 2),
+                text="Before pause.",
+                clean_mode=False,
+                language="en",
+                peak_rms=0.14,
+                trailing_silence_ms=240,
+                settled=True,
+            )
+            sess.last_draft_sched_ms = 600
+            # Soft resumed consonant (amp=0.0045 -> RMS ~0.0032: below TAIL_SILENCE_RMS_CAP=0.004
+            # but clearly above quiet wake_thresh=0.0024!).
+            soft_resume = _tone(0.06, amp=0.0045)
+            sess.append_f32_bytes(memoryview(soft_resume.tobytes()))
+            elapsed_ms = (sess.sample_count * 1000) // cs.SAMPLE_RATE
+            self.assertTrue(rt._should_schedule_preview(sess, elapsed_ms))
+            # Fast-accept must also refuse to drop the quiet resumed tail!
+            self.assertFalse(
+                cs.can_fast_accept_draft(
+                    draft=sess.draft,
+                    audio=sess.audio_view(),
+                    active_start=0,
+                    clean_mode=False,
+                    language="en",
+                    full_rms=sess.rms_view(),
+                )
+            )
+
+            # 2. Moderate room noise (-51 dBFS / 0.0026 RMS): must NOT falsely wake while silent!
+            sess_room = rt._get_or_create(115, True, False)
+            room_prefix = np.concatenate([_tone(0.60, amp=0.20), _silence(0.24)]) + _silence(
+                0.84, noise_rms=0.0026, seed=42
+            )
+            sess_room.append_f32_bytes(memoryview(room_prefix.tobytes()))
+            sess_room.draft = cs.DraftState(
+                chunk_start=0,
+                audio_samples=len(room_prefix),
+                tokens=(1, 2),
+                text="Before pause.",
+                clean_mode=False,
+                language="en",
+                peak_rms=0.14,
+                trailing_silence_ms=240,
+                settled=True,
+            )
+            sess_room.last_draft_sched_ms = 600
+            more_room = _silence(0.08, noise_rms=0.0026, seed=43)
+            sess_room.append_f32_bytes(memoryview(more_room.tobytes()))
+            elapsed_room = (sess_room.sample_count * 1000) // cs.SAMPLE_RATE
+            self.assertFalse(rt._should_schedule_preview(sess_room, elapsed_room))
         finally:
             rt.executor.shutdown(wait=True)
 
@@ -603,18 +727,44 @@ class SchedulerBehaviorTests(unittest.TestCase):
         finally:
             rt.executor.shutdown(wait=True)
 
-    def test_warm_populates_both_clean_and_verbatim_and_retains_cache(self):
+    def test_warm_populates_both_clean_and_verbatim_and_lazy_warms_remaining_buckets(self):
+        # 1. Default lazy warmup: eager 3 s bucket before READY, then [11s, 6s, 1.5s] lazily.
         model = _FakeModel()
         rt = _make_mock_runtime(model, sentence_freeze=False)
         try:
             info = rt.warm()
             self.assertEqual(info["event"], "cohere_engine_warm")
+            self.assertEqual(info["warm_mode"], "eager_3s")
             self.assertIn("clean", model.last_prompt_modes)
             self.assertIn("verbatim", model.last_prompt_modes)
             self.assertEqual(info["wired_limit_mb"], 4096.0)
-            # Largest-to-smallest warmup covers >96, 65..96, 32..64, and <32 NAX/Metal buckets.
+            self.assertEqual([n for n, _ in model.encode_calls], [3 * cs.SAMPLE_RATE])
+            rt.sync.assert_called_once()
+
+            rt.start_lazy_warm()
+            self.assertTrue(rt._lazy_warm_done.wait(timeout=2.0))
             self.assertEqual(
                 [n for n, _ in model.encode_calls],
+                [
+                    3 * cs.SAMPLE_RATE,
+                    11 * cs.SAMPLE_RATE,
+                    6 * cs.SAMPLE_RATE,
+                    int(1.5 * cs.SAMPLE_RATE),
+                ],
+            )
+            # Lazy warmup buckets pass cooperative check + PREVIEW_SYNC_STRIDE.
+            self.assertEqual([has_chk for _, has_chk in model.encode_calls], [False, True, True, True])
+        finally:
+            rt.executor.shutdown(wait=True)
+
+        # 2. Explicit full synchronous warmup (`lazy=False`): covers all 4 buckets eagerly.
+        model_full = _FakeModel()
+        rt_full = _make_mock_runtime(model_full, sentence_freeze=False)
+        try:
+            info_full = rt_full.warm(lazy=False)
+            self.assertEqual(info_full["warm_mode"], "full")
+            self.assertEqual(
+                [n for n, _ in model_full.encode_calls],
                 [
                     11 * cs.SAMPLE_RATE,
                     6 * cs.SAMPLE_RATE,
@@ -622,7 +772,50 @@ class SchedulerBehaviorTests(unittest.TestCase):
                     int(1.5 * cs.SAMPLE_RATE),
                 ],
             )
-            rt.sync.assert_called_once()
+            rt_full.sync.assert_called_once()
+        finally:
+            rt_full.executor.shutdown(wait=True)
+
+    def test_lazy_warmup_preempts_immediately_when_session_starts(self):
+        lazy_started = threading.Event()
+
+        class _SlowLazyModel(_FakeModel):
+            def encode(self, audio_16k, *, check=None, sync_stride=None):
+                self.encode_calls.append((len(audio_16k), check is not None))
+                if check is not None and len(audio_16k) == 11 * cs.SAMPLE_RATE:
+                    lazy_started.set()
+                    for _ in range(40):
+                        time.sleep(0.005)
+                        check()
+                return audio_16k, len(audio_16k)
+
+        model = _SlowLazyModel(text_fn=lambda a, m: "Dictation 1 ok.")
+        rt = _make_mock_runtime(model, sentence_freeze=False)
+        try:
+            rt.warm(lazy=True)
+            rt.sync.reset_mock()
+            rt.start_lazy_warm()
+            self.assertTrue(lazy_started.wait(timeout=2.0))
+
+            # Dictation #1 arrives immediately -> must preempt lazy warmup without running 6s/1.5s
+            # or paying a redundant sync().
+            audio = _tone(0.6, amp=0.18)
+            raw = audio.tobytes()
+            t0 = time.perf_counter()
+            text, metrics = rt.finish_full(
+                71, len(audio), protocol.crc32_bytes(raw), memoryview(raw), clean_mode=True
+            )
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertEqual(text, "Dictation 1 ok.")
+            assert metrics is not None
+            self.assertLess(dt_ms, 80.0)
+            self.assertTrue(rt._lazy_warm_done.wait(timeout=1.0))
+            # Only 3s (eager), 11s (preempted lazy), and 0.6s (Dictation #1) should have run!
+            self.assertEqual(
+                [n for n, _ in model.encode_calls],
+                [3 * cs.SAMPLE_RATE, 11 * cs.SAMPLE_RATE, len(audio)],
+            )
+            rt.sync.assert_not_called()
         finally:
             rt.executor.shutdown(wait=True)
 
@@ -663,6 +856,8 @@ class SchedulerBehaviorTests(unittest.TestCase):
         rt = _make_mock_runtime(model, sentence_freeze=False)
         try:
             rt.warm()
+            rt.start_lazy_warm()
+            self.assertTrue(rt._lazy_warm_done.wait(timeout=2.0))
             self.assertEqual(model.verify_max_tokens, [2, 2, 2])
             self.assertEqual(model.greedy_max_tokens, [2])
 
@@ -774,6 +969,7 @@ class ServerGcAndProtocolZeroCopyTests(unittest.TestCase):
                 t.join(timeout=3.0)
                 self.assertFalse(t.is_alive())
                 freeze_mock.assert_called_once()
+                fake_rt.start_lazy_warm.assert_called_once()
                 self.assertEqual(len(observed_bufs), 1)
                 rcv, snd = observed_bufs[0]
                 self.assertGreaterEqual(rcv, server.UDS_SOCKET_BUF_BYTES)
