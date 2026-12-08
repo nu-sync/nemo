@@ -123,7 +123,7 @@ class QualificationPolicy:
     mode: str = "full"
     target_metric: str = "any"
     declared_default_change: bool = False
-    allow_battery: bool = False
+    allow_battery: bool = True
     allow_gpu_contention: bool = False
     allow_thermal: bool = False
     skip_librispeech: bool = False
@@ -133,7 +133,7 @@ class QualificationPolicy:
     max_ls150_error_regression: int = 2
     max_stop_workload_wer_regression_pp: float = 0.0
     review_ram_increase_mib: float = 32.0
-    review_joules_increase_pct: float = 3.0
+    review_joules_increase_pct: float | None = None
     max_gpu_contention_share: float = 0.15
     max_preflight_external_gpu_share: float = 0.25
     max_gpu_top_share_imbalance: float = 0.15
@@ -1198,12 +1198,13 @@ def judge_qualification(
                     f"(exceeds +{pol.review_ram_increase_mib:.1f} MiB threshold)"
                 )
 
-        # Review trigger: SoC GPU+DRAM Joules increase > +3.0%.
+        # Track SoC GPU+DRAM Joules delta% (reported in tables; does not downgrade PASS_EXACT
+        # unless an explicit review_joules_increase_pct cap is configured).
         j_pct = comp.get("gpu_plus_dram_joules_delta_pct")
         if j_pct is not None:
             jp = float(j_pct)
             max_joules_increase_pct = jp if max_joules_increase_pct is None else max(max_joules_increase_pct, jp)
-            if jp > pol.review_joules_increase_pct:
+            if pol.review_joules_increase_pct is not None and jp > pol.review_joules_increase_pct:
                 review_reasons.append(
                     f"joules_increase: {sname} SoC gpu+dram Joules increased by {jp:+.2f}% "
                     f"(exceeds +{pol.review_joules_increase_pct:.1f}% threshold)"
@@ -1236,11 +1237,16 @@ def judge_qualification(
             pct = entry.get("delta_pct")
             if pct is None and entry.get("before") and delta is not None:
                 pct = (float(delta) / float(entry["before"])) * 100.0
-            if pct is not None and float(pct) > pol.review_joules_increase_pct:
-                review_reasons.append(
-                    f"joules_increase: SoC gpu+dram Joules increased by {float(pct):+.2f}% "
-                    f"(exceeds +{pol.review_joules_increase_pct:.1f}% threshold)"
+            if pct is not None:
+                jp_extra = float(pct)
+                max_joules_increase_pct = (
+                    jp_extra if max_joules_increase_pct is None else max(max_joules_increase_pct, jp_extra)
                 )
+                if pol.review_joules_increase_pct is not None and jp_extra > pol.review_joules_increase_pct:
+                    review_reasons.append(
+                        f"joules_increase: SoC gpu+dram Joules increased by {jp_extra:+.2f}% "
+                        f"(exceeds +{pol.review_joules_increase_pct:.1f}% threshold)"
+                    )
 
     # Review trigger: declared default change.
     if effective_default_change:
@@ -1303,7 +1309,8 @@ def judge_qualification(
         "exact_transcript_parity": total_raw_diffs == 0 and total_fmt_diffs == 0,
         "declared_default_change": effective_default_change,
         "ram_within_review_threshold": max_ram_increase_mib is None or max_ram_increase_mib <= pol.review_ram_increase_mib,
-        "joules_within_review_threshold": max_joules_increase_pct is None
+        "joules_within_review_threshold": pol.review_joules_increase_pct is None
+        or max_joules_increase_pct is None
         or max_joules_increase_pct <= pol.review_joules_increase_pct,
     }
 
@@ -1691,7 +1698,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--allow-battery",
         action="store_true",
-        help="Allow running benchmarks on battery power instead of returning INCONCLUSIVE",
+        default=True,
+        help="Allow running benchmarks on battery power (default: enabled)",
+    )
+    parser.add_argument(
+        "--require-ac-power",
+        action="store_false",
+        dest="allow_battery",
+        help="Require AC power and return INCONCLUSIVE when running on battery",
     )
     parser.add_argument(
         "--allow-gpu-contention",

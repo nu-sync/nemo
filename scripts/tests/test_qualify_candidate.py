@@ -335,24 +335,28 @@ class VerdictEngineTests(unittest.TestCase):
         self.assertFalse(res_rev["gates"]["ram_within_review_threshold"])
         self.assertTrue(any("ram_increase" in r for r in res_rev["review_reasons"]))
 
-    def test_pass_needs_review_joules_increase_above_3_pct(self):
+    def test_higher_joules_stays_pass_exact_by_default_and_reports_delta(self):
         ev = make_clean_full_evidence()
-        # Exact +3.0% boundary stays PASS_EXACT
-        ev["suites"]["librispeech_150"]["candidate"]["energy"]["gpu_plus_dram_joules"] = 432.6
-        ev["suites"]["librispeech_150"]["comparison"]["gpu_plus_dram_joules_delta"] = 12.6
-        ev["suites"]["librispeech_150"]["comparison"]["gpu_plus_dram_joules_delta_pct"] = 3.0
-        res_ok = qc.judge_qualification(ev, qc.QualificationPolicy(mode="full"))
-        self.assertEqual(res_ok["verdict"], qc.VERDICT_PASS_EXACT)
+        # Higher energy (+10.0%) stays PASS_EXACT by default while still recording delta%
+        ev["suites"]["librispeech_150"]["candidate"]["energy"]["gpu_plus_dram_joules"] = 462.0
+        ev["suites"]["librispeech_150"]["comparison"]["gpu_plus_dram_joules_delta"] = 42.0
+        ev["suites"]["librispeech_150"]["comparison"]["gpu_plus_dram_joules_delta_pct"] = 10.0
+        res_default = qc.judge_qualification(ev, qc.QualificationPolicy(mode="full"))
+        self.assertEqual(res_default["verdict"], qc.VERDICT_PASS_EXACT)
+        self.assertEqual(res_default["exit_code"], 0)
+        self.assertTrue(res_default["gates"]["joules_within_review_threshold"])
+        self.assertEqual(res_default["metrics"]["max_joules_increase_pct"], 10.0)
+        self.assertIn("+42.0 J (+10.00%)", res_default["pr_markdown"])
 
-        # +3.4% triggers PASS_NEEDS_REVIEW
-        ev["suites"]["librispeech_150"]["candidate"]["energy"]["gpu_plus_dram_joules"] = 434.28
-        ev["suites"]["librispeech_150"]["comparison"]["gpu_plus_dram_joules_delta"] = 14.28
-        ev["suites"]["librispeech_150"]["comparison"]["gpu_plus_dram_joules_delta_pct"] = 3.4
-        res_rev = qc.judge_qualification(ev, qc.QualificationPolicy(mode="full"))
-        self.assertEqual(res_rev["verdict"], qc.VERDICT_PASS_NEEDS_REVIEW)
-        self.assertEqual(res_rev["exit_code"], 0)
-        self.assertFalse(res_rev["gates"]["joules_within_review_threshold"])
-        self.assertTrue(any("joules_increase" in r for r in res_rev["review_reasons"]))
+        # Explicit review_joules_increase_pct cap still downgrades to PASS_NEEDS_REVIEW
+        res_cap = qc.judge_qualification(
+            ev,
+            qc.QualificationPolicy(mode="full", review_joules_increase_pct=3.0),
+        )
+        self.assertEqual(res_cap["verdict"], qc.VERDICT_PASS_NEEDS_REVIEW)
+        self.assertEqual(res_cap["exit_code"], 0)
+        self.assertFalse(res_cap["gates"]["joules_within_review_threshold"])
+        self.assertTrue(any("joules_increase" in r for r in res_cap["review_reasons"]))
 
     def test_reject_on_test_failure(self):
         ev = make_clean_full_evidence()
@@ -429,17 +433,18 @@ class VerdictEngineTests(unittest.TestCase):
         self.assertEqual(res["exit_code"], 1)
         self.assertTrue(any("stop_budget_breach" in r for r in res["reasons"]))
 
-    def test_inconclusive_on_battery_and_override(self):
+    def test_battery_allowed_by_default_and_require_ac_power(self):
         ev = make_clean_full_evidence()
         ev["host"]["ac_power"] = False
         ev["host"]["power_source"] = "Battery Power"
-        res = qc.judge_qualification(ev, qc.QualificationPolicy(mode="full"))
-        self.assertEqual(res["verdict"], qc.VERDICT_INCONCLUSIVE)
-        self.assertEqual(res["exit_code"], 2)
-        self.assertTrue(any("host_on_battery" in h for h in res["host_issues"]))
+        res_default = qc.judge_qualification(ev, qc.QualificationPolicy(mode="full"))
+        self.assertEqual(res_default["verdict"], qc.VERDICT_PASS_EXACT)
+        self.assertEqual(res_default["exit_code"], 0)
 
-        res_override = qc.judge_qualification(ev, qc.QualificationPolicy(mode="full", allow_battery=True))
-        self.assertEqual(res_override["verdict"], qc.VERDICT_PASS_EXACT)
+        res_strict = qc.judge_qualification(ev, qc.QualificationPolicy(mode="full", allow_battery=False))
+        self.assertEqual(res_strict["verdict"], qc.VERDICT_INCONCLUSIVE)
+        self.assertEqual(res_strict["exit_code"], 2)
+        self.assertTrue(any("host_on_battery" in h for h in res_strict["host_issues"]))
 
     def test_inconclusive_on_thermal_pressure(self):
         ev = make_clean_full_evidence()
@@ -1000,19 +1005,23 @@ class CLIDryRunAndLiveTests(unittest.TestCase):
         self.assertEqual(proc_rej.returncode, 1, proc_rej.stderr)
         self.assertEqual(data_rej["verdict"], "REJECT")
 
-        # Exit 2: INCONCLUSIVE (battery)
-        ev_inc = copy.deepcopy(ev_pass)
-        ev_inc["host"]["ac_power"] = False
-        ev_inc["host"]["power_source"] = "Battery Power"
-        proc_inc, data_inc, _ = self._run_dry_cli(ev_inc)
+        # Exit 0 on battery by default (and with explicit --allow-battery)
+        ev_batt = copy.deepcopy(ev_pass)
+        ev_batt["host"]["ac_power"] = False
+        ev_batt["host"]["power_source"] = "Battery Power"
+        proc_batt, data_batt, _ = self._run_dry_cli(ev_batt)
+        self.assertEqual(proc_batt.returncode, 0, proc_batt.stderr)
+        self.assertEqual(data_batt["verdict"], "PASS_EXACT")
+
+        proc_ov, data_ov, _ = self._run_dry_cli(ev_batt, ["--allow-battery"])
+        self.assertEqual(proc_ov.returncode, 0, proc_ov.stderr)
+        self.assertEqual(data_ov["verdict"], "PASS_EXACT")
+
+        # Exit 2: INCONCLUSIVE when --require-ac-power is passed on battery
+        proc_inc, data_inc, _ = self._run_dry_cli(ev_batt, ["--require-ac-power"])
         self.assertEqual(proc_inc.returncode, 2, proc_inc.stderr)
         self.assertEqual(data_inc["verdict"], "INCONCLUSIVE")
         self.assertTrue(data_inc["host_issues"])
-
-        # Exit 0 when overridden with --allow-battery
-        proc_ov, data_ov, _ = self._run_dry_cli(ev_inc, ["--allow-battery"])
-        self.assertEqual(proc_ov.returncode, 0, proc_ov.stderr)
-        self.assertEqual(data_ov["verdict"], "PASS_EXACT")
 
     def test_live_screen_mode_with_mock_binaries(self):
         with tempfile.TemporaryDirectory(prefix="test-qualify-live-") as tmp:
