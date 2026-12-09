@@ -402,6 +402,7 @@ pub enum EngineCmd {
         audio_finalize_ms: f64,
         audio_seconds: f64,
         dropped_frames: u64,
+        auto_submit: bool,
     },
     /// Cancel a session cleanly (`Op::Cancel` + `Op::Ack` when idle, or reap if wedged).
     CancelSession { session_id: u32 },
@@ -2053,6 +2054,7 @@ fn run_engine_worker(
                                 audio_finalize_ms,
                                 audio_seconds,
                                 dropped_frames,
+                                false,
                             );
                         }
                         Some(EngineCmd::StopTailSliced {
@@ -2067,6 +2069,7 @@ fn run_engine_worker(
                             audio_finalize_ms,
                             audio_seconds,
                             dropped_frames,
+                            auto_submit,
                         }) => {
                             let tail = &full_16k[tail_offset.min(full_16k.len())..];
                             handle_stop_tail(
@@ -2097,6 +2100,7 @@ fn run_engine_worker(
                                 audio_finalize_ms,
                                 audio_seconds,
                                 dropped_frames,
+                                auto_submit,
                             );
                             recycle_full_16k(full_16k, recycle_pool, &mut last_recycle_pool);
                         }
@@ -2176,6 +2180,7 @@ fn run_engine_worker(
                     audio_finalize_ms,
                     audio_seconds,
                     dropped_frames,
+                    false,
                 );
             }
             EngineCmd::StopTailSliced {
@@ -2190,6 +2195,7 @@ fn run_engine_worker(
                 audio_finalize_ms,
                 audio_seconds,
                 dropped_frames,
+                auto_submit,
             } => {
                 let tail = &full_16k[tail_offset.min(full_16k.len())..];
                 handle_stop_tail(
@@ -2220,6 +2226,7 @@ fn run_engine_worker(
                     audio_finalize_ms,
                     audio_seconds,
                     dropped_frames,
+                    auto_submit,
                 );
                 recycle_full_16k(full_16k, recycle_pool, &mut last_recycle_pool);
             }
@@ -2359,6 +2366,7 @@ fn handle_stop_tail(
     audio_finalize_ms: f64,
     audio_seconds: f64,
     dropped_frames: u64,
+    auto_submit: bool,
 ) {
     *active_session = None;
     if canceled_sessions.remove(&session_id) || canceled.load(Ordering::Acquire) {
@@ -2479,10 +2487,21 @@ fn handle_stop_tail(
             let stop_to_dispatch_ms = stopped_at.elapsed().as_secs_f64() * 1000.0;
             *last_dictation_end_at = Some(Instant::now());
 
-            // ---- ONLY AFTER DISPATCH: NOTIFY UI + BACKGROUND TELEMETRY ----
+            // ---- ONLY AFTER DISPATCH: NOTIFY UI + OPTIONAL AUTO-SUBMIT + TELEMETRY ----
             match delivery_res {
                 Ok(report) => {
                     let outcome = report.outcome;
+                    let auto_submitted = if auto_submit && outcome == DeliveryOutcome::Pasted {
+                        match delivery_sink.post_submit(&canceled) {
+                            Ok(posted) => posted,
+                            Err(err) => {
+                                eprintln!("Auto-submit Return dispatch failed: {err:#}");
+                                false
+                            }
+                        }
+                    } else {
+                        false
+                    };
                     on_event(EngineEvent::Delivered {
                         session_id,
                         outcome,
@@ -2536,6 +2555,8 @@ fn handle_stop_tail(
                         "tail_samples_16k": tail_samples_16k,
                         "need_full_fallback": need_full_fallback,
                         "coalesced_audio_chunks": coalesced_audio_chunks,
+                        "auto_submit": auto_submit,
+                        "auto_submitted": auto_submitted,
                     });
                     if let Some(obj) = fields.as_object_mut() {
                         if let Some(gap) = gap_since_last_draft_ms {

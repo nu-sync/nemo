@@ -971,6 +971,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
     let mut recording_started_at: Option<Instant> = None;
     let mut next_overlay_tick: Option<Instant> = None;
     let mut auto_relaunched_for_paste = false;
+    let mut queued_stop_auto_submit = false;
 
     event_loop.run(move |event, window_target, control_flow| {
         let run_timers = should_run_loop_timers(&event);
@@ -1023,6 +1024,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                     Some("Speech model not ready — open Setup & Repair".into());
                                 ensure_prefs_show(&mut prefs, Pane::Setup);
                             } else if let Some((handle, permit)) = state.begin_start() {
+                                queued_stop_auto_submit = false;
                                 status_note = None;
                                 unloaded_status_hint = false;
                                 if let Some(sp) = sound_player.as_ref() {
@@ -1052,6 +1054,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                             state.queue_stop_during_start();
                         }
                         Activity::Recording => {
+                            queued_stop_auto_submit = false;
                             let stopped_at = Instant::now();
                             if let Some(handle) = state.begin_stop(stopped_at) {
                                 // Dispatch audio stop BEFORE sound cue so critical-path capture
@@ -1070,8 +1073,32 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                         }
                         _ => {}
                     },
+                    DaemonEvent::Hotkey(HotkeyAction::StopAndSubmit) => match state.activity() {
+                        Activity::Starting => {
+                            state.queue_stop_during_start();
+                            queued_stop_auto_submit = true;
+                        }
+                        Activity::Recording => {
+                            queued_stop_auto_submit = false;
+                            let stopped_at = Instant::now();
+                            if let Some(handle) = state.begin_stop(stopped_at) {
+                                if let Some(aw) = audio_worker.as_ref() {
+                                    aw.stop_with_submit(handle.session_id, stopped_at, true);
+                                }
+                                if let Some(sp) = sound_player.as_ref() {
+                                    sp.play_recording(
+                                        settings.sound_pack,
+                                        Cue::Stop,
+                                        Arc::clone(&handle.canceled),
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
+                    },
                     DaemonEvent::Hotkey(HotkeyAction::Cancel)
                     | DaemonEvent::Overlay(OverlayAction::Cancel) => {
+                        queued_stop_auto_submit = false;
                         trigger_cancel(&mut state, audio_worker.as_ref(), &engine_handle);
                     }
                     DaemonEvent::Overlay(OverlayAction::Stop) => {
@@ -1900,11 +1927,12 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                 )
                                 && stop_queued
                             {
+                                let auto_submit = std::mem::take(&mut queued_stop_auto_submit);
                                 let stopped_at = Instant::now();
                                 if let Some(handle) = state.begin_stop(stopped_at)
                                     && let Some(aw) = audio_worker.as_ref()
                                 {
-                                    aw.stop(handle.session_id, stopped_at);
+                                    aw.stop_with_submit(handle.session_id, stopped_at, auto_submit);
                                 }
                             }
                         }

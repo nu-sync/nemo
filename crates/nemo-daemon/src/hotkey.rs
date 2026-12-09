@@ -25,17 +25,32 @@ use std::{
 };
 
 pub const RIGHT_OPTION_KEYCODE: u16 = 61;
+pub const RIGHT_COMMAND_KEYCODE: u16 = 54;
 pub const ESCAPE_KEYCODE: u16 = 53;
 
-// Apple IOLLEvent.h device-dependent Option flags.
+// Apple IOLLEvent.h device-dependent modifier flags.
 pub const RIGHT_OPTION_FLAG: u64 = 0x40;
 pub const LEFT_OPTION_FLAG: u64 = 0x20;
+pub const RIGHT_COMMAND_FLAG: u64 = 0x10;
+pub const LEFT_COMMAND_FLAG: u64 = 0x08;
+const COMMAND_MASK: u64 = 1 << 20;
 /// Left Option | Shift | Control | Command | Function (excludes Caps Lock 1<<16).
-pub const OTHER_MODIFIERS: u64 = LEFT_OPTION_FLAG | (1 << 17) | (1 << 18) | (1 << 20) | (1 << 23);
+pub const OTHER_MODIFIERS: u64 =
+    LEFT_OPTION_FLAG | (1 << 17) | (1 << 18) | COMMAND_MASK | (1 << 23);
+/// Non-Right-Command, non-Right-Option modifiers (excludes Caps Lock 1<<16).
+const OTHER_MODIFIERS_EXCLUDING_RCMD: u64 =
+    LEFT_OPTION_FLAG | LEFT_COMMAND_FLAG | (1 << 17) | (1 << 18) | (1 << 23);
+
+fn has_other_modifiers_excluding_rcmd(flags: u64) -> bool {
+    (flags & OTHER_MODIFIERS_EXCLUDING_RCMD) != 0
+        || ((flags & COMMAND_MASK) != 0 && (flags & RIGHT_COMMAND_FLAG) == 0)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotkeyAction {
     Toggle,
+    /// Stop an active recording and auto-submit (`Return`) after paste (`Right Cmd + Right Option`).
+    StopAndSubmit,
     Cancel,
 }
 
@@ -95,7 +110,14 @@ pub fn needs_aux_monitor_swap(current_mask: Option<NSEventMask>, desired: AuxMon
 enum TapPhase {
     #[default]
     Released,
-    PressedAlone,
+    /// Only Right Option is held (candidate for `Toggle`, or upgradeable to `SubmitPair` while active).
+    RightOptionAlone,
+    /// Only Right Command is held while active (candidate to upgrade to `SubmitPair` if Right Option joins).
+    RightCommandAlone,
+    /// Both Right Command and Right Option are held together while active (no other key/modifier/mouse).
+    SubmitPair,
+    /// `StopAndSubmit` fired on first key release; ignore remaining held modifier until both release.
+    SubmitConsumed,
     PressedInChord,
 }
 
@@ -112,7 +134,10 @@ impl HotkeyStateMachine {
     }
 
     pub fn aux_mode(&self) -> AuxMonitorMode {
-        let need_chord = matches!(self.tap, TapPhase::PressedAlone);
+        let need_chord = matches!(
+            self.tap,
+            TapPhase::RightOptionAlone | TapPhase::RightCommandAlone | TapPhase::SubmitPair
+        );
         match (need_chord, self.cancel_active) {
             (false, false) => AuxMonitorMode::None,
             (false, true) => AuxMonitorMode::EscapeOnly,
@@ -131,23 +156,126 @@ impl HotkeyStateMachine {
         keycode: u16,
         flags: u64,
     ) -> (Option<HotkeyAction>, AuxMonitorMode) {
-        if keycode != RIGHT_OPTION_KEYCODE {
+        let ropt = (flags & RIGHT_OPTION_FLAG) != 0;
+        let rcmd = (flags & RIGHT_COMMAND_FLAG) != 0;
+        let other = has_other_modifiers_excluding_rcmd(flags);
+
+        if keycode != RIGHT_OPTION_KEYCODE && keycode != RIGHT_COMMAND_KEYCODE {
             self.mark_chord();
             return (None, self.aux_mode());
         }
-        let other = flags & OTHER_MODIFIERS != 0;
-        if flags & RIGHT_OPTION_FLAG != 0 {
-            self.tap = match (self.tap, other) {
-                (_, true) | (TapPhase::PressedInChord, false) => TapPhase::PressedInChord,
-                (TapPhase::Released | TapPhase::PressedAlone, false) => TapPhase::PressedAlone,
+
+        if other {
+            self.tap = if ropt || rcmd {
+                TapPhase::PressedInChord
+            } else {
+                TapPhase::Released
             };
-            (None, self.aux_mode())
-        } else {
-            let toggle = matches!(self.tap, TapPhase::PressedAlone) && !other;
-            self.tap = TapPhase::Released;
-            let action = toggle.then_some(HotkeyAction::Toggle);
-            (action, self.aux_mode())
+            return (None, self.aux_mode());
         }
+
+        // Idle: only plain Right Option tap is active; Right Command never activates aux monitors.
+        if !self.cancel_active {
+            if keycode == RIGHT_COMMAND_KEYCODE {
+                if ropt {
+                    self.tap = TapPhase::PressedInChord;
+                } else if !rcmd
+                    && matches!(
+                        self.tap,
+                        TapPhase::PressedInChord | TapPhase::SubmitConsumed
+                    )
+                {
+                    self.tap = TapPhase::Released;
+                }
+                return (None, self.aux_mode());
+            }
+            // Right Option event while idle.
+            if ropt {
+                self.tap = match (self.tap, rcmd) {
+                    (_, true) | (TapPhase::PressedInChord | TapPhase::SubmitConsumed, false) => {
+                        TapPhase::PressedInChord
+                    }
+                    (TapPhase::Released | TapPhase::RightOptionAlone, false) => {
+                        TapPhase::RightOptionAlone
+                    }
+                    _ => TapPhase::PressedInChord,
+                };
+                return (None, self.aux_mode());
+            } else {
+                let toggle = matches!(self.tap, TapPhase::RightOptionAlone) && !rcmd;
+                self.tap = if rcmd {
+                    TapPhase::PressedInChord
+                } else {
+                    TapPhase::Released
+                };
+                let action = toggle.then_some(HotkeyAction::Toggle);
+                return (action, self.aux_mode());
+            }
+        }
+
+        // Active (Recording/Transcribing): plain Right Option -> Toggle;
+        // Right Command + Right Option -> StopAndSubmit on first release.
+        let action = match (self.tap, ropt, rcmd) {
+            (TapPhase::Released, true, false) => {
+                self.tap = TapPhase::RightOptionAlone;
+                None
+            }
+            (TapPhase::Released, false, true) => {
+                self.tap = TapPhase::RightCommandAlone;
+                None
+            }
+            (TapPhase::Released, true, true) => {
+                self.tap = TapPhase::SubmitPair;
+                None
+            }
+            (TapPhase::Released, false, false) => None,
+
+            (TapPhase::RightOptionAlone, true, false) => None,
+            (TapPhase::RightOptionAlone, true, true) => {
+                self.tap = TapPhase::SubmitPair;
+                None
+            }
+            (TapPhase::RightOptionAlone, false, false) => {
+                self.tap = TapPhase::Released;
+                Some(HotkeyAction::Toggle)
+            }
+            (TapPhase::RightOptionAlone, false, true) => {
+                // Right Option released in the same event Right Command went down.
+                self.tap = TapPhase::PressedInChord;
+                None
+            }
+
+            (TapPhase::RightCommandAlone, false, true) => None,
+            (TapPhase::RightCommandAlone, true, true) => {
+                self.tap = TapPhase::SubmitPair;
+                None
+            }
+            (TapPhase::RightCommandAlone, false, false) => {
+                self.tap = TapPhase::Released;
+                None
+            }
+            (TapPhase::RightCommandAlone, true, false) => {
+                self.tap = TapPhase::PressedInChord;
+                None
+            }
+
+            (TapPhase::SubmitPair, true, true) => None,
+            (TapPhase::SubmitPair, true, false) | (TapPhase::SubmitPair, false, true) => {
+                self.tap = TapPhase::SubmitConsumed;
+                Some(HotkeyAction::StopAndSubmit)
+            }
+            (TapPhase::SubmitPair, false, false) => {
+                self.tap = TapPhase::Released;
+                Some(HotkeyAction::StopAndSubmit)
+            }
+
+            (TapPhase::SubmitConsumed, false, false) | (TapPhase::PressedInChord, false, false) => {
+                self.tap = TapPhase::Released;
+                None
+            }
+            (TapPhase::SubmitConsumed, _, _) | (TapPhase::PressedInChord, _, _) => None,
+        };
+        (action, self.aux_mode())
     }
 
     pub fn on_key_down(
@@ -558,5 +686,87 @@ mod tests {
         assert_eq!(idle_mode, AuxMonitorMode::None);
         assert!(needs_aux_monitor_swap(active_mask, idle_mode));
         assert!(!needs_aux_monitor_swap(None, idle_mode));
+    }
+
+    #[test]
+    fn right_cmd_plus_right_option_submits_on_stop_in_either_press_and_release_order() {
+        const RCMD_DOWN: u64 = RIGHT_COMMAND_FLAG | (1 << 20);
+        const BOTH_DOWN: u64 = RIGHT_DOWN | RCMD_DOWN;
+
+        let mut sm = HotkeyStateMachine::new();
+        sm.set_cancel_active(true);
+
+        // Order 1: press Right Cmd, then Right Option; release Right Option first, then Right Cmd.
+        assert_eq!(
+            sm.on_flags_changed(RIGHT_COMMAND_KEYCODE, RCMD_DOWN).0,
+            None
+        );
+        assert_eq!(sm.on_flags_changed(RIGHT_OPTION_KEYCODE, BOTH_DOWN).0, None);
+        assert_eq!(
+            sm.on_flags_changed(RIGHT_OPTION_KEYCODE, RCMD_DOWN).0,
+            Some(HotkeyAction::StopAndSubmit)
+        );
+        // Second key release is consumed (no stray Toggle).
+        assert_eq!(sm.on_flags_changed(RIGHT_COMMAND_KEYCODE, 0).0, None);
+
+        // Order 2: press Right Option, then Right Cmd; release Right Cmd first, then Right Option.
+        assert_eq!(
+            sm.on_flags_changed(RIGHT_OPTION_KEYCODE, RIGHT_DOWN).0,
+            None
+        );
+        assert_eq!(
+            sm.on_flags_changed(RIGHT_COMMAND_KEYCODE, BOTH_DOWN).0,
+            None
+        );
+        assert_eq!(
+            sm.on_flags_changed(RIGHT_COMMAND_KEYCODE, RIGHT_DOWN).0,
+            Some(HotkeyAction::StopAndSubmit)
+        );
+        assert_eq!(sm.on_flags_changed(RIGHT_OPTION_KEYCODE, 0).0, None);
+    }
+
+    #[test]
+    fn right_cmd_plus_right_option_rejected_when_idle_or_with_other_key_or_left_cmd() {
+        const RCMD_DOWN: u64 = RIGHT_COMMAND_FLAG | (1 << 20);
+        const BOTH_DOWN: u64 = RIGHT_DOWN | RCMD_DOWN;
+        const LCMD_AND_ROPT: u64 = RIGHT_DOWN | LEFT_COMMAND_FLAG | (1 << 20);
+
+        // While idle, Right Cmd never activates aux monitors and Right Cmd + Right Option does not toggle.
+        let mut sm = HotkeyStateMachine::new();
+        let (act, mode) = sm.on_flags_changed(RIGHT_COMMAND_KEYCODE, RCMD_DOWN);
+        assert_eq!(act, None);
+        assert_eq!(mode, AuxMonitorMode::None);
+        assert_eq!(sm.on_flags_changed(RIGHT_OPTION_KEYCODE, BOTH_DOWN).0, None);
+        assert_eq!(sm.on_flags_changed(RIGHT_OPTION_KEYCODE, RCMD_DOWN).0, None);
+        assert_eq!(sm.on_flags_changed(RIGHT_COMMAND_KEYCODE, 0).0, None);
+
+        // While active, Cmd+Opt+V (key down while both held) is rejected as a chord.
+        sm.set_cancel_active(true);
+        assert_eq!(
+            sm.on_flags_changed(RIGHT_COMMAND_KEYCODE, RCMD_DOWN).0,
+            None
+        );
+        assert_eq!(sm.on_flags_changed(RIGHT_OPTION_KEYCODE, BOTH_DOWN).0, None);
+        assert_eq!(sm.on_key_down(9, BOTH_DOWN).0, None);
+        assert_eq!(sm.on_flags_changed(RIGHT_OPTION_KEYCODE, RCMD_DOWN).0, None);
+        assert_eq!(sm.on_flags_changed(RIGHT_COMMAND_KEYCODE, 0).0, None);
+
+        // While active, Left Cmd + Right Option does NOT trigger StopAndSubmit.
+        assert_eq!(
+            sm.on_flags_changed(RIGHT_OPTION_KEYCODE, LCMD_AND_ROPT).0,
+            None
+        );
+        assert_eq!(
+            sm.on_flags_changed(RIGHT_OPTION_KEYCODE, LEFT_COMMAND_FLAG | (1 << 20))
+                .0,
+            None
+        );
+
+        // While active, tapping Right Cmd alone does nothing.
+        assert_eq!(
+            sm.on_flags_changed(RIGHT_COMMAND_KEYCODE, RCMD_DOWN).0,
+            None
+        );
+        assert_eq!(sm.on_flags_changed(RIGHT_COMMAND_KEYCODE, 0).0, None);
     }
 }

@@ -41,8 +41,12 @@ unsafe extern "C" {
 }
 
 const KEYCODE_ANSI_V: u16 = 9;
+const KEYCODE_RETURN: u16 = 36;
 const CG_EVENT_FLAG_COMMAND: u64 = 1 << 20;
 const CG_HID_EVENT_TAP: u32 = 0;
+/// Short settle pause between `Cmd+V` and synthetic `Return` so the target app
+/// commits the pasted text before receiving Enter.
+const AUTO_SUBMIT_DELAY_MS: u64 = 25;
 
 /// Process-wide cached `CGPreflightPostEventAccess()` trust state so the Stop-to-paste
 /// critical path avoids synchronous `tccd` Mach IPC round-trips (0.3–80 ms) while still
@@ -152,6 +156,11 @@ pub trait DeliverySink: Send + Sync {
     /// Post `Cmd+V` only if `!canceled.load(Ordering::Acquire)` right before commit.
     /// Returns `Ok(true)` if dispatched, `Ok(false)` if vetoed by `canceled`.
     fn post_paste(&self, canceled: &AtomicBool) -> Result<bool>;
+    /// Post plain `Return` after paste for per-dictation auto-submit,
+    /// unless `canceled` flips true before commit.
+    fn post_submit(&self, _canceled: &AtomicBool) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// Real macOS delivery sink writing `NSPasteboard` and posting `CGEventPost(Cmd+V)`.
@@ -263,6 +272,45 @@ impl DeliverySink for MacOsDeliverySink {
             Ok(commit)
         }
     }
+
+    fn post_submit(&self, canceled: &AtomicBool) -> Result<bool> {
+        // Wait briefly in small steps so `Cmd+V` lands before `Return` while still
+        // allowing `Escape` to abort submission cleanly.
+        let step = std::time::Duration::from_millis(5);
+        let steps = AUTO_SUBMIT_DELAY_MS / 5;
+        for _ in 0..steps {
+            if canceled.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            std::thread::sleep(step);
+        }
+        unsafe {
+            let down = CGEventCreateKeyboardEvent(std::ptr::null(), KEYCODE_RETURN, true);
+            let up = CGEventCreateKeyboardEvent(std::ptr::null(), KEYCODE_RETURN, false);
+            if down.is_null() || up.is_null() {
+                if !down.is_null() {
+                    CFRelease(down);
+                }
+                if !up.is_null() {
+                    CFRelease(up);
+                }
+                bail!("macOS could not create Return CGEvent");
+            }
+            // Explicitly clear modifier flags so Return is delivered cleanly even if
+            // the user's finger is still lifting off Right Command/Option.
+            CGEventSetFlags(down, 0);
+            CGEventSetFlags(up, 0);
+
+            let commit = !canceled.load(Ordering::Acquire);
+            if commit {
+                CGEventPost(CG_HID_EVENT_TAP, down);
+                CGEventPost(CG_HID_EVENT_TAP, up);
+            }
+            CFRelease(down);
+            CFRelease(up);
+            Ok(commit)
+        }
+    }
 }
 
 /// Dry-run delivery sink for `--dry-run-delivery` and tests (never touches system
@@ -272,6 +320,7 @@ pub struct DryRunDeliverySink {
     pub accessibility_trusted: AtomicBool,
     pub clipboard_history: Mutex<Vec<String>>,
     pub pasted_history: Mutex<Vec<String>>,
+    pub submitted_history: Mutex<Vec<String>>,
 }
 
 impl DryRunDeliverySink {
@@ -280,6 +329,7 @@ impl DryRunDeliverySink {
             accessibility_trusted: AtomicBool::new(accessibility_trusted),
             clipboard_history: Mutex::new(Vec::new()),
             pasted_history: Mutex::new(Vec::new()),
+            submitted_history: Mutex::new(Vec::new()),
         }
     }
 
@@ -289,6 +339,10 @@ impl DryRunDeliverySink {
 
     pub fn pasted(&self) -> Vec<String> {
         self.pasted_history.lock().unwrap().clone()
+    }
+
+    pub fn submitted(&self) -> Vec<String> {
+        self.submitted_history.lock().unwrap().clone()
     }
 }
 
@@ -314,6 +368,21 @@ impl DeliverySink for DryRunDeliverySink {
             .cloned()
             .unwrap_or_default();
         self.pasted_history.lock().unwrap().push(latest);
+        Ok(true)
+    }
+
+    fn post_submit(&self, canceled: &AtomicBool) -> Result<bool> {
+        if canceled.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let latest = self
+            .pasted_history
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap_or_default();
+        self.submitted_history.lock().unwrap().push(latest);
         Ok(true)
     }
 }
@@ -628,5 +697,23 @@ mod tests {
         assert!(err.to_string().contains("synthetic CGEventPost failure"));
         assert_eq!(last.get().as_deref(), Some("Third phrase"));
         assert!(last.is_available());
+    }
+
+    #[test]
+    fn dry_run_sink_records_auto_submit_and_respects_cancel() {
+        let sink = DryRunDeliverySink::new(true);
+        let last = LastDictation::default();
+        let canceled = AtomicBool::new(false);
+
+        let report =
+            deliver_transcript_timed("Send this.", true, true, &canceled, &sink, &last).unwrap();
+        assert_eq!(report.outcome, DeliveryOutcome::Pasted);
+        assert!(sink.post_submit(&canceled).unwrap());
+        assert_eq!(sink.submitted(), vec!["Send this"]);
+
+        // Canceled before submit -> suppressed cleanly.
+        let canceled_late = AtomicBool::new(true);
+        assert!(!sink.post_submit(&canceled_late).unwrap());
+        assert_eq!(sink.submitted(), vec!["Send this"]);
     }
 }
