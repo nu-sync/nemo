@@ -436,6 +436,7 @@ enum AudioCmd {
     Stop {
         session_id: u32,
         stopped_at: Instant,
+        auto_submit: bool,
     },
     Cancel {
         session_id: u32,
@@ -517,10 +518,17 @@ impl AudioWorker {
     /// Immediately freeze the RT audio gate and instruct the persistent audio worker
     /// to finalize the tail and hand off `StopTail` directly to the engine worker.
     pub fn stop(&self, session_id: u32, stopped_at: Instant) {
+        self.stop_with_submit(session_id, stopped_at, false);
+    }
+
+    /// Variant of [`Self::stop`] that optionally requests synthetic `Return`
+    /// auto-submission after paste delivery (`Right Cmd + Right Option` on Stop).
+    pub fn stop_with_submit(&self, session_id: u32, stopped_at: Instant, auto_submit: bool) {
         self.active_gate.store(false, Ordering::Release);
         let _ = self.tx.send(AudioCmd::Stop {
             session_id,
             stopped_at,
+            auto_submit,
         });
     }
 
@@ -647,6 +655,7 @@ fn run_audio_worker(
                 recycled_ring = finalize_session(
                     sess,
                     Instant::now(),
+                    false,
                     &active_gate,
                     &mut drain_buf,
                     &mut full_16k,
@@ -813,6 +822,7 @@ fn run_audio_worker(
             AudioCmd::Stop {
                 session_id,
                 stopped_at,
+                auto_submit,
             } => {
                 live_rms.store(0.0_f32.to_bits(), Ordering::Relaxed);
                 if let Some(sess) = active.take() {
@@ -820,6 +830,7 @@ fn run_audio_worker(
                         recycled_ring = finalize_session(
                             sess,
                             stopped_at,
+                            auto_submit,
                             &active_gate,
                             &mut drain_buf,
                             &mut full_16k,
@@ -905,6 +916,7 @@ fn drain_and_stream(
 fn finalize_session(
     mut sess: ActiveSession,
     stopped_at: Instant,
+    auto_submit: bool,
     active_gate: &AtomicBool,
     drain_buf: &mut Vec<f32>,
     full_16k: &mut Vec<f32>,
@@ -997,6 +1009,7 @@ fn finalize_session(
         audio_finalize_ms,
         audio_seconds,
         dropped_frames,
+        auto_submit,
     });
 
     // Teardown CoreAudio stream OFF the Stop-to-paste critical path, then return

@@ -15,11 +15,17 @@ it works outside this checkout and without the Downloads audition folder.
 resampled strikes at F#5 and B5, 110 ms apart, with a 45 ms fade and a peak
 amplitude of 0.60. It retains the same MIT attribution.
 
-`minimal-{start,stop,complete}.wav` and `chime-{start,stop,complete}.wav` are
-original synthesized Nemo sounds. Minimal uses single decaying sine tones with
-a quiet second harmonic; Chime uses rising/falling pairs and a three-note
-completion. These files and the Marimba completion are the approved Downloads
-auditions, copied without modification and embedded in the executable.
+`minimal-{start,stop,complete}.wav`, `chime-{start,stop,complete}.wav`,
+`studio-woodblock-{start,stop,complete}.wav`,
+`whisper-pulse-{start,stop,complete}.wav`,
+`wooden-dot-{start,stop,complete}.wav`,
+`air-tap-{start,stop,complete}.wav`, and
+`desk-tap-{start,stop,complete}.wav` are original synthesized Nemo sounds.
+Minimal uses single decaying sine tones with a quiet second harmonic; Chime uses
+rising/falling pairs and a three-note completion; Studio Woodblock, Whisper
+Pulse, Wooden Dot, Air Tap, and Desk Tap are short, dry minimalist cues designed
+for low-fatigue daily dictation. These files and the Marimba completion are the
+approved Downloads auditions, embedded in the executable.
 
 macOS Recording loads `begin_record.caf` and `end_record.caf` from the local
 CoreAudio component's `Contents/SharedSupport/SystemSounds/system` directory.

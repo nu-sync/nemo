@@ -22,15 +22,25 @@ pub enum SoundPack {
     MacosRecording,
     Minimal,
     Chime,
+    StudioWoodblock,
+    WhisperPulse,
+    WoodenDot,
+    AirTap,
+    DeskTap,
     Off,
 }
 
 impl SoundPack {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 10] = [
         Self::HandyMarimba,
         Self::MacosRecording,
         Self::Minimal,
         Self::Chime,
+        Self::StudioWoodblock,
+        Self::WhisperPulse,
+        Self::WoodenDot,
+        Self::AirTap,
+        Self::DeskTap,
         Self::Off,
     ];
 
@@ -40,6 +50,11 @@ impl SoundPack {
             Self::MacosRecording => "macOS Recording",
             Self::Minimal => "Minimal",
             Self::Chime => "Chime",
+            Self::StudioWoodblock => "Studio Woodblock",
+            Self::WhisperPulse => "Whisper Pulse",
+            Self::WoodenDot => "Wooden Dot",
+            Self::AirTap => "Air Tap",
+            Self::DeskTap => "Desk Tap",
             Self::Off => "Off",
         }
     }
@@ -276,7 +291,7 @@ mod tests {
 
     #[test]
     fn sound_pack_all_labels_and_serde_roundtrip() {
-        assert_eq!(SoundPack::ALL.len(), 5);
+        assert_eq!(SoundPack::ALL.len(), 10);
         for (pack, expected_json, expected_label) in [
             (
                 SoundPack::HandyMarimba,
@@ -290,6 +305,19 @@ mod tests {
             ),
             (SoundPack::Minimal, "\"minimal\"", "Minimal"),
             (SoundPack::Chime, "\"chime\"", "Chime"),
+            (
+                SoundPack::StudioWoodblock,
+                "\"studio_woodblock\"",
+                "Studio Woodblock",
+            ),
+            (
+                SoundPack::WhisperPulse,
+                "\"whisper_pulse\"",
+                "Whisper Pulse",
+            ),
+            (SoundPack::WoodenDot, "\"wooden_dot\"", "Wooden Dot"),
+            (SoundPack::AirTap, "\"air_tap\"", "Air Tap"),
+            (SoundPack::DeskTap, "\"desk_tap\"", "Desk Tap"),
             (SoundPack::Off, "\"off\"", "Off"),
         ] {
             assert!(SoundPack::ALL.contains(&pack));

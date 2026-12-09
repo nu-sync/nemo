@@ -172,6 +172,11 @@ struct SoundBank {
     macos: Option<Option<Cues>>,
     minimal: Option<Cues>,
     chime: Option<Cues>,
+    studio_woodblock: Option<Cues>,
+    whisper_pulse: Option<Cues>,
+    wooden_dot: Option<Cues>,
+    air_tap: Option<Cues>,
+    desk_tap: Option<Cues>,
     blocked: Option<Option<Retained<NSSound>>>,
 }
 
@@ -207,6 +212,51 @@ impl SoundBank {
             include_bytes!("../../../assets/sounds/chime-complete.wav"),
         )
         .context("Cannot load Chime")
+    }
+
+    fn load_studio_woodblock() -> Result<Cues> {
+        Cues::bundled(
+            include_bytes!("../../../assets/sounds/studio-woodblock-start.wav"),
+            include_bytes!("../../../assets/sounds/studio-woodblock-stop.wav"),
+            include_bytes!("../../../assets/sounds/studio-woodblock-complete.wav"),
+        )
+        .context("Cannot load Studio Woodblock")
+    }
+
+    fn load_whisper_pulse() -> Result<Cues> {
+        Cues::bundled(
+            include_bytes!("../../../assets/sounds/whisper-pulse-start.wav"),
+            include_bytes!("../../../assets/sounds/whisper-pulse-stop.wav"),
+            include_bytes!("../../../assets/sounds/whisper-pulse-complete.wav"),
+        )
+        .context("Cannot load Whisper Pulse")
+    }
+
+    fn load_wooden_dot() -> Result<Cues> {
+        Cues::bundled(
+            include_bytes!("../../../assets/sounds/wooden-dot-start.wav"),
+            include_bytes!("../../../assets/sounds/wooden-dot-stop.wav"),
+            include_bytes!("../../../assets/sounds/wooden-dot-complete.wav"),
+        )
+        .context("Cannot load Wooden Dot")
+    }
+
+    fn load_air_tap() -> Result<Cues> {
+        Cues::bundled(
+            include_bytes!("../../../assets/sounds/air-tap-start.wav"),
+            include_bytes!("../../../assets/sounds/air-tap-stop.wav"),
+            include_bytes!("../../../assets/sounds/air-tap-complete.wav"),
+        )
+        .context("Cannot load Air Tap")
+    }
+
+    fn load_desk_tap() -> Result<Cues> {
+        Cues::bundled(
+            include_bytes!("../../../assets/sounds/desk-tap-start.wav"),
+            include_bytes!("../../../assets/sounds/desk-tap-stop.wav"),
+            include_bytes!("../../../assets/sounds/desk-tap-complete.wav"),
+        )
+        .context("Cannot load Desk Tap")
     }
 
     fn load_macos() -> Option<Cues> {
@@ -249,6 +299,11 @@ impl SoundBank {
             self.marimba.as_ref(),
             self.minimal.as_ref(),
             self.chime.as_ref(),
+            self.studio_woodblock.as_ref(),
+            self.whisper_pulse.as_ref(),
+            self.wooden_dot.as_ref(),
+            self.air_tap.as_ref(),
+            self.desk_tap.as_ref(),
             self.macos.as_ref().and_then(Option::as_ref),
         ]
         .into_iter()
@@ -318,20 +373,31 @@ impl SoundBank {
                 }
                 self.minimal.as_ref()
             }
-            SoundPack::Chime => {
-                if self.chime.is_none() {
-                    match Self::load_chime() {
-                        Ok(cues) => self.chime = Some(cues),
-                        Err(err) => {
-                            eprintln!("{err:#}");
-                            return None;
-                        }
-                    }
-                }
-                self.chime.as_ref()
+            SoundPack::Chime => Self::ensure_slot(&mut self.chime, Self::load_chime),
+            SoundPack::StudioWoodblock => {
+                Self::ensure_slot(&mut self.studio_woodblock, Self::load_studio_woodblock)
             }
+            SoundPack::WhisperPulse => {
+                Self::ensure_slot(&mut self.whisper_pulse, Self::load_whisper_pulse)
+            }
+            SoundPack::WoodenDot => Self::ensure_slot(&mut self.wooden_dot, Self::load_wooden_dot),
+            SoundPack::AirTap => Self::ensure_slot(&mut self.air_tap, Self::load_air_tap),
+            SoundPack::DeskTap => Self::ensure_slot(&mut self.desk_tap, Self::load_desk_tap),
             SoundPack::Off => None,
         }
+    }
+
+    fn ensure_slot(slot: &mut Option<Cues>, load: fn() -> Result<Cues>) -> Option<&Cues> {
+        if slot.is_none() {
+            match load() {
+                Ok(cues) => *slot = Some(cues),
+                Err(err) => {
+                    eprintln!("{err:#}");
+                    return None;
+                }
+            }
+        }
+        slot.as_ref()
     }
 }
 
@@ -535,6 +601,11 @@ mod tests {
             (SoundPack::HandyMarimba, [0.580, 0.788, 0.520]),
             (SoundPack::Minimal, [0.170, 0.170, 0.210]),
             (SoundPack::Chime, [0.430, 0.430, 0.650]),
+            (SoundPack::StudioWoodblock, [0.180, 0.180, 0.280]),
+            (SoundPack::WhisperPulse, [0.120, 0.080, 0.160]),
+            (SoundPack::WoodenDot, [0.090, 0.075, 0.150]),
+            (SoundPack::AirTap, [0.100, 0.085, 0.120]),
+            (SoundPack::DeskTap, [0.110, 0.100, 0.180]),
         ] {
             for (cue, duration) in [Cue::Start, Cue::Stop, Cue::Complete]
                 .into_iter()
