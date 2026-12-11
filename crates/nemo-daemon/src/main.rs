@@ -1063,7 +1063,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                     aw.stop(handle.session_id, stopped_at);
                                 }
                                 if let Some(sp) = sound_player.as_ref() {
-                                    sp.arm_stop(
+                                    sp.play_stop(
                                         settings.sound_pack,
                                         handle.session_id,
                                         Arc::clone(&handle.canceled),
@@ -1086,7 +1086,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                     aw.stop_with_submit(handle.session_id, stopped_at, true);
                                 }
                                 if let Some(sp) = sound_player.as_ref() {
-                                    sp.arm_stop(
+                                    sp.play_stop(
                                         settings.sound_pack,
                                         handle.session_id,
                                         Arc::clone(&handle.canceled),
@@ -1113,7 +1113,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                 aw.stop(handle.session_id, stopped_at);
                             }
                             if let Some(sp) = sound_player.as_ref() {
-                                sp.arm_stop(
+                                sp.play_stop(
                                     settings.sound_pack,
                                     handle.session_id,
                                     Arc::clone(&handle.canceled),
@@ -1172,7 +1172,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                                 aw.stop(handle.session_id, stopped_at);
                                             }
                                             if let Some(sp) = sound_player.as_ref() {
-                                                sp.arm_stop(
+                                                sp.play_stop(
                                                     settings.sound_pack,
                                                     handle.session_id,
                                                     Arc::clone(&handle.canceled),
@@ -1649,7 +1649,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                         aw.stop(handle.session_id, stopped_at);
                                     }
                                     if let Some(sp) = sound_player.as_ref() {
-                                        sp.arm_stop(
+                                        sp.play_stop(
                                             settings.sound_pack,
                                             handle.session_id,
                                             Arc::clone(&handle.canceled),
@@ -1978,15 +1978,10 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                     session_id,
                                     if canceled { "canceled" } else { "delivered" },
                                 );
-                                if let Some(sp) = sound_player.as_ref() {
-                                    if canceled {
-                                        sp.cancel_session(session_id);
-                                    } else {
-                                        sp.resolve_stopped_without_delivery(
-                                            settings.sound_pack,
-                                            session_id,
-                                        );
-                                    }
+                                if let Some(sp) = sound_player.as_ref()
+                                    && canceled
+                                {
+                                    sp.cancel_session(session_id);
                                 }
                             }
                         }
@@ -1996,12 +1991,6 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                 AudioCloseTransition::BecameIdle { canceled: false } => {
                                     state.record_completed(session_id, "failed");
                                     status_note = Some(error);
-                                    if let Some(sp) = sound_player.as_ref() {
-                                        sp.resolve_stopped_without_delivery(
-                                            settings.sound_pack,
-                                            session_id,
-                                        );
-                                    }
                                 }
                                 AudioCloseTransition::BecameIdle { canceled: true } => {
                                     state.record_completed(session_id, "canceled");
@@ -2060,12 +2049,6 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                 }
                                 DeliveryOutcome::CopiedAccessibilityMissing => {
                                     state.record_completed(session_id, "delivered");
-                                    if let Some(sp) = sound_player.as_ref() {
-                                        sp.resolve_stopped_without_delivery(
-                                            settings.sound_pack,
-                                            session_id,
-                                        );
-                                    }
                                     sync_permissions_and_hotkey(
                                         &mut observed_perms,
                                         &mut hotkey_monitor,
@@ -2087,12 +2070,6 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                 }
                                 DeliveryOutcome::Empty => {
                                     state.record_completed(session_id, "delivered");
-                                    if let Some(sp) = sound_player.as_ref() {
-                                        sp.resolve_stopped_without_delivery(
-                                            settings.sound_pack,
-                                            session_id,
-                                        );
-                                    }
                                 }
                                 DeliveryOutcome::CanceledBeforeCopy
                                 | DeliveryOutcome::CanceledBeforePaste => {
@@ -2126,12 +2103,6 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                             {
                                 state.record_completed(session_id, "failed");
                                 status_note = Some(error);
-                                if let Some(sp) = sound_player.as_ref() {
-                                    sp.resolve_stopped_without_delivery(
-                                        settings.sound_pack,
-                                        session_id,
-                                    );
-                                }
                             }
                         }
                         EngineEvent::PrepareFailed { error } => {

@@ -1,5 +1,5 @@
 //! Dedicated-thread macOS `NSSound` cue player with cancel-aware recording cues,
-//! session-scoped stop/complete coalescing, and non-blocking shutdown.
+//! immediate stop feedback with non-overlapping finish spacing, and non-blocking shutdown.
 
 pub use crate::settings::SoundPack;
 use anyhow::{Context, Result};
@@ -19,14 +19,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Grace window before firing `Cue::Stop` so fast dictations that deliver within
-/// the human direct-manipulation threshold play a single clean `Cue::Complete`
-/// instead of a clipped Stop+Complete collision.
-pub const STOP_COALESCE_DELAY: Duration = Duration::from_millis(80);
-
 /// Minimum rhythmic separation from `Cue::Stop` onset to `Cue::Complete` onset
-/// once `Cue::Stop` has already begun playing, derived from each pack's −20 dB
-/// audible body so the two cues read as a clean cadence rather than a stutter.
+/// so fast deliveries still give instant stop feedback followed by a clean,
+/// non-overlapping finish cue rather than a clipped collision.
 pub(crate) fn min_stop_to_complete_gap(pack: SoundPack) -> Duration {
     Duration::from_millis(match pack {
         SoundPack::HandyMarimba => 280,
@@ -91,17 +86,12 @@ enum Command {
         canceled: Option<Arc<AtomicBool>>,
         interrupt_previous: bool,
     },
-    ArmStop {
+    PlayStop {
         session_id: u32,
         pack: SoundPack,
         canceled: Arc<AtomicBool>,
-        fire_at: Instant,
     },
     ResolveComplete {
-        session_id: u32,
-        pack: SoundPack,
-    },
-    ResolveStoppedWithoutDelivery {
         session_id: u32,
         pack: SoundPack,
     },
@@ -110,34 +100,10 @@ enum Command {
     },
 }
 
-enum PendingCue {
-    ArmedStop {
-        session_id: u32,
-        pack: SoundPack,
-        canceled: Arc<AtomicBool>,
-        fire_at: Instant,
-    },
-    SpacedComplete {
-        session_id: u32,
-        pack: SoundPack,
-        fire_at: Instant,
-    },
-}
-
-impl PendingCue {
-    fn fire_at(&self) -> Instant {
-        match self {
-            Self::ArmedStop { fire_at, .. } | Self::SpacedComplete { fire_at, .. } => *fire_at,
-        }
-    }
-
-    fn session_id(&self) -> u32 {
-        match self {
-            Self::ArmedStop { session_id, .. } | Self::SpacedComplete { session_id, .. } => {
-                *session_id
-            }
-        }
-    }
+struct SpacedComplete {
+    session_id: u32,
+    pack: SoundPack,
+    fire_at: Instant,
 }
 
 struct ActiveStop {
@@ -193,7 +159,7 @@ impl SoundPlayer {
                     if initialized.send(Ok(())).is_err() {
                         return;
                     }
-                    let mut pending_cue: Option<PendingCue> = None;
+                    let mut pending_complete: Option<SpacedComplete> = None;
                     let mut active_stop: Option<ActiveStop> = None;
 
                     loop {
@@ -201,9 +167,9 @@ impl SoundPlayer {
                             break;
                         }
 
-                        let recv_result = match pending_cue.as_ref() {
+                        let recv_result = match pending_complete.as_ref() {
                             Some(cue) => {
-                                let wait = cue.fire_at().saturating_duration_since(Instant::now());
+                                let wait = cue.fire_at.saturating_duration_since(Instant::now());
                                 pending_rx.recv_timeout(wait)
                             }
                             None => pending_rx
@@ -224,7 +190,7 @@ impl SoundPlayer {
                                     interrupt_previous,
                                 } => {
                                     if cue == Cue::Start || cue == Cue::Blocked {
-                                        pending_cue = None;
+                                        pending_complete = None;
                                         active_stop = None;
                                     }
                                     if pack == SoundPack::Off && cue != Cue::Blocked {
@@ -235,30 +201,29 @@ impl SoundPlayer {
                                     }
                                     autoreleasepool(|_| play(pack, cue, interrupt_previous));
                                 }
-                                Command::ArmStop {
+                                Command::PlayStop {
                                     session_id,
                                     pack,
                                     canceled,
-                                    fire_at,
                                 } => {
                                     if pack == SoundPack::Off || canceled.load(Ordering::Acquire) {
                                         continue;
                                     }
-                                    active_stop = None;
-                                    pending_cue = Some(PendingCue::ArmedStop {
+                                    pending_complete = None;
+                                    autoreleasepool(|_| play(pack, Cue::Stop, true));
+                                    active_stop = Some(ActiveStop {
                                         session_id,
                                         pack,
-                                        canceled,
-                                        fire_at,
+                                        started_at: Instant::now(),
                                     });
                                 }
                                 Command::ResolveComplete { session_id, pack } => {
                                     if pack == SoundPack::Off {
-                                        if pending_cue
+                                        if pending_complete
                                             .as_ref()
-                                            .is_some_and(|p| p.session_id() == session_id)
+                                            .is_some_and(|p| p.session_id == session_id)
                                         {
-                                            pending_cue = None;
+                                            pending_complete = None;
                                         }
                                         if active_stop
                                             .as_ref()
@@ -269,16 +234,7 @@ impl SoundPlayer {
                                         continue;
                                     }
 
-                                    if matches!(
-                                        pending_cue.as_ref(),
-                                        Some(PendingCue::ArmedStop { session_id: s, .. })
-                                            if *s == session_id
-                                    ) {
-                                        // Coalesced inside grace window: cancel Stop, play Complete alone.
-                                        pending_cue = None;
-                                        active_stop = None;
-                                        autoreleasepool(|_| play(pack, Cue::Complete, true));
-                                    } else if let Some(active) =
+                                    if let Some(active) =
                                         active_stop.as_ref().filter(|a| a.session_id == session_id)
                                     {
                                         let ready_at = active.started_at
@@ -287,7 +243,7 @@ impl SoundPlayer {
                                         if Instant::now() >= ready_at {
                                             autoreleasepool(|_| play(pack, Cue::Complete, false));
                                         } else {
-                                            pending_cue = Some(PendingCue::SpacedComplete {
+                                            pending_complete = Some(SpacedComplete {
                                                 session_id,
                                                 pack,
                                                 fire_at: ready_at,
@@ -297,32 +253,12 @@ impl SoundPlayer {
                                         autoreleasepool(|_| play(pack, Cue::Complete, true));
                                     }
                                 }
-                                Command::ResolveStoppedWithoutDelivery { session_id, pack } => {
-                                    if matches!(
-                                        pending_cue.as_ref(),
-                                        Some(PendingCue::ArmedStop { session_id: s, .. })
-                                            if *s == session_id
-                                    ) && let Some(PendingCue::ArmedStop {
-                                        pack: armed_pack,
-                                        canceled,
-                                        ..
-                                    }) = pending_cue.take()
-                                    {
-                                        active_stop = None;
-                                        if pack != SoundPack::Off
-                                            && armed_pack != SoundPack::Off
-                                            && !canceled.load(Ordering::Acquire)
-                                        {
-                                            autoreleasepool(|_| play(armed_pack, Cue::Stop, true));
-                                        }
-                                    }
-                                }
                                 Command::CancelSession { session_id } => {
-                                    if pending_cue
+                                    if pending_complete
                                         .as_ref()
-                                        .is_some_and(|p| p.session_id() == session_id)
+                                        .is_some_and(|p| p.session_id == session_id)
                                     {
-                                        pending_cue = None;
+                                        pending_complete = None;
                                     }
                                     if active_stop
                                         .as_ref()
@@ -333,33 +269,10 @@ impl SoundPlayer {
                                 }
                             },
                             Err(RecvTimeoutError::Timeout) => {
-                                if let Some(cue) = pending_cue.take() {
-                                    match cue {
-                                        PendingCue::ArmedStop {
-                                            session_id,
-                                            pack,
-                                            canceled,
-                                            ..
-                                        } => {
-                                            if pack != SoundPack::Off
-                                                && !canceled.load(Ordering::Acquire)
-                                            {
-                                                autoreleasepool(|_| play(pack, Cue::Stop, true));
-                                                active_stop = Some(ActiveStop {
-                                                    session_id,
-                                                    pack,
-                                                    started_at: Instant::now(),
-                                                });
-                                            }
-                                        }
-                                        PendingCue::SpacedComplete { pack, .. } => {
-                                            if pack != SoundPack::Off {
-                                                autoreleasepool(|_| {
-                                                    play(pack, Cue::Complete, false)
-                                                });
-                                            }
-                                        }
-                                    }
+                                if let Some(cue) = pending_complete.take()
+                                    && cue.pack != SoundPack::Off
+                                {
+                                    autoreleasepool(|_| play(cue.pack, Cue::Complete, false));
                                 }
                             }
                             Err(RecvTimeoutError::Disconnected) => break,
@@ -400,48 +313,28 @@ impl SoundPlayer {
         });
     }
 
-    /// Arm a session-scoped `Cue::Stop` that waits `STOP_COALESCE_DELAY` before
-    /// firing so fast deliveries can coalesce into a single clean `Cue::Complete`.
-    pub fn arm_stop(&self, pack: SoundPack, session_id: u32, canceled: Arc<AtomicBool>) {
-        self.arm_stop_with_delay(pack, session_id, canceled, STOP_COALESCE_DELAY);
-    }
-
-    fn arm_stop_with_delay(
-        &self,
-        pack: SoundPack,
-        session_id: u32,
-        canceled: Arc<AtomicBool>,
-        delay: Duration,
-    ) {
+    /// Play `Cue::Stop` immediately and record its onset so a fast `Cue::Complete`
+    /// for the same session spaces cleanly after it instead of overlapping.
+    pub fn play_stop(&self, pack: SoundPack, session_id: u32, canceled: Arc<AtomicBool>) {
         if pack == SoundPack::Off {
             return;
         }
-        let _ = self.commands.send(Command::ArmStop {
+        let _ = self.commands.send(Command::PlayStop {
             session_id,
             pack,
             canceled,
-            fire_at: Instant::now() + delay,
         });
     }
 
-    /// Resolve a session's delivery with `Cue::Complete`: cancels a still-armed
-    /// `Cue::Stop`, or spaces `Cue::Complete` cleanly after an already-playing
-    /// `Cue::Stop` without hard-cutting its decay tail.
+    /// Resolve a session's delivery with `Cue::Complete`, spacing it cleanly
+    /// after the session's `Cue::Stop` without hard-cutting `Cue::Stop`'s tail.
     pub fn resolve_complete(&self, pack: SoundPack, session_id: u32) {
         let _ = self
             .commands
             .send(Command::ResolveComplete { session_id, pack });
     }
 
-    /// Flush any still-armed `Cue::Stop` immediately when a session ends without
-    /// delivery (silence, empty transcript, error, or missing paste permission).
-    pub fn resolve_stopped_without_delivery(&self, pack: SoundPack, session_id: u32) {
-        let _ = self
-            .commands
-            .send(Command::ResolveStoppedWithoutDelivery { session_id, pack });
-    }
-
-    /// Drop any pending `Cue::Stop` or spaced `Cue::Complete` for a canceled session.
+    /// Drop any pending spaced `Cue::Complete` for a canceled session.
     pub fn cancel_session(&self, session_id: u32) {
         let _ = self.commands.send(Command::CancelSession { session_id });
     }
@@ -937,33 +830,7 @@ mod tests {
     }
 
     #[test]
-    fn fast_complete_within_coalesce_window_suppresses_stop_cue() {
-        let deadline = Duration::from_secs(3);
-        let (handled, calls) = mpsc::channel();
-        let player = SoundPlayer::spawn_with_mode(move || {
-            Ok(move |pack, cue, interrupt_previous| {
-                handled.send((pack, cue, interrupt_previous)).unwrap();
-            })
-        })
-        .unwrap();
-
-        let canceled = Arc::new(AtomicBool::new(false));
-        player.arm_stop_with_delay(SoundPack::AirTap, 42, canceled, Duration::from_millis(120));
-        player.resolve_complete(SoundPack::AirTap, 42);
-
-        assert_eq!(
-            calls.recv_timeout(deadline).unwrap(),
-            (SoundPack::AirTap, Cue::Complete, true)
-        );
-        // Ensure the suppressed Stop never fires later.
-        assert_eq!(
-            calls.recv_timeout(Duration::from_millis(180)),
-            Err(RecvTimeoutError::Timeout)
-        );
-    }
-
-    #[test]
-    fn slow_stop_fires_after_coalesce_and_spaces_complete_without_hard_cut() {
+    fn fast_complete_plays_stop_immediately_then_spaces_complete_without_hard_cut() {
         let deadline = Duration::from_secs(3);
         let (handled, calls) = mpsc::channel();
         let player = SoundPlayer::spawn_with_mode(move || {
@@ -976,13 +843,15 @@ mod tests {
         .unwrap();
 
         let canceled = Arc::new(AtomicBool::new(false));
-        player.arm_stop_with_delay(SoundPack::AirTap, 7, canceled, Duration::from_millis(25));
+        let started = Instant::now();
+        player.play_stop(SoundPack::AirTap, 7, canceled);
 
         let (pack, cue, interrupt_stop, stop_at) = calls.recv_timeout(deadline).unwrap();
         assert_eq!(
             (pack, cue, interrupt_stop),
             (SoundPack::AirTap, Cue::Stop, true)
         );
+        assert!(stop_at.saturating_duration_since(started) < Duration::from_millis(50));
 
         // Delivery arrives immediately after Stop starts: Complete must wait for
         // AirTap's rhythmic gap and must NOT hard-cut Stop (interrupt_previous == false).
@@ -1002,30 +871,39 @@ mod tests {
     }
 
     #[test]
-    fn stopped_without_delivery_flushes_armed_stop_immediately() {
+    fn slow_complete_after_stop_gap_plays_immediately_without_hard_cut() {
         let deadline = Duration::from_secs(3);
         let (handled, calls) = mpsc::channel();
         let player = SoundPlayer::spawn_with_mode(move || {
             Ok(move |pack, cue, interrupt_previous| {
-                handled.send((pack, cue, interrupt_previous)).unwrap();
+                handled
+                    .send((pack, cue, interrupt_previous, Instant::now()))
+                    .unwrap();
             })
         })
         .unwrap();
 
         let canceled = Arc::new(AtomicBool::new(false));
-        let started = Instant::now();
-        player.arm_stop_with_delay(SoundPack::AirTap, 9, canceled, Duration::from_secs(5));
-        player.resolve_stopped_without_delivery(SoundPack::AirTap, 9);
-
+        player.play_stop(SoundPack::WoodenDot, 8, canceled);
+        let (pack, cue, interrupt_stop, _) = calls.recv_timeout(deadline).unwrap();
         assert_eq!(
-            calls.recv_timeout(deadline).unwrap(),
-            (SoundPack::AirTap, Cue::Stop, true)
+            (pack, cue, interrupt_stop),
+            (SoundPack::WoodenDot, Cue::Stop, true)
         );
-        assert!(started.elapsed() < Duration::from_millis(250));
+
+        thread::sleep(min_stop_to_complete_gap(SoundPack::WoodenDot) + Duration::from_millis(15));
+        let before_resolve = Instant::now();
+        player.resolve_complete(SoundPack::WoodenDot, 8);
+        let (pack, cue, interrupt_complete, complete_at) = calls.recv_timeout(deadline).unwrap();
+        assert_eq!(
+            (pack, cue, interrupt_complete),
+            (SoundPack::WoodenDot, Cue::Complete, false)
+        );
+        assert!(complete_at.saturating_duration_since(before_resolve) < Duration::from_millis(50));
     }
 
     #[test]
-    fn cancel_session_drops_armed_stop_and_spaced_complete() {
+    fn cancel_session_drops_spaced_complete() {
         let deadline = Duration::from_secs(3);
         let (handled, calls) = mpsc::channel();
         let player = SoundPlayer::spawn_with_mode(move || {
@@ -1036,21 +914,7 @@ mod tests {
         .unwrap();
 
         let canceled = Arc::new(AtomicBool::new(false));
-        player.arm_stop_with_delay(SoundPack::AirTap, 11, canceled, Duration::from_millis(50));
-        player.cancel_session(11);
-        assert_eq!(
-            calls.recv_timeout(Duration::from_millis(120)),
-            Err(RecvTimeoutError::Timeout)
-        );
-
-        // Also verify canceling a spaced Complete drops it cleanly.
-        let canceled2 = Arc::new(AtomicBool::new(false));
-        player.arm_stop_with_delay(
-            SoundPack::HandyMarimba,
-            12,
-            canceled2,
-            Duration::from_millis(15),
-        );
+        player.play_stop(SoundPack::HandyMarimba, 12, canceled);
         assert_eq!(
             calls.recv_timeout(deadline).unwrap(),
             (SoundPack::HandyMarimba, Cue::Stop, true)
