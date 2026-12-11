@@ -277,7 +277,8 @@ mod tests {
         use crate::preview::{Edge, Shape};
         let old: Settings = serde_json::from_str(r#"{"show_live_draft":false}"#).unwrap();
         assert!(!old.show_live_draft);
-        assert_eq!(old.preview, Appearance::default());
+        assert_eq!(old.preview.shape, Shape::Classic);
+        assert_eq!(old.preview.edge, Edge::Bottom);
         let future: Settings =
             serde_json::from_str(r#"{"preview":{"shape":"future","edge":"top"},"paste":false}"#)
                 .unwrap();
@@ -289,21 +290,41 @@ mod tests {
             }
         );
         assert!(!future.paste);
-        let new = Settings {
-            preview: Appearance {
-                shape: Shape::Split,
-                edge: Edge::Top,
-            },
-            ..old
-        };
-        let roundtrip: Settings =
-            serde_json::from_slice(&serde_json::to_vec(&new).unwrap()).unwrap();
-        assert_eq!(roundtrip, new);
-        let summary = new.to_config_toml(Path::new("model"), Path::new("engine"));
-        assert_eq!(
-            Settings::from_legacy(toml::from_str(&summary).unwrap()).preview,
-            new.preview
-        );
+    }
+
+    #[test]
+    fn every_preview_shape_roundtrips_with_a_stable_name() {
+        use crate::preview::{Edge, Shape};
+        let choices = [
+            (Shape::Classic, "classic"),
+            (Shape::Split, "split"),
+            (Shape::Slate, "slate"),
+            (Shape::Linen, "linen"),
+            (Shape::Tide, "tide"),
+            (Shape::Ember, "ember"),
+            (Shape::Iris, "iris"),
+            (Shape::Fern, "fern"),
+            (Shape::Quartz, "quartz"),
+            (Shape::Ink, "ink"),
+            (Shape::Halo, "halo"),
+            (Shape::Aurora, "aurora"),
+        ];
+        assert_eq!(Shape::ALL, choices.map(|(shape, _)| shape));
+        for (shape, name) in choices {
+            for edge in Edge::ALL {
+                let settings = Settings {
+                    preview: Appearance { shape, edge },
+                    show_live_draft: false,
+                    ..Settings::default()
+                };
+                let json = serde_json::to_value(&settings).unwrap();
+                assert_eq!(json["preview"]["shape"], name);
+                assert_eq!(serde_json::from_value::<Settings>(json).unwrap(), settings);
+                let summary = settings.to_config_toml(Path::new("model"), Path::new("engine"));
+                let legacy = Settings::from_legacy(toml::from_str(&summary).unwrap());
+                assert_eq!(legacy.preview, settings.preview);
+            }
+        }
     }
 
     #[test]

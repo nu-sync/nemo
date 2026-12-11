@@ -40,7 +40,7 @@ use nemo_daemon::{
     transcribe::{TranscribeConfig, transcribe_wavs},
     ui::{
         MenuAction, MenuSnapshot, OverlayAction, OverlayController, TrayController,
-        render_overlay_preview_suite,
+        display_link::LiveOverlay, render_overlay_preview_suite,
     },
 };
 use objc2::MainThreadMarker;
@@ -349,7 +349,7 @@ fn classify_daemon_event_impact(ev: &DaemonEvent) -> EventUiImpact {
     }
 }
 
-/// Only run overlay animation ticks and permission-recheck deadlines on timer wakes
+/// Only run dismissal and permission-recheck deadlines on timer wakes
 /// (`ResumeTimeReached`) or once per event-loop turn (`MainEventsCleared`), avoiding
 /// redundant `Instant::now()` / tick evaluations on every low-level `TaoEvent`.
 fn should_run_loop_timers<T>(event: &TaoEvent<'_, T>) -> bool {
@@ -923,12 +923,13 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
 
     let overlay_proxy = proxy.clone();
     let mut preview_session = nemo_daemon::preview::PreviewSession::default();
-    let mut overlay = OverlayController::new(
+    let overlay = OverlayController::new(
         move |act| {
             let _ = overlay_proxy.send_event(DaemonEvent::Overlay(act, Instant::now()));
         },
         mtm,
     );
+    let overlay = LiveOverlay::new(overlay, audio_worker.as_ref().unwrap().level_reader());
 
     // Construct PreferencesWindow lazily on first Settings / Setup open so the background
     // menu-bar daemon saves ~15–20 MB of idle AppKit/CoreAnimation memory.
@@ -972,8 +973,6 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
 
     let mut control_server = Some(control_server);
     let identity_payload = self_identity_json(&exe, &exe_sha256);
-    let mut recording_started_at: Option<Instant> = None;
-    let mut next_overlay_tick: Option<Instant> = None;
     let mut auto_relaunched_for_paste = false;
     let dry_run = cli.dry_run_delivery;
 
@@ -2078,7 +2077,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                 }
 
                 if impact.overlay {
-                    recording_started_at = coordinator.session().and_then(|s| s.ready.get().copied());
+                    let recording_started_at = coordinator.session().and_then(|s| s.ready.get().copied());
                     let activity = if coordinator.state.is_closing_audio() { Activity::Idle }
                         else if coordinator.state.has_queued_stop() { Activity::Transcribing }
                         else { coordinator.state.activity() };
@@ -2088,8 +2087,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                         settings.show_live_draft,
                         coordinator.state.latest_draft(),
                     );
-                    let _ = overlay.apply_with_appearance(&next_overlay, appearance);
-                    if let Some(message) = notice.take() { overlay.notice(message); }
+                    overlay.apply(&next_overlay, appearance, recording_started_at, notice);
                 }
 
                 if impact.prefs
@@ -2161,28 +2159,10 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
             let _ = proxy.send_event(DaemonEvent::PermissionsRefresh);
         }
 
-        // Active-only overlay tick (60 fps during transitions / Clean Dissolve, 25 fps steady).
-        // When settled in Idle/Hidden with no bounded recheck armed, park indefinitely in ControlFlow::Wait.
-        if let Some(interval) = overlay.tick_interval() {
-            if next_overlay_tick.is_none_or(|deadline| now >= deadline) {
-                let elapsed = recording_started_at
-                    .map(|started| now.saturating_duration_since(started))
-                    .unwrap_or_default();
-                let rms = if coordinator.state.activity() == Activity::Recording {
-                    audio_worker.as_ref().map(|aw| aw.live_rms()).unwrap_or(0.0)
-                } else {
-                    0.0
-                };
-                let _ = overlay.tick(elapsed, rms);
-                next_overlay_tick = overlay.tick_interval().map(|next_iv| now + next_iv);
-            } else if let Some(deadline) = next_overlay_tick {
-                next_overlay_tick = Some(deadline.min(now + interval));
-            }
-        } else {
-            next_overlay_tick = None;
-        }
+        // AppKit drives frames directly. Only dismissal deadlines wake the daemon.
+        let dismiss = overlay.poll_deadline(now);
         let test_tick = pending_test.as_ref().map(|_| now + Duration::from_millis(20));
-        let tick = next_overlay_tick.into_iter().chain(test_tick).min();
+        let tick = dismiss.into_iter().chain(test_tick).min();
         let next_deadline = match (tick, permission_recheck.next_deadline()) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) | (None, Some(a)) => Some(a),

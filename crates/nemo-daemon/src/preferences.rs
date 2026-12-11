@@ -40,7 +40,7 @@ use tao::{
 
 const PANE_HEIGHT: f64 = 696.;
 const SETUP_Y_SHIFT: f64 = PANE_HEIGHT - 680.;
-const PANE_COUNT: usize = 5;
+const PANE_COUNT: usize = 6;
 
 /// Idle auto-unload options presented in the Settings pane picker.
 pub const IDLE_UNLOAD_OPTIONS: [(u64, &str); 4] = [
@@ -78,6 +78,7 @@ pub enum Pane {
     TextAndPaste,
     Sounds,
     General,
+    Customization,
     Setup,
 }
 
@@ -87,6 +88,7 @@ impl Pane {
         Self::TextAndPaste,
         Self::Sounds,
         Self::General,
+        Self::Customization,
         Self::Setup,
     ];
 
@@ -96,6 +98,7 @@ impl Pane {
             Self::TextAndPaste => "Text & paste",
             Self::Sounds => "Sounds",
             Self::General => "General",
+            Self::Customization => "Customization",
             Self::Setup => "Setup & repair",
         }
     }
@@ -371,15 +374,15 @@ define_class!(
         }
 
         #[unsafe(method(selectShape:))]
-        fn select_shape(&self, sender: &NSPopUpButton) {
-            if let Some(&shape) = Shape::ALL.get(sender.indexOfSelectedItem() as usize) {
+        fn select_shape(&self, sender: &NSButton) {
+            if let Some(&shape) = Shape::ALL.get(sender.tag() as usize) {
                 (self.ivars().on_action)(PreferencesAction::SelectShape(shape));
             }
         }
 
         #[unsafe(method(selectEdge:))]
-        fn select_edge(&self, sender: &NSPopUpButton) {
-            if let Some(&edge) = Edge::ALL.get(sender.indexOfSelectedItem() as usize) {
+        fn select_edge(&self, sender: &NSSegmentedControl) {
+            if let Some(&edge) = Edge::ALL.get(sender.selectedSegment() as usize) {
                 (self.ivars().on_action)(PreferencesAction::SelectEdge(edge));
             }
         }
@@ -1385,13 +1388,14 @@ pub fn render_preferences_preview_suite<T>(
         (Pane::TextAndPaste, "text"),
         (Pane::Sounds, "sounds"),
         (Pane::General, "general"),
+        (Pane::Customization, "customization"),
     ] {
         prefs.select(pane);
         let path = output_dir.join(format!("settings-{name}.png"));
         prefs.snapshot_png(&path)?;
         outputs.push(path);
     }
-    prefs.select(Pane::Dictation);
+    prefs.select(Pane::Customization);
     let mut alternate = settings_snap.clone();
     for shape in Shape::ALL {
         for edge in Edge::ALL {
@@ -1399,6 +1403,7 @@ pub fn render_preferences_preview_suite<T>(
             for (show, mode) in [(true, "draft"), (false, "meter")] {
                 alternate.show_live_draft = show;
                 prefs.apply_settings(&alternate);
+                prefs.settings.verify_preview(alternate.preview, show)?;
                 let path = output_dir.join(format!("settings-{shape:?}-{edge:?}-{mode}.png"));
                 prefs.snapshot_png(&path)?;
                 outputs.push(path);
@@ -1476,6 +1481,10 @@ pub fn render_preferences_preview_suite<T>(
     if let Some(window) = prefs.panes[0].window() {
         window.setContentSize(objc2_foundation::NSSize::new(SIDEBAR + WIDTH, 500.));
         let path = output_dir.join("settings-short.png");
+        prefs.snapshot_png(&path)?;
+        outputs.push(path);
+        prefs.select(Pane::Customization);
+        let path = output_dir.join("settings-customization-short.png");
         prefs.snapshot_png(&path)?;
         outputs.push(path);
         for pane in &prefs.panes {
