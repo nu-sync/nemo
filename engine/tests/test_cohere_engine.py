@@ -1134,7 +1134,8 @@ class CohereEngineIntegrationTests(unittest.TestCase):
                 cohere_scheduler.max_frame_rms(wav)
             )
             sil_ms = cohere_scheduler.trailing_silence_ms(wav, thresh)
-            trim_samples = max(0, ((sil_ms - 50) * 16_000) // 1000)
+            # The last partial frame can contribute a fraction of a millisecond.
+            trim_samples = max(0, round((sil_ms - 50) * cohere_scheduler.SAMPLE_RATE / 1000))
             abrupt_wav = wav[: len(wav) - trim_samples] if trim_samples > 0 else wav
             abrupt_bytes = memoryview(np.ascontiguousarray(abrupt_wav, dtype="<f4").tobytes())
             abrupt_ref, _ = self.runtime.finish_full(

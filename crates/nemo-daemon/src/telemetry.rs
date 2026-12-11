@@ -82,6 +82,11 @@ impl Telemetry {
         Self::start(None, false, None).expect("spawn noop telemetry thread")
     }
 
+    /// Use the same process-local origin as the event envelope.
+    pub fn offset_ms(&self, when: Instant) -> f64 {
+        when.saturating_duration_since(self.started).as_secs_f64() * 1000.0
+    }
+
     /// Non-blocking enqueue of a content-free structured telemetry event.
     pub fn emit(&self, session_id: Option<u32>, event: &'static str, fields: Value) {
         let msg = Msg::Event {

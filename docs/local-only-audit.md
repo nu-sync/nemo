@@ -64,18 +64,18 @@ operations are not covered by the model-only runtime allowance.
 
 ## Local data
 
-Normal recording and WAV encoding use memory, and native transcription handles
-uploaded bytes in memory. The MLX-Audio helper is the exception: it writes each
-request's WAV to a mode-0600 temporary file, because its decoder takes a path, and
-unlinks it when the request ends. A helper killed mid-request leaves that file in the
-user's temporary directory. The controller discards audio by default. Turning on
-**Keep recent recordings** in Settings or selecting a dictation with
-`nemo save-next-recording` saves delivered audio in the user's private temporary
-replay folder. That folder holds the ten newest selected WAVs. The controller
-keeps only the most recent transcript in memory. CLI transcription deliberately
-prints its output. The system clipboard
-retains the last delivered transcript; clipboard synchronization, clipboard
-managers and the application receiving pasted text have their own behavior.
+The streaming Rust daemon buffers PCM in memory and sends chunks to its
+local MLX process over a Unix socket. The legacy `keep_recent_recordings`
+preference has no active writer. Replay operates on separately supplied files.
+The latest ordinary transcript stays in memory for Copy Last Dictation.
+Setup has an independent, temporary test field. CLI transcription prints its
+output. The clipboard, clipboard synchronization and receiving applications
+have their own retention policies.
+
+Automatic paste takes a short-lived snapshot of the frontmost process and
+available window and field identities. A requested Return can read selection
+metadata and the newly inserted range to verify delivery. These checks do
+not log text, target identity, selection or clipboard contents.
 
 Daemon and inference logs have mode 0600. Timing events omit audio/transcript; a failed
 step records the same error text the menu shows, which can name a microphone or a

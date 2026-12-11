@@ -5,7 +5,7 @@ Nemo uses **Cohere Transcribe 2** (`CohereLabs/cohere-transcribe-2.0`, 2.15B par
 - **Lighter footprint for 16 GB+ Macs:** Cuts download size from ~19.5 GB to **4.30 GB** (`4,296,643,625` B across 5 pinned files) and peak physical memory from **19.20 GiB -> 4.89 GiB** (`-74.5%`).
 - **Higher accuracy & lower energy:** On LibriSpeech-150 (`n=150`, 3,539 words), Cohere Transcribe 2 reduces word errors from **2.402% (85)** to **2.034% (72)** (`1.950%` / 69 raw 16 kHz whole-file) while cutting preview GPU work by **53.5%** and SoC GPU+DRAM energy by **40.6%**.
 - **Zero new Python dependencies:** Runs inside Nemo's locked offline Python 3.12 + `mlx==0.32.4` + `mlx-audio[stt]==0.6.3` environment under the fail-closed `sandbox/engine-local-only.sb` Seatbelt sandbox.
-- **Next latency step:** See [`docs/next-optimization-encoder-windowing.md`](next-optimization-encoder-windowing.md) for the planned cached left-prefix + trailing-overlap encoder windowing optimization targeting another **15–25 ms** reduction on `Decision.SCORE` stops.
+- See [current timing and quality evidence](instant-dictation-results.md). The [encoder-windowing experiment](next-optimization-encoder-windowing.md) regressed word errors and remains excluded. Precision and timings below describe the original prototype.
 
 ---
 
@@ -15,7 +15,7 @@ Nemo uses **Cohere Transcribe 2** (`CohereLabs/cohere-transcribe-2.0`, 2.15B par
 
 `cohere_v2.py` provides a self-contained Apache-2.0 MLX implementation of `cohere_asr_v2`:
 
-- **Encoder:** 48-layer FastConformer kept in **BF16** (compute-bound on Apple Silicon) with exact in-place fusions: fused QKV projections, fused Gate+Up SwiGLU, 1x1 GEMM pointwise convolutions, and FP32 eval BatchNorm folding. Runs as a single MLX graph at Stop finalization, and inserts cooperative 12-layer preemption checkpoints during background rolling previews so Stop/Cancel interrupts promptly.
+- **Encoder:** 48-layer FastConformer kept in **BF16** (compute-bound on Apple Silicon) with exact in-place fusions: fused QKV projections, fused Gate+Up SwiGLU, 1x1 GEMM pointwise convolutions, and FP32 eval BatchNorm folding. Runs as a single MLX graph at Stop finalization, and inserts cooperative checkpoints every eight layers by default during background rolling previews so Stop/Cancel interrupts promptly.
 - **Decoder:** 8-layer GQA Transformer decoder quantized in memory to **8-bit (`group_size=64`)** at load (~10 ms) when `NEMO_COHERE_DECODER_Q8=1` (the default; set `NEMO_COHERE_DECODER_Q8=0` for pure BF16). Decoding is bandwidth-bound at batch size 1, so Q8 speeds up token steps with exact WER parity.
 - **Loading & memory bounds:** Loads pinned `model.safetensors` with `strict=True` (ignoring `fp8_scales.safetensors`), sets a 512 MB MLX buffer cache limit, and warms 3 s / 6 s / 11 s tile buckets (`warm_ms ~131 ms`).
 - **Language:** Defaults to `en` via `NEMO_COHERE_LANGUAGE` (accepts `auto` or any of the 14 supported languages: `ar`, `de`, `el`, `en`, `es`, `fr`, `it`, `ja`, `ko`, `nl`, `pl`, `pt`, `vi`, `zh`). Explicit `en` is the default because Cohere documents higher WER under `language="auto"` on clips shorter than 4 s.
@@ -26,7 +26,7 @@ Nemo uses **Cohere Transcribe 2** (`CohereLabs/cohere-transcribe-2.0`, 2.15B par
 
 ```mermaid
 flowchart LR
-    A["16 kHz audio chunks<br/>(NTM2 UDS + CRC-32)"] --> B["Background rolling drafts<br/>(~850 ms start, ~400 ms step / 220 ms pause)"]
+    A["16 kHz audio chunks<br/>(NTM2 UDS + CRC-32)"] --> B["Background rolling drafts<br/>(350 ms first, 200 ms active / 150 ms pause)"]
     B --> C{"Stop received"}
     C -->|"Whole clip silent"| D["Return '' (<1 ms)"]
     C -->|"Draft settled >=180 ms silence<br/>+ silent tail (>=200 ms total)<br/>+ clean_mode matches"| E["Fast-accept draft<br/>Decision.SPEAKER (<1 ms)"]
@@ -35,6 +35,15 @@ flowchart LR
 
 - **Why not Layer-8 CTC greedy pulses?** Benchmarking Cohere Transcribe 2's built-in Layer-8 CTC head (`word_timestamp_head[8]`) confirmed it is trained with Bayes-risk CTC for forced alignment against a known transcript rather than standalone greedy ASR; its raw argmax text is noisy.
 - **1-pass `verify_and_continue`:** Stop finalization runs one parallel teacher-forced pass (~2 ms) through the 8-layer decoder to verify all draft tokens against the final encoder memory, keeps the longest exact-matching prefix KV cache, and greedily decodes only from the first mismatch or trailing position—mathematically identical to decoding from scratch.
+
+The scheduler measures the final partial 20 ms frame independently. It counts
+only the actual quiet samples in that remainder and checks it before accepting
+or adopting a preview. Complete frames alone feed noise-floor estimation.
+On resumption, an eligible punctuated sentence of at least 4.5 seconds
+followed by 600 ms of quiet can be reused as a fixed prefix. This bounds work,
+but later speech cannot revise that prefix. In isolated replay, set
+`NEMO_COHERE_SENTENCE_FREEZE=0` to retain context across those pauses.
+Both modes split at quiet boundaries once the active chunk exceeds 35 seconds.
 
 ### Clean Mode (`FLAG_CLEAN_MODE`)
 

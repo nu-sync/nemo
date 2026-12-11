@@ -56,6 +56,7 @@ EXIT_INCONCLUSIVE = 2
 EXIT_IDLE_GUARD = 75
 
 TARGET_METRICS = (
+    "abrupt_p95",
     "stop_p50",
     "stop_p95",
     "stop_p99",
@@ -73,26 +74,33 @@ VERDICT_EXIT_CODES = {
     VERDICT_INCONCLUSIVE: EXIT_INCONCLUSIVE,
 }
 
-# Suite classification helpers.
-NORMAL_PAUSE_SUITES = {"stop_workload_typical", "screen"}
-ABRUPT_PAUSE_SUITES = {"stop_workload_abrupt50"}
-STOP_WORKLOAD_SUITES = {"stop_workload_typical", "stop_workload_abrupt50", "screen"}
-LIBRISPEECH_SUITES = {"librispeech_150"}
+# These names are also present in archived pre-schema-2 evidence.
+STOP_WORKLOAD_SUITES = ("stop_workload_typical", "stop_workload_abrupt50")
+PACED_HUMAN_SUITES = {"librispeech_paced_480": 480, "librispeech_paced_512": 512}
 
 SUITE_DISPLAY_NAMES = {
     "screen": "Warm screen replay (short abrupt 50 ms subset, ABBA)",
     "stop_workload_typical": "Paced replay, 5–15 s normal pauses (ABBA)",
-    "stop_workload_abrupt50": "Paced replay, 5–15 s abrupt 50 ms pauses (ABBA)",
-    "librispeech_150": "Paced replay, LibriSpeech-150 (dev-clean + dev-other, ABBA)",
+    "stop_workload_abrupt50": "Paced replay, typical clips trimmed to 50 ms pauses (ABBA)",
+    "librispeech_150": "Unpaced LibriSpeech-150, quality only (ABBA)",
+    **{key: f"Paced human speech, 0–50 ms offsets, {frames} frames (ABBA)"
+       for key, frames in PACED_HUMAN_SUITES.items()},
 }
 
 SCREEN_SUITE = "stop-workload"
 SCREEN_BAND = "short"
 SCREEN_LIMIT = 4
+PANEL_SIZES = {
+    "screen": SCREEN_LIMIT,
+    "librispeech_150": 150,
+    **dict.fromkeys(STOP_WORKLOAD_SUITES, 24),
+    **dict.fromkeys(PACED_HUMAN_SUITES, 8),
+}
 SCREEN_ABRUPT_MS = 50
 SCREEN_BUDGET_SECONDS = 55
 FULL_STOP_WORKLOAD_BUDGET_SECONDS = 600
 FULL_LIBRISPEECH_BUDGET_SECONDS = 900
+PACED_HUMAN_BUDGET_SECONDS = 300
 
 # Desktop / IDE UI compositors whose low-P-state ioreg `accumulatedGPUTime`
 # (e.g. IDE tool spinners or window compositing at P1-P7) does not indicate
@@ -128,9 +136,9 @@ class QualificationPolicy:
     allow_thermal: bool = False
     skip_librispeech: bool = False
     stop_budget_ms: float = 50.0
-    max_tail_regression_ms: float = 1.0
-    max_ls150_wer_regression_pp: float = 0.05
-    max_ls150_error_regression: int = 2
+    max_tail_regression_ms: float = 0.0
+    max_ls150_wer_regression_pp: float = 0.0
+    max_ls150_error_regression: int = 0
     max_stop_workload_wer_regression_pp: float = 0.0
     review_ram_increase_mib: float = 32.0
     review_joules_increase_pct: float | None = None
@@ -265,6 +273,9 @@ def compute_suite_comparison(
     has_paired_rows = bool(base_rows) and len(base_rows) == len(cand_rows)
 
     if has_paired_rows:
+        for a, b in zip(base_rows, cand_rows, strict=True):
+            if any(a.get(k) != b.get(k) for k in ("clip", "audio_sha256", "ending_offset_ms", "reference_words")):
+                raise ValueError("paired rows have different clip, audio, Stop boundary or reference")
         a_ms = [float(r["stop_to_text_ms"]) for r in base_rows if r.get("stop_to_text_ms") is not None]
         b_ms = [float(r["stop_to_text_ms"]) for r in cand_rows if r.get("stop_to_text_ms") is not None]
         if len(a_ms) == len(base_rows) and len(b_ms) == len(cand_rows):
@@ -280,23 +291,15 @@ def compute_suite_comparison(
                     comp.setdefault(d_key, d)
                     comp.setdefault(ci_key, ci)
 
-        comp.setdefault("paired_observations", len(base_rows))
-        comp.setdefault("unique_clips", len({r.get("clip", i) for i, r in enumerate(base_rows)}))
-
-        if "exact_text_matches" not in comp:
-            exact_raw = sum(
-                1
+        comp["paired_observations"] = len(base_rows)
+        comp["unique_clips"] = len({r.get("clip", i) for i, r in enumerate(base_rows)})
+        for field in ("text", "formatted"):
+            pairs = [
+                (_text_digest(a, f"{field}_sha256", field), _text_digest(b, f"{field}_sha256", field))
                 for a, b in zip(base_rows, cand_rows, strict=True)
-                if _text_digest(a, "text_sha256", "text") == _text_digest(b, "text_sha256", "text")
-            )
-            comp["exact_text_matches"] = exact_raw
-        if "exact_formatted_matches" not in comp:
-            exact_fmt = sum(
-                1
-                for a, b in zip(base_rows, cand_rows, strict=True)
-                if _text_digest(a, "formatted_sha256", "formatted") == _text_digest(b, "formatted_sha256", "formatted")
-            )
-            comp["exact_formatted_matches"] = exact_fmt
+            ]
+            if all(a is not None and b is not None for a, b in pairs):
+                comp[f"exact_{field}_matches"] = sum(a == b for a, b in pairs)
 
         if "error_delta" not in comp and all(
             "errors" in a and "errors" in b and "reference_words" in a for a, b in zip(base_rows, cand_rows, strict=True)
@@ -308,6 +311,9 @@ def compute_suite_comparison(
             if ref_w > 0:
                 comp.setdefault("wer_delta", round((b_err - a_err) / ref_w, 6))
                 comp.setdefault("wer_delta_pp", round(((b_err - a_err) / ref_w) * 100.0, 3))
+
+    elif base_rows or cand_rows:
+        raise ValueError("different numbers of control and candidate rows")
 
     # Fill latency deltas from summary distributions if rows weren't included.
     bt = base.get("stop_to_text_ms") or {}
@@ -349,6 +355,34 @@ def compute_suite_comparison(
             comp.setdefault("gpu_plus_dram_joules_delta_pct", round(((c_j - b_j) / b_j) * 100.0, 2))
 
     return comp
+
+
+def paced_budget(arm: dict[str, Any], limit_ms: float) -> dict[str, Any]:
+    """A summary percentile alone cannot recover the number of missed deadlines."""
+    rows = arm.get("rows") or []
+    summary = arm.get("stop_to_text_ms") or {}
+    n = summary.get("n")
+    if rows:
+        values = sorted(float(row["stop_to_text_ms"]) for row in rows)
+        if any(not math.isfinite(v) or v < 0 for v in values):
+            raise ValueError("invalid Stop duration")
+        if n is not None and n != len(values):
+            raise ValueError("Stop sample count disagrees with rows")
+        n = len(values)
+        misses = sum(v > limit_ms for v in values)
+        percentiles = {f"p{k}": _nearest_rank_percentile(values, k / 100) for k in (50, 95, 99)}
+    else:
+        misses = arm.get("over_50_ms") if limit_ms == 50 else None
+        percentiles = {key: summary.get(key) for key in ("p50", "p95", "p99")}
+    if not n or any(v is None or not math.isfinite(v) or v < 0 for v in percentiles.values()):
+        raise ValueError("missing or invalid paced distribution")
+    return {
+        "requests": n,
+        "over_budget": misses,
+        "tail_sample_warning": n < 100,
+        "within_budget": all(v <= limit_ms for v in percentiles.values()),
+        **percentiles,
+    }
 
 
 def parse_pmset_batt(output: str) -> tuple[bool | None, str | None]:
@@ -782,7 +816,8 @@ def render_pr_markdown(
         "",
         f"- **Verdict:** `{verdict}` (mode: `{mode}`, target metric: `{policy.target_metric}`)",
         f"- **Control vs Candidate:** `{control_label}` -> `{candidate_label}`",
-        f"- **Measured interval:** Stop to formatted text (Delta = After - Before)",
+        "- Paced measurements end at formatted text. Paste dispatch and insertion are unmeasured.",
+        "- Deltas show candidate minus control. With fewer than 100 requests, p99 is the maximum.",
         f"- **Hardware & model:** {hardware}, Cohere Transcribe 2 (`{model_rev}`)",
     ]
     if mode == "screen":
@@ -840,12 +875,19 @@ def render_pr_markdown(
         n_obs = comp.get("paired_observations") or sdata.get("clips") or 0
         ref_words = base.get("reference_words")
         base_label = SUITE_DISPLAY_NAMES.get(suite_name, suite_name)
-        workload_cell = f"{base_label}, n={n_obs} clips/arm"
+        unique_clips = comp.get("unique_clips", sdata.get("clips"))
+        workload_cell = f"{base_label}, n={n_obs} requests/arm"
+        if unique_clips is not None:
+            workload_cell += f", {unique_clips} distinct clips"
+        if not sm.get("quality_only") and base.get("by_duration"):
+            typical = base["by_duration"].get("5_to_15s", {}).get("stop_to_text_ms", {}).get("n", 0)
+            workload_cell += f", {typical} within 5–15 s"
         if ref_words:
             workload_cell += f" ({ref_words:,} words)"
 
-        bt = base.get("stop_to_text_ms") or {}
-        ct = cand.get("stop_to_text_ms") or {}
+        budget = sm.get("stop_budget") or {}
+        bt = budget.get("baseline") or {}
+        ct = budget.get("candidate") or {}
         first_row = True
 
         for stat_key, stat_label in (
@@ -863,6 +905,15 @@ def render_pr_markdown(
                 lines.append(f"| {wc} | {stat_label} | {b_val:.1f} ms | {c_val:.1f} ms | {float(delta):+.1f} ms{ci_str} |")
                 row_count += 1
 
+        if budget:
+            before, after = bt.get("over_budget"), ct.get("over_budget")
+            misses = [
+                f"{count}/{n_obs}" if count is not None else "unknown" for count in (before, after)
+            ]
+            change = f"{after - before:+d}" if None not in (before, after) else "unknown"
+            lines.append(f"| Same | Over {policy.stop_budget_ms:g} ms | {misses[0]} | {misses[1]} | {change} |")
+            row_count += 1
+
         if base.get("wer") is not None and cand.get("wer") is not None:
             b_wer = float(base["wer"]) * 100.0
             c_wer = float(cand["wer"]) * 100.0
@@ -875,6 +926,9 @@ def render_pr_markdown(
             d_str = f"{float(wer_pp):+.3f} pp" + (f" ({int(err_d):+d} err)" if err_d is not None else "")
             wc = workload_cell if first_row else "Same"
             first_row = False
+            wer_ci = comp.get("wer_delta_pp_ci95")
+            if wer_ci is not None:
+                d_str += f" (95% CI [{wer_ci[0]:+.3f}, {wer_ci[1]:+.3f}] pp)"
             lines.append(f"| {wc} | WER | {b_str} | {c_str} | {d_str} |")
             row_count += 1
 
@@ -937,6 +991,15 @@ def render_pr_markdown(
         for r in reasons:
             lines.append(f"- {_sanitize_markdown_text(str(r))}")
 
+    flags = []
+    for name in ("verbatim", "drafts", "remove_trailing_period", "declared_default_change"):
+        if evidence.get(name):
+            flags.append("--" + name.replace("_", "-"))
+    if policy.skip_librispeech:
+        flags.append("--skip-librispeech")
+    elif mode == "full" and not evidence.get("paced_human"):
+        flags.append("--skip-paced-human")
+    options = "".join(f"{flag} " for flag in flags)
     lines.extend(
         [
             "",
@@ -945,7 +1008,7 @@ def render_pr_markdown(
             "```sh",
             f"uv run --no-project scripts/qualify-candidate.py --control-dir <control-worktree> "
             f"--candidate-dir <candidate-worktree> --mode {mode} --target-metric {policy.target_metric} "
-            f"--output artifacts/performance/qualify-{mode}.json",
+            f"{options}--output artifacts/performance/qualify-{mode}.json",
             "```",
         ]
     )
@@ -1011,6 +1074,13 @@ def judge_qualification(
     inconclusive_reasons.extend(host_issues)
 
     # 4. Check required suites completeness.
+    required = list(STOP_WORKLOAD_SUITES) if pol.mode == "full" else ["screen"]
+    if pol.mode == "full" and evidence.get("paced_human"):
+        required.extend(PACED_HUMAN_SUITES)
+    for name in required:
+        data = suites.get(name)
+        if not isinstance(data, dict) or data.get("status") == "missing":
+            inconclusive_reasons.append(f"missing_suite: {name}")
     if pol.mode == "full" and not pol.skip_librispeech:
         ls = suites.get("librispeech_150")
         if not isinstance(ls, dict) or ls.get("status") == "missing":
@@ -1033,79 +1103,96 @@ def judge_qualification(
     total_fmt_diffs = 0
     max_ram_increase_mib: float | None = None
     max_joules_increase_pct: float | None = None
+    parity_known = all(isinstance(suites.get(name), dict) for name in required)
+    human_panel = None
 
     for sname, sdata in suites.items():
         if not isinstance(sdata, dict):
             continue
         if sdata.get("status") == "missing":
+            parity_known = False
             suite_summaries[sname] = {"status": "missing"}
             continue
-        if sdata.get("complete") is False and not sdata.get("comparison"):
+        if sdata.get("profiled"):
+            inconclusive_reasons.append(f"profiled: {sname} must run without diagnostics to qualify")
+        if sdata.get("complete") is False:
+            parity_known = False
             inconclusive_reasons.append(f"incomplete_suite: '{sname}' did not complete")
             suite_summaries[sname] = {"status": "incomplete"}
             continue
         if sdata.get("exit_code") not in (None, 0, EXIT_IDLE_GUARD, 124, 130):
+            parity_known = False
             reject_reasons.append(f"suite_error: '{sname}' failed with exit_code={sdata.get('exit_code')}")
             suite_summaries[sname] = {"status": "error", "exit_code": sdata.get("exit_code")}
             continue
 
-        comp = compute_suite_comparison(sdata, iters=pol.bootstrap_iters, seed=pol.bootstrap_seed)
         base = sdata.get("baseline") or {}
         cand = sdata.get("candidate") or {}
-        suite_summaries[sname] = {"comparison": comp}
+        is_ls150 = sname == "librispeech_150" or sdata.get("suite") == "librispeech-150"
+        quality_only = is_ls150 or sdata.get("unpaced", False)
+        try:
+            if quality_only and sname in required:
+                raise ValueError("required paced suite ran unpaced")
+            comp = compute_suite_comparison(sdata, iters=pol.bootstrap_iters, seed=pol.bootstrap_seed)
+            if evidence.get("schema_version", 1) >= 2 and sname in PANEL_SIZES:
+                if comp.get("unique_clips", sdata.get("clips")) != PANEL_SIZES[sname]:
+                    raise ValueError(f"expected {PANEL_SIZES[sname]} distinct clips")
+                if sname in PACED_HUMAN_SUITES:
+                    if sdata.get("capture_frames_at_48khz") != PACED_HUMAN_SUITES[sname]:
+                        raise ValueError("unexpected human speech callback size")
+                    inputs = [(row["clip"], row["audio_sha256"]) for row in base.get("rows", [])]
+                    if human_panel is not None and inputs != human_panel:
+                        raise ValueError("different human speech inputs across capture schedules")
+                    human_panel = inputs
+            summary = {"comparison": comp, "quality_only": quality_only}
+            if not quality_only:
+                before = paced_budget(base, pol.stop_budget_ms)
+                after = paced_budget(cand, pol.stop_budget_ms)
+                if before["requests"] != after["requests"] or before["requests"] != comp.get("paired_observations"):
+                    raise ValueError("unpaired Stop timing sample counts")
+                enforce_budget = sname in STOP_WORKLOAD_SUITES or sname in PACED_HUMAN_SUITES
+                summary["stop_budget"] = {
+                    "limit_ms": pol.stop_budget_ms, "enforced": enforce_budget,
+                    "baseline": before, "candidate": after,
+                }
+                for stat in ("p50", "p95", "p99"):
+                    if enforce_budget and after[stat] > pol.stop_budget_ms:
+                        reject_reasons.append(
+                            f"stop_budget_breach: {sname} candidate stop_to_text_ms {stat}={after[stat]:.2f} ms "
+                            f"exceeds {pol.stop_budget_ms:.1f} ms budget"
+                        )
+            suite_summaries[sname] = summary
+        except (KeyError, TypeError, ValueError) as error:
+            inconclusive_reasons.append(f"invalid_suite: {sname} {error}")
+            suite_summaries[sname] = {"status": "invalid"}
+            parity_known = False
+            continue
 
-        # Collect significance signals from this suite.
-        for stat_key, metric_key in (("p50", "stop_p50"), ("p95", "stop_p95"), ("p99", "stop_p99")):
-            delta = comp.get(f"{stat_key}_ms_delta")
-            ci = comp.get(f"{stat_key}_ms_delta_ci95")
-            if delta is not None or ci is not None:
-                metric_signals[metric_key].append(
-                    {
+        # Unpaced batch timings cannot establish a streaming speedup or regression.
+        paced_stats = () if quality_only else ("p50", "p95", "p99")
+        if not quality_only:
+            signal_fields = {
+                **{f"stop_{stat}": f"{stat}_ms_delta" for stat in paced_stats},
+                "warm_ms": "mean_ms_delta",
+                "joules": "gpu_plus_dram_joules_delta",
+                "peak_mb": "peak_phys_footprint_mb_delta",
+            }
+            for metric, key in signal_fields.items():
+                delta, ci = comp.get(key), comp.get(f"{key}_ci95")
+                if delta is not None or ci is not None:
+                    metric_signals[metric].append({
                         "source": sname,
                         "delta": delta,
                         "ci95": ci,
                         "significant_win": _ci_is_significant_improvement(ci),
                         "significant_regression": _ci_is_significant_regression(ci),
-                    }
-                )
-
-        if comp.get("mean_ms_delta") is not None or comp.get("mean_ms_delta_ci95") is not None:
-            metric_signals["warm_ms"].append(
-                {
-                    "source": sname,
-                    "delta": comp.get("mean_ms_delta"),
-                    "ci95": comp.get("mean_ms_delta_ci95"),
-                    "significant_win": _ci_is_significant_improvement(comp.get("mean_ms_delta_ci95")),
-                    "significant_regression": _ci_is_significant_regression(comp.get("mean_ms_delta_ci95")),
-                }
-            )
-
-        if comp.get("gpu_plus_dram_joules_delta_ci95") is not None:
-            metric_signals["joules"].append(
-                {
-                    "source": sname,
-                    "delta": comp.get("gpu_plus_dram_joules_delta"),
-                    "ci95": comp.get("gpu_plus_dram_joules_delta_ci95"),
-                    "significant_win": _ci_is_significant_improvement(comp.get("gpu_plus_dram_joules_delta_ci95")),
-                    "significant_regression": _ci_is_significant_regression(comp.get("gpu_plus_dram_joules_delta_ci95")),
-                }
-            )
-
-        if comp.get("peak_phys_footprint_mb_delta_ci95") is not None:
-            metric_signals["peak_mb"].append(
-                {
-                    "source": sname,
-                    "delta": comp.get("peak_phys_footprint_mb_delta"),
-                    "ci95": comp.get("peak_phys_footprint_mb_delta_ci95"),
-                    "significant_win": _ci_is_significant_improvement(comp.get("peak_phys_footprint_mb_delta_ci95")),
-                    "significant_regression": _ci_is_significant_regression(comp.get("peak_phys_footprint_mb_delta_ci95")),
-                }
-            )
+                    })
 
         # Gate: WER regression.
         wer_pp = comp.get("wer_delta_pp")
         err_delta = comp.get("error_delta")
-        is_ls150 = sname in LIBRISPEECH_SUITES or sdata.get("suite") == "librispeech-150"
+        if err_delta is None and wer_pp is None:
+            inconclusive_reasons.append(f"missing_wer: {sname} has no word-error evidence")
         if is_ls150:
             if wer_pp is not None and float(wer_pp) > pol.max_ls150_wer_regression_pp + 1e-9:
                 reject_reasons.append(
@@ -1129,7 +1216,7 @@ def judge_qualification(
                 )
 
         # Gate: Latency regression on p50 / p95 / p99.
-        for stat_key in ("p50", "p95", "p99"):
+        for stat_key in paced_stats:
             delta = comp.get(f"{stat_key}_ms_delta")
             ci = comp.get(f"{stat_key}_ms_delta_ci95")
             if _ci_is_significant_regression(ci):
@@ -1145,25 +1232,6 @@ def judge_qualification(
                     f"(exceeds +{pol.max_tail_regression_ms:.1f} ms tolerance)"
                 )
 
-        # Gate: 50 ms budget on normal pauses (p50, p95, p99).
-        is_normal_pause = (
-            (sname in NORMAL_PAUSE_SUITES and sdata.get("abrupt_ms") is None)
-            or (
-                sdata.get("suite") == "stop-workload"
-                and sdata.get("abrupt_ms") is None
-                and sname not in ABRUPT_PAUSE_SUITES
-            )
-        )
-        if is_normal_pause:
-            cand_stop = cand.get("stop_to_text_ms") or {}
-            for stat_key in ("p50", "p95", "p99"):
-                val = cand_stop.get(stat_key)
-                if val is not None and float(val) > pol.stop_budget_ms:
-                    reject_reasons.append(
-                        f"stop_budget_breach: {sname} candidate stop_to_text_ms {stat_key}={float(val):.2f} ms "
-                        f"exceeds {pol.stop_budget_ms:.1f} ms budget on normal pauses"
-                    )
-
         # Gate: 38 GiB memory hard cap.
         if cand.get("within_38gib_budget") is False or (
             cand.get("peak_gib") is not None and float(cand["peak_gib"]) > pol.memory_budget_gib
@@ -1174,17 +1242,20 @@ def judge_qualification(
 
         # Review trigger: Exact raw & formatted transcript parity.
         n_obs = comp.get("paired_observations")
-        if n_obs is not None and int(n_obs) > 0:
-            exact_raw = comp.get("exact_text_matches")
-            exact_fmt = comp.get("exact_formatted_matches")
-            raw_diff = (int(n_obs) - int(exact_raw)) if exact_raw is not None else 0
-            fmt_diff = (int(n_obs) - int(exact_fmt)) if exact_fmt is not None else 0
+        exact_raw = comp.get("exact_text_matches")
+        exact_fmt = comp.get("exact_formatted_matches")
+        if not n_obs or any(n is None or not 0 <= n <= n_obs for n in (exact_raw, exact_fmt)):
+            parity_known = False
+            inconclusive_reasons.append(f"missing_transcript_parity: {sname} lacks valid raw and formatted counts")
+        else:
+            raw_diff = int(n_obs) - int(exact_raw)
+            fmt_diff = int(n_obs) - int(exact_fmt)
             total_raw_diffs += max(0, raw_diff)
             total_fmt_diffs += max(0, fmt_diff)
             if raw_diff > 0 or fmt_diff > 0:
                 review_reasons.append(
                     f"transcript_diff: {sname} has {raw_diff} raw and {fmt_diff} formatted transcript "
-                    f"difference(s) across {n_obs} clips"
+                    f"difference(s) across {n_obs} requests"
                 )
 
         # Review trigger: Peak RAM increase > +32 MiB.
@@ -1254,9 +1325,13 @@ def judge_qualification(
 
     # 7. Check statistically significant improvement on target metric(s).
     checked_metrics = list(metric_signals.keys()) if pol.target_metric == "any" else [pol.target_metric]
+    if pol.target_metric == "abrupt_p95":
+        checked_metrics = ["stop_p95"]
     significant_wins: list[str] = []
     for mkey in checked_metrics:
         for sig in metric_signals.get(mkey, []):
+            if pol.target_metric == "abrupt_p95" and sig["source"] not in ("stop_workload_abrupt50", "screen"):
+                continue
             if sig["significant_win"]:
                 significant_wins.append(
                     f"{mkey} ({sig['source']}: delta={sig['delta']}, 95% CI={sig['ci95']})"
@@ -1306,7 +1381,7 @@ def judge_qualification(
         "host_valid": len(host_issues) == 0 and not interrupted,
         "quality_and_latency_ok": len(reject_reasons) == 0,
         "significant_improvement": has_significant_win,
-        "exact_transcript_parity": total_raw_diffs == 0 and total_fmt_diffs == 0,
+        "exact_transcript_parity": parity_known and bool(suite_summaries) and total_raw_diffs == 0 and total_fmt_diffs == 0,
         "declared_default_change": effective_default_change,
         "ram_within_review_threshold": max_ram_increase_mib is None or max_ram_increase_mib <= pol.review_ram_increase_mib,
         "joules_within_review_threshold": pol.review_joules_increase_pct is None
@@ -1547,12 +1622,16 @@ def run_replay_suite(
     band: str | None = None,
     limit: int | None = None,
     abrupt_ms: int | None = None,
+    capture_frames: int = 480,
+    callback_jitter_ms: int = 0,
+    drafts: bool = False,
+    remove_trailing_period: bool = False,
     librispeech_dir: Path | None = None,
     verbatim: bool = False,
     bootstrap_iters: int = 4000,
 ) -> dict[str, Any]:
     """Invoke scripts/benchmark-replay.py with ABBA ordering and return its parsed report."""
-    if suite == "librispeech-150":
+    if suite in ("librispeech-150", "librispeech-paced"):
         base_cmd = [
             "uv",
             "run",
@@ -1607,13 +1686,27 @@ def run_replay_suite(
         base_cmd.extend(["--librispeech-dir", str(librispeech_dir)])
     if suite == "librispeech-150":
         base_cmd.append("--unpaced")
+    elif drafts:
+        base_cmd.append("--drafts")
+    if remove_trailing_period:
+        base_cmd.append("--remove-trailing-period")
+    if capture_frames != 480:
+        base_cmd.extend(["--capture-frames", str(capture_frames)])
+    if callback_jitter_ms:
+        base_cmd.extend(["--callback-jitter-ms", str(callback_jitter_ms)])
     if verbatim:
         base_cmd.append("--verbatim")
 
     # Respect an active outer deadline supervisor (e.g. while_idle.py), or supervise with
     # an explicit qualification checkpoint so --mode full isn't capped at 60 s.
-    if "NEMO_FRONTIER_DEADLINE" in os.environ:
+    env = os.environ.copy()
+    if "NEMO_FRONTIER_DEADLINE" in env:
         cmd = base_cmd
+        # Bound the visit inside the outer lease and let replay reap its
+        # process group before the outer supervisor reaches its cutoff.
+        env["NEMO_FRONTIER_DEADLINE"] = str(min(
+            float(env["NEMO_FRONTIER_DEADLINE"]), time.monotonic() + budget_seconds
+        ))
     elif mode == "screen" and budget_seconds <= 60:
         cmd = [
             sys.executable,
@@ -1637,13 +1730,17 @@ def run_replay_suite(
             *base_cmd,
         ]
 
-    proc = subprocess.run(
-        cmd,
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        timeout=budget_seconds + 30,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=budget_seconds + 30,
+        )
+    except subprocess.TimeoutExpired:
+        return {"suite": suite, "complete": False, "interrupted": True, "exit_code": 124}
     report: dict[str, Any] = {}
     if output_json.is_file():
         try:
@@ -1717,7 +1814,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--skip-librispeech",
         action="store_true",
-        help="Skip LibriSpeech-150 parity/WER check in --mode full",
+        help="Skip both LibriSpeech-150 and the paced human subset in --mode full",
+    )
+    parser.add_argument(
+        "--skip-paced-human",
+        action="store_true",
+        help="Omit 480/512-frame paced human speech for older replay binaries",
     )
     parser.add_argument(
         "--skip-tests",
@@ -1733,6 +1835,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--models-dir", type=Path, default=DEFAULT_MODELS_DIR)
     parser.add_argument("--model-rev", default=DEFAULT_MODEL_REV)
     parser.add_argument("--verbatim", action="store_true", help="Pass --verbatim to benchmark-replay.py")
+    parser.add_argument("--drafts", action="store_true", help="Request drafts during all paced suites")
+    parser.add_argument("--remove-trailing-period", action="store_true",
+                        help="Use Nemo’s default trailing-period removal in both arms")
     parser.add_argument("--bootstrap-iters", type=int, default=4000, help="Bootstrap resamples for 95%% CIs")
     parser.add_argument(
         "--dry-run-from",
@@ -1758,7 +1863,8 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if args.dry_run_from is not None:
-        evidence = json.loads(args.dry_run_from.read_text(encoding="utf-8"))
+        saved = json.loads(args.dry_run_from.read_text(encoding="utf-8"))
+        evidence = saved.get("evidence", saved)
         # If mode was not explicitly overridden and exists in evidence, keep CLI args.mode
         # when user explicitly passed --mode; otherwise honor evidence["mode"] if present.
         if "--mode" not in (argv if argv is not None else sys.argv[1:]) and evidence.get("mode") in ("screen", "full"):
@@ -1789,7 +1895,11 @@ def main(argv: list[str] | None = None) -> int:
         max_external_share=policy.max_preflight_external_gpu_share,
     )
     evidence: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2,
+        "paced_human": args.mode == "full" and not (args.skip_librispeech or args.skip_paced_human),
+        "drafts": args.drafts,
+        "remove_trailing_period": args.remove_trailing_period,
+        "verbatim": args.verbatim,
         "mode": args.mode,
         "control_label": _git_short_identity(args.control_dir, "control"),
         "candidate_label": _git_short_identity(args.candidate_dir, "candidate"),
@@ -1836,84 +1946,55 @@ def main(argv: list[str] | None = None) -> int:
     # 2. Run paired ABBA replay suites.
     with tempfile.TemporaryDirectory(prefix="nemo-qualify-") as tmp:
         tmp_dir = Path(tmp)
+        def run_panel(name: str, suite: str, budget: int, **kwargs: Any) -> bool:
+            panel = run_replay_suite(
+                suite=suite,
+                control_bin=control_bin,
+                candidate_bin=candidate_bin,
+                control_engine=control_engine,
+                candidate_engine=candidate_engine,
+                models_dir=args.models_dir,
+                model_rev=args.model_rev,
+                output_json=tmp_dir / f"{name}.json",
+                budget_seconds=budget,
+                mode=args.mode,
+                verbatim=args.verbatim,
+                drafts=args.drafts,
+                remove_trailing_period=args.remove_trailing_period,
+                bootstrap_iters=args.bootstrap_iters,
+                **kwargs,
+            )
+            evidence["suites"][name] = panel
+            # Leave usable partial evidence if the outer deadline expires later.
+            save_json_atomic(args.output, {"evidence": evidence, "verdict": VERDICT_INCONCLUSIVE, "exit_code": 2})
+            return not panel.get("interrupted")
+
         if args.mode == "screen":
-            evidence["suites"]["screen"] = run_replay_suite(
-                suite=SCREEN_SUITE,
-                band=SCREEN_BAND,
-                limit=SCREEN_LIMIT,
-                abrupt_ms=SCREEN_ABRUPT_MS,
-                control_bin=control_bin,
-                candidate_bin=candidate_bin,
-                control_engine=control_engine,
-                candidate_engine=candidate_engine,
-                models_dir=args.models_dir,
-                model_rev=args.model_rev,
-                output_json=tmp_dir / "screen.json",
-                budget_seconds=SCREEN_BUDGET_SECONDS,
-                mode="screen",
-                verbatim=args.verbatim,
-                bootstrap_iters=args.bootstrap_iters,
-            )
+            run_panel("screen", SCREEN_SUITE, SCREEN_BUDGET_SECONDS,
+                      band=SCREEN_BAND, limit=SCREEN_LIMIT, abrupt_ms=SCREEN_ABRUPT_MS)
         else:
-            typical = run_replay_suite(
-                suite="stop-workload",
-                band="typical",
-                control_bin=control_bin,
-                candidate_bin=candidate_bin,
-                control_engine=control_engine,
-                candidate_engine=candidate_engine,
-                models_dir=args.models_dir,
-                model_rev=args.model_rev,
-                output_json=tmp_dir / "stop-workload-typical.json",
-                budget_seconds=FULL_STOP_WORKLOAD_BUDGET_SECONDS,
-                mode="full",
-                verbatim=args.verbatim,
-                bootstrap_iters=args.bootstrap_iters,
-            )
-            evidence["suites"]["stop_workload_typical"] = typical
-            if not typical.get("interrupted"):
-                abrupt = run_replay_suite(
-                    suite="stop-workload",
-                    band="typical",
-                    abrupt_ms=50,
-                    control_bin=control_bin,
-                    candidate_bin=candidate_bin,
-                    control_engine=control_engine,
-                    candidate_engine=candidate_engine,
-                    models_dir=args.models_dir,
-                    model_rev=args.model_rev,
-                    output_json=tmp_dir / "stop-workload-abrupt50.json",
-                    budget_seconds=FULL_STOP_WORKLOAD_BUDGET_SECONDS,
-                    mode="full",
-                    verbatim=args.verbatim,
-                    bootstrap_iters=args.bootstrap_iters,
-                )
-                evidence["suites"]["stop_workload_abrupt50"] = abrupt
-                if not abrupt.get("interrupted") and not args.skip_librispeech:
-                    ls_dir = resolve_librispeech_dir(args.librispeech_dir)
-                    if (ls_dir / "dev-clean.parquet").is_file() and (ls_dir / "dev-other.parquet").is_file():
-                        evidence["suites"]["librispeech_150"] = run_replay_suite(
-                            suite="librispeech-150",
-                            librispeech_dir=ls_dir,
-                            control_bin=control_bin,
-                            candidate_bin=candidate_bin,
-                            control_engine=control_engine,
-                            candidate_engine=candidate_engine,
-                            models_dir=args.models_dir,
-                            model_rev=args.model_rev,
-                            output_json=tmp_dir / "librispeech-150.json",
-                            budget_seconds=FULL_LIBRISPEECH_BUDGET_SECONDS,
-                            mode="full",
-                            verbatim=args.verbatim,
-                            bootstrap_iters=args.bootstrap_iters,
-                        )
-                    else:
-                        evidence["suites"]["librispeech_150"] = {
-                            "status": "missing",
-                            "suite": "librispeech-150",
-                            "complete": False,
-                            "reason": "LibriSpeech-150 parquets (dev-clean.parquet, dev-other.parquet) not found locally",
-                        }
+            proceed = run_panel("stop_workload_typical", "stop-workload",
+                                FULL_STOP_WORKLOAD_BUDGET_SECONDS, band="typical")
+            if proceed:
+                proceed = run_panel("stop_workload_abrupt50", "stop-workload",
+                                    FULL_STOP_WORKLOAD_BUDGET_SECONDS, band="typical", abrupt_ms=50)
+            if proceed and not args.skip_librispeech:
+                ls_dir = resolve_librispeech_dir(args.librispeech_dir)
+                if (ls_dir / "dev-clean.parquet").is_file() and (ls_dir / "dev-other.parquet").is_file():
+                    proceed = run_panel("librispeech_150", "librispeech-150",
+                                        FULL_LIBRISPEECH_BUDGET_SECONDS, librispeech_dir=ls_dir)
+                    if proceed and evidence["paced_human"]:
+                        for key, frames in PACED_HUMAN_SUITES.items():
+                            if not run_panel(key, "librispeech-paced", PACED_HUMAN_BUDGET_SECONDS,
+                                             capture_frames=frames, callback_jitter_ms=2, librispeech_dir=ls_dir):
+                                break
+                else:
+                    evidence["suites"]["librispeech_150"] = {
+                        "status": "missing",
+                        "suite": "librispeech-150",
+                        "complete": False,
+                        "reason": "LibriSpeech-150 parquets (dev-clean.parquet, dev-other.parquet) not found locally",
+                    }
 
     verdict = judge_qualification(evidence, policy)
     payload = {**verdict, "evidence": evidence}

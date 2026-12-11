@@ -7,7 +7,7 @@
 //! - One continuous `464 pt` bottom-anchored dock across `Starting`, `Recording`, `Transcribing`,
 //!   and the non-blocking `120 ms` Clean Dissolve exit (zero `210 ↔ 464 pt` width snaps).
 //! - `OverlayController::tick` runs at 60 fps (`16 ms`) only while transitions (entrance glide,
-//!   upward height easing, Stop decay, or exit dissolve) are in flight, drops to 30 fps (`33 ms`)
+//!   upward height easing, Stop decay, or exit dissolve) are in flight, drops to 25 fps (`40 ms`)
 //!   during steady active capture, and returns `tick_interval() == None` once ordered out so the
 //!   event loop sleeps indefinitely in `ControlFlow::Wait` (zero idle wakeups).
 //! - The overlay is bottom-anchored (`anchor_y` fixed) and grows smoothly upwards as multi-line
@@ -116,13 +116,16 @@ impl MenuSnapshot {
 
     pub fn toggle_label(&self) -> &'static str {
         match self.activity {
-            Activity::Recording => "Stop Dictation (Right Option)",
+            Activity::Starting | Activity::Recording => "Stop Dictation (Right Option)",
             _ => "Start Dictation (Right Option)",
         }
     }
 
     pub fn toggle_enabled(&self) -> bool {
-        matches!(self.activity, Activity::Idle | Activity::Recording)
+        matches!(
+            self.activity,
+            Activity::Idle | Activity::Starting | Activity::Recording
+        )
     }
 
     pub fn cancel_enabled(&self) -> bool {
@@ -436,10 +439,8 @@ const MAX_DRAFT_TEXT_HEIGHT: f64 = DRAFT_LINE_HEIGHT * 9.0;
 const TOP_FADE_HEIGHT: f64 = 24.0;
 const WAVE_BARS: usize = 34;
 const SLOW_MIC_WAVE_BARS: usize = 24;
-const WARMUP_WAVE_BARS: usize = 21;
-const WARMUP_SLOW_MIC_WAVE_BARS: usize = 13;
-const WARMUP_WAVE_RIGHT: f64 = 232.0;
-const STATUS_UPDATING_LABEL_WIDTH: f64 = 56.0;
+const LIVE_WAVE_BARS: usize = 21;
+const LIVE_WAVE_RIGHT: f64 = 232.0;
 const STATUS_LISTENING_LABEL_WIDTH: f64 = 126.0;
 
 // Option A (Clean Dissolve) motion cadence & thresholds
@@ -447,13 +448,11 @@ const ENTER_DURATION_SECS: f64 = 0.110;
 const EXIT_DURATION_SECS: f64 = 0.120;
 const ENTER_SLIDE_OFFSET: f64 = -6.0;
 const EXIT_SLIDE_OFFSET: f64 = -4.0;
-const SLOW_MIC_LABEL_DELAY_SECS: f64 = 0.250;
-const TRANSCRIBING_LABEL_DELAY_SECS: f64 = 0.120;
+const TRANSCRIBING_LABEL_DELAY_SECS: f64 = crate::session::QUICK_FINISH_MS as f64 / 1_000.;
 const HEIGHT_TAU_SECS: f64 = 0.046;
 const DRAFT_REVEAL_SECS: f64 = 0.060;
 const STOP_ALPHA_TAU_SECS: f64 = 0.036;
-const UPDATING_HOLD_SECS: f64 = 1.10;
-const STOP_ALPHA_STARTING: f64 = 0.42;
+const STOP_ALPHA_STARTING: f64 = 0.82;
 const STOP_ALPHA_CALM: f64 = 0.35;
 const TICK_TRANSITION_MS: u64 = 16;
 const TICK_STEADY_MS: u64 = 40;
@@ -468,10 +467,8 @@ pub fn ease_out_cubic(t: f64) -> f64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FooterVisualMode {
     Hidden,
-    /// Unified 464 pt dock while CoreAudio opens (< 250 ms): non-red cobalt dot-matrix + muted timer + shimmer.
-    StartingShimmer,
-    /// Unified 464 pt dock if mic opening takes >= 250 ms: non-red cobalt dot-matrix + "Opening mic…" in place.
-    StartingSlowLabel,
+    /// CoreAudio is opening. A neutral indicator means speech is not ready.
+    Opening,
     /// Active CoreAudio capture: red live mic dot + elapsed timer + scrolling waveform + enabled coral Stop.
     RecordingLive,
     /// Post-Stop calm hold (< 120 ms) and Clean Dissolve exit: red mic dot strictly OFF + frozen timer + decaying bars.
@@ -496,14 +493,11 @@ pub struct OverlayMotion {
     enter_progress: f64,
     enter_start_alpha: f64,
     enter_start_y: f64,
-    starting_elapsed: f64,
     transcribing_elapsed: f64,
-    transcribing_from_starting: bool,
     pub current_height: f64,
     pub target_height: f64,
     pub has_draft_well: bool,
     pub draft_reveal_alpha: f64,
-    pub updating_remaining: f64,
     pub current_stop_alpha: f64,
     pub shimmer_pos: f64,
     pub reduce_motion: bool,
@@ -521,14 +515,11 @@ impl OverlayMotion {
             enter_progress: 1.0,
             enter_start_alpha: 1.0,
             enter_start_y: 0.0,
-            starting_elapsed: 0.0,
             transcribing_elapsed: 0.0,
-            transcribing_from_starting: false,
             current_height: FOOTER_HEIGHT,
             target_height: FOOTER_HEIGHT,
             has_draft_well: false,
             draft_reveal_alpha: 0.0,
-            updating_remaining: 0.0,
             current_stop_alpha: STOP_ALPHA_STARTING,
             shimmer_pos: 0.08,
             reduce_motion,
@@ -547,23 +538,11 @@ impl OverlayMotion {
         }
         match self.phase {
             OverlayPhase::Hidden => FooterVisualMode::Hidden,
-            OverlayPhase::Starting => {
-                if self.starting_elapsed >= SLOW_MIC_LABEL_DELAY_SECS {
-                    FooterVisualMode::StartingSlowLabel
-                } else {
-                    FooterVisualMode::StartingShimmer
-                }
-            }
+            OverlayPhase::Starting => FooterVisualMode::Opening,
             OverlayPhase::Recording => FooterVisualMode::RecordingLive,
             OverlayPhase::Transcribing => {
                 if self.transcribing_elapsed >= TRANSCRIBING_LABEL_DELAY_SECS {
                     FooterVisualMode::SlowTranscribing
-                } else if self.transcribing_from_starting {
-                    if self.starting_elapsed >= SLOW_MIC_LABEL_DELAY_SECS {
-                        FooterVisualMode::StartingSlowLabel
-                    } else {
-                        FooterVisualMode::StartingShimmer
-                    }
                 } else {
                     FooterVisualMode::CalmHold
                 }
@@ -576,7 +555,7 @@ impl OverlayMotion {
         self.footer_mode() == FooterVisualMode::RecordingLive && self.is_panel_visible()
     }
 
-    /// True when the slow-transcription threshold (>= 120 ms) has elapsed and draft well should clear.
+    /// True when transcription has reached the 120 ms spinner threshold.
     pub fn slow_transcribing_active(&self) -> bool {
         self.footer_mode() == FooterVisualMode::SlowTranscribing
     }
@@ -613,15 +592,13 @@ impl OverlayMotion {
     fn target_stop_alpha(&self) -> f64 {
         match self.footer_mode() {
             FooterVisualMode::RecordingLive => 1.0,
-            FooterVisualMode::StartingShimmer | FooterVisualMode::StartingSlowLabel => {
-                STOP_ALPHA_STARTING
-            }
+            FooterVisualMode::Opening => STOP_ALPHA_STARTING,
             FooterVisualMode::CalmHold => STOP_ALPHA_CALM,
             FooterVisualMode::SlowTranscribing | FooterVisualMode::Hidden => 0.0,
         }
     }
 
-    /// Adaptive tick cadence: 60 fps (`16 ms`) during active transitions, 30 fps (`33 ms`)
+    /// Adaptive tick cadence: 60 fps (`16 ms`) during active transitions, 25 fps (`40 ms`)
     /// during steady active states, and `None` (0% CPU) once fully hidden.
     pub fn tick_interval(&self) -> Option<Duration> {
         if !self.is_panel_visible() {
@@ -656,14 +633,11 @@ impl OverlayMotion {
         self.exiting = false;
         self.exit_progress = 1.0;
         self.phase = next_phase;
-        self.starting_elapsed = 0.0;
         self.transcribing_elapsed = 0.0;
-        self.transcribing_from_starting = false;
         self.has_draft_well = false;
         self.current_height = FOOTER_HEIGHT;
         self.target_height = FOOTER_HEIGHT;
         self.draft_reveal_alpha = 0.0;
-        self.updating_remaining = 0.0;
         self.shimmer_pos = 0.08;
         self.current_stop_alpha = if next_phase == OverlayPhase::Recording {
             1.0
@@ -697,10 +671,7 @@ impl OverlayMotion {
         self.phase = next_phase;
         match next_phase {
             OverlayPhase::Starting => {
-                self.starting_elapsed = 0.0;
                 self.transcribing_elapsed = 0.0;
-                self.transcribing_from_starting = false;
-                self.updating_remaining = 0.0;
                 self.has_draft_well = false;
                 self.target_height = FOOTER_HEIGHT;
                 self.current_height = FOOTER_HEIGHT;
@@ -708,18 +679,13 @@ impl OverlayMotion {
             }
             OverlayPhase::Recording => {
                 self.transcribing_elapsed = 0.0;
-                self.transcribing_from_starting = false;
                 if prev_phase == OverlayPhase::Starting && reduce_motion {
                     self.current_stop_alpha = 1.0;
                 }
             }
             OverlayPhase::Transcribing => {
                 self.transcribing_elapsed = 0.0;
-                self.transcribing_from_starting = prev_phase == OverlayPhase::Starting;
-                // Immediately clear "Updating" / "Listening" so the card never lies after Stop.
-                self.updating_remaining = 0.0;
-                // Lock current draft card height calmly during the first 120 ms (zero collapse flash).
-                self.target_height = self.current_height;
+                self.retire_draft();
                 if reduce_motion {
                     self.current_stop_alpha = STOP_ALPHA_CALM;
                 }
@@ -728,17 +694,18 @@ impl OverlayMotion {
         }
     }
 
-    /// Update draft target height while `Recording`.
-    pub fn set_recording_draft(
-        &mut self,
-        has_draft: bool,
-        target_height: f64,
-        draft_changed: bool,
-    ) {
+    fn retire_draft(&mut self) {
+        self.has_draft_well = false;
+        self.draft_reveal_alpha = 0.0;
+        self.current_height = FOOTER_HEIGHT;
+        self.target_height = FOOTER_HEIGHT;
+    }
+
+    /// Update draft target height while recording.
+    pub fn set_recording_draft(&mut self, has_draft: bool, target_height: f64) {
         if !has_draft {
             self.has_draft_well = false;
             self.target_height = FOOTER_HEIGHT;
-            self.updating_remaining = 0.0;
             self.draft_reveal_alpha = 0.0;
             if self.reduce_motion {
                 self.current_height = FOOTER_HEIGHT;
@@ -748,9 +715,6 @@ impl OverlayMotion {
         let was_draft = self.has_draft_well;
         self.has_draft_well = true;
         self.target_height = target_height;
-        if draft_changed {
-            self.updating_remaining = UPDATING_HOLD_SECS;
-        }
         if !was_draft {
             self.draft_reveal_alpha = if self.reduce_motion { 1.0 } else { 0.0 };
         }
@@ -777,8 +741,7 @@ impl OverlayMotion {
         let cur_y = self.panel_y_offset();
 
         self.phase = OverlayPhase::Hidden;
-        self.updating_remaining = 0.0;
-        self.target_height = self.current_height;
+        self.retire_draft();
 
         if cur_alpha <= 0.02 {
             self.reset_hidden();
@@ -804,14 +767,11 @@ impl OverlayMotion {
         self.enter_progress = 1.0;
         self.enter_start_alpha = 1.0;
         self.enter_start_y = 0.0;
-        self.starting_elapsed = 0.0;
         self.transcribing_elapsed = 0.0;
-        self.transcribing_from_starting = false;
         self.current_height = FOOTER_HEIGHT;
         self.target_height = FOOTER_HEIGHT;
         self.has_draft_well = false;
         self.draft_reveal_alpha = 0.0;
-        self.updating_remaining = 0.0;
         self.current_stop_alpha = STOP_ALPHA_STARTING;
     }
 
@@ -837,33 +797,12 @@ impl OverlayMotion {
 
         match self.phase {
             OverlayPhase::Starting => {
-                self.starting_elapsed += dt;
                 if !self.reduce_motion {
                     self.shimmer_pos = (self.shimmer_pos + dt * 1.15) % 1.0;
                 }
             }
-            OverlayPhase::Recording => {
-                if self.updating_remaining > 0.0 {
-                    self.updating_remaining = (self.updating_remaining - dt).max(0.0);
-                }
-            }
-            OverlayPhase::Transcribing => {
-                let was_slow = self.transcribing_elapsed >= TRANSCRIBING_LABEL_DELAY_SECS;
-                self.transcribing_elapsed += dt;
-                let now_slow = self.transcribing_elapsed >= TRANSCRIBING_LABEL_DELAY_SECS;
-                if !was_slow && now_slow {
-                    // Work genuinely remains past 120 ms: smoothly collapse draft well & show "Transcribing…".
-                    self.target_height = FOOTER_HEIGHT;
-                    if self.reduce_motion {
-                        self.current_height = FOOTER_HEIGHT;
-                        self.has_draft_well = false;
-                        self.draft_reveal_alpha = 0.0;
-                    }
-                }
-                if !now_slow && self.transcribing_from_starting && !self.reduce_motion {
-                    self.shimmer_pos = (self.shimmer_pos + dt * 1.15) % 1.0;
-                }
-            }
+            OverlayPhase::Recording => {}
+            OverlayPhase::Transcribing => self.transcribing_elapsed += dt,
             OverlayPhase::Hidden => {}
         }
 
@@ -880,20 +819,8 @@ impl OverlayMotion {
             self.current_height = self.target_height;
         }
 
-        // Once slow-transcribing collapse reaches FOOTER_HEIGHT, retire draft well cleanly
-        if self.slow_transcribing_active()
-            && self.has_draft_well
-            && (self.current_height - FOOTER_HEIGHT).abs() <= 0.5
-        {
-            self.has_draft_well = false;
-            self.draft_reveal_alpha = 0.0;
-        }
-
-        // Smooth draft content fade-in on initial expansion (or fade-out on slow-transcribing collapse)
         if self.has_draft_well {
-            if self.slow_transcribing_active() {
-                self.draft_reveal_alpha = (self.draft_reveal_alpha - dt / 0.080).max(0.0);
-            } else if self.reduce_motion {
+            if self.reduce_motion {
                 self.draft_reveal_alpha = 1.0;
             } else if self.draft_reveal_alpha < 1.0 {
                 self.draft_reveal_alpha =
@@ -1074,6 +1001,12 @@ pub fn anchor_for_visible_frame(visible: NSRect) -> NSPoint {
     NSPoint::new(x, y)
 }
 
+fn countdown(elapsed: Duration) -> Option<u64> {
+    let remaining =
+        (crate::capture::MAX_RECORDING_SECONDS as u64).saturating_sub(elapsed.as_secs());
+    (remaining <= 10).then_some(remaining)
+}
+
 /// Format elapsed recording time compactly with steady tabular cadence.
 pub fn format_elapsed(elapsed: Duration) -> String {
     let total_tenths = elapsed.as_millis() / 100;
@@ -1106,20 +1039,11 @@ pub struct OverlaySnapshot {
     pub phase: OverlayPhase,
     pub status_label: &'static str,
     pub draft_text: String,
-    pub warming_up: bool,
 }
 
 impl OverlaySnapshot {
+    /// Engine readiness is independent of microphone readiness.
     pub fn from_state(activity: Activity, drafts_enabled: bool, latest_draft: &str) -> Self {
-        Self::from_state_with_warmup(activity, drafts_enabled, latest_draft, false)
-    }
-
-    pub fn from_state_with_warmup(
-        activity: Activity,
-        drafts_enabled: bool,
-        latest_draft: &str,
-        engine_warming_up: bool,
-    ) -> Self {
         match activity {
             // Show compact non-red capsule immediately while CoreAudio opens the mic (180-337 ms)
             // so short dictations and quick stops never appear invisible. Per dictation-spec.md,
@@ -1128,24 +1052,17 @@ impl OverlaySnapshot {
                 phase: OverlayPhase::Starting,
                 status_label: "Opening mic…",
                 draft_text: String::new(),
-                warming_up: engine_warming_up,
             },
             Activity::Recording => {
                 let trimmed = latest_draft.trim();
-                let warming_up = engine_warming_up && trimmed.is_empty();
                 Self {
                     phase: OverlayPhase::Recording,
-                    status_label: if warming_up {
-                        "Warming up…"
-                    } else {
-                        "Recording"
-                    },
+                    status_label: "Listening",
                     draft_text: if drafts_enabled {
                         trimmed.to_owned()
                     } else {
                         String::new()
                     },
-                    warming_up,
                 }
             }
             // Per dictation-spec.md: clear draft and show Transcribing while work remains.
@@ -1153,13 +1070,11 @@ impl OverlaySnapshot {
                 phase: OverlayPhase::Transcribing,
                 status_label: "Transcribing…",
                 draft_text: String::new(),
-                warming_up: false,
             },
             Activity::Idle | Activity::Canceling => Self {
                 phase: OverlayPhase::Hidden,
                 status_label: "",
                 draft_text: String::new(),
-                warming_up: false,
             },
         }
     }
@@ -1737,7 +1652,6 @@ struct CanvasState {
     palette: Rc<CachedPalette>,
     glow_rep: Option<Retained<NSBitmapImageRep>>,
     footer_mode: FooterVisualMode,
-    warming_up: bool,
     levels: VecDeque<f32>,
     smoothed_rms: f64,
     pulse_phase: f64,
@@ -1745,8 +1659,6 @@ struct CanvasState {
     shimmer_pos: f64,
     has_draft: bool,
     draft_reveal_alpha: f64,
-    draft_updating: bool,
-    well_header_center_y: f64,
     reduce_motion: bool,
 }
 
@@ -1764,7 +1676,6 @@ impl CanvasState {
             palette,
             glow_rep,
             footer_mode: FooterVisualMode::Hidden,
-            warming_up: false,
             levels: VecDeque::from(vec![0.0; WAVE_BARS]),
             smoothed_rms: 0.0,
             pulse_phase: 0.0,
@@ -1772,8 +1683,6 @@ impl CanvasState {
             shimmer_pos: 0.08,
             has_draft: false,
             draft_reveal_alpha: 0.0,
-            draft_updating: false,
-            well_header_center_y: 0.0,
             reduce_motion,
         }
     }
@@ -1870,7 +1779,7 @@ define_class!(
                 // Whisper-subtle bottom cobalt horizon sheen across the stationary dock (1 cached blit)
                 let glow_energy = match state.footer_mode {
                     FooterVisualMode::RecordingLive => state.smoothed_rms,
-                    FooterVisualMode::StartingShimmer | FooterVisualMode::StartingSlowLabel => 0.28,
+                    FooterVisualMode::Opening => 0.28,
                     FooterVisualMode::CalmHold => state.smoothed_rms * 0.5,
                     FooterVisualMode::SlowTranscribing => 0.45,
                     FooterVisualMode::Hidden => 0.0,
@@ -1898,17 +1807,6 @@ define_class!(
                 well_path.setLineWidth(1.0);
                 well_path.stroke();
 
-                // Animated 3×2 cobalt dot-matrix next to "Updating" in the well header
-                if state.draft_updating && state.well_header_center_y > FOOTER_HEIGHT + 4.0 {
-                    let dots_x = w - WELL_INSET - WELL_PAD_X - STATUS_UPDATING_LABEL_WIDTH - 15.0;
-                    draw_dot_matrix(
-                        palette,
-                        dots_x,
-                        state.well_header_center_y,
-                        state.dot_phase,
-                        state.reduce_motion,
-                    );
-                }
             }
             NSGraphicsContext::restoreGraphicsState_class();
 
@@ -1923,23 +1821,13 @@ define_class!(
 
             let mid_y = FOOTER_HEIGHT * 0.5;
             match state.footer_mode {
-                FooterVisualMode::StartingShimmer | FooterVisualMode::StartingSlowLabel => {
+                FooterVisualMode::Opening => {
                     // Non-red cobalt dot-matrix while CoreAudio opens (red dot strictly OFF)
                     draw_dot_matrix(palette, 15.5, mid_y, state.dot_phase, state.reduce_motion);
 
-                    let slow = state.footer_mode == FooterVisualMode::StartingSlowLabel;
-                    let left = if slow { 142.0 } else { 92.0 };
-                    let right = if state.warming_up {
-                        WARMUP_WAVE_RIGHT
-                    } else {
-                        w - 142.0
-                    };
-                    let count = match (slow, state.warming_up) {
-                        (false, false) => WAVE_BARS,
-                        (true, false) => SLOW_MIC_WAVE_BARS,
-                        (false, true) => WARMUP_WAVE_BARS,
-                        (true, true) => WARMUP_SLOW_MIC_WAVE_BARS,
-                    };
+                    let left = 142.0;
+                    let right = w - 142.0;
+                    let count = SLOW_MIC_WAVE_BARS;
                     let step = (right - left) / (count - 1) as f64;
                     let bar_w = 2.4;
                     let quiet_path = NSBezierPath::bezierPath();
@@ -2020,18 +1908,12 @@ define_class!(
                         .fill();
                     }
 
-                    // Quiet slate-to-cobalt scrolling live waveform (x = 92..322, or 92..232 while warming up),
-                    // batching adjacent bars that share the same cached color bucket.
-                    let show_warmup =
-                        state.warming_up && state.footer_mode == FooterVisualMode::RecordingLive;
+                    // Leave room for the listening indicator or countdown.
+                    let live = state.footer_mode == FooterVisualMode::RecordingLive;
                     let left = 92.0;
-                    let right = if show_warmup {
-                        WARMUP_WAVE_RIGHT
-                    } else {
-                        w - 142.0
-                    };
-                    let visible_bars = if show_warmup {
-                        WARMUP_WAVE_BARS.min(state.levels.len())
+                    let right = if live { LIVE_WAVE_RIGHT } else { w - 142.0 };
+                    let visible_bars = if live {
+                        LIVE_WAVE_BARS.min(state.levels.len())
                     } else {
                         state.levels.len()
                     };
@@ -2150,7 +2032,7 @@ pub struct OverlayController {
     draft_top_fade: Retained<DraftTopFadeView>,
     timer_label: Retained<NSTextField>,
     compact_status_label: Retained<NSTextField>,
-    warmup_label: Retained<NSTextField>,
+    listening_label: Retained<NSTextField>,
     stop_button: Retained<PillButton>,
     cancel_button: Retained<PillButton>,
     anchor: NSPoint,
@@ -2160,13 +2042,12 @@ pub struct OverlayController {
     motion: OverlayMotion,
     draft_layout: OverlayLayout,
     cached_reduce_motion: bool,
-    warming_up: bool,
-    last_warming_up: bool,
     last_panel_alpha: f64,
     last_stop_alpha: f64,
     last_tick_at: Option<Instant>,
     last_footer_mode: FooterVisualMode,
-    last_draft_updating: Option<bool>,
+    notice_until: Option<Instant>,
+    countdown: Option<u64>,
     last_elapsed_text: String,
     last: Option<OverlaySnapshot>,
     present_on_screen: bool,
@@ -2238,8 +2119,9 @@ impl OverlayController {
         draft_tag.setHidden(true);
         canvas.addSubview(&draft_tag);
 
-        // Right-aligned activity micro-status ("Updating" or "Listening · Right ⌥")
-        let draft_status = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        // Keyboard hint stays still as the draft changes.
+        let draft_status =
+            NSTextField::labelWithString(&NSString::from_str("Right ⌥ to stop"), mtm);
         draft_status.setFont(Some(&meta_font));
         draft_status.setTextColor(Some(&palette.ink_muted));
         draft_status.setAlignment(NSTextAlignment::Right);
@@ -2307,19 +2189,19 @@ impl OverlayController {
         compact_status_label.setHidden(true);
         canvas.addSubview(&compact_status_label);
 
-        let warmup_label = NSTextField::labelWithString(&NSString::from_str("Warming up…"), mtm);
-        warmup_label.setFrame(NSRect::new(
+        let listening_label = NSTextField::labelWithString(&NSString::from_str("Listening"), mtm);
+        listening_label.setFrame(NSRect::new(
             NSPoint::new(236.0, 14.0),
             NSSize::new(94.0, 17.0),
         ));
-        warmup_label.setFont(Some(&NSFont::systemFontOfSize_weight(12.0, unsafe {
+        listening_label.setFont(Some(&NSFont::systemFontOfSize_weight(12.0, unsafe {
             NSFontWeightMedium
         })));
-        warmup_label.setTextColor(Some(&palette.ink_muted));
-        warmup_label.setAlignment(NSTextAlignment::Right);
-        warmup_label.setAccessibilityLabel(Some(&NSString::from_str("Speech engine warming up")));
-        warmup_label.setHidden(true);
-        canvas.addSubview(&warmup_label);
+        listening_label.setTextColor(Some(&palette.ink_muted));
+        listening_label.setAlignment(NSTextAlignment::Right);
+
+        listening_label.setHidden(true);
+        canvas.addSubview(&listening_label);
 
         // Stationary bottom-right controls (Voice Coral full-pill Stop + circular Cancel)
         let shared_cb: Rc<dyn Fn(OverlayAction)> = Rc::new(on_action);
@@ -2359,7 +2241,7 @@ impl OverlayController {
             draft_top_fade,
             timer_label,
             compact_status_label,
-            warmup_label,
+            listening_label,
             stop_button,
             cancel_button,
             anchor,
@@ -2369,13 +2251,12 @@ impl OverlayController {
             motion: OverlayMotion::new(reduce_motion),
             draft_layout: compute_overlay_layout(false, 0.0),
             cached_reduce_motion: reduce_motion,
-            warming_up: false,
-            last_warming_up: false,
             last_panel_alpha: 1.0,
             last_stop_alpha: STOP_ALPHA_STARTING,
             last_tick_at: None,
             last_footer_mode: FooterVisualMode::Hidden,
-            last_draft_updating: None,
+            notice_until: None,
+            countdown: None,
             last_elapsed_text: String::from("0.0s"),
             last: None,
             present_on_screen,
@@ -2387,7 +2268,33 @@ impl OverlayController {
     /// - `Some(40 ms)` (25 fps) during steady active capture
     /// - `None` (0% idle CPU) once completely ordered out
     pub fn tick_interval(&self) -> Option<Duration> {
+        if let Some(until) = self.notice_until {
+            return Some(until.saturating_duration_since(Instant::now()));
+        }
         self.motion.tick_interval()
+    }
+
+    /// A bounded, click-through recovery hint. No timer runs after it expires.
+    pub fn notice(&mut self, message: &'static str) {
+        self.finish_exit();
+        self.notice_until = Some(Instant::now() + Duration::from_secs(3));
+        self.panel.setIgnoresMouseEvents(true);
+        self.compact_status_label.setFrame(NSRect::new(
+            NSPoint::new(22., 13.),
+            NSSize::new(OVERLAY_WIDTH - 44., 19.),
+        ));
+        self.compact_status_label
+            .setAlignment(NSTextAlignment::Center);
+        self.compact_status_label
+            .setTextColor(Some(&self.palette.ink_primary));
+        self.compact_status_label
+            .setStringValue(&NSString::from_str(message));
+        self.compact_status_label.setHidden(false);
+        self.canvas.setNeedsDisplay(true);
+        if self.present_on_screen {
+            self.panel.setLevel(NSPopUpMenuWindowLevel);
+            self.panel.orderFrontRegardless();
+        }
     }
 
     /// Refresh the cached macOS Reduce Motion preference (called on session start and
@@ -2414,18 +2321,21 @@ impl OverlayController {
             .as_ref()
             .map(|s| s.phase)
             .unwrap_or(OverlayPhase::Hidden);
-        let prev_draft = self
-            .last
-            .as_ref()
-            .map(|s| s.draft_text.as_str())
-            .unwrap_or("");
-        if diff.visibility_changed && next.phase != OverlayPhase::Hidden {
+        if next.phase != OverlayPhase::Hidden && self.notice_until.take().is_some() {
+            self.compact_status_label
+                .setAlignment(NSTextAlignment::Left);
+        }
+        if next.phase != OverlayPhase::Recording {
+            // Clearing the native value retires both rendered text and its AX value.
+            self.draft_text.setStringValue(&NSString::from_str(""));
+            self.draft_scroll.setHidden(true);
+        }
+        if diff.visibility_changed && next.phase != OverlayPhase::Hidden && self.present_on_screen {
             self.cached_reduce_motion = should_reduce_motion();
         }
         let reduce_motion = self.cached_reduce_motion;
 
         if next.phase == OverlayPhase::Hidden {
-            self.warming_up = false;
             // Immediately become click-through on frame 0 so the user can click through the dissolve.
             self.panel.setIgnoresMouseEvents(true);
             self.stop_button.setEnabled(false);
@@ -2485,16 +2395,12 @@ impl OverlayController {
                     self.timer_label.setStringValue(&NSString::from_str("0.0s"));
                     self.last_elapsed_text = String::from("0.0s");
                 }
-                self.update_recording_draft_content(
-                    &next.draft_text,
-                    next.draft_text != prev_draft,
-                );
+                self.update_recording_draft_content(&next.draft_text);
             } else if next.phase == OverlayPhase::Starting {
                 self.timer_label.setStringValue(&NSString::from_str("0.0s"));
                 self.last_elapsed_text = String::from("0.0s");
             }
 
-            self.warming_up = next.warming_up;
             self.sync_controls_for_mode(true);
             self.sync_draft_subviews();
             self.apply_panel_frame_and_alpha(force_reposition);
@@ -2513,6 +2419,16 @@ impl OverlayController {
     /// Never called while settled in `Hidden`.
     pub fn tick(&mut self, elapsed: Duration, rms: f32) -> bool {
         let now = Instant::now();
+        if let Some(until) = self.notice_until {
+            if now < until {
+                return false;
+            }
+            self.notice_until = None;
+            self.compact_status_label
+                .setAlignment(NSTextAlignment::Left);
+            self.finish_exit();
+            return true;
+        }
         let dt_secs = self
             .last_tick_at
             .map(|prev| now.saturating_duration_since(prev).as_secs_f64())
@@ -2533,7 +2449,6 @@ impl OverlayController {
         let prev_y = self.motion.panel_y_offset();
         let prev_reveal = self.motion.draft_reveal_alpha;
         let prev_mode = self.motion.footer_mode();
-        let prev_updating = self.motion.updating_remaining > 0.0;
 
         let finished_exit = self.motion.advance(dt_secs);
         if finished_exit {
@@ -2550,6 +2465,14 @@ impl OverlayController {
 
         match mode {
             FooterVisualMode::RecordingLive => {
+                let remaining = countdown(elapsed);
+                if self.countdown != remaining {
+                    self.countdown = remaining;
+                    let label =
+                        remaining.map_or_else(|| "Listening".to_owned(), |n| format!("{n}s left"));
+                    self.listening_label
+                        .setStringValue(&NSString::from_str(&label));
+                }
                 let text = format_elapsed(elapsed);
                 if text != self.last_elapsed_text {
                     self.timer_label.setStringValue(&NSString::from_str(&text));
@@ -2561,7 +2484,7 @@ impl OverlayController {
                 cs.dot_phase = (cs.dot_phase + dt_secs * 8.4) % std::f64::consts::TAU;
                 cs.push_level(normalize_rms_level(rms));
             }
-            FooterVisualMode::StartingShimmer | FooterVisualMode::StartingSlowLabel => {
+            FooterVisualMode::Opening => {
                 let mut cs = self.canvas.ivars().borrow_mut();
                 cs.footer_mode = mode;
                 cs.dot_phase = (cs.dot_phase + dt_secs * 9.0) % std::f64::consts::TAU;
@@ -2586,9 +2509,7 @@ impl OverlayController {
             self.set_stop_alpha_if_changed(self.motion.current_stop_alpha);
         }
 
-        let now_updating = self.motion.updating_remaining > 0.0;
-        let updating_changed = prev_updating != now_updating;
-        if mode_changed || height_changed || reveal_changed || updating_changed {
+        if mode_changed || height_changed || reveal_changed {
             self.sync_draft_subviews();
         }
         if height_changed || y_changed || alpha_changed {
@@ -2602,21 +2523,6 @@ impl OverlayController {
                 NSPoint::new(0.0, 0.0),
                 NSSize::new(self.current_width, FOOTER_HEIGHT),
             ));
-            let header_dirty = self.motion.has_draft_well
-                && self.motion.phase == OverlayPhase::Recording
-                && !self.motion.exiting
-                && (prev_updating || now_updating);
-            if header_dirty {
-                let header_y =
-                    self.current_height - WELL_INSET - WELL_TOP_PAD - DRAFT_HEADER_HEIGHT - 2.0;
-                self.canvas.setNeedsDisplayInRect(NSRect::new(
-                    NSPoint::new(WELL_INSET, header_y.max(FOOTER_HEIGHT)),
-                    NSSize::new(
-                        self.current_width - WELL_INSET * 2.0,
-                        DRAFT_HEADER_HEIGHT + 4.0,
-                    ),
-                ));
-            }
         }
         true
     }
@@ -2625,18 +2531,12 @@ impl OverlayController {
         self.motion.reset_hidden();
         self.last_tick_at = None;
         self.last_footer_mode = FooterVisualMode::Hidden;
-        self.warming_up = false;
-        self.last_warming_up = false;
-        self.last_draft_updating = None;
         self.draft_layout = compute_overlay_layout(false, 0.0);
         {
             let mut cs = self.canvas.ivars().borrow_mut();
             cs.footer_mode = FooterVisualMode::Hidden;
-            cs.warming_up = false;
             cs.has_draft = false;
             cs.draft_reveal_alpha = 0.0;
-            cs.draft_updating = false;
-            cs.well_header_center_y = 0.0;
             cs.reset_meter();
         }
         self.draft_text.setStringValue(&NSString::from_str(""));
@@ -2647,7 +2547,7 @@ impl OverlayController {
         self.draft_top_fade.setHidden(true);
         self.timer_label.setHidden(true);
         self.compact_status_label.setHidden(true);
-        self.warmup_label.setHidden(true);
+        self.listening_label.setHidden(true);
         self.stop_button.setHidden(true);
         self.stop_button.setEnabled(false);
         self.cancel_button.setHidden(true);
@@ -2674,47 +2574,29 @@ impl OverlayController {
         }
     }
 
-    fn show_warmup_for_mode(&self, mode: FooterVisualMode) -> bool {
-        self.warming_up
-            && !self.motion.exiting
-            && matches!(
-                mode,
-                FooterVisualMode::StartingShimmer
-                    | FooterVisualMode::StartingSlowLabel
-                    | FooterVisualMode::RecordingLive
-            )
-    }
-
     fn sync_controls_for_mode(&mut self, force: bool) {
         let mode = self.motion.footer_mode();
-        let show_warmup = self.show_warmup_for_mode(mode);
+
         {
             let mut cs = self.canvas.ivars().borrow_mut();
             cs.footer_mode = mode;
-            cs.warming_up = show_warmup;
             cs.shimmer_pos = self.motion.shimmer_pos;
         }
-        if !force && mode == self.last_footer_mode && show_warmup == self.last_warming_up {
+        if !force && mode == self.last_footer_mode {
             self.set_stop_alpha_if_changed(self.motion.current_stop_alpha);
             return;
         }
         self.last_footer_mode = mode;
-        self.last_warming_up = show_warmup;
-        self.warmup_label.setHidden(!show_warmup);
+        let listening = mode == FooterVisualMode::RecordingLive && !self.motion.exiting;
+        self.listening_label.setHidden(!listening);
+        if !listening && self.countdown.take().is_some() {
+            self.listening_label
+                .setStringValue(&NSString::from_str("Listening"));
+        }
         let interactive = !self.motion.exiting;
 
         match mode {
-            FooterVisualMode::StartingShimmer => {
-                self.timer_label.setHidden(false);
-                self.timer_label.setTextColor(Some(&self.palette.ink_muted));
-                self.compact_status_label.setHidden(true);
-                self.stop_button.setHidden(false);
-                self.stop_button.setEnabled(false);
-                self.set_stop_alpha_if_changed(self.motion.current_stop_alpha);
-                self.cancel_button.setHidden(false);
-                self.cancel_button.setEnabled(interactive);
-            }
-            FooterVisualMode::StartingSlowLabel => {
+            FooterVisualMode::Opening => {
                 self.timer_label.setHidden(true);
                 self.compact_status_label.setHidden(false);
                 self.compact_status_label.setFrame(NSRect::new(
@@ -2726,7 +2608,7 @@ impl OverlayController {
                 self.compact_status_label
                     .setTextColor(Some(&self.palette.ink_secondary));
                 self.stop_button.setHidden(false);
-                self.stop_button.setEnabled(false);
+                self.stop_button.setEnabled(interactive);
                 self.set_stop_alpha_if_changed(self.motion.current_stop_alpha);
                 self.cancel_button.setHidden(false);
                 self.cancel_button.setEnabled(interactive);
@@ -2779,12 +2661,11 @@ impl OverlayController {
         }
     }
 
-    fn update_recording_draft_content(&mut self, text: &str, draft_changed: bool) {
+    fn update_recording_draft_content(&mut self, text: &str) {
         if text.is_empty() {
             self.draft_text.setStringValue(&NSString::from_str(""));
             self.draft_layout = compute_overlay_layout(false, 0.0);
-            self.motion
-                .set_recording_draft(false, FOOTER_HEIGHT, draft_changed);
+            self.motion.set_recording_draft(false, FOOTER_HEIGHT);
             return;
         }
 
@@ -2804,8 +2685,7 @@ impl OverlayController {
         let measured_h = measure_wrapping_height(&self.draft_text, col_w);
         let layout = compute_overlay_layout(true, measured_h);
         self.draft_layout = layout;
-        self.motion
-            .set_recording_draft(true, layout.total_height, draft_changed);
+        self.motion.set_recording_draft(true, layout.total_height);
 
         self.draft_scroll
             .setHasVerticalScroller(layout.needs_scroll);
@@ -2844,14 +2724,11 @@ impl OverlayController {
                 let mut cs = self.canvas.ivars().borrow_mut();
                 cs.has_draft = false;
                 cs.draft_reveal_alpha = 0.0;
-                cs.draft_updating = false;
-                cs.well_header_center_y = 0.0;
             }
             self.draft_tag.setHidden(true);
             self.draft_status.setHidden(true);
             self.draft_scroll.setHidden(true);
             self.draft_top_fade.setHidden(true);
-            self.last_draft_updating = None;
             return;
         }
 
@@ -2861,20 +2738,11 @@ impl OverlayController {
         let show_header = header_y >= FOOTER_HEIGHT + 4.0;
         let show_live_status =
             show_header && self.motion.phase == OverlayPhase::Recording && !self.motion.exiting;
-        let updating = show_live_status && self.motion.updating_remaining > 0.0;
-
         {
             let mut cs = self.canvas.ivars().borrow_mut();
             cs.has_draft = true;
             cs.draft_reveal_alpha = da;
-            cs.draft_updating = updating;
-            cs.well_header_center_y = if show_header {
-                header_y + DRAFT_HEADER_HEIGHT * 0.5 + 0.5
-            } else {
-                0.0
-            };
         }
-
         self.draft_tag.setHidden(!show_header);
         if show_header {
             self.draft_tag.setAlphaValue(da);
@@ -2887,26 +2755,11 @@ impl OverlayController {
         self.draft_status.setHidden(!show_live_status);
         if show_live_status {
             self.draft_status.setAlphaValue(da);
-            let label_w = if updating {
-                STATUS_UPDATING_LABEL_WIDTH
-            } else {
-                STATUS_LISTENING_LABEL_WIDTH
-            };
-            if self.last_draft_updating != Some(updating) {
-                let label = if updating {
-                    "Updating"
-                } else {
-                    "Listening · Right ⌥"
-                };
-                self.draft_status.setStringValue(&NSString::from_str(label));
-                self.last_draft_updating = Some(updating);
-            }
+            let label_w = STATUS_LISTENING_LABEL_WIDTH;
             self.draft_status.setFrame(NSRect::new(
                 NSPoint::new(OVERLAY_WIDTH - WELL_INSET - WELL_PAD_X - label_w, header_y),
                 NSSize::new(label_w, DRAFT_HEADER_HEIGHT),
             ));
-        } else {
-            self.last_draft_updating = None;
         }
 
         let scroll_bottom = FOOTER_HEIGHT + WELL_BOTTOM_PAD;
@@ -3023,6 +2876,9 @@ pub fn render_overlay_preview_suite(
 ) -> Result<Vec<PathBuf>> {
     std::fs::create_dir_all(output_dir)?;
     let mut overlay = OverlayController::new_offscreen(mtm);
+    if std::env::var("NEMO_PREVIEW_REDUCE_MOTION").as_deref() == Ok("1") {
+        overlay.cached_reduce_motion = true;
+    }
     let mut outputs = Vec::new();
 
     // Helper to prime a realistic speech waveform envelope and let height interpolation settle.
@@ -3036,7 +2892,7 @@ pub fn render_overlay_preview_suite(
             }
         };
 
-    // 0a. Starting (< 250 ms): unified 464 pt dock with non-red cobalt shimmer & dimmed Stop
+    // Starting: show the opening label immediately and allow an early Stop.
     overlay.apply(&OverlaySnapshot::from_state(Activity::Starting, true, ""));
     for _ in 0..4 {
         let _ = overlay.tick_with_dt(0.025, Duration::ZERO, 0.0);
@@ -3045,18 +2901,7 @@ pub fn render_overlay_preview_suite(
     overlay.snapshot_png(&p0)?;
     outputs.push(p0);
 
-    // 0a-cold. Starting while cold engine is loading: calm muted "Warming up…" cue
-    overlay.apply(&OverlaySnapshot::from_state_with_warmup(
-        Activity::Starting,
-        true,
-        "",
-        true,
-    ));
-    let p0_warm = output_dir.join("00a-starting-warming-up.png");
-    overlay.snapshot_png(&p0_warm)?;
-    outputs.push(p0_warm);
-
-    // 0b. Slow mic (> 250 ms): in-place "Opening mic…" label inside the exact same 464 pt dock
+    // Slow mic: retain the same label inside the 464 pt dock.
     overlay.apply(&OverlaySnapshot::from_state(Activity::Starting, true, ""));
     for _ in 0..8 {
         let _ = overlay.tick_with_dt(0.030, Duration::ZERO, 0.0);
@@ -3072,19 +2917,7 @@ pub fn render_overlay_preview_suite(
     overlay.snapshot_png(&p1)?;
     outputs.push(p1);
 
-    // 1b. Fresh recording while cold engine is still warming up (live red mic dot + waveform + "Warming up…")
-    overlay.apply(&OverlaySnapshot::from_state_with_warmup(
-        Activity::Recording,
-        true,
-        "",
-        true,
-    ));
-    let _ = overlay.tick_with_dt(0.033, Duration::from_millis(1400), 0.042);
-    let p1_warm = output_dir.join("02a-recording-warming-up.png");
-    overlay.snapshot_png(&p1_warm)?;
-    outputs.push(p1_warm);
-
-    // 2. Single-line draft expanding smoothly upwards (active "Updating" dot-matrix)
+    // 2. Single-line draft expanding smoothly upwards
     overlay.apply(&OverlaySnapshot::from_state(
         Activity::Recording,
         true,
@@ -3095,7 +2928,7 @@ pub fn render_overlay_preview_suite(
     overlay.snapshot_png(&p2)?;
     outputs.push(p2);
 
-    // 3. Multi-line draft wrapping upwards (active "Updating" dot-matrix)
+    // 3. Multi-line draft wrapping upwards
     overlay.apply(&OverlaySnapshot::from_state(
         Activity::Recording,
         true,
@@ -3117,6 +2950,11 @@ pub fn render_overlay_preview_suite(
     overlay.snapshot_png(&p4)?;
     outputs.push(p4);
 
+    feed_wave(&mut overlay, Duration::from_secs(112), 1, 3);
+    let countdown_path = output_dir.join("05a-countdown.png");
+    overlay.snapshot_png(&countdown_path)?;
+    outputs.push(countdown_path);
+
     // 5a. Stop calm hold (< 120 ms): red dot & "Listening" off immediately, card holds steady
     overlay.apply(&OverlaySnapshot::from_state(
         Activity::Transcribing,
@@ -3135,6 +2973,11 @@ pub fn render_overlay_preview_suite(
     let p5b = output_dir.join("07-transcribing-slow.png");
     overlay.snapshot_png(&p5b)?;
     outputs.push(p5b);
+    overlay.apply(&OverlaySnapshot::from_state(Activity::Idle, true, ""));
+    overlay.notice("Copied. Press ⌘V to paste.");
+    let feedback = output_dir.join("08-recovery.png");
+    overlay.snapshot_png(&feedback)?;
+    outputs.push(feedback);
 
     Ok(outputs)
 }
@@ -3366,7 +3209,7 @@ mod tests {
         // Start: opens at 464 pt, glides up from -6 pt with alpha 0 -> 1 over 110 ms, red dot OFF.
         m.begin_visible(OverlayPhase::Starting, false, false);
         assert!(m.is_panel_visible());
-        assert_eq!(m.footer_mode(), FooterVisualMode::StartingShimmer);
+        assert_eq!(m.footer_mode(), FooterVisualMode::Opening);
         assert!(!m.red_mic_visible());
         assert_eq!(m.panel_alpha(), 0.0);
         assert_eq!(m.panel_y_offset(), ENTER_SLIDE_OFFSET);
@@ -3375,11 +3218,11 @@ mod tests {
             Some(Duration::from_millis(TICK_TRANSITION_MS))
         );
 
-        // Advance 120 ms (typical mic open time): entrance complete, still < 250 ms slow-mic label.
+        // Advance 120 ms (typical mic open time): entrance complete, still opening.
         for _ in 0..6 {
             assert!(!m.advance(0.020));
         }
-        assert_eq!(m.footer_mode(), FooterVisualMode::StartingShimmer);
+        assert_eq!(m.footer_mode(), FooterVisualMode::Opening);
         assert!(!m.red_mic_visible());
         assert!((m.panel_alpha() - 1.0).abs() < 1e-6);
         assert!(m.panel_y_offset().abs() < 1e-6);
@@ -3390,10 +3233,9 @@ mod tests {
         assert!(m.red_mic_visible());
 
         // Draft arrives -> height eases smoothly upward instead of snapping in 1 frame.
-        m.set_recording_draft(true, 115.0, true);
+        m.set_recording_draft(true, 115.0);
         assert_eq!(m.current_height, FOOTER_HEIGHT);
         assert_eq!(m.target_height, 115.0);
-        assert!(m.updating_remaining > 1.0);
         assert!(!m.advance(0.020));
         assert!(m.current_height > FOOTER_HEIGHT + 10.0);
         assert!(m.current_height < 115.0);
@@ -3403,15 +3245,15 @@ mod tests {
         assert_eq!(m.current_height, 115.0);
         assert!((m.draft_reveal_alpha - 1.0).abs() < 1e-6);
 
-        // Stop -> fast 25 ms Transcribing: red dot OFF immediately, card holds calm (no Transcribing flash).
+        // Stop -> fast 25 ms Transcribing: red dot OFF immediately, draft clears (no Transcribing flash).
         m.transition_visible_phase(OverlayPhase::Recording, OverlayPhase::Transcribing, false);
         assert!(!m.red_mic_visible());
+        assert!(!m.has_draft_well);
         assert_eq!(m.footer_mode(), FooterVisualMode::CalmHold);
-        assert_eq!(m.updating_remaining, 0.0);
-        assert_eq!(m.target_height, 115.0);
+        assert_eq!(m.target_height, FOOTER_HEIGHT);
         assert!(!m.advance(0.025));
         assert_eq!(m.footer_mode(), FooterVisualMode::CalmHold);
-        assert_eq!(m.current_height, 115.0);
+        assert_eq!(m.current_height, FOOTER_HEIGHT);
 
         // Paste dispatched at +25 ms -> Hidden triggers 120 ms Clean Dissolve (alpha 1->0, -4 pt settle).
         assert!(m.begin_exit(false));
@@ -3443,12 +3285,12 @@ mod tests {
         for _ in 0..10 {
             assert!(!m.advance(0.030));
         }
-        assert_eq!(m.footer_mode(), FooterVisualMode::StartingSlowLabel);
+        assert_eq!(m.footer_mode(), FooterVisualMode::Opening);
         assert!(!m.red_mic_visible());
 
         // Move to Recording with draft, settle height, then Stop and wait >= 120 ms.
         m.transition_visible_phase(OverlayPhase::Starting, OverlayPhase::Recording, false);
-        m.set_recording_draft(true, 115.0, true);
+        m.set_recording_draft(true, 115.0);
         for _ in 0..20 {
             assert!(!m.advance(0.025));
         }
@@ -3459,7 +3301,7 @@ mod tests {
         for _ in 0..5 {
             assert!(!m.advance(0.030));
         }
-        // Past 120 ms: switches to SlowTranscribing and smoothly collapses draft back to FOOTER_HEIGHT.
+        // Past 120 ms: show progress with the draft already retired.
         assert_eq!(m.footer_mode(), FooterVisualMode::SlowTranscribing);
         assert_eq!(m.target_height, FOOTER_HEIGHT);
         for _ in 0..20 {
@@ -3477,7 +3319,7 @@ mod tests {
             m.advance(0.020);
         }
         m.transition_visible_phase(OverlayPhase::Starting, OverlayPhase::Recording, false);
-        m.set_recording_draft(true, 115.0, true);
+        m.set_recording_draft(true, 115.0);
         for _ in 0..20 {
             m.advance(0.020);
         }
@@ -3503,7 +3345,7 @@ mod tests {
         assert_eq!(rm.panel_y_offset(), 0.0);
         assert!(rm.panel_alpha() > 0.5);
         rm.transition_visible_phase(OverlayPhase::Starting, OverlayPhase::Recording, true);
-        rm.set_recording_draft(true, 115.0, true);
+        rm.set_recording_draft(true, 115.0);
         assert_eq!(rm.current_height, 115.0);
         assert!(rm.begin_exit(true));
         rm.advance(0.060);
@@ -3554,6 +3396,9 @@ mod tests {
 
     #[test]
     fn elapsed_formatting_and_rms_normalization_are_well_behaved() {
+        assert_eq!(countdown(Duration::from_millis(109999)), None);
+        assert_eq!(countdown(Duration::from_secs(110)), Some(10));
+        assert_eq!(countdown(Duration::from_millis(119999)), Some(1));
         assert_eq!(format_elapsed(Duration::from_millis(0)), "0.0s");
         assert_eq!(format_elapsed(Duration::from_millis(7840)), "7.8s");
         assert_eq!(format_elapsed(Duration::from_secs(64)), "1:04");
@@ -3707,54 +3552,12 @@ mod tests {
     }
 
     #[test]
-    fn overlay_snapshot_warming_up_clears_on_model_loaded_or_first_draft() {
-        // Cold engine in Starting & Recording shows warming_up cue.
-        let cold_start =
-            OverlaySnapshot::from_state_with_warmup(Activity::Starting, true, "", true);
-        assert!(cold_start.warming_up);
-        assert_eq!(cold_start.phase, OverlayPhase::Starting);
-
-        let cold_rec = OverlaySnapshot::from_state_with_warmup(Activity::Recording, true, "", true);
-        assert!(cold_rec.warming_up);
-        assert_eq!(cold_rec.status_label, "Warming up…");
-        assert_eq!(cold_rec.display_text(), "Warming up…");
-
-        // ModelLoaded arrives while still recording with no draft -> clears warming_up with repaint.
-        let warm_rec =
-            OverlaySnapshot::from_state_with_warmup(Activity::Recording, true, "", false);
-        assert!(!warm_rec.warming_up);
-        assert_eq!(warm_rec.status_label, "Recording");
-        let diff_loaded = OverlayDiff::compute(Some(&cold_rec), &warm_rec);
-        assert!(!diff_loaded.visibility_changed);
-        assert!(diff_loaded.content_changed);
-        assert!(diff_loaded.needs_repaint());
-
-        // First non-empty draft clears warming_up immediately even if engine flag hasn't flipped yet.
-        let first_draft =
-            OverlaySnapshot::from_state_with_warmup(Activity::Recording, true, "Hello world", true);
-        assert!(!first_draft.warming_up);
-        assert_eq!(first_draft.draft_text, "Hello world");
-        assert_eq!(first_draft.status_label, "Recording");
-        assert!(OverlayDiff::compute(Some(&cold_rec), &first_draft).content_changed);
-
-        // Even with drafts hidden, a non-empty draft clears warming_up.
-        let hidden_draft = OverlaySnapshot::from_state_with_warmup(
-            Activity::Recording,
-            false,
-            "Hello world",
-            true,
-        );
-        assert!(!hidden_draft.warming_up);
-        assert_eq!(hidden_draft.draft_text, "");
-
-        // Transcribing and Idle never show warming_up.
-        assert!(
-            !OverlaySnapshot::from_state_with_warmup(Activity::Transcribing, true, "", true)
-                .warming_up
-        );
-        assert!(
-            !OverlaySnapshot::from_state_with_warmup(Activity::Idle, true, "", true).warming_up
-        );
+    fn hidden_draft_updates_do_not_repaint_the_listening_indicator() {
+        let listening = OverlaySnapshot::from_state(Activity::Recording, false, "");
+        let hidden = OverlaySnapshot::from_state(Activity::Recording, false, "Draft");
+        assert_eq!(listening.display_text(), "Listening");
+        assert_eq!(hidden.draft_text, "");
+        assert!(!OverlayDiff::compute(Some(&listening), &hidden).needs_repaint());
     }
 
     #[test]
@@ -3766,7 +3569,7 @@ mod tests {
         for _ in 0..8 {
             m.advance(0.020);
         }
-        m.set_recording_draft(true, 115.0, true);
+        m.set_recording_draft(true, 115.0);
         assert_eq!(m.draft_reveal_alpha, 0.0);
 
         // Halfway (30 ms): smoothly fading in at 0.5.
@@ -3780,7 +3583,7 @@ mod tests {
         // Reduce Motion snaps immediately to 1.0 on frame 0.
         let mut rm = OverlayMotion::new(true);
         rm.begin_visible(OverlayPhase::Recording, false, true);
-        rm.set_recording_draft(true, 115.0, true);
+        rm.set_recording_draft(true, 115.0);
         assert_eq!(rm.draft_reveal_alpha, 1.0);
     }
 }

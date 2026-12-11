@@ -1,5 +1,6 @@
 """CPU-only unit & mock-CLI tests for scripts/benchmark-replay.py (zero GPU inference)."""
 
+import array
 import importlib.util
 import json
 import os
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import wave
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -82,6 +84,61 @@ for i, f in enumerate(files):
 
 
 class TestBenchmarkReplay(unittest.TestCase):
+    def test_expired_visit_retires_group_even_if_cli_exits_on_interrupt(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(br, "make_soc_meter", return_value=None),
+            mock.patch.object(br, "MemoryWatch"),
+            mock.patch.object(br.subprocess, "Popen") as launch,
+            mock.patch.object(br, "signal_group") as signal_group,
+        ):
+            proc = launch.return_value
+            proc.poll.return_value = None
+            with self.assertRaises(subprocess.TimeoutExpired):
+                br._run_streaming_arm_process(
+                    "slow", ["fake"], cwd=None, env=None, stderr_path=Path(tmp) / "err",
+                    expected_lines=1, timeout=0, privacy_hash_only=True,
+                )
+            self.assertTrue(launch.call_args.kwargs["start_new_session"])
+            self.assertEqual(signal_group.call_args_list, [
+                mock.call(proc.pid, br.signal.SIGINT), mock.call(proc.pid, br.signal.SIGKILL),
+            ])
+
+    def test_pacing_arguments_are_forwarded_and_default_periods_preserved(self):
+        case = br.BenchCase(Path("clip.wav"), "example")
+        for keep_period in (False, True):
+            with mock.patch.object(br, "_run_streaming_arm_process", side_effect=TimeoutError) as run:
+                with self.assertRaises(TimeoutError):
+                    br.run_replay_arm(
+                        "test", Path("replay"), Path("model"), Path("work"), case, [case], 1,
+                        capture_frames=512, callback_jitter_ms=2, drafts=True, remove_trailing_period=not keep_period,
+                    )
+                argv = run.call_args.args[1]
+                self.assertEqual("--keep-period" in argv, keep_period)
+                self.assertIn("--drafts", argv)
+                self.assertEqual(argv[argv.index("--capture-frames") + 1], "512")
+                self.assertEqual(argv[argv.index("--callback-jitter-ms") + 1], "2")
+
+    def test_duration_bands_use_audio_after_trimming_with_inclusive_boundaries(self):
+        rows = [
+            {"clip": str(i), "audio_seconds": seconds, "stop_to_text_ms": 49 + i}
+            for i, seconds in enumerate((4.99999, 5, 10, 15, 15.00001))
+        ]
+        by_duration = br.summarize_arm("test", None, rows)["by_duration"]
+        self.assertEqual(by_duration["5_to_15s"]["stop_to_text_ms"]["n"], 3)
+        self.assertEqual(by_duration["5_to_15s"]["over_50_ms"], 2)
+        self.assertEqual(by_duration["5_to_under_10s"]["unique_clips"], 1)
+        self.assertEqual(by_duration["10_to_15s"]["unique_clips"], 2)
+
+    def test_profile_fields_are_allowlisted_and_keep_the_session_id(self):
+        event = {
+            "event": "cohere_stop_profile", "session_id": 3, "preview_at_stop": "preempt",
+            "active_samples": 8000, "text": "private", "path": "/private/recording.wav",
+            "draft_tokens": "private",
+        }
+        stderr = "skip me\ncohere_stop_profile malformed\n" + json.dumps(event)
+        self.assertEqual(br.replay_profiles(stderr), {3: {"preview_at_stop": "preempt", "active_samples": 8000}})
+
     def test_select_librispeech_150_synthetic_rules(self):
         split_records = {}
         for split in ("dev-clean", "dev-other"):
@@ -108,6 +165,16 @@ class TestBenchmarkReplay(unittest.TestCase):
         picked2 = br.select_librispeech_150_rows(split_records, excluded, per_split=75)
         self.assertEqual([r["id"] for r in picked], [r["id"] for r in picked2])
 
+    def test_targeted_public_clips_preserve_order_and_fail_on_unknown_inputs(self):
+        clips = [{"id": str(i), "suite": "typical" if i < 3 else "long"} for i in range(4)]
+        self.assertEqual(br.select_workload_clips(clips, "typical", clip_ids=["2", "0"]),
+                         [clips[0], clips[2]])
+        for ids in (["missing"], ["2", "2"], ["3"]):
+            with self.assertRaises(ValueError):
+                br.select_workload_clips(clips, "typical", clip_ids=ids)
+        with self.assertRaises(ValueError):
+            br.select_workload_clips(clips, limit=2, clip_ids=["1"])
+
     def test_abba_split_balance(self):
         cases = []
         for i in range(75):
@@ -122,6 +189,32 @@ class TestBenchmarkReplay(unittest.TestCase):
         self.assertEqual(sum(c.split == "dev-other" for c in b1), 38)
         self.assertEqual({c.path.name for c in b0} | {c.path.name for c in b1}, {c.path.name for c in cases})
         self.assertTrue({c.path.name for c in b0}.isdisjoint({c.path.name for c in b1}))
+
+    def test_paced_subset_repeats_same_balanced_clips_and_ending_offsets(self):
+        rows = [
+            {"id": f"{split}-{idx}", "split": split, "seconds": seconds}
+            for split in ("dev-clean", "dev-other")
+            for idx, seconds in enumerate((6, 8, 9, 10.6, 12, 13.5))
+        ]
+        subset = br.select_paced_librispeech_rows(rows)
+        self.assertEqual(subset, br.select_paced_librispeech_rows(rows))
+        self.assertEqual(len(subset), len(br.PACED_ENDINGS_MS))
+        self.assertEqual([row["split"] for row in subset], ["dev-clean", "dev-other"] * 4)
+        self.assertEqual(sum(row["seconds"] >= 10 for row in subset), 4)
+        self.assertEqual((min(br.PACED_ENDINGS_MS), max(br.PACED_ENDINGS_MS)), (0, 50))
+        pcm = array.array("h", [0, -260] + [0] * 57).tobytes()
+        for offset in br.PACED_ENDINGS_MS:
+            self.assertEqual(br.with_ending_offset(pcm, offset), pcm[:4] + bytes(96 * offset))
+
+    def test_unpaced_conflicts_are_rejected_before_any_replay(self):
+        for option in (["--suite", "librispeech-paced"], ["--capture-frames", "512"],
+                       ["--callback-jitter-ms", "2"], ["--drafts"]):
+            proc = subprocess.run(
+                [sys.executable, "-B", str(BENCHMARK_SCRIPT), "--unpaced", *option, "--output", "unused.json"],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("require paced replay", proc.stderr)
 
     def test_paired_bootstrap_ci_consistency(self):
         base_rows, cand_rows = [], []
@@ -242,6 +335,9 @@ class TestBenchmarkReplay(unittest.TestCase):
             self.assertTrue(data["retained_dir_redacted"])
             self.assertEqual(data["comparison"]["paired_observations"], 4)
             self.assertEqual(data["comparison"]["unique_clips"], 2)
+            self.assertEqual(data["baseline"]["requests"], 4)
+            self.assertEqual(data["baseline"]["unique_clips"], 2)
+            self.assertEqual(data["baseline"]["over_50_ms"], 0)
             self.assertEqual(data["comparison"]["exact_text_matches"], 4)
             self.assertEqual(data["comparison"]["exact_formatted_matches"], 4)
             self.assertIsNone(data["baseline"]["errors"])
@@ -280,6 +376,11 @@ class TestBenchmarkReplay(unittest.TestCase):
                     "48365bd",
                     "--suite",
                     "quick",
+                    "--capture-frames",
+                    "512",
+                    "--callback-jitter-ms",
+                    "2",
+                    "--drafts",
                     "--order",
                     "abba",
                     "--bootstrap-iters",
@@ -294,6 +395,10 @@ class TestBenchmarkReplay(unittest.TestCase):
             )
             data = json.loads(out_json.read_text(encoding="utf-8"))
             self.assertTrue(data["complete"])
+            self.assertEqual(data["capture_frames_at_48khz"], 512)
+            self.assertEqual(data["callback_jitter_ms"], 2)
+            self.assertTrue(data["drafts"])
+            self.assertEqual(data["measurement"], "stop_to_formatted")
             self.assertEqual(len(data["baseline"]["rows"]), 5)
             self.assertEqual(len(data["candidate"]["rows"]), 5)
             self.assertEqual(len(data["schedule"]), 2)
@@ -352,6 +457,10 @@ class TestBenchmarkReplay(unittest.TestCase):
             self.assertEqual([c.split for c in c150], ["dev-clean", "dev-other"])
             for c in c150:
                 self.assertTrue(5.0 <= c.audio_seconds <= 15.0)
+            paced = br.make_librispeech_150_suite(folder, src, paced_panel=True)
+            self.assertEqual(tuple(c.ending_offset_ms for c in paced), br.PACED_ENDINGS_MS)
+            self.assertTrue(all(5 <= c.audio_seconds <= 15 for c in paced))
+            self.assertEqual(sum(c.audio_seconds >= 10 for c in paced), 4)
             clong = br.make_librispeech_long_suite(folder, src, limit=2)
             self.assertEqual(len(clong), 2)
             self.assertEqual([c.split for c in clong], ["dev-clean", "dev-other"])

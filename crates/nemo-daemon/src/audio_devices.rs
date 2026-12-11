@@ -6,6 +6,7 @@
 
 use anyhow::{Context, Result, ensure};
 use block2::{DynBlock, RcBlock};
+use cpal::traits::{DeviceTrait, HostTrait};
 use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2_core_audio::{
     AudioObjectAddPropertyListenerBlock, AudioObjectGetPropertyData,
@@ -22,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     mem::size_of,
     ptr::NonNull,
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -30,11 +31,16 @@ const SYSTEM: AudioObjectID = kAudioObjectSystemObject as AudioObjectID;
 /// TTL for cached CoreAudio HAL input enumeration (invalidated immediately by `DeviceChangeListener`).
 const INPUTS_CACHE_TTL: Duration = Duration::from_secs(60);
 
-static INPUTS_CACHE: OnceLock<Mutex<Option<(Instant, Inputs)>>> = OnceLock::new();
-
-fn inputs_cache() -> &'static Mutex<Option<(Instant, Inputs)>> {
-    INPUTS_CACHE.get_or_init(|| Mutex::new(None))
+// The public microphone ID is stable across reconnects. A HAL object ID is only
+// a hint for avoiding a second device scan and can be reassigned by CoreAudio.
+struct InputSnapshot {
+    captured_at: Instant,
+    inputs: Inputs,
+    hal_ids: Vec<AudioObjectID>,
+    default_id: AudioObjectID,
 }
+
+static INPUTS_CACHE: Mutex<Option<Arc<InputSnapshot>>> = Mutex::new(None);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Microphone {
@@ -48,10 +54,18 @@ pub struct Inputs {
     pub default: Option<Microphone>,
 }
 
-impl Inputs {
-    /// Enumerate available input microphones directly via CoreAudio HAL metadata
-    /// without instantiating an audio unit or opening any stream.
-    pub fn current() -> Result<Self> {
+fn default_input_id() -> Result<AudioObjectID> {
+    read_scalar(
+        SYSTEM,
+        &address(
+            kAudioHardwarePropertyDefaultInputDevice,
+            kAudioObjectPropertyScopeGlobal,
+        ),
+    )
+}
+
+impl InputSnapshot {
+    fn query() -> Result<Arc<Self>> {
         let property = address(
             kAudioHardwarePropertyDevices,
             kAudioObjectPropertyScopeGlobal,
@@ -61,16 +75,10 @@ impl Inputs {
         let bytes = read_property(SYSTEM, &property, &mut ids)?;
         ids.truncate(bytes as usize / size_of::<AudioObjectID>());
 
-        let default_id = read_scalar(
-            SYSTEM,
-            &address(
-                kAudioHardwarePropertyDefaultInputDevice,
-                kAudioObjectPropertyScopeGlobal,
-            ),
-        )
-        .unwrap_or(kAudioObjectUnknown);
+        let default_id = default_input_id().unwrap_or(kAudioObjectUnknown);
 
         let mut inputs = Inputs::default();
+        let mut hal_ids = Vec::new();
         for id in ids {
             if !is_microphone(id).unwrap_or(false) {
                 continue;
@@ -82,29 +90,95 @@ impl Inputs {
                 inputs.default = Some(device.clone());
             }
             inputs.devices.push(device);
+            hal_ids.push(id);
         }
-        if let Ok(mut guard) = inputs_cache().lock() {
-            *guard = Some((Instant::now(), inputs.clone()));
+        let snapshot = Arc::new(Self {
+            captured_at: Instant::now(),
+            inputs,
+            hal_ids,
+            default_id,
+        });
+        if let Ok(mut guard) = INPUTS_CACHE.lock() {
+            *guard = Some(Arc::clone(&snapshot));
         }
-        Ok(inputs)
+        Ok(snapshot)
     }
 
-    /// Return the recently observed CoreAudio HAL input list without issuing synchronous
-    /// HAL property IPC on every dictation Start. Refreshes automatically when empty,
-    /// expired, or invalidated by [`DeviceChangeListener`] / [`Self::invalidate_cache`].
-    pub fn cached_or_current() -> Result<Self> {
-        if let Ok(guard) = inputs_cache().lock()
-            && let Some((captured_at, cached)) = guard.as_ref()
-            && captured_at.elapsed() < INPUTS_CACHE_TTL
-        {
-            return Ok(cached.clone());
+    fn cached() -> Option<Arc<Self>> {
+        let guard = INPUTS_CACHE.lock().ok()?;
+        guard
+            .as_ref()
+            .filter(|entry| entry.captured_at.elapsed() < INPUTS_CACHE_TTL)
+            .cloned()
+    }
+
+    fn resolve(
+        &self,
+        selected: Option<&Microphone>,
+        default_id: AudioObjectID,
+        cached: bool,
+    ) -> Option<(&Microphone, AudioObjectID)> {
+        let mic = self.inputs.resolve(selected)?;
+        // The listener runs asynchronously. A default switch may have beaten
+        // its notification. A missing selection may also have reconnected.
+        // Only fall back to a different microphone after fresh enumeration.
+        if cached && selected.map_or(self.default_id != default_id, |sel| sel.id != mic.id) {
+            return None;
         }
-        Self::current()
+        let index = self
+            .inputs
+            .devices
+            .iter()
+            .position(|item| item.id == mic.id)?;
+        Some((mic, self.hal_ids[index]))
+    }
+}
+
+impl Inputs {
+    /// Enumerate available input microphones directly via CoreAudio HAL metadata
+    /// without instantiating an audio unit or opening any stream.
+    pub fn current() -> Result<Self> {
+        Ok(InputSnapshot::query()?.inputs.clone())
+    }
+
+    pub fn cached_or_current() -> Result<Self> {
+        match InputSnapshot::cached() {
+            Some(snapshot) => Ok(snapshot.inputs.clone()),
+            None => Self::current(),
+        }
+    }
+
+    /// Resolve the device on the capture worker. Never cache the stream format
+    /// or AudioUnit. Validate the HAL object against its persistent UID and
+    /// input/tap status before letting CPAL use it, even after a cache hit.
+    pub(crate) fn capture_device(
+        selected: Option<&Microphone>,
+        refresh: bool,
+    ) -> Result<(Microphone, cpal::Device, bool)> {
+        let (snapshot, cached) = match InputSnapshot::cached().filter(|_| !refresh) {
+            Some(snapshot) => (snapshot, true),
+            None => (InputSnapshot::query()?, false),
+        };
+        let default_id = if cached && selected.is_none() {
+            default_input_id()?
+        } else {
+            snapshot.default_id
+        };
+        let (mic, id) = snapshot
+            .resolve(selected, default_id, cached)
+            .context("No microphone available. Connect an input device")?;
+        type CoreAudioDevice = <cpal::platform::CoreAudioHost as HostTrait>::Device;
+        let device: cpal::Device = CoreAudioDevice::new(id).into();
+        ensure!(
+            device.id()?.to_string() == mic.id && is_microphone(id)?,
+            "Microphone changed before recording started"
+        );
+        Ok((mic.clone(), device, cached))
     }
 
     /// Invalidate the cached CoreAudio HAL input list so the next lookup queries live HAL state.
     pub fn invalidate_cache() {
-        if let Ok(mut guard) = inputs_cache().lock() {
+        if let Ok(mut guard) = INPUTS_CACHE.lock() {
             *guard = None;
         }
     }
@@ -320,6 +394,43 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn cached_hal_id_requires_current_default_or_matching_explicit_microphone() {
+        let builtin = Microphone {
+            id: "coreaudio:builtin".into(),
+            name: "Mic".into(),
+        };
+        let usb = Microphone {
+            id: "coreaudio:usb".into(),
+            name: "Mic".into(),
+        };
+        let snapshot = InputSnapshot {
+            captured_at: Instant::now(),
+            inputs: Inputs {
+                devices: vec![builtin.clone(), usb.clone()],
+                default: Some(builtin.clone()),
+            },
+            hal_ids: vec![10, 11],
+            default_id: 10,
+        };
+        assert_eq!(snapshot.resolve(None, 10, true), Some((&builtin, 10)));
+        assert_eq!(snapshot.resolve(None, 11, true), None);
+        assert_eq!(snapshot.resolve(Some(&usb), 10, true), Some((&usb, 11)));
+        assert_eq!(
+            snapshot.resolve(Some(&builtin), 11, true),
+            Some((&builtin, 10))
+        );
+        let missing = Microphone {
+            id: "coreaudio:gone".into(),
+            name: "Mic".into(),
+        };
+        assert_eq!(snapshot.resolve(Some(&missing), 10, true), None);
+        assert_eq!(
+            snapshot.resolve(Some(&missing), 10, false),
+            Some((&builtin, 10))
+        );
+    }
 
     #[test]
     fn hal_metadata_uses_cpal_device_ids_without_opening_streams() {

@@ -3,6 +3,7 @@
 
 use crate::{engine::Engine, format::format_transcript};
 use anyhow::Result;
+use clap::{Args, ValueEnum};
 use nemo_audio::{SILENCE_FLOOR, resample::StreamingResampler, wav::read_mono_pcm16};
 use nemo_protocol::{Crc32, FinalMetrics};
 use serde::Serialize;
@@ -11,6 +12,50 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CaptureFrames {
+    #[value(name = "480")]
+    TenMs,
+    #[value(name = "512")]
+    Device,
+}
+
+#[derive(Debug, Clone, Copy, Args)]
+pub struct Pacing {
+    /// Frames per callback at 48 kHz. The default is the original 10 ms schedule.
+    #[arg(long, value_enum, default_value = "480")]
+    capture_frames: CaptureFrames,
+    /// Maximum deterministic callback delay. Stop stays at the exact audio boundary.
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=4))]
+    callback_jitter_ms: u8,
+}
+
+impl Pacing {
+    pub fn is_default(self) -> bool {
+        matches!(self.capture_frames, CaptureFrames::TenMs) && self.callback_jitter_ms == 0
+    }
+
+    fn tick_frames(self, sample_rate: u32) -> Result<usize> {
+        match self.capture_frames {
+            CaptureFrames::TenMs => Ok((sample_rate as usize / 100).max(1)),
+            CaptureFrames::Device if sample_rate == 48_000 => Ok(512),
+            CaptureFrames::Device => anyhow::bail!("512-frame replay requires 48 kHz PCM"),
+        }
+    }
+
+    fn arrival(self, tick: usize, end: usize, sample_rate: u32, stop: Duration) -> Duration {
+        let nominal = Duration::from_secs_f64(end as f64 / f64::from(sample_rate));
+        if self.callback_jitter_ms == 0 {
+            return nominal;
+        }
+        // Index-based jitter keeps both arms in sync, without accumulating drift.
+        // The last partial callback may coincide with Stop but never arrives later.
+        let phase = (tick as u64 + 1).wrapping_mul(2_654_435_761) & 0xffff;
+        let delay_us = phase * u64::from(self.callback_jitter_ms) * 1000 / 0xffff;
+        (nominal + Duration::from_micros(delay_us)).min(stop)
+    }
+}
 
 #[derive(Debug, Serialize)]
 pub struct ReplayReport {
@@ -35,6 +80,7 @@ pub fn transcribe_replay(
     remove_trailing_period: bool,
     want_draft: bool,
     clean_mode: bool,
+    pacing: Pacing,
 ) -> Result<ReplayReport> {
     let (pcm, sample_rate) = read_mono_pcm16(path)?;
     let audio_seconds = pcm.len() as f64 / f64::from(sample_rate);
@@ -49,16 +95,17 @@ pub fn transcribe_replay(
     let mut full_16k: Vec<f32> = Vec::with_capacity(expected_16k);
     let mut crc = Crc32::new();
 
-    // Match v1's exact 10 ms capture pacing and 50 ms streaming cadence.
-    let tick_frames = (sample_rate as usize / 100).max(1);
+    let tick_frames = pacing.tick_frames(sample_rate)?;
+    let recording_duration = Duration::from_secs_f64(audio_seconds);
     let stream_stride_16k = 800usize; // 50 ms @ 16 kHz
     let mut sent_offset: usize = 0;
     let mut end: usize = 0;
     let started = Instant::now();
 
-    for chunk in pcm.chunks(tick_frames) {
+    for (tick, chunk) in pcm.chunks(tick_frames).enumerate() {
         end += chunk.len();
-        let deadline = started + Duration::from_secs_f64(end as f64 / f64::from(sample_rate));
+        let arrival = pacing.arrival(tick, end, sample_rate, recording_duration);
+        let deadline = started + arrival;
         if let Some(wait) = deadline.checked_duration_since(Instant::now()) {
             thread::sleep(wait);
         }
@@ -69,7 +116,9 @@ pub fn transcribe_replay(
         }
 
         // Stream 50 ms deltas while recording is open (strictly before Stop boundary).
-        if end < pcm.len() && full_16k.len().saturating_sub(sent_offset) >= stream_stride_16k {
+        if arrival < recording_duration
+            && full_16k.len().saturating_sub(sent_offset) >= stream_stride_16k
+        {
             let delta = &full_16k[sent_offset..];
             engine.send_chunk(
                 session_id,
@@ -184,4 +233,37 @@ pub fn transcribe_whole_file(
         last_draft: reply.last_draft,
         metrics: reply.metrics,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn callback_delays_are_reproducible_and_keep_the_same_stop() {
+        let total = 48_001;
+        let stop = Duration::from_secs_f64(total as f64 / 48_000.0);
+        for (frames, expected) in [(CaptureFrames::TenMs, 480), (CaptureFrames::Device, 512)] {
+            let pacing = Pacing {
+                capture_frames: frames,
+                callback_jitter_ms: 4,
+            };
+            let tick_frames = pacing.tick_frames(48_000).unwrap();
+            assert_eq!(tick_frames, expected);
+            let mut previous = Duration::ZERO;
+            for (tick, start) in (0..total).step_by(tick_frames).enumerate() {
+                let end = (start + tick_frames).min(total);
+                let nominal = Duration::from_secs_f64(end as f64 / 48_000.0);
+                let arrival = pacing.arrival(tick, end, 48_000, stop);
+                assert_eq!(arrival, pacing.arrival(tick, end, 48_000, stop));
+                assert!(arrival >= previous && arrival >= nominal);
+                assert!(arrival <= nominal + Duration::from_millis(4));
+                if tick == 0 {
+                    assert!(arrival > nominal);
+                }
+                previous = arrival;
+            }
+            assert_eq!(previous, stop);
+        }
+    }
 }

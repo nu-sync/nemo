@@ -1,61 +1,58 @@
-# Performance mapping
+# Where dictation spends time
 
-The [dictation spec](dictation-spec.md) describes what someone should experience.
-Use this map to find where Nemo Fast can improve that experience. The Rust app
-owns recording and delivery. The local Python and MLX engine uses the time while
-you speak to reduce the work left at Stop.
+The [dictation spec](dictation-spec.md) defines what the person speaking should
+experience. Follow one session through the Rust daemon and Cohere Transcribe 2
+to locate a delay. Load, capture, draft work and sound playback overlap.
 
 ```mermaid
 flowchart TD
-    A[Microphone] --> B[Keep the complete recording]
-    A --> C[Stream new audio to Nemo Fast]
-    C --> D[Update reusable work]
-    D -. Optional draft .-> E[Recording panel]
-    B -->|Stop| F[Resolve the final transcript]
-    D -->|Reuse what still holds| F
-    F --> G[Format and copy]
-    G -->|Automatic paste enabled| H[Send paste to the focused app]
+    A[Start] --> B[Open input on audio worker]
+    A --> C[Prepare model on engine worker]
+    B --> D[First samples accepted]
+    D --> E[Listening and Start cue]
+    D --> F[Keep audio and stream chunks]
+    C --> G[Compute a provisional draft]
+    F --> G
+    H[Stop] --> I[Freeze capture and retire draft]
+    I --> J[Drain and send StopTail]
+    F --> J
+    I --> K[Capture destination]
+    G --> L[Resolve final text]
+    J --> L
+    L --> M[Format and copy]
+    K --> N{Same destination?}
+    M --> N
+    N -->|Eligible| O[Dispatch one paste]
+    N -->|Changed| P[Offer manual paste]
+    O --> Q[Optional Return after confirmed insertion]
+    J --> R[Close stream]
+    R --> S[Ready for the next session]
+    Q --> S
+    P --> S
 ```
 
-The two paths meet at Stop. If a preview falls behind, Nemo still has the
-audio. If the draft looks finished, Nemo still needs to account for the last
-sound and any earlier words that new context could change.
+## Follow the clock
 
-## Where to look
-
-| What the person needs | Which parts of Nemo are responsible |
+| Interval | Implementation and observable boundary |
 | --- | --- |
-| Know when to speak and keep the first word | The [shortcut](../src/shortcut.rs) reaches the [app event loop](../src/main.rs). [Audio capture](../src/audio.rs) opens the microphone while the [backend](../src/backend.rs) can prepare the model independently. |
-| Pause, resume, or hide the draft | The [audio stream](../src/backend/stream.rs) feeds the [live engine](../scripts/nemo_fast/live.py), which schedules work as speech arrives. The [panel](../src/indicator.rs) controls what the person sees. |
-| Stop on the last word | The app ends capture and submits the complete recording. The live engine coordinates Stop with any running preview. The [rolling runtime](../scripts/nemo_fast/rolling.py) decides what to reuse, check, correct or recompute. |
-| Keep writing in the same document | [Output](../src/output.rs) formats the final text, writes the clipboard and optionally sends paste. The event loop handles empty results and **Copy Last Dictation**. Only the destination can show whether insertion succeeded. |
-| Cancel, recover, and dictate again | The event loop matches results to the active operation. The [backend](../src/backend.rs) manages worker recovery and [deadlines](../src/backend/deadline.rs). Output checks cancellation again before delivery. |
-| Set up once and work offline | [Setup & Repair](../src/setup.rs) helps resolve missing assets and permissions. Inference runs locally. [Recording retention](../src/replay_capture.rs) for replay is opt-in. See [privacy](privacy-review.md). |
+| Input to request | [Hotkey](../crates/nemo-daemon/src/hotkey.rs) and [event loop](../crates/nemo-daemon/src/main.rs) stamp actions before queueing them. The [coordinator](../crates/nemo-daemon/src/coordinator.rs) preserves the first Stop across a slow open. Enqueue timings include handling and submission. |
+| Opening the microphone | [Input discovery](../crates/nemo-daemon/src/audio_devices.rs) uses cached device metadata. [Capture](../crates/nemo-daemon/src/capture.rs) measures discovery, configuration, stream build and play. The worker observes the first samples at drain time. Compare this with the UI's Listening transition and the [sound worker](../crates/nemo-daemon/src/sounds.rs) play call. |
+| During speech | [Scheduler](../engine/nemo_engine/cohere_scheduler.py) keeps recording context while [MLX](../engine/nemo_engine/cohere_v2.py) encodes and verifies. [Overlay](../crates/nemo-daemon/src/ui.rs) displays only the current session's optional draft. |
+| Stop to formatted text | [Capture](../crates/nemo-daemon/src/capture.rs) drains the ring, flushes the resampler and forwards the tail. [Engine worker](../crates/nemo-daemon/src/engine_worker.rs) handles queued audio, IPC, retries and the final result. Compare total engine time, pending work, encode and score. Asynchronous GPU work can cross the last two timers. |
+| Formatted text to dispatch | [Delivery](../crates/nemo-daemon/src/delivery.rs) records clipboard and paste times. The [destination guard](../crates/nemo-daemon/src/delivery/destination.rs) checks focus and dispatches to the original process. Confirmation for the optional Return happens after this interval. |
+| Dispatch to insertion | Setup observes its own field for a bounded interval. Dispatch alone cannot tell when another app rendered text. |
+| Stop to next Start | [State](../crates/nemo-daemon/src/state.rs) joins worker completion with the microphone closure receipt. [Session](../crates/nemo-daemon/src/session.rs) carries cancellation and delivery intent. Compare Stop to close and Stop to idle separately. |
 
-## How to choose an improvement
+## Judge the result
 
-Start with a recording where the experience fell short. For a slow Stop, follow
-the [timing events](delivery-latency.md) from audio finalization through worker
-wait, inference and delivery. Look inside the slow interval before choosing a
-change. Some timings overlap.
+For 5–15 second recordings, target **50 ms or less at p50, p95 and p99**
+from Stop to successful frontmost paste dispatch. Include the count over 50 ms,
+sample size and all other outcomes. Inspect shorter and longer clips separately.
+The [December evaluation](instant-dictation-results.md) includes a measured baseline.
 
-For example, two people can experience the same delay for different reasons.
-
-- **Stop waited for a preview.** Look at when the live engine starts work and
-  where it can yield. Check whether the next run leaves more audio unfinished.
-- **Stop started promptly but had to correct the draft.** Look at what the
-  rolling runtime could have checked during speech. Replay a phrase where the
-  ending matches but an earlier name changes.
-
-If the text was ready quickly but appeared late, follow delivery into a focused
-test field. Check for exactly one insertion. Dispatch timing ends at the keystroke.
-
-Use [paced replay](benchmarking.md) to compare the same speech and Stop boundary.
-Check exact raw and formatted text, word errors, energy and memory. Bring any
-transcript change to the maintainer. Then [verify the installed app](verification.md)
-against the relevant [acceptance cases](dictation-spec.md#acceptance-checks-for-streaming-changes).
-
-The goal is **50 ms from Stop to paste dispatch** at p50, p95 and p99 for
-5–15 second recordings. Report live `stop_to_dispatch_ms` with sample counts
-and separate unsuccessful outcomes. See [Nemo Fast](nemo-fast.md) for current
-measurements and tradeoffs.
+Use [paced replay](benchmarking.md) to hold audio and Stop boundaries constant.
+Compare exact raw and formatted text, word errors, final words, energy and peak
+memory. A draft's last text change does not measure uncovered audio. Use
+replay profiling to inspect coverage. Retest with profiling off before drawing
+performance conclusions. [Installed verification](verification.md) of visible
+insertion requires authorization and remains a separate check.

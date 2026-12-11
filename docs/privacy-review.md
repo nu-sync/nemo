@@ -1,5 +1,7 @@
 # Public-source privacy review — October 29, 2026
 
+For current recording, clipboard, Setup and destination checks see [local data](local-only-audit.md#local-data). The publication review below is historical.
+
 This review covers the five reachable commits ending at `2a3b1f7afbc8fe161ba0443d244ab86662ca0fc7` and the candidate source tree prepared for the Rust workflow and recording-indicator commit. It is an exposure review for source publication, not a comprehensive vulnerability audit or approval to distribute a macOS binary.
 
 ## Reviewed content

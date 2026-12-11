@@ -33,18 +33,34 @@ DELIVERY_INTERVALS = {
     "stop_cue_enqueue_ms": ("stop_to_cue_request_ms", "stop_to_cue_request_return_ms"),
 }
 DELIVERY_TIMINGS = (*DELIVERY_BOUNDARIES, *DELIVERY_INTERVALS, "handoff_cue_overlap_ms")
+CAPTURE_TIMINGS = ("start_enqueue_ms", "input_discovery_ms", "input_config_ms", "stream_build_ms",
+                   "stream_play_ms", "open_to_first_input_ms", "start_to_first_input_ms",
+                   "start_to_listening_ms", "start_to_cue_request_ms", "start_to_cue_play_ms", "cue_play_call_ms")
+STREAM_TIMINGS = ("stop_enqueue_ms", "audio_finalize_ms", "audio_to_engine_queue_ms", "ipc_and_engine_ms",
+                  "total_engine_ms", "ipc_overhead_ms", "pending_ms", "encode_ms", "score_ms",
+                  "clipboard_ms", "paste_ms", "confirmation_ms", "stop_to_close_ms", "stop_to_idle_ms")
 # Step event -> the fields a dictation row takes from it.
 STEP_FIELDS = {
-    "capture_start": ("microphone_start_ms",),
+    "dictation_requested": ("start_enqueue_ms", "origin"),
+    "capture_start": ("microphone_start_ms", "input_discovery_ms", "input_config_ms", "stream_build_ms",
+                      "stream_play_ms", "input_cache_hit", "input_refreshed"),
+    "capture_first_input": ("open_to_first_input_ms", "start_to_first_input_ms"),
+    "ready_cue": ("start_to_cue_play_ms", "cue_play_call_ms"),
+    "capture_ready": ("start_to_listening_ms", "start_to_cue_request_ms"),
+    "stop_requested": ("stop_enqueue_ms", "stop_monotonic_ms", "queued_during_open"),
+    "stream_closed": ("stop_to_close_ms",),
+    "audio_silence": ("audio_seconds", "audio_finalize_ms", "dropped_frames"),
     "audio_finalized": ("finalization_ms", "trailing_quiet_ms"),
     "inference_started": ("stop_to_inference_ms",),
     "transcription": ("audio_seconds", "request_ms", "reused_model", "engine", "preview_tokens", "runtime_profile",
                       "nemo_fast_mode", "nemo_fast_decision", "pending_ms"),
     "backend_demoted": ("failed_profile", "fallback_profile"),
-    "delivery": ("delivery_target", "audio_seconds", "reused_model", "pending_ms", "encode_ms", "score_ms", "decision"),
+    "delivery": ("delivery_target", "audio_seconds", "reused_model", "decision", "stop_monotonic_ms",
+                 "preview_work_ms", "pulse_updates", "commit_updates", "need_full_fallback", "dropped_frames",
+                 "tail_samples_16k", "auto_submit", "auto_submitted", "submit_outcome", *STREAM_TIMINGS),
 }
 TIMINGS = ("microphone_start_ms", "finalization_ms", "stop_to_inference_ms", "load_wait_ms", "request_ms",
-           "stop_to_dispatch_ms", "stop_to_formatted_text_ms", "duration_ms", "trailing_quiet_ms")
+           "stop_to_dispatch_ms", "stop_to_formatted_text_ms", "duration_ms", "trailing_quiet_ms", *CAPTURE_TIMINGS, *STREAM_TIMINGS)
 # Recording lengths at which older builds asked for a preview (PREVIEW_SECONDS in src/audio.rs then).
 # Those builds did not record which preview hinted a recording. The log tells the two apart only by
 # whether the build logged preview_tokens: the schedule changed in the commit that added the field.
@@ -60,7 +76,7 @@ LATE_SECONDS = 2
 SCOPE = ("stop_to_dispatch_ms ends at delivery completion. A successful frontmost_app delivery confirms "
          "paste dispatch. Visible insertion requires observation. Timings cover delivered dictations only; "
          "ts is UTC; a cold dictation is one a model load belongs to, and it waited_for_load when that load ended "
-         "after Stop; load_wait_ms is stop_to_inference_ms minus finalization_ms; trailing_quiet_ms is how long the "
+         "after Stop; load_wait_ms measures waiting after finalization where known; trailing_quiet_ms is how long the "
          "recording was quiet before Stop, on builds that record it")
 PREVIEW_GAP = ("seconds_past_preview runs from a recording's last preview to its end, and gap_source says where each "
                "row's value comes from. On `recorded` rows the build logged preview_seconds, the audio covered by the "
@@ -77,7 +93,7 @@ TAIL_FIELDS = ("dictation", "ts", "build", "audio_seconds", "stop_to_dispatch_ms
 COMPARISON_SCOPE = ("Delivered recordings of 5–15 seconds inclusive, by engine and model readiness. "
                     "Only automatic_paste counts successful frontmost dispatches. Timings are in milliseconds. "
                     "A cold dictation has an associated model load. "
-                    "Load wait is the interval from audio finalization to inference start.")
+                    "Load wait uses the recorded overlap of model loading and finalized audio, or the legacy inference start. Missing timings are unknown.")
 
 
 def stamped_events(lines):
@@ -139,13 +155,15 @@ def load_dictation(event, rows):
 
 def preview_schedule(row):
     """The schedule a row's preview gap is derived from; None when its build recorded which preview hinted it."""
-    if "preview_seconds" in row:
+    if "preview_seconds" in row or "decision" in row or "total_engine_ms" in row:
         return None
     return SCHEDULE_WITH_TOKENS if "preview_tokens" in row else SCHEDULE_WITHOUT_TOKENS
 
 
 def gap_source(row):
     schedule = preview_schedule(row)
+    if schedule is None and "preview_seconds" not in row:
+        return "unknown"
     return "recorded" if schedule is None else f"derived from {'/'.join(map(str, schedule))} s"
 
 
@@ -157,7 +175,7 @@ def seconds_past_preview(row):
     """
     schedule = preview_schedule(row)
     if schedule is None:
-        covered = row["preview_seconds"]
+        covered = row.get("preview_seconds")
     else:
         covered = max((point for point in schedule if point <= row["audio_seconds"]), default=None)
     return None if covered is None else round(row["audio_seconds"] - covered, 3)
@@ -197,11 +215,19 @@ def dictation_rows(events):
             "failed_steps": [], "cold": False})
         if (pid := event.get("process_pid")) is not None:
             row.setdefault("process_pid", pid)
+        if kind_tag := event.get("session_kind"):
+            row["session_kind"] = kind_tag
         if profile := event.get("speech_profile"):
             row.setdefault("speech_profile", profile)
         if kind == "dictation":
             row.update({key: event.get(key) for key in ("outcome", "phase", "error", "duration_ms")})
+            if event.get("result") is not None:
+                row["result"] = event["result"]
+            if event.get("stop_to_idle_ms") is not None:
+                row["stop_to_idle_ms"] = event["stop_to_idle_ms"]
         elif kind == "model_load":
+            if event.get("monotonic_ms") is not None:
+                row["load_end_ms"] = event["monotonic_ms"]
             # A load logged after the audio was final kept the dictation waiting after Stop.
             row.update(cold=True, load_ms=event.get("load_ms"), load_outcome=load_outcome(event),
                        waited_for_load="finalization_ms" in row)
@@ -211,14 +237,32 @@ def dictation_rows(events):
             row.update({key: event[key] for key in STEP_FIELDS[kind] if event.get(key) is not None})
             if kind == "delivery":
                 row["delivery_success"] = event.get("success")
+                row["delivery_outcome"] = event.get("outcome")
                 add_delivery_timings(row, event)
+            if kind == "audio_silence" and row["outcome"] is None and "session_kind" not in row:
+                row.update(outcome="empty", phase="capture")
             if kind == "audio_finalized" and "preview_seconds" in event:
                 # Kept when null too: that is a build saying no preview hinted the recording.
                 row["preview_seconds"] = event["preview_seconds"]
         if event.get("success") is False:
             row["failed_steps"].append(f"{kind}: {event.get('error')}")
     for row in rows.values():
-        if "finalization_ms" in row and "stop_to_inference_ms" in row:
+        if "decision" in row or "total_engine_ms" in row:
+            row.setdefault("engine", row.get("speech_profile", "unknown"))
+            if row.get("delivery_outcome") == "empty" and row["outcome"] == "delivered":
+                row["outcome"] = "empty"
+            if "audio_finalize_ms" in row:
+                row.setdefault("finalization_ms", row["audio_finalize_ms"])
+            if "ipc_and_engine_ms" in row:
+                row.setdefault("request_ms", row["ipc_and_engine_ms"])
+        if "load_end_ms" in row and "stop_monotonic_ms" in row:
+            row["waited_for_load"] = row["load_end_ms"] > row["stop_monotonic_ms"]
+            if "audio_finalize_ms" in row:
+                row["load_wait_ms"] = round(max(0, row["load_end_ms"] - row["stop_monotonic_ms"]
+                                                  - row["audio_finalize_ms"]), 3)
+        elif row["cold"] and "process_pid" in row and "stop_to_inference_ms" not in row:
+            row["waited_for_load"] = None
+        elif "finalization_ms" in row and "stop_to_inference_ms" in row:
             # The wait for the inference worker once the audio was ready: on a cold dictation the
             # rest of the model load, on a warm one a millisecond or two.
             row["load_wait_ms"] = round(row["stop_to_inference_ms"] - row["finalization_ms"], 3)
@@ -258,11 +302,12 @@ def summarize(rows, events):
         "failures": dict(Counter(row["error"] for row in finished if row["outcome"] == "failed").most_common()),
         "failed_steps": dict(Counter(step for row in rows for step in row["failed_steps"]).most_common()),
         "cold_dictations": len(cold),
-        "waited_for_load": sum(row["waited_for_load"] for row in cold),
+        "unknown_load_wait": sum(row["waited_for_load"] is None for row in cold),
+        "waited_for_load": sum(row["waited_for_load"] is True for row in cold),
         # The two readiness figures: the model was loaded when recording began, and nobody
         # waited for a load after Stop.
         "warm_start_rate": round(1 - len(cold) / len(rows), 4) if rows else None,
-        "ready_at_stop_rate": round(1 - sum(row["waited_for_load"] for row in cold) / len(rows), 4) if rows else None,
+        "ready_at_stop_rate": round(1 - sum(row["waited_for_load"] is True for row in cold) / len(rows), 4) if rows and all(row["waited_for_load"] is not None for row in cold) else None,
         "model_unloads": dict(Counter(event.get("reason", "unknown") for event in events
                                       if event["event"] == "model_unload").most_common()),
         "cold": start_summary(cold),
@@ -299,6 +344,7 @@ def previews(rows, _events):
     Cold dictations are left out: the model load holds up their previews, so the schedule does not describe them.
     """
     warm = sorted((row for row in rows if row["outcome"] == "delivered" and not row["cold"]
+                   and row.get("gap_source") != "unknown"
                    and "audio_seconds" in row and "request_ms" in row), key=lambda row: row["audio_seconds"])
     first, last = LENGTH_SECONDS[0], LENGTH_SECONDS[-1]
     lengths = {}
@@ -327,6 +373,8 @@ def tail_label(row):
         return "cold start"
     if slowest != "request_ms" or "audio_seconds" not in row:
         return "unexplained"
+    if row.get("decision"):
+        return "engine " + row["decision"]
     if row.get("nemo_fast_decision"):
         return "Fast " + row["nemo_fast_decision"]
     if row["audio_seconds"] >= LENGTH_SECONDS[-1]:
@@ -353,11 +401,14 @@ def tail(rows, _events):
 def automatic_paste(rows):
     dispatches = [row for row in rows
                   if row.get("delivery_target") == "frontmost_app" and row.get("delivery_success") is True
+                  and row.get("delivery_outcome") in (None, "pasted")
                   and "stop_to_dispatch_ms" in row]
     times = [row["stop_to_dispatch_ms"] for row in dispatches]
     misses = sum(ms > 50 for ms in times)
+    latency = distribution(times)
     return {
-        "stop_to_dispatch_ms": distribution(times),
+        "stop_to_dispatch_ms": latency,
+        "within_50_ms": all(latency[k] <= 50 for k in ("p50", "p95", "p99")) if latency else None,
         "stop_to_formatted_text_ms": distribution([row["stop_to_formatted_text_ms"] for row in dispatches
                                                   if "stop_to_formatted_text_ms" in row]),
         "over_50_ms": misses,
@@ -377,7 +428,8 @@ def comparison(rows, _events):
         warm = [row for row in typical if not row["cold"]]
         result[engine] = {
             "delivered": len(typical),
-            "waited_for_load": sum(row["waited_for_load"] for row in cold),
+            "waited_for_load": sum(row["waited_for_load"] is True for row in cold),
+            "unknown_load_wait": sum(row["waited_for_load"] is None for row in cold),
             **{
                 label: {
                     "delivered": len(cohort),
@@ -385,7 +437,7 @@ def comparison(rows, _events):
                     "automatic_paste": automatic_paste(cohort),
                     "timings": {
                         field: distribution([row[field] for row in cohort if field in row])
-                        for field in dict.fromkeys(("stop_to_dispatch_ms", *TAIL_STEPS, *DELIVERY_TIMINGS))
+                        for field in dict.fromkeys(("stop_to_dispatch_ms", *TAIL_STEPS, *DELIVERY_TIMINGS, *CAPTURE_TIMINGS, *STREAM_TIMINGS))
                     },
                 }
                 for label, cohort in (("all", typical), ("warm", warm), ("cold", cold))
@@ -405,6 +457,10 @@ def report(lines, by="all", since=None, until=None, view=summarize):
     events = [event for event in events
               if (since is None or event["ts"] >= since) and (until is None or event["ts"] < until)]
     rows = dictation_rows(events)
+    excluded = {row_key(row, row["dictation"]) for row in rows if row.get("session_kind") in ("setup", "dry_run")}
+    if excluded:
+        rows = [row for row in rows if row_key(row, row["dictation"]) not in excluded]
+        events = [ev for ev in events if row_key(ev, event_dictation_id(ev)) not in excluded]
     keys = sorted({group_key(record, by) for record in rows + events})
     if view is comparison:
         scope = COMPARISON_SCOPE
@@ -416,6 +472,7 @@ def report(lines, by="all", since=None, until=None, view=summarize):
     return {
         "scope": scope,
         "unstamped_events_skipped": unstamped,
+        "non_live_sessions_excluded": len(excluded),
         **dates,
         "groups": {key: view([row for row in rows if group_key(row, by) == key],
                              [event for event in events if group_key(event, by) == key])

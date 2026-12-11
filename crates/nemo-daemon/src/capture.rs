@@ -28,7 +28,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use cpal::{
     FromSample, Sample, SizedSample,
-    traits::{DeviceTrait, HostTrait, StreamTrait},
+    traits::{DeviceTrait, StreamTrait},
 };
 use nemo_audio::{
     SILENCE_FLOOR,
@@ -48,6 +48,10 @@ use std::{
 
 /// 10 ms SPSC drain cadence while recording (aligns 5 ticks = exact 50 ms stride, matching `nemo-replay`; wakes immediately on Stop/Cancel).
 const DRAIN_INTERVAL: Duration = Duration::from_millis(10);
+// Only the worker looks at the clock. The RT callback still performs just the
+// gate checks and SPSC writes. Observe readiness promptly, then resume 10 ms ticks.
+const FIRST_INPUT_INTERVAL: Duration = Duration::from_millis(2);
+const FIRST_INPUT_TIMEOUT: Duration = Duration::from_secs(5);
 /// 50 ms streaming stride at 16 kHz mono (`AUDIO_16K` wire deltas).
 pub const STREAM_STRIDE_16K: usize = 800;
 /// SPSC ring capacity: 131,072 mono f32 samples (~2.7 s @ 48 kHz; power-of-two).
@@ -55,7 +59,7 @@ const SPSC_CAPACITY: usize = 131_072;
 /// Fixed stack scratch size inside the real-time CoreAudio callback (zero heap allocs).
 const RT_STACK_CHUNK: usize = 512;
 /// Maximum single recording length (prevents unbounded memory growth if left open).
-const MAX_RECORDING_SECONDS: usize = 120;
+pub(crate) const MAX_RECORDING_SECONDS: usize = 120;
 
 /// Real-time safe zero-copy push for mono `f32` CoreAudio buffers directly into `Producer<f32>`.
 ///
@@ -144,6 +148,7 @@ pub struct LiveStream {
     pub microphone: Microphone,
     permit: RecordingPermit,
     guard: Option<Box<dyn Send>>,
+    timings: Option<OpenTimings>,
 }
 
 impl LiveStream {
@@ -158,6 +163,7 @@ impl LiveStream {
             microphone,
             permit,
             guard: Some(guard),
+            timings: None,
         }
     }
 
@@ -194,29 +200,68 @@ pub trait CaptureBackend: Send + Sync + 'static {
 /// Production macOS CoreAudio capture backend using `cpal` with a wait-free RT callback.
 pub struct CoreAudioCapture;
 
+struct OpenTimings {
+    discovery_ms: f64,
+    config_ms: f64,
+    build_ms: f64,
+    play_ms: f64,
+    cached: bool,
+    refreshed: bool,
+}
+
+/// CPAL consumes the unique producer when building the stream. Only retry
+/// metadata lookup, before ownership or any audio can transfer.
+fn prepare_input<T>(
+    active: &AtomicBool,
+    canceled: &AtomicBool,
+    mut prepare: impl FnMut(bool) -> Result<T>,
+) -> Result<T> {
+    let allowed = || active.load(Ordering::Acquire) && !canceled.load(Ordering::Acquire);
+    ensure!(allowed(), "Capture stopped before input discovery");
+    let resolved = match prepare(false) {
+        Err(_) if allowed() => prepare(true)?,
+        result => result?,
+    };
+    ensure!(allowed(), "Capture stopped before opening the microphone");
+    Ok(resolved)
+}
+
 impl CoreAudioCapture {
     fn open_device_stream(
-        microphone: &Microphone,
+        selected: Option<&Microphone>,
         producer: Producer<f32>,
         active: Arc<AtomicBool>,
         canceled: Arc<AtomicBool>,
         dropped: Arc<AtomicU64>,
         stream_error: Arc<AtomicBool>,
-    ) -> Result<(u32, cpal::Stream)> {
-        let device = cpal::default_host()
-            .device_by_id(&microphone.id.parse()?)
-            .context("Microphone disconnected before recording started")?;
-        ensure!(
-            device.supports_input(),
-            "Selected audio device has no input stream"
-        );
-        let supported = device.default_input_config().context(
-            "Cannot open microphone. Check System Settings -> Privacy & Security -> Microphone",
-        )?;
+    ) -> Result<(Microphone, u32, cpal::Stream, OpenTimings)> {
+        let mut discovery_ms = 0.0;
+        let mut config_ms = 0.0;
+        let prepare = |refresh| -> Result<_> {
+            let started = Instant::now();
+            let resolved = Inputs::capture_device(selected, refresh);
+            discovery_ms += started.elapsed().as_secs_f64() * 1000.0;
+            let (mic, device, cached) = resolved?;
+            let started = Instant::now();
+            // Avoid CPAL's output-only loopback fallback. Read the current
+            // format so opening the mic cannot restore an obsolete sample rate.
+            let supported = if device.supports_input() {
+                device.default_input_config().context(
+                    "Cannot open microphone. Check System Settings -> Privacy & Security -> Microphone",
+                )
+            } else {
+                Err(anyhow::anyhow!("Selected audio device has no input stream"))
+            };
+            config_ms += started.elapsed().as_secs_f64() * 1000.0;
+            Ok((mic, device, supported?, cached, refresh))
+        };
+        let (mic, device, supported, cached, refreshed) =
+            prepare_input(&active, &canceled, prepare)?;
         let sample_rate = supported.sample_rate();
         let channels = usize::from(supported.channels()).max(1);
         let config: cpal::StreamConfig = supported.clone().into();
 
+        let build_started = Instant::now();
         let stream = match (supported.sample_format(), channels) {
             (cpal::SampleFormat::F32, 1) => build_rt_stream_f32_mono(
                 &device,
@@ -259,8 +304,17 @@ impl CoreAudioCapture {
             )?,
             (fmt, _) => bail!("Unsupported microphone sample format: {fmt}"),
         };
+        let play_started = Instant::now();
         stream.play().context("start CoreAudio input stream")?;
-        Ok((sample_rate, stream))
+        let timings = OpenTimings {
+            discovery_ms,
+            config_ms,
+            build_ms: play_started.duration_since(build_started).as_secs_f64() * 1000.0,
+            play_ms: play_started.elapsed().as_secs_f64() * 1000.0,
+            cached,
+            refreshed,
+        };
+        Ok((mic, sample_rate, stream, timings))
     }
 }
 
@@ -336,58 +390,16 @@ impl CaptureBackend for CoreAudioCapture {
         dropped: Arc<AtomicU64>,
         stream_error: Arc<AtomicBool>,
     ) -> std::result::Result<LiveStream, (anyhow::Error, RecordingPermit)> {
-        // Fast path: reuse CoreAudio HAL device cache maintained by `DeviceChangeListener`
-        // to avoid synchronous HAL property enumeration on every dictation Start.
-        let inputs = match Inputs::cached_or_current() {
-            Ok(inputs) => inputs,
-            Err(err) => return Err((err, permit)),
-        };
-        let Some(mic) = inputs.resolve(selected) else {
-            Inputs::invalidate_cache();
-            let fresh = match Inputs::current() {
-                Ok(fresh) => fresh,
-                Err(err) => return Err((err, permit)),
-            };
-            let Some(fresh_mic) = fresh.resolve(selected) else {
-                return Err((
-                    anyhow::anyhow!("No microphone available. Connect an input device"),
-                    permit,
-                ));
-            };
-            return match Self::open_device_stream(
-                fresh_mic,
-                producer,
-                active,
-                canceled,
-                dropped,
-                stream_error,
-            ) {
-                Ok((sample_rate, stream)) => Ok(LiveStream::new(
-                    permit,
-                    sample_rate,
-                    fresh_mic.clone(),
-                    Box::new(stream),
-                )),
-                Err(err) => Err((
-                    err.context(format!("Could not open microphone {}", fresh_mic.name)),
-                    permit,
-                )),
-            };
-        };
-        match Self::open_device_stream(mic, producer, active, canceled, dropped, stream_error) {
-            Ok((sample_rate, stream)) => Ok(LiveStream::new(
-                permit,
-                sample_rate,
-                mic.clone(),
-                Box::new(stream),
-            )),
+        match Self::open_device_stream(selected, producer, active, canceled, dropped, stream_error)
+        {
+            Ok((mic, sample_rate, stream, timings)) => {
+                let mut live = LiveStream::new(permit, sample_rate, mic, Box::new(stream));
+                live.timings = Some(timings);
+                Ok(live)
+            }
             Err(err) => {
-                // Invalidate cache so a disconnected device doesn't stay pinned for the next Start.
                 Inputs::invalidate_cache();
-                Err((
-                    err.context(format!("Could not open microphone {}", mic.name)),
-                    permit,
-                ))
+                Err((err.context("Could not open microphone"), permit))
             }
         }
     }
@@ -399,10 +411,20 @@ impl CaptureBackend for CoreAudioCapture {
 /// the OS capture stream is closed (or never opened).
 #[derive(Debug)]
 pub enum AudioEvent {
+    /// Stream open. Queued Stop can proceed but nobody should cue speech yet.
     Started {
         session_id: u32,
         microphone: Microphone,
         sample_rate: u32,
+    },
+    /// Worker accepted the first nonempty buffer, including digital silence.
+    Ready {
+        session_id: u32,
+        accepted_at: Instant,
+    },
+    LimitReached {
+        session_id: u32,
+        stopped_at: Instant,
     },
     StartFailed {
         receipt: StreamClosedReceipt,
@@ -426,12 +448,26 @@ pub enum AudioEvent {
     },
 }
 
+fn stopped_before_open(permit: RecordingPermit) -> AudioEvent {
+    let elapsed = permit
+        .context()
+        .stopped
+        .get()
+        .map_or(0.0, |stop| stop.at.elapsed().as_secs_f64() * 1000.0);
+    AudioEvent::FinishedSilence {
+        receipt: permit.revoke(),
+        audio_seconds: 0.0,
+        audio_finalize_ms: elapsed,
+    }
+}
+
 enum AudioCmd {
     Start {
         permit: RecordingPermit,
         selected_mic: Option<Microphone>,
         want_draft: bool,
         canceled: Arc<AtomicBool>,
+        frozen: Arc<AtomicBool>,
     },
     Stop {
         session_id: u32,
@@ -450,6 +486,8 @@ pub struct AudioWorker {
     /// Shared active-capture gate flipped immediately at Stop/Cancel/Shutdown to
     /// freeze the audio boundary before `cpal::Stream` teardown.
     active_gate: Arc<AtomicBool>,
+    /// Set even when Stop wins before the worker begins processing Start.
+    frozen: Arc<AtomicBool>,
     /// Latest drained input RMS level (`f32::to_bits()`) for the live waveform meter.
     /// Updated lock-free every 20 ms while recording; zero overhead while idle.
     live_rms: Arc<AtomicU32>,
@@ -485,6 +523,7 @@ impl AudioWorker {
         Ok(Self {
             tx,
             active_gate,
+            frozen: Arc::new(AtomicBool::new(false)),
             live_rms,
             handle: Some(handle),
         })
@@ -497,7 +536,7 @@ impl AudioWorker {
 
     /// Inspect whether the real-time capture gate is currently open.
     pub fn is_gate_open(&self) -> bool {
-        self.active_gate.load(Ordering::Acquire)
+        self.active_gate.load(Ordering::Acquire) && !self.frozen.load(Ordering::Acquire)
     }
 
     pub fn start(
@@ -507,12 +546,22 @@ impl AudioWorker {
         want_draft: bool,
         canceled: Arc<AtomicBool>,
     ) {
+        // The linear permit guarantees the previous stream has already closed.
+        self.frozen.store(false, Ordering::SeqCst);
         let _ = self.tx.send(AudioCmd::Start {
             permit,
             selected_mic,
             want_draft,
             canceled,
+            frozen: Arc::clone(&self.frozen),
         });
+    }
+
+    /// Freeze synchronously even during startup, before the controller can
+    /// transition to finalizing and send Stop.
+    pub fn freeze(&self) {
+        self.frozen.store(true, Ordering::SeqCst);
+        self.active_gate.store(false, Ordering::SeqCst);
     }
 
     /// Immediately freeze the RT audio gate and instruct the persistent audio worker
@@ -524,7 +573,7 @@ impl AudioWorker {
     /// Variant of [`Self::stop`] that optionally requests synthetic `Return`
     /// auto-submission after paste delivery (`Right Cmd + Right Option` on Stop).
     pub fn stop_with_submit(&self, session_id: u32, stopped_at: Instant, auto_submit: bool) {
-        self.active_gate.store(false, Ordering::Release);
+        self.freeze();
         let _ = self.tx.send(AudioCmd::Stop {
             session_id,
             stopped_at,
@@ -533,12 +582,12 @@ impl AudioWorker {
     }
 
     pub fn cancel(&self, session_id: u32) {
-        self.active_gate.store(false, Ordering::SeqCst);
+        self.freeze();
         let _ = self.tx.send(AudioCmd::Cancel { session_id });
     }
 
     pub fn shutdown(&mut self) {
-        self.active_gate.store(false, Ordering::Release);
+        self.freeze();
         let _ = self.tx.send(AudioCmd::Shutdown);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -554,6 +603,7 @@ impl Drop for AudioWorker {
 
 struct ActiveSession {
     session_id: u32,
+    opened_at: Instant,
     sample_rate: u32,
     want_draft: bool,
     canceled: Arc<AtomicBool>,
@@ -585,10 +635,19 @@ fn run_audio_worker(
     let full_16k_pool: Arc<Mutex<Option<Vec<f32>>>> = Arc::new(Mutex::new(None));
     let mut recycled_ring: Option<(Producer<f32>, Consumer<f32>)> = None;
     let mut active: Option<ActiveSession> = None;
+    let mut just_opened = false;
 
     loop {
-        let next_cmd = if active.is_some() {
-            match rx.recv_timeout(DRAIN_INTERVAL) {
+        let next_cmd = if let Some(session) = &active {
+            // CPAL may have already queued input by the time play() returns.
+            let delay = if std::mem::take(&mut just_opened) {
+                Duration::ZERO
+            } else if session.total_input_samples == 0 {
+                FIRST_INPUT_INTERVAL
+            } else {
+                DRAIN_INTERVAL
+            };
+            match rx.recv_timeout(delay) {
                 Ok(cmd) => Some(cmd),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -610,10 +669,28 @@ fn run_audio_worker(
             next_cmd,
             Some(AudioCmd::Stop { .. } | AudioCmd::Cancel { .. } | AudioCmd::Shutdown)
         );
-        if !skip_tick_drain && let Some(sess) = active.as_mut() {
-            if let Err(err) =
-                drain_and_stream(sess, &mut drain_buf, &mut full_16k, &engine, &live_rms)
-            {
+        // The controller freezes the gate before taking the destination
+        // snapshot. Do not launch another preview in that interval.
+        if !skip_tick_drain
+            && active_gate.load(Ordering::Acquire)
+            && let Some(sess) = active.as_mut()
+        {
+            let awaiting_first = sess.total_input_samples == 0;
+            let drain = drain_and_stream(sess, &mut drain_buf, &mut full_16k, &engine, &live_rms)
+                .and_then(|()| {
+                    ensure!(
+                        !sess.stream_error.load(Ordering::Acquire),
+                        "CoreAudio input stream reported a hardware error"
+                    );
+                    ensure!(
+                        sess.total_input_samples != 0
+                            || !active_gate.load(Ordering::Acquire)
+                            || sess.opened_at.elapsed() < FIRST_INPUT_TIMEOUT,
+                        "No audio from the microphone. Check the selected input in Settings"
+                    );
+                    Ok(())
+                });
+            if let Err(err) = drain {
                 let sid = sess.session_id;
                 active_gate.store(false, Ordering::Release);
                 live_rms.store(0.0_f32.to_bits(), Ordering::Relaxed);
@@ -630,31 +707,21 @@ fn run_audio_worker(
                     receipt,
                     error: format!("{err:#}"),
                 });
-            } else if sess.stream_error.load(Ordering::Acquire) {
-                let sid = sess.session_id;
-                active_gate.store(false, Ordering::Release);
-                live_rms.store(0.0_f32.to_bits(), Ordering::Relaxed);
-                let sess = active.take().unwrap();
-                let consumer = sess.consumer;
-                let receipt = sess.stream.close();
-                recycled_ring = consumer.try_recycle();
-                full_16k = Vec::new();
-                if let Ok(mut slot) = full_16k_pool.lock() {
-                    *slot = None;
-                }
-                engine.send(EngineCmd::DiscardSession { session_id: sid });
-                on_event(AudioEvent::StreamError {
-                    receipt,
-                    error: "CoreAudio input stream reported a hardware error".into(),
-                });
             } else if sess.total_input_samples >= sess.sample_rate as usize * MAX_RECORDING_SECONDS
+                && active_gate.swap(false, Ordering::SeqCst)
             {
                 // Auto-finalize cleanly if max recording cap is reached.
+                let stopped_at = Instant::now();
+                sess.stream.permit.context().stop(stopped_at, false);
+                on_event(AudioEvent::LimitReached {
+                    session_id: sess.session_id,
+                    stopped_at,
+                });
                 live_rms.store(0.0_f32.to_bits(), Ordering::Relaxed);
                 let sess = active.take().unwrap();
                 recycled_ring = finalize_session(
                     sess,
-                    Instant::now(),
+                    stopped_at,
                     false,
                     &active_gate,
                     &mut drain_buf,
@@ -663,6 +730,26 @@ fn run_audio_worker(
                     &engine,
                     &telemetry,
                     &on_event,
+                );
+            } else if awaiting_first
+                && sess.total_input_samples > 0
+                && active_gate.load(Ordering::Acquire)
+                && !sess.canceled.load(Ordering::Acquire)
+            {
+                let accepted_at = Instant::now();
+                let session_id = sess.session_id;
+                on_event(AudioEvent::Ready {
+                    session_id,
+                    accepted_at,
+                });
+                telemetry.emit(
+                    Some(session_id),
+                    "capture_first_input",
+                    serde_json::json!({
+                        "session_kind": sess.stream.permit.context().kind(),
+                        "open_to_first_input_ms": accepted_at.duration_since(sess.opened_at).as_secs_f64() * 1000.0,
+                        "start_to_first_input_ms": accepted_at.saturating_duration_since(sess.stream.permit.context().requested).as_secs_f64() * 1000.0,
+                    }),
                 );
             }
         }
@@ -677,6 +764,7 @@ fn run_audio_worker(
                 selected_mic,
                 want_draft,
                 canceled,
+                frozen,
             } => {
                 let session_id = permit.session_id();
                 if canceled.load(Ordering::Acquire) {
@@ -724,6 +812,12 @@ fn run_audio_worker(
                     on_event(AudioEvent::Canceled { receipt });
                     continue;
                 }
+                if frozen.load(Ordering::SeqCst) {
+                    active_gate.store(false, Ordering::SeqCst);
+                    recycled_ring = Some((producer, consumer));
+                    on_event(stopped_before_open(permit));
+                    continue;
+                }
 
                 match backend.open(
                     permit,
@@ -735,7 +829,8 @@ fn run_audio_worker(
                     Arc::clone(&stream_error),
                 ) {
                     Ok(stream) => {
-                        let open_ms = open_started.elapsed().as_secs_f64() * 1000.0;
+                        let opened_at = Instant::now();
+                        let open_ms = opened_at.duration_since(open_started).as_secs_f64() * 1000.0;
                         if canceled.load(Ordering::Acquire) {
                             active_gate.store(false, Ordering::Release);
                             let receipt = stream.close();
@@ -747,19 +842,28 @@ fn run_audio_worker(
                             Ok(resampler) => {
                                 let mic = stream.microphone.clone();
                                 let sr = stream.sample_rate;
+                                let t = stream.timings.as_ref();
                                 telemetry.emit(
                                     Some(session_id),
                                     "capture_start",
                                     serde_json::json!({
+                                        "session_kind": stream.permit.context().kind(),
                                         "microphone_start_ms": open_ms,
                                         "stream_open_ms": open_ms,
-                                        "capture_backend": "cpal",
+                                        "capture_backend": if t.is_some() { "cpal" } else { "custom" },
+                                        "input_discovery_ms": t.map(|t| t.discovery_ms),
+                                        "input_config_ms": t.map(|t| t.config_ms),
+                                        "stream_build_ms": t.map(|t| t.build_ms),
+                                        "stream_play_ms": t.map(|t| t.play_ms),
+                                        "input_cache_hit": t.map(|t| t.cached),
+                                        "input_refreshed": t.map(|t| t.refreshed),
                                         "sample_rate": sr,
                                         "success": true,
                                     }),
                                 );
                                 active = Some(ActiveSession {
                                     session_id,
+                                    opened_at,
                                     sample_rate: sr,
                                     want_draft,
                                     canceled,
@@ -772,6 +876,7 @@ fn run_audio_worker(
                                     total_input_samples: 0,
                                     stream,
                                 });
+                                just_opened = true;
                                 on_event(AudioEvent::Started {
                                     session_id,
                                     microphone: mic,
@@ -801,6 +906,16 @@ fn run_audio_worker(
                     Err((err, permit)) => {
                         active_gate.store(false, Ordering::Release);
                         recycled_ring = consumer.try_recycle();
+                        if canceled.load(Ordering::Acquire) {
+                            on_event(AudioEvent::Canceled {
+                                receipt: permit.revoke(),
+                            });
+                            continue;
+                        }
+                        if frozen.load(Ordering::Acquire) {
+                            on_event(stopped_before_open(permit));
+                            continue;
+                        }
                         let receipt = permit.revoke();
                         let open_ms = open_started.elapsed().as_secs_f64() * 1000.0;
                         telemetry.emit(
@@ -998,6 +1113,7 @@ fn finalize_session(
     let owned_full = std::mem::take(full_16k);
 
     engine.send(EngineCmd::StopTailSliced {
+        context: Arc::clone(stream_to_close.permit.context()),
         session_id: sid,
         total_samples,
         crc32,
@@ -1022,6 +1138,49 @@ fn finalize_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_input_refreshes_once_and_honors_stop_and_cancel() {
+        let active = AtomicBool::new(true);
+        let canceled = AtomicBool::new(false);
+        let mut attempts = Vec::new();
+        let rate = prepare_input(&active, &canceled, |refresh| {
+            attempts.push(refresh);
+            ensure!(refresh, "stale device");
+            Ok(44_100)
+        })
+        .unwrap();
+        assert_eq!(rate, 44_100);
+        assert_eq!(attempts, [false, true]);
+
+        let mut calls = 0;
+        assert!(
+            prepare_input::<()>(&active, &canceled, |_| {
+                calls += 1;
+                bail!("disconnected")
+            })
+            .is_err()
+        );
+        assert_eq!(calls, 2);
+
+        assert!(
+            prepare_input::<()>(&active, &canceled, |refresh| {
+                assert!(!refresh);
+                active.store(false, Ordering::Release);
+                bail!("stale device")
+            })
+            .is_err()
+        );
+        active.store(true, Ordering::Release);
+        assert!(
+            prepare_input(&active, &canceled, |_| {
+                canceled.store(true, Ordering::Release);
+                Ok(48_000)
+            })
+            .is_err()
+        );
+        assert!(prepare_input::<()>(&active, &canceled, |_| panic!("pre-canceled")).is_err());
+    }
 
     #[test]
     fn rt_push_downmixes_stereo_and_respects_active_gate() {

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stderr
+import io
+import json
 import os
 from pathlib import Path
 import socket
@@ -214,6 +217,28 @@ class ServerDisconnectCleanupTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_MLX_DEPS, "requires mlx/numpy nemo-engine environment")
 class ZeroCopyAndRmsTests(unittest.TestCase):
+    def test_all_partial_frame_lengths_are_measured_without_rounding_up(self):
+        for remainder in range(1, cs.FRAME_SAMPLES):
+            with self.subTest(remainder=remainder):
+                for level in (0.0, 0.0002, 0.1):
+                    audio = np.concatenate([_silence(0.16), np.full(remainder, level, dtype="<f4")])
+                    sess = cs.CohereSession(session_id=1)
+                    sess.append_f32_bytes(audio.tobytes())
+                    self.assertEqual(len(sess.rms_view()), 8)
+                    self.assertAlmostEqual(sess.max_rms(), level, places=6)
+                    self.assertAlmostEqual(cs.max_frame_rms(audio), level, places=6)
+                    self.assertEqual(cs.is_whole_audio_silent(audio), level < cs.WHOLE_SILENCE_RMS)
+                    self.assertEqual(
+                        cs.trailing_silence_ms(audio, cs.WHOLE_SILENCE_RMS),
+                        0 if level > cs.WHOLE_SILENCE_RMS else len(audio) * 1000 / cs.SAMPLE_RATE,
+                    )
+                    # A short fragment is temporary. Once the frame fills, only the
+                    # recomputed 20 ms energy should count towards its peak.
+                    sess.append_f32_bytes(_silence(0.02)[: cs.FRAME_SAMPLES - remainder].tobytes())
+                    self.assertAlmostEqual(
+                        sess.max_rms(), level * (remainder / cs.FRAME_SAMPLES) ** 0.5, places=6
+                    )
+
     def test_growable_session_buffer_preserves_old_slice_views_and_exact_rms(self):
         sess = cs.CohereSession(session_id=1)
         rng = np.random.default_rng(7)
@@ -240,7 +265,7 @@ class ZeroCopyAndRmsTests(unittest.TestCase):
 
 
 @unittest.skipUnless(HAS_MLX_DEPS, "requires mlx/numpy nemo-engine environment")
-class NoiseFloorAndSentenceTests(unittest.TestCase):
+class NoiseFloorTests(unittest.TestCase):
     def test_adaptive_silence_threshold_preserves_studio_and_quiet_voices_and_handles_room_noise(self):
         # 1. Studio clip: unchanged (stays <= TAIL_SILENCE_RMS_CAP = 0.004).
         studio = np.concatenate([_tone(2.0, amp=0.2), _silence(0.5)])
@@ -284,28 +309,103 @@ class NoiseFloorAndSentenceTests(unittest.TestCase):
         self.assertLessEqual(adapt_th, cs.NOISE_FLOOR_MAX_CAP)
         self.assertGreaterEqual(cs.trailing_silence_ms_from_rms(r_rms, adapt_th), 440)
 
-    def test_complete_sentence_punctuation_guard(self):
-        self.assertTrue(cs.is_complete_sentence_text("Hello world."))
-        self.assertTrue(cs.is_complete_sentence_text("Is it ready? "))
-        self.assertTrue(cs.is_complete_sentence_text("Done!"))
-        self.assertTrue(cs.is_complete_sentence_text("こんにちは。"))
-        # Must reject partial clauses, ellipses, abbreviations, and initials.
-        self.assertFalse(cs.is_complete_sentence_text("Hello world,"))
-        self.assertFalse(cs.is_complete_sentence_text("Hello world"))
-        self.assertFalse(cs.is_complete_sentence_text("Wait..."))
-        self.assertFalse(cs.is_complete_sentence_text("Meet Dr."))
-        self.assertFalse(cs.is_complete_sentence_text("Use e.g."))
-        self.assertFalse(cs.is_complete_sentence_text("John A."))
-        self.assertFalse(cs.is_complete_sentence_text(""))
-
 
 @unittest.skipUnless(HAS_MLX_DEPS, "requires mlx/numpy nemo-engine environment")
 class SchedulerBehaviorTests(unittest.TestCase):
+    def test_replay_profile_is_opt_in_content_free_and_keeps_protocol_layout(self):
+        prefix = _tone(0.6)
+        tail = np.concatenate([_tone(0.04), _silence(0.021)])
+        audio = np.concatenate([prefix, tail])
+        model = _FakeModel(text_fn=lambda a, _: "Clare" if len(a) > len(prefix) else "Claire")
+        for enabled in (False, True):
+            with mock.patch.dict(os.environ, {"NEMO_COHERE_REPLAY_PROFILE": str(int(enabled))}):
+                rt = _make_mock_runtime(model)
+            self.addCleanup(rt.executor.shutdown)
+            log = io.StringIO()
+            with redirect_stderr(log):
+                rt.push_audio(1, 0, memoryview(prefix.tobytes()), False, None)
+                rt.executor.submit(lambda: None).result()
+                text, metrics = rt.finish_tail(
+                    1, len(audio), protocol.crc32_bytes(audio.tobytes()), memoryview(tail.tobytes())
+                )
+            self.assertEqual(text, "Clare")
+            self.assertEqual(len(metrics.encode()), 48)
+            if not enabled:
+                self.assertEqual(log.getvalue(), "")
+                continue
+            profile = json.loads(log.getvalue())
+            self.assertEqual(profile["event"], "cohere_stop_profile")
+            self.assertEqual(profile["covered_samples"], len(prefix))
+            self.assertEqual(profile["uncovered_samples"], len(tail))
+            self.assertEqual(profile["trailing_quiet_samples"], 336)
+            self.assertEqual(profile["active_samples"], len(audio))
+            self.assertEqual(profile["draft_tokens"], 6)
+            self.assertEqual(profile["matched_tokens"], 3)
+            self.assertEqual(profile["rewound_tokens"], 3)
+            self.assertEqual(profile["decision"], "SCORE")
+            self.assertEqual(profile["preview_at_stop"], "none")
+            self.assertNotIn("Cla", log.getvalue())
+            self.assertTrue(all(isinstance(v, (str, int, float)) for v in profile.values()))
+
+    def test_each_partial_tail_is_checked_before_accept_adopt_and_wake(self):
+        rt = _make_mock_runtime(_FakeModel())
+        self.addCleanup(rt.executor.shutdown)
+        for offset in (0, 127):
+            prefix = np.concatenate([_tone(0.6), _silence(0.2), _silence(0.02)[:offset]])
+            draft = cs.DraftState(
+                chunk_start=0, audio_samples=len(prefix), tokens=(1,), text="A draft.",
+                clean_mode=False, language="en", peak_rms=0.11,
+                trailing_silence_ms=200, settled=True,
+            )
+            for remainder in range(1, cs.FRAME_SAMPLES):
+                for level in (0.0, 0.0002, 0.003, 0.1):
+                    with self.subTest(offset=offset, remainder=remainder, level=level):
+                        audio = np.concatenate(
+                            [prefix, _silence(0.42), np.full(remainder, level, dtype="<f4")]
+                        )
+                        sess = cs.CohereSession(session_id=1, draft=draft)
+                        sess.append_f32_bytes(audio.tobytes())
+                        silent = level < 0.0024
+                        self.assertEqual(
+                            rt._should_schedule_preview(sess, len(audio) * 1000 // cs.SAMPLE_RATE),
+                            not silent,
+                        )
+                        self.assertEqual(
+                            cs.can_fast_accept_draft(
+                                draft=draft, audio=audio, active_start=0, clean_mode=False,
+                                language="en", full_rms=sess.rms_view(),
+                            ),
+                            silent,
+                        )
+                        sess.in_flight = True
+                        sess.in_flight_samples = len(prefix)
+                        sess.in_flight_trailing_silence_ms = 200
+                        self.assertEqual(
+                            rt._can_adopt_inflight_preview(sess, audio, sess.rms_view(), False),
+                            silent,
+                        )
+
+    def test_settled_pause_cannot_cut_off_the_last_sound(self):
+        settled = np.concatenate([_tone(5.2), _silence(0.62)])
+
+        def hear_tail(audio, _mode):
+            return "new sound" if np.any(audio[len(settled):]) else "old draft"
+
+        rt = _make_mock_runtime(_FakeModel(text_fn=hear_tail))
+        self.addCleanup(rt.executor.shutdown)
+        for visible in (True, False):
+            for ms in range(22):
+                with self.subTest(visible=visible, ms=ms):
+                    audio = np.concatenate([settled, _tone(ms / 1000)])
+                    text, _, drafts = _stream_deterministic(rt, 1, audio, want_draft=visible)
+                    self.assertEqual(text, "new sound" if ms else "old draft")
+                    self.assertEqual(bool(drafts), visible)
+
     def test_immediate_pause_settling_eliminates_refractory_speaker_misses(self):
         # Craft a clip where speech ends right after a rolling preview so the old 220 ms
         # refractory lockout would miss settling before a 260 ms trailing pause ends.
         model = _FakeModel(text_fn=lambda a, m: "Finished sentence.")
-        rt = _make_mock_runtime(model, sentence_freeze=False)
+        rt = _make_mock_runtime(model)
         try:
             # 1.15 s speech + 0.26 s silence (total 1.41 s).
             audio = np.concatenate([_tone(1.15, amp=0.18), _silence(0.26)])
@@ -327,7 +427,7 @@ class SchedulerBehaviorTests(unittest.TestCase):
         # 3) Releases deferral once gap reaches DRAFT_STEP_MS + PAUSE_COALESCE_MAX_DEFER_MS.
         # 4) Fires immediately once silence reaches SETTLE_SILENCE_MS (180 ms).
         model = _FakeModel(text_fn=lambda a, m: "Draft text")
-        rt = _make_mock_runtime(model, sentence_freeze=False)
+        rt = _make_mock_runtime(model)
         try:
             # Case 1: 100 ms silence (< 120 ms) -> must fire immediately at DRAFT_STEP_MS!
             sess_short = rt._get_or_create(112, True, False)
@@ -393,7 +493,7 @@ class SchedulerBehaviorTests(unittest.TestCase):
         self.assertTrue(cs.LAZY_WARMUP_ENABLED)
 
         model = _FakeModel(text_fn=lambda a, m: "First words.")
-        rt = _make_mock_runtime(model, sentence_freeze=False)
+        rt = _make_mock_runtime(model)
         try:
             # Push 0.45 s of pure leading silence (>= FIRST_DRAFT_MS): must NOT schedule a GPU no-op
             # or burn `last_draft_sched_ms`.
@@ -415,7 +515,7 @@ class SchedulerBehaviorTests(unittest.TestCase):
 
     def test_quiet_resumption_wakes_on_soft_speech_without_waking_on_room_noise(self):
         model = _FakeModel(text_fn=lambda a, m: "Before pause.")
-        rt = _make_mock_runtime(model, sentence_freeze=False)
+        rt = _make_mock_runtime(model)
         try:
             # 1. Clean mic: loud speech (0.20) + clean pause (0.24 s zeros) -> settled draft.
             sess = rt._get_or_create(114, True, False)
@@ -478,7 +578,7 @@ class SchedulerBehaviorTests(unittest.TestCase):
 
     def test_room_noise_clip_fast_accepts_via_noise_floor_adaptation(self):
         model = _FakeModel(text_fn=lambda a, m: "Room noise works.")
-        rt = _make_mock_runtime(model, sentence_freeze=False)
+        rt = _make_mock_runtime(model)
         try:
             clean = np.concatenate([_tone(2.2, amp=0.25), _silence(0.35)])
             noisy = clean + _silence(len(clean) / cs.SAMPLE_RATE, noise_rms=0.0055, seed=17)
@@ -488,6 +588,20 @@ class SchedulerBehaviorTests(unittest.TestCase):
             self.assertEqual(metrics.decision_code, int(protocol.Decision.SPEAKER))
         finally:
             rt.executor.shutdown(wait=True)
+
+    def test_complete_sentence_punctuation_guard(self):
+        self.assertTrue(cs.is_complete_sentence_text("Hello world."))
+        self.assertTrue(cs.is_complete_sentence_text("Is it ready? "))
+        self.assertTrue(cs.is_complete_sentence_text("Done!"))
+        self.assertTrue(cs.is_complete_sentence_text("こんにちは。"))
+        # Must reject partial clauses, ellipses, abbreviations, and initials.
+        self.assertFalse(cs.is_complete_sentence_text("Hello world,"))
+        self.assertFalse(cs.is_complete_sentence_text("Hello world"))
+        self.assertFalse(cs.is_complete_sentence_text("Wait..."))
+        self.assertFalse(cs.is_complete_sentence_text("Meet Dr."))
+        self.assertFalse(cs.is_complete_sentence_text("Use e.g."))
+        self.assertFalse(cs.is_complete_sentence_text("John A."))
+        self.assertFalse(cs.is_complete_sentence_text(""))
 
     def test_sentence_boundary_prefix_freezing_and_clean_mode_invalidation(self):
         # Two sentences separated by a 700 ms silence pause:
@@ -537,9 +651,123 @@ class SchedulerBehaviorTests(unittest.TestCase):
         finally:
             rt.executor.shutdown(wait=True)
 
+    def test_sentence_boundary_is_independent_of_callback_splitting_the_first_resumed_frame(self):
+        rt = _make_mock_runtime(_FakeModel())
+        self.addCleanup(rt.executor.shutdown)
+        speech = _tone(4.6)
+        for pause_frames in (29, 30, 35):
+            prefix = np.concatenate([speech, np.zeros(pause_frames * cs.FRAME_SAMPLES, dtype=np.float32)])
+            cuts = []
+            for size in (1, 160, 319, 320, 321):
+                sess = cs.CohereSession(1)
+                audio = np.concatenate([prefix, np.full(size, 0.1, dtype=np.float32)])
+                sess.append_f32_bytes(memoryview(audio.tobytes()))
+                sess.draft = cs.DraftState(0, len(prefix), (1,), "Complete.", False, "en", 0.15,
+                                           20 * pause_frames, settled=True)
+                rt._eval_preview_schedule(sess, len(audio) * 1000 // cs.SAMPLE_RATE)
+                cuts.append(sess.active_chunk_start())
+            self.assertEqual(len(set(cuts)), 1)
+            self.assertEqual(cuts[0] > 0, pause_frames >= 30)
+
+    def test_active_frames_skip_noise_scan_only_between_draft_deadlines(self):
+        rt = _make_mock_runtime(_FakeModel(text_fn=lambda a, m: "Ready."))
+        self.addCleanup(rt.executor.shutdown)
+        for n in (0, 1, cs.FRAME_SAMPLES - 1):
+            # A complete active frame followed by a short quiet remainder.
+            samples = np.concatenate([_tone(1.0), np.zeros(n, dtype=np.float32)])
+            rt.push_audio(n + 1, 0, memoryview(samples.tobytes()), False, None)
+            rt.executor.submit(lambda: None).result()
+            sess = rt.sessions[n + 1]
+            with mock.patch.object(cs, "adaptive_silence_threshold", wraps=cs.adaptive_silence_threshold) as scan:
+                self.assertFalse(rt._eval_preview_schedule(sess, sess.last_draft_sched_ms + 10)[0])
+                scan.assert_not_called()
+                self.assertTrue(rt._eval_preview_schedule(sess, sess.last_draft_sched_ms + cs.DRAFT_STEP_MS)[0])
+                scan.assert_called_once()
+
+    def test_earlier_words_remain_correctable_across_a_punctuated_pause(self):
+        early = "Claire on March 8 at 4."
+        corrected = "Clare on March 18 at 5. Yes, yes."
+
+        def fake_text(chunk, mode):
+            text = corrected if len(chunk) >= 6 * cs.SAMPLE_RATE else early
+            return f"[{mode}] {text}"
+
+        model = _FakeModel(text_fn=fake_text)
+        rt = _make_mock_runtime(model, sentence_freeze=False)
+        self.addCleanup(rt.executor.shutdown)
+        for pause in (0.55, 0.6, 0.7, 0.75):
+            audio = np.concatenate([_tone(4.6), _silence(pause), _tone(2.0), _silence(0.04)])
+            for clean in (False, True):
+                mode = "clean" if clean else "verbatim"
+                for visible in (False, True):
+                    with self.subTest(pause=pause, clean=clean, visible=visible):
+                        model.encode_calls.clear()
+                        text, metrics, drafts = _stream_deterministic(
+                            rt, 21, audio, clean_mode=clean, want_draft=visible
+                        )
+                        self.assertEqual(text, f"[{mode}] {corrected}")
+                        self.assertEqual(metrics.decision_code, int(protocol.Decision.SCORE))
+                        self.assertEqual(
+                            [n for n, preview in model.encode_calls if not preview], [len(audio)]
+                        )
+                        if visible:
+                            self.assertEqual(drafts[0][2], f"[{mode}] {early}")
+                            self.assertEqual(drafts[-1][2], text)
+                        else:
+                            self.assertEqual(drafts, [])
+
+        model.encode_calls.clear()
+        text, metrics, _ = _stream_deterministic(rt, 22, audio, stop_clean_mode=True)
+        self.assertEqual(text, f"[clean] {corrected}")
+        self.assertEqual(metrics.decision_code, int(protocol.Decision.WHOLE))
+        self.assertEqual([n for n, preview in model.encode_calls if not preview], [len(audio)])
+
+    def test_resumption_before_next_preview_rechecks_whole_context(self):
+        before = np.concatenate([_tone(4.6), _silence(0.7)])
+        after = _tone(0.01, amp=0.006)
+        audio = np.concatenate([before, after])
+        model = _FakeModel(text_fn=lambda a, _: "Clare." if len(a) == len(audio) else "Claire.")
+        rt = _make_mock_runtime(model)
+        self.addCleanup(rt.executor.shutdown)
+        rt.push_audio(1, 0, memoryview(before.tobytes()), False, None)
+        rt.executor.submit(lambda: None).result()
+        self.assertTrue(rt.sessions[1].draft.settled)
+        text, metrics = rt.finish_tail(
+            1, len(audio), protocol.crc32_bytes(audio.tobytes()), memoryview(after.tobytes())
+        )
+        self.assertEqual(text, "Clare.")
+        self.assertEqual(metrics.decision_code, int(protocol.Decision.SCORE))
+        self.assertEqual(model.encode_calls, [(len(before), True), (len(audio), False)])
+
+    def test_long_paused_dictation_preserves_each_required_chunk_exactly_once(self):
+        # Each chunk has a unique marker. Never allow punctuation alone to freeze
+        # an extra prefix. Force both incremental and final-only chunk handling.
+        audio = np.concatenate(
+            [np.concatenate([_tone(5.3, amp=0.05 + i / 100), _silence(0.7)]) for i in range(20)]
+        )
+        spans = cs.cohere_v2.split_audio_chunks(audio)
+
+        def identify_chunk(a, _):
+            return f"Part {round(float(a.max()) * 100)}."
+
+        expected = [identify_chunk(audio[start:end], "") for start, end in spans]
+        self.assertEqual(len(set(expected)), 4)
+        model = _FakeModel(text_fn=identify_chunk)
+        rt = _make_mock_runtime(model, sentence_freeze=False)
+        self.addCleanup(rt.executor.shutdown)
+        text, _, _ = _stream_deterministic(rt, 1, audio, chunk_ms=300)
+        self.assertEqual(text, " ".join(expected))
+        self.assertTrue(all(n <= 35 * cs.SAMPLE_RATE for n, _ in model.encode_calls))
+        model.encode_calls.clear()
+        text, _ = rt.finish_full(
+            2, len(audio), protocol.crc32_bytes(audio.tobytes()), memoryview(audio.tobytes())
+        )
+        self.assertEqual(text, " ".join(expected))
+        self.assertEqual([n for n, _ in model.encode_calls], [end - start for start, end in spans])
+
     def test_mid_clause_pause_without_terminal_punctuation_never_freezes(self):
         model = _FakeModel(text_fn=lambda a, m: "Still mid clause,")
-        rt = _make_mock_runtime(model, sentence_freeze=True)
+        rt = _make_mock_runtime(model)
         try:
             audio = np.concatenate(
                 [_tone(4.6, amp=0.18), _silence(0.80), _tone(1.5, amp=0.18), _silence(0.04)]
@@ -564,7 +792,7 @@ class SchedulerBehaviorTests(unittest.TestCase):
                 return audio_16k, len(audio_16k)
 
         model = _SlowPreviewModel(text_fn=lambda a, m: "Preempted ok.")
-        rt = _make_mock_runtime(model, sentence_freeze=False)
+        rt = _make_mock_runtime(model)
         try:
             audio = np.concatenate([_tone(0.6, amp=0.18), _tone(0.1, amp=0.18)])
             part1 = np.ascontiguousarray(audio[: int(0.6 * cs.SAMPLE_RATE)], dtype="<f4")
@@ -601,7 +829,7 @@ class SchedulerBehaviorTests(unittest.TestCase):
                 return audio_16k, len(audio_16k)
 
         model = _SlowSettlingModel(text_fn=lambda a, m: "Settled in flight.")
-        rt = _make_mock_runtime(model, sentence_freeze=False)
+        rt = _make_mock_runtime(model)
         try:
             # 0.60 s speech + 0.20 s silence (preview starts here, settling!) + 0.04 s silent tail.
             part1 = np.concatenate([_tone(0.60, amp=0.18), _silence(0.20)])
@@ -649,7 +877,7 @@ class SchedulerBehaviorTests(unittest.TestCase):
 
         # 1. Exact sample match (empty tail) MUST adopt even without trailing silence.
         model1 = _SlowModel(text_fn=lambda a, m: "Exact match.")
-        rt1 = _make_mock_runtime(model1, sentence_freeze=False)
+        rt1 = _make_mock_runtime(model1)
         try:
             part = _tone(0.60, amp=0.18)
             rt1.push_audio(52, 0, memoryview(part.tobytes()), True, None, clean_mode=False)
@@ -667,7 +895,7 @@ class SchedulerBehaviorTests(unittest.TestCase):
         # 2. Speech burst in tail MUST preempt settling preview and re-encode!
         started.clear()
         model2 = _SlowModel(text_fn=lambda a, m: "Tail speech." if len(a) > int(0.81 * cs.SAMPLE_RATE) else "Old.")
-        rt2 = _make_mock_runtime(model2, sentence_freeze=False)
+        rt2 = _make_mock_runtime(model2)
         try:
             part1 = np.concatenate([_tone(0.60, amp=0.18), _silence(0.20)])
             speech_tail = _tone(0.06, amp=0.18)
@@ -691,7 +919,7 @@ class SchedulerBehaviorTests(unittest.TestCase):
         # 3. Clean-mode toggle at Stop MUST preempt settling preview and re-encode in clean mode!
         started.clear()
         model3 = _SlowModel(text_fn=lambda a, m: f"[{m}] ok")
-        rt3 = _make_mock_runtime(model3, sentence_freeze=False)
+        rt3 = _make_mock_runtime(model3)
         try:
             part1 = np.concatenate([_tone(0.60, amp=0.18), _silence(0.20)])
             tail = _silence(0.04)
@@ -714,7 +942,7 @@ class SchedulerBehaviorTests(unittest.TestCase):
 
     def test_cancel_all_preempts_and_clears_open_sessions(self):
         model = _FakeModel()
-        rt = _make_mock_runtime(model, sentence_freeze=False)
+        rt = _make_mock_runtime(model)
         try:
             chunk = memoryview(_tone(0.2).tobytes())
             rt.push_audio(41, 0, chunk, False, None)
@@ -727,10 +955,49 @@ class SchedulerBehaviorTests(unittest.TestCase):
         finally:
             rt.executor.shutdown(wait=True)
 
+    def test_superseded_session_releases_audio_before_disconnect(self):
+        rt = _make_mock_runtime(_FakeModel())
+        self.addCleanup(rt.executor.shutdown)
+        chunk = memoryview(_tone(0.2).tobytes())
+        rt.push_audio(1, 0, chunk, False, None)
+        previous = rt.sessions[1]
+        for sid in range(2, 10):
+            rt.push_audio(sid, 0, chunk, False, None)
+            self.assertEqual(list(rt.sessions), [sid])
+        self.assertTrue(previous.stop_event.is_set())
+        self.assertTrue(previous.closed)
+
+    def test_mode_change_during_decode_discards_old_preview_before_publication(self):
+        decoding = threading.Event()
+        release = threading.Event()
+
+        class _WaitAtDecode(_FakeModel):
+            def decode_text(self, token_ids):
+                decoding.set()
+                release.wait(timeout=2.0)
+                return super().decode_text(token_ids)
+
+        rt = _make_mock_runtime(_WaitAtDecode(text_fn=lambda _, mode: mode))
+        self.addCleanup(rt.executor.shutdown)
+        self.addCleanup(release.set)
+        drafts = []
+        callback = lambda sid, revision, text: drafts.append(text)
+        chunk = _tone(0.6)
+        rt.push_audio(1, 0, memoryview(chunk.tobytes()), True, callback)
+        self.assertTrue(decoding.wait(timeout=2.0))
+        rt.push_audio(1, len(chunk), memoryview(chunk.tobytes()), True, callback, clean_mode=True)
+        release.set()
+        rt.executor.submit(lambda: None).result()
+        self.assertEqual(drafts, [])
+        self.assertIsNone(rt.sessions[1].draft)
+        rt.push_audio(1, 2 * len(chunk), memoryview(chunk.tobytes()), True, callback, clean_mode=True)
+        rt.executor.submit(lambda: None).result()
+        self.assertEqual(drafts, ["clean"])
+
     def test_warm_populates_both_clean_and_verbatim_and_lazy_warms_remaining_buckets(self):
         # 1. Default lazy warmup: eager 3 s bucket before READY, then [11s, 6s, 1.5s] lazily.
         model = _FakeModel()
-        rt = _make_mock_runtime(model, sentence_freeze=False)
+        rt = _make_mock_runtime(model)
         try:
             info = rt.warm()
             self.assertEqual(info["event"], "cohere_engine_warm")
@@ -759,7 +1026,7 @@ class SchedulerBehaviorTests(unittest.TestCase):
 
         # 2. Explicit full synchronous warmup (`lazy=False`): covers all 4 buckets eagerly.
         model_full = _FakeModel()
-        rt_full = _make_mock_runtime(model_full, sentence_freeze=False)
+        rt_full = _make_mock_runtime(model_full)
         try:
             info_full = rt_full.warm(lazy=False)
             self.assertEqual(info_full["warm_mode"], "full")
@@ -790,7 +1057,7 @@ class SchedulerBehaviorTests(unittest.TestCase):
                 return audio_16k, len(audio_16k)
 
         model = _SlowLazyModel(text_fn=lambda a, m: "Dictation 1 ok.")
-        rt = _make_mock_runtime(model, sentence_freeze=False)
+        rt = _make_mock_runtime(model)
         try:
             rt.warm(lazy=True)
             rt.sync.reset_mock()
@@ -827,7 +1094,6 @@ class SchedulerBehaviorTests(unittest.TestCase):
                 Path("/tmp/fake-cohere"),
                 language="en",
                 decoder_q8=True,
-                sentence_freeze=False,
             )
         try:
             self.assertEqual(rt.wired_limit_bytes, 3880 * 1024 * 1024)
@@ -844,7 +1110,6 @@ class SchedulerBehaviorTests(unittest.TestCase):
                 Path("/tmp/fake-cohere"),
                 language="en",
                 decoder_q8=True,
-                sentence_freeze=False,
             )
         try:
             self.assertEqual(rt2.wired_limit_bytes, 0)
@@ -853,7 +1118,7 @@ class SchedulerBehaviorTests(unittest.TestCase):
 
     def test_warm_uses_compact_max_tokens_and_preview_uses_sync_stride_4(self):
         model = _FakeModel(text_fn=lambda a, m: "Stride test")
-        rt = _make_mock_runtime(model, sentence_freeze=False)
+        rt = _make_mock_runtime(model)
         try:
             rt.warm()
             rt.start_lazy_warm()
@@ -873,7 +1138,7 @@ class SchedulerBehaviorTests(unittest.TestCase):
 
     def test_push_audio_deduplicates_adaptive_silence_threshold_when_scheduling_preview(self):
         model = _FakeModel(text_fn=lambda a, m: "Dedup test")
-        rt = _make_mock_runtime(model, sentence_freeze=False)
+        rt = _make_mock_runtime(model)
         try:
             # Prime an unsettled draft at 0.6 s.
             part1 = _tone(0.60, amp=0.18)

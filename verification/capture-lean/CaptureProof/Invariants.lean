@@ -47,7 +47,7 @@ structure SafeState (s : State) : Prop where
   enginePendingClosesGate : s.enginePending = true → s.activeGate = false
   gateRequiresOpen : s.activeGate = true → s.audioState = .openStream
   gateImpliesWindow : s.activeGate = true →
-    (s.phase = .starting ∨ s.phase = .recording) ∧ s.userAuthorized = true ∧ s.canceled = false
+    (s.phase = .starting ∨ s.phase = .recording) ∧ s.userAuthorized = true ∧ s.canceled = false ∧ s.stopQueued = false
 
 private theorem audioState_idle_of_awaitingAudio_false {s : State} (hs : SafeState s)
     (h : s.awaitingAudio = false) : s.audioState = .idle := by
@@ -343,7 +343,7 @@ theorem step_preserves_safe {s : State} {a : Action} {s' : State}
       streamOpenIff := by simp
       streamSessionOfOpen := by simp
       awaitingAudioIff := by simp [hawait]
-      receiptPendingIff := by simp
+      receiptPendingIff := by split <;> simp
       cmdStartPhase := by simp
       cmdStartNoStarted := by simp
       cmdStartUncanceledNoEngine := by simp
@@ -370,11 +370,11 @@ theorem step_preserves_safe {s : State} {a : Action} {s' : State}
       cmdStartPhase := hs.cmdStartPhase
       cmdStartNoStarted := hs.cmdStartNoStarted
       cmdStartUncanceledNoEngine := hs.cmdStartUncanceledNoEngine
-      enginePendingClosesGate := hs.enginePendingClosesGate
-      gateRequiresOpen := hs.gateRequiresOpen
-      gateImpliesWindow := hs.gateImpliesWindow
+      enginePendingClosesGate := by simp
+      gateRequiresOpen := by simp
+      gateImpliesWindow := by simp
     }
-  | controllerReceiveStartedNormal hstart hphase hcan _ =>
+  | controllerReceiveStartedNormal hstart hphase hcan hstop =>
     have hnotcmd : s.audioState ≠ .cmdStart := fun hc => by
       have := hs.cmdStartNoStarted hc
       simp [hstart] at this
@@ -400,7 +400,7 @@ theorem step_preserves_safe {s : State} {a : Action} {s' : State}
       cmdStartUncanceledNoEngine := fun ⟨hc, _⟩ => False.elim (hnotcmd hc)
       enginePendingClosesGate := hs.enginePendingClosesGate
       gateRequiresOpen := hs.gateRequiresOpen
-      gateImpliesWindow := fun _ => ⟨Or.inr rfl, hauth, hcan⟩
+      gateImpliesWindow := fun _ => ⟨Or.inr rfl, hauth, hcan, hstop⟩
     }
   | controllerReceiveStartedQueuedStop hstart hphase hcan _ =>
     have hnotcmd : s.audioState ≠ .cmdStart := fun hc => by
@@ -874,8 +874,8 @@ theorem step_preserves_safe {s : State} {a : Action} {s' : State}
     by_cases hg : s.activeGate = true
     · have hw := hs.gateImpliesWindow hg
       have hin : inRecordingWindow s = true := by
-        rcases hw.1 with hp | hp <;> simp [inRecordingWindow, hp, hw.2.1, hw.2.2]
-      have hcond : (s.activeGate && !s.canceled) = true := by simp [hg, hw.2.2]
+        rcases hw.1 with hp | hp <;> simp [inRecordingWindow, hp, hw.2.1, hw.2.2.1, hw.2.2.2]
+      have hcond : (s.activeGate && !s.canceled) = true := by simp [hg, hw.2.2.1]
       have hstepEq :
           (if (s.activeGate && !s.canceled) = true then
             if inRecordingWindow s = true then

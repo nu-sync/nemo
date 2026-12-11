@@ -17,7 +17,7 @@ primary checkout. The handoff and experiment history stay on this Mac.
 
 ## Where to start
 
-[Nemo Fast](nemo-fast.md) is the preferred engine.
+[Cohere Transcribe 2](cohere-transcribe-2-prototype.md) is the current engine. See the [December evaluation](instant-dictation-results.md) for field and isolated replay evidence.
 Start with recent [live measurements](benchmarking.md#observe-real-usage-separately)
 from the installed build. The [dictation spec](dictation-spec.md) defines success
 and the [performance mapping](performance-mapping.md) connects each delay to code.
@@ -28,7 +28,7 @@ longer, how long they wait and why. Protect accuracy, reliability and the gains
 already measured. Look for improvements in readiness, longer recordings, energy
 and memory as well.
 
-### What the Fast replay tells us
+### Historical Nemo Fast replay
 
 In the [December 4 packed run](nemo-fast.md#what-the-extra-11-gb-bought-on-the-m5-max),
 24 paced recordings took **20.1 / 103.0 / 112.8 ms** at p50 / p95 / p99 from
@@ -869,9 +869,9 @@ shows the comparison. The local trial directory
 controller, `validate.py`, and per-trial JSON. From the repo root, rerun
 the post-install series with
 `uv run --no-project python artifacts/performance/mlx-preview-install-yAl09E/validate.py installed`.
-Run the [helper interruption test](../scripts/tests/test_mlx_capture.py) and
-[token verification tests](../scripts/tests/test_mtp.py) in the prepared MLX
-Python environment for model-independent regression coverage.
+The historical interruption and token verification tests are available at
+`9e1327c6ec:scripts/tests/test_mlx_capture.py` and
+`9e1327c6ec:scripts/tests/test_mtp.py`.
 
 ## Reducing warm latency below 585 ms on the 30-second project update
 
@@ -885,7 +885,7 @@ The earlier 585 ms measurement used an experimental decoder with a 16-token
 shortlist and asynchronous submission every twelve target layers. For this
 comparison we copied the installed, signed app and used its controller for
 all candidates. We kept the shortlist and twelve-layer scheduling and made
-two further changes in [the decoder](../scripts/nemo_mtp.py).
+two further changes in the historical decoder (`9e1327c6ec:scripts/nemo_mtp.py`).
 
 1. The draft decoder now keeps up to eight proposed token IDs on the GPU,
    reads them back together and truncates at the first proposed end token.

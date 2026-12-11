@@ -1,7 +1,7 @@
 //! Supervised `nemo-engine` child lifecycle and persistent binary UDS client.
 //!
 //! Enforces `Fast.tla` single-helper ownership (`helpers <= 1`) and confirmed `Reap`
-//! (`killpg(SIGKILL)` + `wait()`) before process slot reuse, and uses a zero-poll
+//! (kill + `wait()`) before process slot reuse, and uses a zero-poll
 //! stdout readiness pipe instead of 100 ms `/health` sleeps.
 
 use crate::sandbox::ENGINE_LOCAL_ONLY_PROFILE;
@@ -101,8 +101,15 @@ impl Engine {
             .arg("--socket")
             .arg(&sock_path)
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .process_group(0);
+            .stderr(Stdio::inherit());
+
+        // The benchmark supervisor already owns a dedicated process group.
+        // Its deadline must retire the MLX worker even if replay dies mid-read.
+        if std::env::var_os("NEMO_FRONTIER_DEADLINE").is_none()
+            || unsafe { libc::getpgrp() } != std::process::id() as libc::pid_t
+        {
+            cmd.process_group(0);
+        }
 
         for (k, v) in &cfg.extra_env {
             cmd.env(k, v);
@@ -359,10 +366,13 @@ impl Drop for Engine {
 
 fn reap_child(child: &mut Child) -> Option<std::process::ExitStatus> {
     let pid = child.id() as libc::pid_t;
-    if pid > 0 {
+    // Never signal the parent group during normal supervised shutdown.
+    if pid > 0 && unsafe { libc::getpgid(pid) } == pid {
         unsafe {
             libc::killpg(pid, libc::SIGKILL);
         }
+    } else {
+        let _ = child.kill();
     }
     child.wait().ok()
 }
@@ -410,6 +420,20 @@ pub fn check_model_dir(dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reaps_both_independent_and_supervised_workers() {
+        for own_group in [true, false] {
+            let mut cmd = Command::new("/bin/sleep");
+            cmd.arg("2");
+            if own_group {
+                cmd.process_group(0);
+            }
+            let mut child = cmd.spawn().unwrap();
+            assert!(!reap_child(&mut child).unwrap().success());
+            assert!(child.try_wait().unwrap().is_some());
+        }
+    }
 
     #[test]
     fn check_model_dir_validates_cohere_v2_and_rejects_other_models() {

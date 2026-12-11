@@ -13,8 +13,8 @@ Provides the UDS runtime interface (`warm`, `push_audio`,
   noise-floor adaptation for real MacBook microphones
 - Split cold warmup: fast pre-`READY` core `3 s` bucket followed by cooperatively preemptible
   post-`READY` lazy warmup of remaining tile buckets (`11 s`, `6 s`, `1.5 s`)
-- Safe sentence-boundary prefix freezing on completed `.`/`?`/`!` utterances separated by clear
-  `>=600 ms` inter-sentence pauses, keeping active Stop chunks short and cutting preview GPU churn
+- Reuse eligible punctuated sentences across long pauses. For full-context comparisons,
+  disable sentence freezing and allow later speech to revise the whole active chunk.
 - Sub-50 ms Stop finalization:
   - `< 1 ms` fast-accept (`Decision.SPEAKER`) when the draft already settled into trailing
     silence and the uncovered tail remains silent (with matching `clean_mode`)
@@ -122,7 +122,7 @@ NOISE_FLOOR_MAX_RATIO = 1.45  # max/min flatness across contiguous 180 ms floor 
 NOISE_FLOOR_MAX_CAP = 0.0095  # -40.4 dBFS hard ceiling (protects quiet trailing consonants)
 NOISE_FLOOR_MULT = 1.35
 
-# Safe sentence-boundary prefix freezing (never mid-clause; only completed .?! + >=600 ms pause)
+# Sentence-boundary prefix freezing (never mid-clause; only completed .?! + >=600 ms pause)
 SENTENCE_FREEZE_ENABLED = _env_flag("NEMO_COHERE_SENTENCE_FREEZE", True)
 FREEZE_PAUSE_MS = _env_int("NEMO_COHERE_FREEZE_PAUSE_MS", 600, minimum=300)
 MIN_FREEZE_CHUNK_MS = _env_int("NEMO_COHERE_MIN_FREEZE_CHUNK_MS", 4500, minimum=2000)
@@ -175,24 +175,64 @@ def phys_footprint_mb() -> float:
     return 0.0
 
 
+def _partial_rms(samples: np.ndarray) -> float:
+    """Measure the short last frame without padding or touching the incremental RMS cache."""
+    if not len(samples):
+        return 0.0
+    return float(np.sqrt(np.mean(samples * samples)))
+
+
+@dataclass(slots=True)
+class _FrameEnergy:
+    # Only complete frames are eligible for 180 ms noise-floor windows. A partial
+    # frame still participates in every peak and trailing-silence decision.
+    complete: np.ndarray
+    peak: float
+    partial_rms: float
+    partial_samples: int
+
+    def trailing_ms(self, threshold: float) -> float:
+        if self.partial_rms >= threshold:
+            return 0.0
+        return (
+            trailing_silence_ms_from_rms(self.complete, threshold)
+            + self.partial_samples * 1000 / SAMPLE_RATE
+        )
+
+
+def _frame_rms_slice(
+    audio: np.ndarray,
+    start_sample: int,
+    end_sample: int,
+    full_rms: np.ndarray | None = None,
+) -> _FrameEnergy:
+    """Measure [start, end), borrowing cached full frames when aligned."""
+    frames, remainder = divmod(end_sample - start_sample, FRAME_SAMPLES)
+    frame_start, offset = divmod(start_sample, FRAME_SAMPLES)
+    complete_end = end_sample - remainder
+    if full_rms is not None and not offset and frame_start + frames <= full_rms.size:
+        complete = full_rms[frame_start : frame_start + frames]
+    elif frames:
+        block = audio[start_sample:complete_end].reshape(frames, FRAME_SAMPLES)
+        complete = np.sqrt(np.mean(block * block, axis=1))
+    else:
+        complete = np.empty(0, dtype=np.float32)
+    peak = float(np.max(complete)) if frames else 0.0
+    partial = _partial_rms(audio[complete_end:end_sample]) if remainder else 0.0
+    return _FrameEnergy(complete, max(peak, partial), partial, remainder)
+
+
 def frame_rms_values(audio: np.ndarray) -> np.ndarray:
-    """Compute per-20 ms frame RMS energy over 16 kHz float32 audio."""
-    n = (len(audio) // FRAME_SAMPLES) * FRAME_SAMPLES
-    if n == 0:
-        if len(audio) == 0:
-            return np.empty(0, dtype=np.float32)
-        rms = float(np.sqrt(np.mean(audio.astype(np.float32) ** 2)))
-        return np.array([rms], dtype=np.float32)
-    frames = audio[:n].reshape(-1, FRAME_SAMPLES)
-    return np.sqrt(np.mean(frames * frames, axis=1))
+    """Return per-frame energies, including a final partial frame when present."""
+    energy = _frame_rms_slice(audio, 0, len(audio))
+    if energy.partial_samples:
+        return np.append(energy.complete, np.float32(energy.partial_rms))
+    return energy.complete
 
 
 def max_frame_rms(audio: np.ndarray) -> float:
-    """Return peak 20 ms frame RMS across `audio` (0.0 for empty audio)."""
-    rms = frame_rms_values(audio)
-    if rms.size == 0:
-        return 0.0
-    return float(np.max(rms))
+    """Return the peak RMS, including a final partial frame (0.0 for empty audio)."""
+    return _frame_rms_slice(audio, 0, len(audio)).peak
 
 
 def adaptive_silence_threshold(
@@ -250,9 +290,9 @@ def trailing_silence_ms_from_rms(rms: np.ndarray, threshold: float) -> int:
     return silent_frames * FRAME_MS
 
 
-def trailing_silence_ms(audio: np.ndarray, threshold: float) -> int:
-    """Count contiguous silent 20 ms frames at the right edge of `audio`."""
-    return trailing_silence_ms_from_rms(frame_rms_values(audio), threshold)
+def trailing_silence_ms(audio: np.ndarray, threshold: float) -> float:
+    """Count contiguous quiet frames, with exact duration for an incomplete final frame."""
+    return _frame_rms_slice(audio, 0, len(audio)).trailing_ms(threshold)
 
 
 def is_whole_audio_silent(audio: np.ndarray, *, max_rms: float | None = None) -> bool:
@@ -279,46 +319,28 @@ def is_complete_sentence_text(text: str) -> bool:
     return True
 
 
-def _frame_rms_slice(
-    audio: np.ndarray,
-    start_sample: int,
-    end_sample: int,
-    full_rms: np.ndarray | None,
-) -> np.ndarray:
-    """Slice precomputed 20 ms frame RMS when frame-aligned, else compute directly."""
-    if (
-        full_rms is not None
-        and start_sample % FRAME_SAMPLES == 0
-        and end_sample - start_sample >= FRAME_SAMPLES
-    ):
-        f0 = start_sample // FRAME_SAMPLES
-        f1 = end_sample // FRAME_SAMPLES
-        if f1 <= full_rms.size:
-            return full_rms[f0:f1]
-    return frame_rms_values(audio[start_sample:end_sample])
-
-
-def _quiet_resume_threshold(
+def _pause_continues(
     audio: np.ndarray,
     active_start: int,
     draft_samples: int,
     thresh: float,
     full_rms: np.ndarray | None = None,
-) -> float:
-    """Compute settled-pause wake threshold for quiet speech resumption.
+) -> bool:
+    """Recheck the settled pause and detect even quiet speech in the uncovered tail.
 
     Catches soft resumed speech on quiet mics down to `QUIET_RESUME_RATIO * thresh` while staying
     >=2x above the settled pause floor so stationary room noise never triggers false wakeups.
     """
+    tail = _frame_rms_slice(audio, draft_samples, len(audio), full_rms)
+    if tail.peak >= thresh:
+        return False
     pause_start = max(
         active_start,
         draft_samples - (SETTLE_SILENCE_MS * SAMPLE_RATE) // 1000,
     )
-    pause_rms = _frame_rms_slice(audio, pause_start, draft_samples, full_rms)
-    pause_peak = float(np.max(pause_rms)) if pause_rms.size else thresh
-    return min(
-        thresh,
-        max(WHOLE_SILENCE_RMS * 2.0, thresh * QUIET_RESUME_RATIO, pause_peak * 2.0),
+    pause = _frame_rms_slice(audio, pause_start, draft_samples, full_rms)
+    return pause.peak < thresh and tail.peak < max(
+        WHOLE_SILENCE_RMS * 2.0, thresh * QUIET_RESUME_RATIO, pause.peak * 2.0
     )
 
 
@@ -331,9 +353,9 @@ def can_fast_accept_draft(
     language: str,
     full_rms: np.ndarray | None = None,
 ) -> bool:
-    """Return True iff `draft` can be accepted verbatim at Stop with zero accuracy loss.
+    """Decide whether to reuse the draft at Stop given the observed audio coverage.
 
-    Two strictly safe paths:
+    Two reuse paths:
     1. Exact sample match (`draft.audio_samples == len(audio)`): the draft already ran
        the full model on the exact final audio buffer in the requested mode/language.
     2. Settled trailing silence: the draft itself already observed >=SETTLE_SILENCE_MS of
@@ -354,34 +376,34 @@ def can_fast_accept_draft(
         return True
     if not draft.text or draft.text.rstrip().endswith("-"):
         return False
-    if draft.trailing_silence_ms < SETTLE_SILENCE_MS:
+    return _is_settled_tail(
+        audio, active_start, draft.audio_samples, draft.trailing_silence_ms, full_rms
+    )
+
+
+def _is_settled_tail(
+    audio: np.ndarray,
+    active_start: int,
+    covered: int,
+    quiet_ms: float,
+    full_rms: np.ndarray | None,
+) -> bool:
+    """Use identical silence and quiet-resumption checks for pending and finished drafts."""
+    if quiet_ms < SETTLE_SILENCE_MS:
         return False
-    uncovered_samples = total_samples - draft.audio_samples
-    uncovered_ms = (uncovered_samples * 1000) // SAMPLE_RATE
-    if uncovered_ms > FAST_ACCEPT_MAX_UNCOVERED_MS:
-        return False
-    if draft.trailing_silence_ms + uncovered_ms < FAST_ACCEPT_TOTAL_SILENCE_MS:
+    end = len(audio)
+    uncovered_ms = (end - covered) * 1000 / SAMPLE_RATE
+    if (
+        uncovered_ms > FAST_ACCEPT_MAX_UNCOVERED_MS
+        or quiet_ms + uncovered_ms < FAST_ACCEPT_TOTAL_SILENCE_MS
+    ):
         return False
 
-    active_rms = _frame_rms_slice(audio, active_start, total_samples, full_rms)
-    tail_rms = _frame_rms_slice(audio, draft.audio_samples, total_samples, full_rms)
-    tail_peak = float(np.max(tail_rms)) if tail_rms.size else 0.0
-    peak_rms = max(draft.peak_rms, tail_peak)
-    thresh = adaptive_silence_threshold(peak_rms, active_rms)
-    wake_thresh = _quiet_resume_threshold(
-        audio, active_start, draft.audio_samples, thresh, full_rms
-    )
-    if tail_peak >= wake_thresh:
+    active = _frame_rms_slice(audio, active_start, end, full_rms)
+    if active.peak < WHOLE_SILENCE_RMS:
         return False
-    # Re-verify the last SETTLE_SILENCE_MS inside the draft against the final clip threshold
-    # in case peak_rms or noise floor was updated.
-    check_start = max(
-        active_start,
-        draft.audio_samples - (SETTLE_SILENCE_MS * SAMPLE_RATE) // 1000,
-    )
-    check_rms = _frame_rms_slice(audio, check_start, total_samples, full_rms)
-    check_peak = float(np.max(check_rms)) if check_rms.size else 0.0
-    return check_peak < thresh
+    threshold = adaptive_silence_threshold(active.peak, active.complete)
+    return _pause_continues(audio, active_start, covered, threshold, full_rms)
 
 
 @dataclass
@@ -403,7 +425,7 @@ class DraftState:
     clean_mode: bool
     language: str
     peak_rms: float
-    trailing_silence_ms: int
+    trailing_silence_ms: float
     settled: bool = False
 
 
@@ -427,7 +449,7 @@ class CohereSession:
     in_flight_samples: int = 0
     in_flight_chunk_start: int = 0
     in_flight_clean_mode: bool = False
-    in_flight_trailing_silence_ms: int = 0
+    in_flight_trailing_silence_ms: float = 0
     closed: bool = False
     # Zero-copy growable float32 audio store + incremental 20 ms frame RMS store.
     # Reallocation replaces `_audio_buf` / `_rms_buf` with a fresh array so existing
@@ -495,15 +517,72 @@ class CohereSession:
         return self._rms_buf[:n_frames]
 
     def max_rms(self) -> float:
-        """Peak 20 ms frame RMS across all samples (handling clips < 20 ms cleanly)."""
-        if self._rms_count > 0:
+        """Include the uncommitted suffix without promoting its peak to the cache."""
+        if self.sample_count == self._rms_count * FRAME_SAMPLES:
             return self._max_frame_rms
-        if self.sample_count > 0 and self._audio_buf is not None:
-            return max_frame_rms(self._audio_buf[: self.sample_count])
-        return 0.0
+        tail = self.audio_view()[self._rms_count * FRAME_SAMPLES :]
+        return max(self._max_frame_rms, _partial_rms(tail))
 
     def active_chunk_start(self) -> int:
         return self.frozen_chunks[-1].end if self.frozen_chunks else 0
+
+
+@dataclass
+class _StopProfile:
+    """Replay-only measurements. Keep text, token IDs and audio out of the event."""
+
+    session_id: int
+    preview_at_stop: str
+    covered_samples: int
+
+    @classmethod
+    def capture(cls, sess: CohereSession, *, force_whole: bool = False) -> _StopProfile:
+        preview = "none"
+        if sess.in_flight:
+            preview = "preempt" if sess.stop_event.is_set() else "adopt"
+        draft = sess.draft
+        covered = draft.audio_samples if draft else sess.active_chunk_start()
+        return cls(sess.session_id, preview, 0 if force_whole else covered)
+
+    def emit(
+        self,
+        metrics: FinalMetrics,
+        active_samples: int,
+        energy: _FrameEnergy | None,
+        seed: tuple[int, ...],
+        result: list[int] | tuple[int, ...],
+    ) -> None:
+        quiet_samples = active_samples
+        if energy is not None:
+            threshold = adaptive_silence_threshold(energy.peak, energy.complete)
+            quiet_samples = round(energy.trailing_ms(threshold) * SAMPLE_RATE / 1000)
+        matched = 0
+        for before, after in zip(seed, result):
+            if before != after:
+                break
+            matched += 1
+        event = {
+            "event": "cohere_stop_profile",
+            "session_id": self.session_id,
+            "preview_at_stop": self.preview_at_stop,
+            "covered_samples": self.covered_samples,
+            "uncovered_samples": metrics.total_samples_16k - self.covered_samples,
+            "active_samples": active_samples,
+            "trailing_quiet_samples": quiet_samples,
+            "draft_tokens": len(seed),
+            "matched_tokens": matched,
+            "rewound_tokens": len(seed) - matched,
+            "output_tokens": metrics.output_tokens,
+            "decision": Decision(metrics.decision_code).name,
+            "pending_ms": metrics.pending_ms,
+            "encode_ms": metrics.encode_ms,
+            "score_ms": metrics.score_ms,
+            "total_engine_ms": metrics.total_engine_ms,
+        }
+        try:
+            print(json.dumps(event), file=sys.stderr, flush=True)
+        except OSError:
+            pass  # Profile output must not turn a completed dictation into a retry.
 
 
 class CohereRuntime:
@@ -525,6 +604,7 @@ class CohereRuntime:
         self.sentence_freeze = (
             SENTENCE_FREEZE_ENABLED if sentence_freeze is None else bool(sentence_freeze)
         )
+        self.profile_replay = os.environ.get("NEMO_COHERE_REPLAY_PROFILE") == "1"
         self.executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="nemo-cohere-gpu"
         )
@@ -756,10 +836,11 @@ class CohereRuntime:
             sess = self.sessions.get(session_id)
             if sess is None:
                 # Single-active-session isolation: preempt any stale open sessions.
-                for other_id, other in list(self.sessions.items()):
-                    if other_id != session_id and not other.closed:
-                        other.stop_event.set()
-                        other.closed = True
+                for other in self.sessions.values():
+                    other.stop_event.set()
+                    other.closed = True
+                # Release the old audio as soon as any in-flight preview yields.
+                self.sessions.clear()
                 sess = CohereSession(
                     session_id=session_id,
                     want_draft=want_draft,
@@ -778,7 +859,7 @@ class CohereRuntime:
     def _maybe_freeze_settled_sentence(
         self,
         sess: CohereSession,
-        active_rms: np.ndarray,
+        energy: _FrameEnergy,
         active_start: int,
         thresh: float,
     ) -> bool:
@@ -802,14 +883,19 @@ class CohereRuntime:
         ):
             return False
 
-        # Find the first newly active 20 ms frame after `draft.audio_samples`.
+        # Speech may restart in the partial frame. Its *start* is a valid
+        # boundary, but only full quiet frames count toward the pause.
+        active_rms = energy.complete
         draft_frame_end = (draft.audio_samples - active_start) // FRAME_SAMPLES
-        if draft_frame_end <= 0 or draft_frame_end >= active_rms.size:
+        if draft_frame_end <= 0 or draft_frame_end > active_rms.size:
             return False
         tail_active = np.flatnonzero(active_rms[draft_frame_end:] >= thresh)
-        if tail_active.size == 0:
+        if tail_active.size:
+            new_speech_frame = draft_frame_end + int(tail_active[0])
+        elif energy.partial_rms >= thresh:
+            new_speech_frame = active_rms.size
+        else:
             return False
-        new_speech_frame = draft_frame_end + int(tail_active[0])
 
         # Find the last active 20 ms frame before the pause inside the draft.
         prev_active = np.flatnonzero(active_rms[:draft_frame_end] >= thresh)
@@ -850,7 +936,7 @@ class CohereRuntime:
 
     def _eval_preview_schedule(
         self, sess: CohereSession, elapsed_ms: int
-    ) -> tuple[bool, int, int]:
+    ) -> tuple[bool, int, float]:
         """Decide whether to schedule a preview, returning `(should_sched, active_start, trail_sil_ms)`.
 
         Computes `active_rms` and `adaptive_silence_threshold` at most once per chunk so
@@ -863,66 +949,59 @@ class CohereRuntime:
         active_samples = sess.sample_count - active_start
         active_elapsed_ms = (active_samples * 1000) // SAMPLE_RATE
         gap_ms = elapsed_ms - sess.last_draft_sched_ms
+        if sess.draft is not None and sess.draft.settled and gap_ms < PAUSE_DRAFT_STEP_MS:
+            return False, active_start, 0
+
+        full_rms = sess.rms_view()
+        # Before the next regular draft, only a newly settled pause can
+        # trigger an unsettled draft. A loud last complete frame rules that
+        # out even with the maximum noise floor and up to 319 quiet samples.
+        if (
+            gap_ms < DRAFT_STEP_MS
+            and sess.draft is not None
+            and not sess.draft.settled
+            and active_start % FRAME_SAMPLES == 0
+            and active_samples >= FRAME_SAMPLES
+            and full_rms[-1] >= NOISE_FLOOR_MAX_CAP
+        ):
+            return False, active_start, 0
 
         audio_view = sess.audio_view()
-        full_rms = sess.rms_view()
         active_rms = _frame_rms_slice(audio_view, active_start, sess.sample_count, full_rms)
 
-        def _trail_sil_for(rms_arr: np.ndarray, peak: float | None = None, thresh: float | None = None) -> int:
-            pk = (float(np.max(rms_arr)) if rms_arr.size else 0.0) if peak is None else peak
-            if pk < WHOLE_SILENCE_RMS:
-                return 0
-            th = adaptive_silence_threshold(pk, rms_arr) if thresh is None else thresh
-            return trailing_silence_ms_from_rms(rms_arr, th)
-
         if sess.draft is None:
-            active_peak = float(np.max(active_rms)) if active_rms.size else 0.0
-            if active_peak < WHOLE_SILENCE_RMS:
+            if active_rms.peak < WHOLE_SILENCE_RMS:
                 return False, active_start, 0
             if sess.frozen_chunks:
-                # Newly opened chunk after a frozen sentence: wait for meaningful speech duration.
-                if active_elapsed_ms < DRAFT_STEP_MS:
-                    return False, active_start, 0
-                return True, active_start, _trail_sil_for(active_rms, peak=active_peak)
-            if gap_ms >= DRAFT_STEP_MS or sess.last_draft_sched_ms == 0:
-                return True, active_start, _trail_sil_for(active_rms, peak=active_peak)
-            return False, active_start, 0
-
-        # If the previous draft already settled into silence, stay idle while silence continues
-        # to save GPU power and keep the GPU completely free for Stop.
-        if sess.draft.settled:
-            tail_rms = _frame_rms_slice(
-                audio_view, sess.draft.audio_samples, sess.sample_count, full_rms
-            )
-            tail_peak = float(np.max(tail_rms)) if tail_rms.size else 0.0
-            peak_rms = max(sess.draft.peak_rms, tail_peak)
-            thresh = adaptive_silence_threshold(peak_rms, active_rms)
-            wake_thresh = _quiet_resume_threshold(
-                audio_view, active_start, sess.draft.audio_samples, thresh, full_rms
-            )
-            if tail_rms.size == 0 or tail_peak < wake_thresh:
+                due = active_elapsed_ms >= DRAFT_STEP_MS
+            else:
+                due = gap_ms >= DRAFT_STEP_MS or sess.last_draft_sched_ms == 0
+            if not due:
                 return False, active_start, 0
-            # New speech energy arrived after a settled pause!
-            if tail_peak >= thresh and self._maybe_freeze_settled_sentence(
-                sess, active_rms, active_start, thresh
-            ):
-                # Completed sentence frozen; wait until new chunk accumulates enough speech.
-                new_start = sess.active_chunk_start()
-                new_active_ms = ((sess.sample_count - new_start) * 1000) // SAMPLE_RATE
-                if new_active_ms < DRAFT_STEP_MS:
-                    return False, new_start, 0
-                new_rms = _frame_rms_slice(audio_view, new_start, sess.sample_count, full_rms)
-                return True, new_start, _trail_sil_for(new_rms)
-            if gap_ms >= PAUSE_DRAFT_STEP_MS:
-                return True, active_start, _trail_sil_for(active_rms, peak=peak_rms, thresh=thresh)
-            return False, active_start, 0
+            threshold = adaptive_silence_threshold(active_rms.peak, active_rms.complete)
+            return True, active_start, active_rms.trailing_ms(threshold)
 
-        # Unsettled draft: check current trailing silence using precomputed O(1)-slice frame RMS.
-        active_peak = float(np.max(active_rms)) if active_rms.size else 0.0
-        peak_rms = max(sess.draft.peak_rms, active_peak)
-        thresh = adaptive_silence_threshold(peak_rms, active_rms)
-        tsil_now = trailing_silence_ms_from_rms(active_rms, thresh)
-        snap_tsil = tsil_now if active_peak >= WHOLE_SILENCE_RMS else 0
+        peak_rms = max(sess.draft.peak_rms, active_rms.peak)
+        thresh = adaptive_silence_threshold(peak_rms, active_rms.complete)
+        if sess.draft.settled:
+            # Avoid a new preview while the same quiet pause continues.
+            covered = sess.draft.audio_samples
+            if _pause_continues(audio_view, active_start, covered, thresh, full_rms):
+                return False, active_start, 0
+            # Only complete frames can establish the duration of the cut.
+            # A soft or partial resumption still wakes verification even if
+            # it cannot justify reusing an earlier sentence.
+            if self._maybe_freeze_settled_sentence(sess, active_rms, active_start, thresh):
+                start = sess.active_chunk_start()
+                if (sess.sample_count - start) * 1000 < DRAFT_STEP_MS * SAMPLE_RATE:
+                    return False, start, 0
+                tail = _frame_rms_slice(audio_view, start, sess.sample_count, full_rms)
+                threshold = adaptive_silence_threshold(tail.peak, tail.complete)
+                return True, start, tail.trailing_ms(threshold)
+            return True, active_start, active_rms.trailing_ms(thresh)
+
+        tsil_now = active_rms.trailing_ms(thresh)
+        snap_tsil = tsil_now if active_rms.peak >= WHOLE_SILENCE_RMS else 0
 
         if tsil_now >= SETTLE_SILENCE_MS:
             # First time crossing into settled silence since this unsettled draft: fire the
@@ -982,29 +1061,9 @@ class CohereRuntime:
             return False
         if in_samples == total_samples:
             return True
-        if sess.in_flight_trailing_silence_ms < SETTLE_SILENCE_MS:
-            return False
-        uncovered_ms = ((total_samples - in_samples) * 1000) // SAMPLE_RATE
-        if uncovered_ms > FAST_ACCEPT_MAX_UNCOVERED_MS:
-            return False
-        if sess.in_flight_trailing_silence_ms + uncovered_ms < FAST_ACCEPT_TOTAL_SILENCE_MS:
-            return False
-        active_rms = _frame_rms_slice(audio, active_start, total_samples, full_rms)
-        if active_rms.size == 0:
-            return False
-        peak_rms = float(np.max(active_rms))
-        if peak_rms < WHOLE_SILENCE_RMS:
-            return False
-        thresh = adaptive_silence_threshold(peak_rms, active_rms)
-        tail_rms = _frame_rms_slice(audio, in_samples, total_samples, full_rms)
-        if tail_rms.size > 0 and float(np.max(tail_rms)) >= thresh:
-            return False
-        check_start = max(
-            active_start,
-            in_samples - (SETTLE_SILENCE_MS * SAMPLE_RATE) // 1000,
+        return _is_settled_tail(
+            audio, active_start, in_samples, sess.in_flight_trailing_silence_ms, full_rms
         )
-        check_rms = _frame_rms_slice(audio, check_start, total_samples, full_rms)
-        return check_rms.size == 0 or float(np.max(check_rms)) < thresh
 
     def push_audio(
         self,
@@ -1067,7 +1126,7 @@ class CohereRuntime:
         audio: np.ndarray,
         clean_mode: bool,
     ) -> tuple[list[tuple[int, int]], tuple[int, int]]:
-        """Preserve valid frozen sentence/chunk prefixes and split any >35 s active tail."""
+        """Preserve valid long-recording prefixes and split any >35 s active tail."""
         valid_frozen: list[FrozenChunk] = []
         expected_start = 0
         total = len(audio)
@@ -1136,7 +1195,7 @@ class CohereRuntime:
         ran_gpu = False
 
         def check(*pending, sync: bool = False):
-            if sess.stop_event.is_set():
+            if sess.stop_event.is_set() or sess.clean_mode != clean_mode:
                 raise Interrupted
             if sync:
                 if pending:
@@ -1152,10 +1211,6 @@ class CohereRuntime:
                 interrupted = True
                 return
             sess.pulse_updates += 1
-            peak_all = float(np.max(full_rms)) if full_rms.size else max_frame_rms(audio)
-            if is_whole_audio_silent(audio, max_rms=peak_all):
-                return
-
             prompt_ids = self.model.prompt_tokens(self.language, self._mode_str(clean_mode))
             prefix_spans, (active_start, active_end) = self._resolve_chunk_spans(
                 sess, audio, clean_mode
@@ -1173,7 +1228,7 @@ class CohereRuntime:
 
             active_audio = audio[active_start:active_end]
             active_rms = _frame_rms_slice(audio, active_start, active_end, full_rms)
-            active_peak = float(np.max(active_rms)) if active_rms.size else max_frame_rms(active_audio)
+            active_peak = active_rms.peak
             if is_whole_audio_silent(active_audio, max_rms=active_peak):
                 return
 
@@ -1203,15 +1258,15 @@ class CohereRuntime:
                 return
 
             active_text = self.model.decode_text(toks)
-            thresh = adaptive_silence_threshold(active_peak, active_rms)
-            trail_sil = trailing_silence_ms_from_rms(active_rms, thresh)
+            thresh = adaptive_silence_threshold(active_peak, active_rms.complete)
+            trail_sil = active_rms.trailing_ms(thresh)
             settled = (
                 bool(active_text)
                 and not active_text.rstrip().endswith("-")
                 and trail_sil >= SETTLE_SILENCE_MS
             )
 
-            sess.draft = DraftState(
+            next_draft = DraftState(
                 chunk_start=active_start,
                 audio_samples=snap_samples,
                 tokens=tuple(toks),
@@ -1222,22 +1277,26 @@ class CohereRuntime:
                 trailing_silence_ms=trail_sil,
                 settled=settled,
             )
-            sess.commit_updates += 1
-
-            combined_text = cohere_v2.join_segment_texts(
-                [c.text for c in sess.frozen_chunks] + [active_text],
-                language=self.language,
-            )
-            if (
-                sess.want_draft
-                and not sess.closed
-                and draft_cb
-                and combined_text
-                and combined_text != sess.last_emitted_text
-            ):
+            with self.lock:
+                # An adopted preview may still seed finalization after Stop, but a
+                # canceled or superseded preview must never replace the new state.
+                if sess.stop_event.is_set() or sess.clean_mode != clean_mode:
+                    interrupted = True
+                    return
+                sess.draft = next_draft
+                sess.commit_updates += 1
+                if not sess.want_draft or sess.closed or not draft_cb:
+                    return
+                combined_text = cohere_v2.join_segment_texts(
+                    [c.text for c in sess.frozen_chunks] + [active_text],
+                    language=self.language,
+                )
+                if not combined_text or combined_text == sess.last_emitted_text:
+                    return
                 sess.draft_rev += 1
                 sess.last_emitted_text = combined_text
-                draft_cb(sess.session_id, sess.draft_rev, combined_text)
+            # Never hold the scheduler lock across a potentially blocking socket write.
+            draft_cb(sess.session_id, sess.draft_rev, combined_text)
         except Interrupted:
             interrupted = True
         except Exception as exc:
@@ -1385,6 +1444,7 @@ class CohereRuntime:
             audio_view = sess.audio_view()
             rms_view = sess.rms_view()
             peak_all = sess.max_rms()
+            profile = _StopProfile.capture(sess) if self.profile_replay else None
 
         fut = self.executor.submit(
             self._finish_on_gpu,
@@ -1395,12 +1455,14 @@ class CohereRuntime:
             clean_mode,
             t_queued,
             False,
+            profile,
         )
         try:
             return fut.result()
         finally:
             with self.lock:
-                self.sessions.pop(session_id, None)
+                if self.sessions.get(session_id) is sess:
+                    self.sessions.pop(session_id)
 
     def finish_full(
         self,
@@ -1423,6 +1485,7 @@ class CohereRuntime:
             sess.stop_event.set()
             sess.closed = True
             sess.sample_count = total_samples
+            profile = _StopProfile.capture(sess, force_whole=True) if self.profile_replay else None
         # Zero-copy when caller passes read-only bytes/memoryview; safe copy only if mutable.
         buf = full_bytes if full_bytes.readonly else bytes(full_bytes)
         audio_view = np.frombuffer(buf, dtype="<f4", count=total_samples)
@@ -1435,6 +1498,7 @@ class CohereRuntime:
             clean_mode,
             t_queued,
             True,
+            profile,
         ).result()
 
     def cancel(self, session_id: int) -> None:
@@ -1465,6 +1529,7 @@ class CohereRuntime:
         clean_mode: bool,
         t_queued: float,
         force_whole: bool = False,
+        profile: _StopProfile | None = None,
     ) -> tuple[str, FinalMetrics]:
         assert self.model is not None
         t_start = perf_counter()
@@ -1480,6 +1545,10 @@ class CohereRuntime:
         streamed = 0
         output_tokens = 0
         text = ""
+        active_start = 0
+        active_rms = None
+        seed: tuple[int, ...] = ()
+        toks: list[int] | tuple[int, ...] = ()
 
         if is_whole_audio_silent(audio, max_rms=peak_all):
             # Pure silence: skip model completely and return empty string in <1 ms.
@@ -1524,11 +1593,7 @@ class CohereRuntime:
 
             active_audio = audio[active_start:active_end]
             active_rms = _frame_rms_slice(audio, active_start, active_end, full_rms)
-            active_peak = (
-                float(np.max(active_rms))
-                if active_rms.size
-                else (max_frame_rms(active_audio) if len(active_audio) > 0 else 0.0)
-            )
+            active_peak = active_rms.peak
 
             if is_whole_audio_silent(active_audio, max_rms=active_peak):
                 active_text = ""
@@ -1546,6 +1611,7 @@ class CohereRuntime:
                 assert draft is not None
                 active_text = draft.text
                 active_tokens = len(draft.tokens)
+                seed = toks = draft.tokens
                 decision = Decision.SPEAKER
                 streamed = 1
             else:
@@ -1563,8 +1629,9 @@ class CohereRuntime:
                 )
                 if usable_draft:
                     assert draft is not None
+                    seed = draft.tokens
                     toks = self.model.verify_and_continue(
-                        mem, val, prompt_ids, draft.tokens, check=None
+                        mem, val, prompt_ids, seed, check=None
                     )
                     decision = Decision.SCORE
                     streamed = 1
@@ -1600,4 +1667,6 @@ class CohereRuntime:
             output_tokens=output_tokens,
             total_samples_16k=len(audio),
         )
+        if profile is not None:
+            profile.emit(metrics, len(audio) - active_start, active_rms, seed, toks)
         return text, metrics

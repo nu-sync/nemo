@@ -71,6 +71,7 @@ pub struct Settings {
     pub idle_unload_secs: u64,
     pub preload_model: bool,
     pub sound_pack: SoundPack,
+    pub compact_finish_cue: bool,
     pub keep_recent_recordings: bool,
 }
 
@@ -85,6 +86,7 @@ impl Default for Settings {
             idle_unload_secs: 300,
             preload_model: false,
             sound_pack: SoundPack::HandyMarimba,
+            compact_finish_cue: false,
             keep_recent_recordings: false,
         }
     }
@@ -118,6 +120,7 @@ struct ConfigTomlSummary<'a> {
     idle_unload_secs: u64,
     preload_model: bool,
     sound_pack: SoundPack,
+    compact_finish_cue: bool,
     keep_recent_recordings: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     microphone: Option<&'a Microphone>,
@@ -249,6 +252,7 @@ impl Settings {
             idle_unload_secs: self.idle_unload_secs,
             preload_model: self.preload_model,
             sound_pack: self.sound_pack,
+            compact_finish_cue: self.compact_finish_cue,
             keep_recent_recordings: self.keep_recent_recordings,
             microphone: self.microphone.as_ref(),
         };
@@ -272,6 +276,7 @@ mod tests {
         assert!(!settings.preload_model);
         assert_eq!(settings.sound_pack, SoundPack::HandyMarimba);
         assert!(!settings.keep_recent_recordings);
+        assert!(!settings.compact_finish_cue);
     }
 
     #[test]
@@ -351,6 +356,7 @@ mod tests {
             idle_unload_secs: 600,
             preload_model: true,
             sound_pack: SoundPack::Off,
+            compact_finish_cue: true,
             keep_recent_recordings: true,
         };
         settings.save_to_dir(dir.path()).unwrap();
@@ -413,6 +419,7 @@ opacity_percent = 90
                 idle_unload_secs: 1200,
                 preload_model: true,
                 sound_pack: SoundPack::Minimal,
+                compact_finish_cue: false,
                 keep_recent_recordings: true,
             }
         );

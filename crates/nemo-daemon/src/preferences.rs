@@ -147,7 +147,10 @@ pub struct SetupSnapshot {
     pub model_status_text: String,
     pub engine_status_text: String,
     pub test_recording: bool,
-    pub test_transcript: String,
+    pub test_opening: bool,
+    pub test_message: String,
+    pub busy: bool,
+    pub paste_enabled: bool,
     pub app_path_display: String,
 }
 
@@ -228,7 +231,7 @@ pub struct SettingsSnapshot {
     pub idle_unload_secs: u64,
     pub launch_on_startup: bool,
     pub launch_on_startup_available: bool,
-    pub keep_recent_recordings: bool,
+    pub compact_finish_cue: bool,
     pub status_message: String,
 }
 
@@ -246,7 +249,7 @@ pub enum PreferencesAction {
     PreviewSound(u8),
     SelectIdleUnloadSecs(u64),
     ToggleLaunchOnStartup(bool),
-    ToggleKeepRecentRecordings(bool),
+    ToggleCompactFinishCue(bool),
     RequestMicrophone,
     OpenMicrophoneSettings,
     OpenAccessibilitySettings,
@@ -256,6 +259,7 @@ pub enum PreferencesAction {
     CopyAppPath,
     DownloadModel,
     CancelDownload,
+    ToggleDetails,
     StartTest,
     StopTest,
 }
@@ -427,9 +431,9 @@ define_class!(
             ));
         }
 
-        #[unsafe(method(toggleKeepRecordings:))]
-        fn toggle_keep_recordings(&self, sender: &NSButton) {
-            (self.ivars().on_action)(PreferencesAction::ToggleKeepRecentRecordings(
+        #[unsafe(method(toggleCompactFinishCue:))]
+        fn toggle_compact_finish_cue(&self, sender: &NSButton) {
+            (self.ivars().on_action)(PreferencesAction::ToggleCompactFinishCue(
                 sender.state() == 1,
             ));
         }
@@ -454,6 +458,11 @@ define_class!(
         #[unsafe(method(resetAccessibility:))]
         fn reset_accessibility(&self, _sender: &NSButton) {
             (self.ivars().on_action)(PreferencesAction::ResetAccessibility);
+        }
+
+        #[unsafe(method(toggleDetails:))]
+        fn toggle_details(&self, _sender: &NSButton) {
+            (self.ivars().on_action)(PreferencesAction::ToggleDetails);
         }
 
         #[unsafe(method(startTest:))]
@@ -520,7 +529,7 @@ struct SettingsViews {
     sound_pack_labels: RefCell<Vec<String>>,
     idle_unload: Retained<NSPopUpButton>,
     launch_on_startup: Retained<NSButton>,
-    keep_recent_recordings: Retained<NSButton>,
+    compact_finish_cue: Retained<NSButton>,
     status_message: Retained<NSTextField>,
 }
 
@@ -623,7 +632,7 @@ impl SettingsViews {
         );
 
         // Sounds inset card
-        card(view, mtm, frame(GUTTER, 192.0, CONTENT, 132.0));
+        card(view, mtm, frame(GUTTER, 164.0, CONTENT, 160.0));
         panel_heading(view, 290.0, "Sounds", Topic::Sounds);
         let sound_pack = NSPopUpButton::new(mtm);
         sound_pack.setFrame(frame(PANEL_TEXT_X, 248.0, PANEL_CONTROL_WIDTH, 30.0));
@@ -656,16 +665,27 @@ impl SettingsViews {
             view.addSubview(&button);
         }
 
+        let compact_finish_cue = unsafe {
+            NSButton::checkboxWithTitle_target_action(
+                &NSString::from_str("Skip the finish sound for quick pastes"),
+                Some(target),
+                Some(sel!(toggleCompactFinishCue:)),
+                mtm,
+            )
+        };
+        compact_finish_cue.setFrame(frame(PANEL_TEXT_X, 174.0, PANEL_CONTROL_WIDTH, 24.0));
+        view.addSubview(&compact_finish_cue);
+
         // Idle unload row
         row_heading(
             view,
-            134.0,
+            106.0,
             "Idle unload",
             Topic::Engine,
             PICKER_X - ROW_TEXT_X,
         );
         let idle_unload = NSPopUpButton::new(mtm);
-        idle_unload.setFrame(frame(PICKER_X, 145.0, PICKER_WIDTH, 30.0));
+        idle_unload.setFrame(frame(PICKER_X, 117.0, PICKER_WIDTH, 30.0));
         idle_unload.setAccessibilityLabel(Some(&NSString::from_str("Idle model unload timeout")));
         for &(_, title) in IDLE_UNLOAD_OPTIONS {
             idle_unload.addItemWithTitle(&NSString::from_str(title));
@@ -677,12 +697,12 @@ impl SettingsViews {
         view.addSubview(&idle_unload);
         row_detail(
             view,
-            frame(ROW_TEXT_X, 118.0, CONTENT - 46.0, 18.0),
+            frame(ROW_TEXT_X, 90.0, CONTENT - 46.0, 18.0),
             "Unload the speech model after inactivity to release memory.",
         );
 
         // General rows
-        row_heading(view, 74.0, "General", Topic::General, CONTENT - 46.0);
+        row_heading(view, 46.0, "General", Topic::General, CONTENT - 46.0);
         let launch_on_startup = unsafe {
             NSButton::checkboxWithTitle_target_action(
                 &NSString::from_str("Launch on startup"),
@@ -691,19 +711,8 @@ impl SettingsViews {
                 mtm,
             )
         };
-        launch_on_startup.setFrame(frame(ROW_TEXT_X, 62.0, CONTENT - 46.0, 24.0));
+        launch_on_startup.setFrame(frame(ROW_TEXT_X, 34.0, CONTENT - 46.0, 24.0));
         view.addSubview(&launch_on_startup);
-
-        let keep_recent_recordings = unsafe {
-            NSButton::checkboxWithTitle_target_action(
-                &NSString::from_str("Keep recent recordings"),
-                Some(target),
-                Some(sel!(toggleKeepRecordings:)),
-                mtm,
-            )
-        };
-        keep_recent_recordings.setFrame(frame(ROW_TEXT_X, 34.0, CONTENT - 46.0, 24.0));
-        view.addSubview(&keep_recent_recordings);
 
         let status_message = label(
             view,
@@ -727,7 +736,7 @@ impl SettingsViews {
             sound_pack_labels: RefCell::new(Vec::new()),
             idle_unload,
             launch_on_startup,
-            keep_recent_recordings,
+            compact_finish_cue,
             status_message,
         }
     }
@@ -810,8 +819,8 @@ impl SettingsViews {
             )));
         }
 
-        self.keep_recent_recordings
-            .setState(isize::from(snapshot.keep_recent_recordings));
+        self.compact_finish_cue
+            .setState(isize::from(snapshot.compact_finish_cue));
 
         let status_ns = NSString::from_str(&snapshot.status_message);
         self.status_message.setStringValue(&status_ns);
@@ -820,6 +829,12 @@ impl SettingsViews {
 }
 
 struct SetupViews {
+    checks: Retained<NSView>,
+    helpers: Retained<NSView>,
+    test_panel: Retained<NSView>,
+    disclosure: Retained<NSButton>,
+    shortcut_hint: Retained<NSTextField>,
+    details_open: Cell<bool>,
     summary: Retained<NSTextField>,
     setup_progress: Retained<NSProgressIndicator>,
     steps: [StepRow; 3],
@@ -860,73 +875,73 @@ impl SetupViews {
             "Setup progress",
         );
 
+        // Keep tab order and geometry local to each group when the ready
+        // state moves the test to the top of the pane.
+        let group = |height| {
+            let panel = NSView::initWithFrame(NSView::alloc(mtm), frame(0., 0., WIDTH, height));
+            view.addSubview(&panel);
+            panel
+        };
+        let checks = group(182.);
+        let helpers = group(168.);
+        let test_panel = group(188.);
+        let disclosure = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("Show details and repair tools"),
+                Some(target),
+                Some(sel!(toggleDetails:)),
+                mtm,
+            )
+        };
+        disclosure.setFrame(frame(GUTTER, 192., 246., 28.));
+        view.addSubview(&disclosure);
+        let shortcut_hint = label(
+            view,
+            mtm,
+            "In other apps, stop with Right Command + Right Option to paste and press Return. Nemo skips Return if it can’t confirm insertion.",
+            frame(GUTTER, 119., CONTENT, 54.),
+            12.,
+            Font::Body,
+        );
+        shortcut_hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
+
         let steps = [
-            StepRow::new(
-                view,
-                mtm,
-                528.0 + SETUP_Y_SHIFT,
-                "Microphone",
-                Topic::Microphone,
-            ),
-            StepRow::new(
-                view,
-                mtm,
-                478.0 + SETUP_Y_SHIFT,
-                "Shortcut & paste",
-                Topic::Shortcut,
-            ),
-            StepRow::new(
-                view,
-                mtm,
-                428.0 + SETUP_Y_SHIFT,
-                "Speech model",
-                Topic::Engine,
-            ),
+            StepRow::new(&checks, mtm, 128.0, "Microphone", Topic::Microphone),
+            StepRow::new(&checks, mtm, 78.0, "Shortcut & paste", Topic::Shortcut),
+            StepRow::new(&checks, mtm, 28.0, "Speech model", Topic::Engine),
         ];
 
-        let engine_status = row_detail(
-            view,
-            frame(ROW_TEXT_X, 402.0 + SETUP_Y_SHIFT, CONTENT - 46.0, 18.0),
-            "",
-        );
+        let engine_status = row_detail(&checks, frame(ROW_TEXT_X, 2.0, CONTENT - 46.0, 18.0), "");
 
         // Repair & App Helpers inset card
-        card(
-            view,
-            mtm,
-            frame(GUTTER, 224.0 + SETUP_Y_SHIFT, CONTENT, 168.0),
-        );
+        card(&helpers, mtm, frame(GUTTER, 0.0, CONTENT, 168.0));
         let repair_title = label(
-            view,
+            &helpers,
             mtm,
             "Checking setup…",
-            frame(GUTTER + 18.0, 358.0 + SETUP_Y_SHIFT, CONTENT - 36.0, 22.0),
+            frame(GUTTER + 18.0, 134.0, CONTENT - 36.0, 22.0),
             15.0,
             Font::Heading,
         );
         let repair_guidance = label(
-            view,
+            &helpers,
             mtm,
             "",
-            frame(GUTTER + 18.0, 310.0 + SETUP_Y_SHIFT, CONTENT - 36.0, 44.0),
+            frame(GUTTER + 18.0, 86.0, CONTENT - 36.0, 44.0),
             12.0,
             Font::Body,
         );
         repair_guidance.setTextColor(Some(&NSColor::secondaryLabelColor()));
 
         let download_progress = progress_bar(
-            view,
+            &helpers,
             mtm,
-            frame(GUTTER + 18.0, 304.0 + SETUP_Y_SHIFT, CONTENT - 36.0, 12.0),
+            frame(GUTTER + 18.0, 80.0, CONTENT - 36.0, 12.0),
             "Model download progress",
         );
         download_progress.setHidden(true);
 
-        let app_path_label = row_detail(
-            view,
-            frame(GUTTER + 18.0, 274.0 + SETUP_Y_SHIFT, 196.0, 22.0),
-            "",
-        );
+        let app_path_label = row_detail(&helpers, frame(GUTTER + 18.0, 50.0, 196.0, 22.0), "");
 
         let repair_button = unsafe {
             NSButton::buttonWithTitle_target_action(
@@ -936,13 +951,8 @@ impl SetupViews {
                 mtm,
             )
         };
-        repair_button.setFrame(frame(
-            WIDTH - GUTTER - 18.0 - 220.0,
-            270.0 + SETUP_Y_SHIFT,
-            220.0,
-            30.0,
-        ));
-        view.addSubview(&repair_button);
+        repair_button.setFrame(frame(WIDTH - GUTTER - 18.0 - 220.0, 46.0, 220.0, 30.0));
+        helpers.addSubview(&repair_button);
 
         let reveal_btn = unsafe {
             NSButton::buttonWithTitle_target_action(
@@ -952,8 +962,8 @@ impl SetupViews {
                 mtm,
             )
         };
-        reveal_btn.setFrame(frame(46.0, 236.0 + SETUP_Y_SHIFT, 100.0, 26.0));
-        view.addSubview(&reveal_btn);
+        reveal_btn.setFrame(frame(46.0, 12.0, 100.0, 26.0));
+        helpers.addSubview(&reveal_btn);
 
         let copy_path_btn = unsafe {
             NSButton::buttonWithTitle_target_action(
@@ -963,8 +973,8 @@ impl SetupViews {
                 mtm,
             )
         };
-        copy_path_btn.setFrame(frame(154.0, 236.0 + SETUP_Y_SHIFT, 114.0, 26.0));
-        view.addSubview(&copy_path_btn);
+        copy_path_btn.setFrame(frame(154.0, 12.0, 114.0, 26.0));
+        helpers.addSubview(&copy_path_btn);
 
         let reset_button = unsafe {
             NSButton::buttonWithTitle_target_action(
@@ -974,44 +984,34 @@ impl SetupViews {
                 mtm,
             )
         };
-        reset_button.setFrame(frame(276.0, 236.0 + SETUP_Y_SHIFT, 198.0, 26.0));
-        view.addSubview(&reset_button);
+        reset_button.setFrame(frame(276.0, 12.0, 198.0, 26.0));
+        helpers.addSubview(&reset_button);
 
         // Optional Dictation Test inset card
-        card(
-            view,
-            mtm,
-            frame(GUTTER, 20.0 + SETUP_Y_SHIFT, CONTENT, 188.0),
-        );
-        panel_heading(view, 174.0 + SETUP_Y_SHIFT, "Test dictation", Topic::Test);
+        card(&test_panel, mtm, frame(GUTTER, 0.0, CONTENT, 188.0));
+        panel_heading(&test_panel, 154.0, "Test dictation", Topic::Test);
         let optional = label(
-            view,
+            &test_panel,
             mtm,
             "Optional",
-            frame(
-                WIDTH - GUTTER - 18.0 - 60.0,
-                174.0 + SETUP_Y_SHIFT,
-                60.0,
-                20.0,
-            ),
+            frame(WIDTH - GUTTER - 18.0 - 60.0, 154.0, 60.0, 20.0),
             12.0,
             Font::Medium,
         );
         optional.setTextColor(Some(&NSColor::secondaryLabelColor()));
 
         let test_guidance = label(
-            view,
+            &test_panel,
             mtm,
             "Available when all required steps are complete.",
-            frame(GUTTER + 18.0, 136.0 + SETUP_Y_SHIFT, CONTENT - 36.0, 32.0),
+            frame(GUTTER + 18.0, 116.0, CONTENT - 36.0, 32.0),
             12.0,
             Font::Body,
         );
         test_guidance.setTextColor(Some(&NSColor::secondaryLabelColor()));
 
         // Labeled green Start and red Stop buttons per nemo-design-system conventions.
-        let start_fill =
-            colored_button_fill(view, mtm, frame(46.0, 98.0 + SETUP_Y_SHIFT, 110.0, 28.0));
+        let start_fill = colored_button_fill(&test_panel, mtm, frame(46.0, 78.0, 110.0, 28.0));
         let start_button = unsafe {
             NSButton::buttonWithTitle_target_action(
                 &NSString::from_str("Start"),
@@ -1020,14 +1020,13 @@ impl SetupViews {
                 mtm,
             )
         };
-        start_button.setFrame(frame(46.0, 98.0 + SETUP_Y_SHIFT, 110.0, 28.0));
+        start_button.setFrame(frame(46.0, 78.0, 110.0, 28.0));
         start_button.setBordered(false);
         start_button.setContentTintColor(Some(&NSColor::whiteColor()));
         start_button.setAccessibilityLabel(Some(&NSString::from_str("Start dictation test")));
-        view.addSubview(&start_button);
+        test_panel.addSubview(&start_button);
 
-        let stop_fill =
-            colored_button_fill(view, mtm, frame(166.0, 98.0 + SETUP_Y_SHIFT, 110.0, 28.0));
+        let stop_fill = colored_button_fill(&test_panel, mtm, frame(166.0, 78.0, 110.0, 28.0));
         let stop_button = unsafe {
             NSButton::buttonWithTitle_target_action(
                 &NSString::from_str("Stop"),
@@ -1036,23 +1035,29 @@ impl SetupViews {
                 mtm,
             )
         };
-        stop_button.setFrame(frame(166.0, 98.0 + SETUP_Y_SHIFT, 110.0, 28.0));
+        stop_button.setFrame(frame(166.0, 78.0, 110.0, 28.0));
         stop_button.setBordered(false);
         stop_button.setContentTintColor(Some(&NSColor::whiteColor()));
         stop_button.setAccessibilityLabel(Some(&NSString::from_str("Stop dictation test")));
-        view.addSubview(&stop_button);
+        test_panel.addSubview(&stop_button);
 
         let test_transcript = NSTextField::new(mtm);
-        test_transcript.setFrame(frame(46.0, 34.0 + SETUP_Y_SHIFT, CONTENT - 36.0, 52.0));
+        test_transcript.setFrame(frame(46.0, 14.0, CONTENT - 36.0, 52.0));
         test_transcript.setEditable(true);
         test_transcript.setBezeled(true);
         test_transcript.setDrawsBackground(true);
         test_transcript.setAccessibilityLabel(Some(&NSString::from_str("Dictation test field")));
         test_transcript
             .setPlaceholderString(Some(&NSString::from_str("Try speaking a short sentence")));
-        view.addSubview(&test_transcript);
+        test_panel.addSubview(&test_transcript);
 
         Self {
+            checks,
+            helpers,
+            test_panel,
+            disclosure,
+            shortcut_hint,
+            details_open: Cell::new(false),
             summary,
             setup_progress,
             steps,
@@ -1075,7 +1080,37 @@ impl SetupViews {
     fn render(&self, snapshot: &SetupSnapshot, target: &PreferencesTarget) {
         let ready = snapshot.ready_count();
         self.setup_progress.setDoubleValue(ready as f64 / 3.0);
-        let summary = format!("{ready} of 3 required steps complete");
+        let ready_for_test = snapshot.all_ready();
+        let expanded = self.details_open.get();
+        let show_helpers = !ready_for_test || expanded;
+        self.checks.setFrameOrigin(objc2_foundation::NSPoint::new(
+            0.,
+            if ready_for_test { 220. } else { 440. },
+        ));
+        self.test_panel
+            .setFrameOrigin(objc2_foundation::NSPoint::new(
+                0.,
+                if ready_for_test { 418. } else { 60. },
+            ));
+        self.helpers.setFrameOrigin(objc2_foundation::NSPoint::new(
+            0.,
+            if ready_for_test { 16. } else { 264. },
+        ));
+        self.helpers.setHidden(!show_helpers);
+        self.shortcut_hint
+            .setHidden(show_helpers || !snapshot.paste_enabled);
+        self.engine_status.setHidden(!show_helpers);
+        self.disclosure.setHidden(!ready_for_test);
+        self.disclosure.setTitle(&NSString::from_str(if expanded {
+            "Hide details and repair tools"
+        } else {
+            "Show details and repair tools"
+        }));
+        let summary = if ready_for_test {
+            "Tap Right Option, say a sentence, then tap it again.".to_owned()
+        } else {
+            format!("{ready} of 3 required steps complete")
+        };
         self.summary.setStringValue(&NSString::from_str(&summary));
 
         let active = snapshot.active_step_index();
@@ -1086,12 +1121,22 @@ impl SetupViews {
             active == Some(0),
         );
         self.steps[1].render(
-            &snapshot.accessibility_status_text,
+            if snapshot.shortcut_and_paste_ready() && !snapshot.paste_enabled {
+                "Right Option active · Clipboard only"
+            } else if snapshot.shortcut_and_paste_ready() {
+                "Right Option active · Automatic paste on"
+            } else {
+                &snapshot.accessibility_status_text
+            },
             snapshot.shortcut_and_paste_ready(),
             active == Some(1),
         );
         self.steps[2].render(
-            &snapshot.model_status_text,
+            if ready_for_test && !expanded {
+                "Ready for offline dictation"
+            } else {
+                &snapshot.model_status_text
+            },
             model_complete,
             active == Some(2),
         );
@@ -1125,7 +1170,7 @@ impl SetupViews {
             ),
             Some(RepairAction::ResetAndOpenAccessibility) => (
                 "Refresh Accessibility for this build",
-                "This ad-hoc build may have a stale toggle from an older build. Click Reset & Open to clear stale entries, register this build, and flip the toggle ON."
+                "macOS may remember an older copy of Nemo. Reset removes its permission. Turn on this copy in Accessibility."
                     .to_owned(),
             ),
             Some(RepairAction::RelaunchApp) => (
@@ -1156,8 +1201,8 @@ impl SetupViews {
                     .to_owned(),
             ),
             None => (
-                "All required steps ready",
-                "Nemo is ready for local dictation. Use the helper controls below if macOS permissions ever need repair."
+                "Repair tools",
+                "Reset removes Nemo’s Accessibility permission. Turn it on again in System Settings to restore shortcuts and paste."
                     .to_owned(),
             ),
         };
@@ -1191,15 +1236,23 @@ impl SetupViews {
 
         // Dictation Test card
         let all_ready = snapshot.all_ready();
-        let start_enabled = all_ready && !snapshot.test_recording;
-        let stop_enabled = snapshot.test_recording;
+        let start_enabled = all_ready && !snapshot.busy && !snapshot.test_recording;
+        let stop_enabled = snapshot.test_recording || snapshot.test_opening;
 
         let test_msg = if !all_ready {
             "Available when all required steps are complete."
+        } else if snapshot.test_opening {
+            "Opening mic… Wait for Listening before speaking."
         } else if snapshot.test_recording {
             "Listening… Click Stop when you finish speaking."
+        } else if !snapshot.test_message.is_empty() {
+            &snapshot.test_message
+        } else if snapshot.busy {
+            "Waiting for Nemo to finish…"
+        } else if !snapshot.paste_enabled {
+            "Clipboard only. Turn on automatic paste in Settings to test insertion."
         } else {
-            "Click Start, speak a short sentence, then click Stop."
+            "Click Start or focus the field and use Right Option. Wait for Listening before speaking."
         };
         self.test_guidance
             .setStringValue(&NSString::from_str(test_msg));
@@ -1222,10 +1275,7 @@ impl SetupViews {
             ));
         self.stop_button.setEnabled(stop_enabled);
 
-        if self.test_transcript.stringValue().to_string() != snapshot.test_transcript {
-            self.test_transcript
-                .setStringValue(&NSString::from_str(&snapshot.test_transcript));
-        }
+        self.test_transcript.setEnabled(all_ready);
     }
 }
 
@@ -1373,6 +1423,9 @@ impl PreferencesWindow {
     pub fn select(&self, pane: Pane) {
         let previous = self.selected.replace(pane);
         if previous != pane {
+            if previous == Pane::Setup {
+                self.clear_test();
+            }
             let previous_view = &self.panes[previous as usize];
             if let Some(window) = previous_view.window() {
                 window.makeFirstResponder(Some(&self.navigation));
@@ -1391,6 +1444,50 @@ impl PreferencesWindow {
         }
         self.window.set_visible(true);
         self.window.set_focus();
+    }
+
+    pub fn toggle_details(&self) {
+        self.setup.details_open.set(!self.setup.details_open.get());
+        self.last_setup.borrow_mut().take();
+    }
+
+    /// The only write we perform on the test field is clearing it. Its
+    /// contents must come from AppKit processing the actual paste.
+    pub fn clear_test(&self) {
+        let field = &self.setup.test_transcript;
+        let empty = NSString::from_str("");
+        if let Some(editor) = field.currentEditor() {
+            editor.setString(&empty);
+        }
+        field.abortEditing();
+        field.setStringValue(&empty);
+    }
+
+    pub fn begin_test(&self) -> bool {
+        let field = &self.setup.test_transcript;
+        if !self.is_visible(Pane::Setup) || !field.isEnabled() {
+            return false;
+        }
+        self.clear_test();
+        field
+            .window()
+            .is_some_and(|w| w.isKeyWindow() && w.makeFirstResponder(Some(field)))
+            && self.test_focused()
+    }
+
+    pub fn test_focused(&self) -> bool {
+        let field = &self.setup.test_transcript;
+        self.is_visible(Pane::Setup)
+            && field.window().is_some_and(|w| w.isKeyWindow())
+            && field.currentEditor().is_some()
+    }
+
+    pub fn test_text(&self) -> String {
+        self.setup
+            .test_transcript
+            .currentEditor()
+            .map(|editor| editor.string().to_string())
+            .unwrap_or_default()
     }
 
     /// Hide the Preferences window while keeping it alive for instant reopening.
@@ -1455,6 +1552,21 @@ pub fn render_preferences_preview_suite<T>(
 ) -> Result<Vec<PathBuf>> {
     std::fs::create_dir_all(output_dir)?;
     let prefs = PreferencesWindow::new(event_loop, |_| {})?;
+    // Set appearance on the hidden preview window only. Leave system and
+    // application preferences untouched.
+    if let Ok(theme) = std::env::var("NEMO_PREVIEW_APPEARANCE") {
+        use objc2_app_kit::{
+            NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+        };
+        let name = match theme.as_str() {
+            "light" => unsafe { NSAppearanceNameAqua },
+            "dark" => unsafe { NSAppearanceNameDarkAqua },
+            _ => anyhow::bail!("Expected light or dark preview appearance"),
+        };
+        if let Some(window) = prefs.panes[0].window() {
+            window.setAppearance(NSAppearance::appearanceNamed(name).as_deref());
+        }
+    }
 
     let builtin_mic = Microphone {
         id: "coreaudio:BuiltInMicrophoneDevice".into(),
@@ -1480,7 +1592,7 @@ pub fn render_preferences_preview_suite<T>(
         idle_unload_secs: 300,
         launch_on_startup: true,
         launch_on_startup_available: true,
-        keep_recent_recordings: false,
+        compact_finish_cue: false,
         status_message: String::new(),
     };
     let setup_snap = SetupSnapshot {
@@ -1498,8 +1610,16 @@ pub fn render_preferences_preview_suite<T>(
         model_status_text: format!("Ready — {MODEL_STATUS_LABEL}"),
         engine_status_text: format!("Warm — {MODEL_LABEL} resident in Seatbelt sandbox"),
         test_recording: false,
-        test_transcript: String::new(),
+        test_opening: false,
+        test_message: String::new(),
+        busy: false,
+        paste_enabled: true,
         app_path_display: "~/Applications/Nemo.app".into(),
+    };
+    let clipboard_snap = SetupSnapshot {
+        paste_enabled: false,
+        test_message: "Copied only. Paste was not tested.".into(),
+        ..setup_snap.clone()
     };
     let relaunch_snap = SetupSnapshot {
         post_events_allowed: false,
@@ -1512,8 +1632,7 @@ pub fn render_preferences_preview_suite<T>(
         accessibility_trusted: false,
         post_events_allowed: false,
         adhoc_signed: true,
-        accessibility_status_text:
-            "Needs refresh — ad-hoc build may have a stale Accessibility toggle".into(),
+        accessibility_status_text: "Turn on this copy of Nemo in Accessibility.".into(),
         ..setup_snap.clone()
     };
 
@@ -1531,6 +1650,16 @@ pub fn render_preferences_preview_suite<T>(
     prefs.snapshot_png(&setup_path)?;
     outputs.push(setup_path);
 
+    prefs.toggle_details();
+    prefs.apply_setup(&setup_snap);
+    let details = output_dir.join("setup-details.png");
+    prefs.snapshot_png(&details)?;
+    outputs.push(details);
+    prefs.toggle_details();
+    prefs.apply_setup(&clipboard_snap);
+    let clipboard = output_dir.join("setup-clipboard.png");
+    prefs.snapshot_png(&clipboard)?;
+    outputs.push(clipboard);
     prefs.apply_setup(&relaunch_snap);
     let relaunch_path = output_dir.join("setup-relaunch-paste.png");
     prefs.snapshot_png(&relaunch_path)?;
@@ -1564,7 +1693,10 @@ mod tests {
             model_status_text: "Ready".into(),
             engine_status_text: MODEL_STATUS_LABEL.into(),
             test_recording: false,
-            test_transcript: String::new(),
+            test_opening: false,
+            test_message: String::new(),
+            busy: false,
+            paste_enabled: true,
             app_path_display: "/Applications/Nemo.app".into(),
         }
     }
@@ -1578,7 +1710,7 @@ mod tests {
 
         // Optional dictation test state must not change required step progress.
         snap.test_recording = true;
-        snap.test_transcript = "hello".into();
+        snap.test_message = "hello".into();
         assert_eq!(snap.ready_count(), 3);
         assert!(snap.all_ready());
 
@@ -1611,7 +1743,10 @@ mod tests {
             model_status_text: "Not downloaded".into(),
             engine_status_text: "Idle".into(),
             test_recording: false,
-            test_transcript: String::new(),
+            test_opening: false,
+            test_message: String::new(),
+            busy: false,
+            paste_enabled: true,
             app_path_display: "/Applications/Nemo.app".into(),
         };
 
@@ -1785,7 +1920,7 @@ mod tests {
             idle_unload_secs: 300,
             launch_on_startup: false,
             launch_on_startup_available: false,
-            keep_recent_recordings: false,
+            compact_finish_cue: false,
             status_message: String::new(),
         };
         assert_eq!(snap.engine_label, "Cohere Transcribe 2 (2B)");

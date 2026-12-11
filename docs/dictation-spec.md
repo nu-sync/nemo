@@ -10,7 +10,7 @@ requirements apply to Nemo's streaming MLX engine (`engine/`) running
 **Cohere Transcribe 2 (2B)**. The 50 ms goal and quality criteria below are
 acceptance targets. Current measurements and known tradeoffs are documented in
 [Cohere Transcribe 2 engine & benchmarks](cohere-transcribe-2-prototype.md) and
-the [next encoder-windowing optimization plan](next-optimization-encoder-windowing.md).
+the [encoder-windowing evaluation](next-optimization-encoder-windowing.md).
 See the [performance mapping](performance-mapping.md) to find the code behind
 each part of the interaction and decide where to improve it.
 
@@ -42,11 +42,13 @@ sequenceDiagram
 
 | What I need | Expected behavior |
 | --- | --- |
-| Know when I can speak | Right Option starts capture. The red indicator means the microphone is recording. Speech from that point counts, even while the model loads. If capture fails, explain how to recover. |
+| Know when I can speak | Right Option starts capture. Opening mic precedes Listening, the red indicator and the Start cue. Listening means the audio worker has accepted input. Speech from that point counts, even while the model loads. If capture fails, explain how to recover. |
 | Think between phrases | Silence leaves the recording open within its configured limit. A pause can give inference time to catch up. It never commits a sentence. |
 | Watch or hide the words | A visible draft may change anywhere. Hiding it keeps streaming active. The panel preserves keyboard focus and keeps Stop and Cancel accessible as text grows. Drafts stay out of the clipboard and editor. |
-| Finish in one action | Right Option again or the Stop button ends capture. Clear the draft and show Transcribing while work remains. Deliver as soon as ready, without a confirmation, animation delay, or minimum spinner duration. |
-| Continue in my document | I keep the destination focused through delivery. Nemo formats the final text, copies it, and sends one paste to the frontmost app. Clipboard-only mode ends after copying. Clear the busy indicator on completion. |
+| Finish in one action | Right Option again or the Stop button ends capture. Freeze capture even while the microphone opens. Clear the draft immediately and show Transcribing for longer waits. Deliver as soon as ready, without a confirmation, animation delay, or minimum spinner duration. |
+| Continue in my document | I keep the destination focused through delivery. Nemo formats and copies the text, then sends one paste if the same app remains active and no window or field change is detected. A hidden field alone permits an ordinary paste. Clipboard-only mode ends after copying. Clear the busy indicator on completion. |
+| Send deliberately | Right Command + Right Option requests Return only after exact insertion in the original field. Skip Return on uncertainty, intervening input or cancellation. |
+| Hear completion | Keep Stop and finish cues separate by default. An optional compact setting skips finish for successful deliveries within 120 ms. |
 | Dictate again | Once ready, Start creates an independent recording. Repeated controls while busy cannot duplicate delivery. Late results from a previous recording cannot appear in the next one. |
 
 ## What streaming owes the person speaking
@@ -80,15 +82,15 @@ and [recording panel behavior](live-preview.md).
 
 | Situation | Required outcome |
 | --- | --- |
-| First use or missing permission | Identify the missing model, microphone access or paste permission and provide a route through Setup & Repair. Let me test delivery before returning to my document. |
+| First use or missing permission | Identify the missing model, microphone access or paste permission and provide a route through Setup & Repair. Verify the optional test in its own focused field, distinguish copying from insertion, and clear test text on exit. Keep ordinary speech out of Setup. |
 | Cold model, slow draft or failed preview | Keep captured speech available for finalization. Show progress while waiting and allow cancellation. A recording shorter than the first preview still works. |
 | Cancel during capture or finalization | Discard pending delivery, suppress retries and ignore late results. Preserve the previous clipboard if cancellation wins before copying. An already dispatched paste cannot be recalled. |
 | Silence or empty result | Return to ready without pasting, clearing the clipboard or presenting an older transcript as this result. |
 | Final inference fails | Bound the wait. If a configured local retry succeeds, deliver once. Otherwise surface the failure and a recovery action. Never substitute an unchecked draft. |
-| Paste fails or text does not appear | Distinguish known errors from dispatch. Keep the completed transcript available through **Copy Last Dictation** until replaced or Nemo quits. Let me paste manually without risking an automatic duplicate. |
+| Paste fails or text does not appear | Distinguish known errors from dispatch. Even if the clipboard write fails, keep the latest ordinary result available through **Copy Last Dictation** until replaced or Nemo quits. Let me paste manually without risking an automatic duplicate. |
 
 After setup, dictation must work offline. Discard audio by default after use.
-Retaining recordings for replay requires opt-in. The system clipboard can
+The daemon has no recording history. Use only explicitly selected private recordings for replay. The system clipboard can
 outlive Nemo. See [privacy](privacy-review.md) and [recovery time limits](nemo-fast.md#when-stop-waits-too-long).
 
 ## What counts as fast

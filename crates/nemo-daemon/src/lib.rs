@@ -32,6 +32,7 @@ pub mod paths;
 pub mod permissions;
 pub mod preferences;
 pub mod sandbox;
+pub mod session;
 pub mod settings;
 pub mod sounds;
 pub mod startup;

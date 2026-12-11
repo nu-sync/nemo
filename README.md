@@ -1,10 +1,18 @@
 # Nemo
 
-Nemo is a local dictation app for Apple Silicon Macs powered by **Cohere Transcribe 2 (2B)**. Tap **right Option** to speak, watch the live draft appear, then tap again for instant sub-50 ms Stop-to-paste wherever you’re typing. After the initial model download, inference runs offline inside a macOS Seatbelt sandbox with a formally verified microphone capture window — no account or API key required.
+Nemo is a local dictation app for Apple Silicon Macs powered by **Cohere Transcribe 2 (2B)**. Tap **Right Option**, wait for **Listening**, speak naturally, then tap again on your last word. Nemo copies the final text and pastes it into your editor. After the initial model download, inference runs offline inside a macOS Seatbelt sandbox. No account or API key is required.
+
+For 5–15 second recordings, the goal is **50 ms or less from Stop to paste dispatch** at p50, p95 and p99. A December sample on an M5 Max measured **45.6 / 64.0 / 68.1 ms** across 121 pastes. See the [measurements and limits](docs/instant-dictation-results.md).
 
 https://github.com/user-attachments/assets/a1cd95c4-7a84-44b6-8fc1-3d65c1a6a6cd
 
 [MP4](docs/images/live-dictation.mp4) · [View the GIF](docs/images/live-dictation.gif)
+
+## Shortcuts
+
+- **Right Option** starts and stops recording. Keep the destination focused until delivery.
+- **Right Command + Right Option** stops and requests Return after paste. Nemo skips Return if it cannot confirm the insertion.
+- **Escape** cancels pending work. If an editor misses a paste, use **Copy Last Dictation** from the menu.
 
 ## Install
 

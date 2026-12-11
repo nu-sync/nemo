@@ -205,11 +205,11 @@ def make_clean_full_evidence() -> dict:
                 base_p50=52.0,
                 cand_p50=44.0,
                 p50_ci=[-10.0, -6.0],
-                base_p95=70.0,
-                cand_p95=62.0,
+                base_p95=55.0,
+                cand_p95=47.0,
                 p95_ci=[-11.0, -5.0],
-                base_p99=78.0,
-                cand_p99=69.0,
+                base_p99=58.0,
+                cand_p99=49.0,
                 p99_ci=[-12.0, -6.0],
                 abrupt_ms=50,
             ),
@@ -294,18 +294,21 @@ class VerdictEngineTests(unittest.TestCase):
         self.assertFalse(res["gates"]["exact_transcript_parity"])
         self.assertTrue(any("transcript_diff" in r for r in res["review_reasons"]))
 
-    def test_pass_needs_review_single_formatted_diff_on_librispeech_within_wer_cap(self):
+    def test_pass_needs_review_single_formatted_diff_on_librispeech_with_identical_wer(self):
         ev = make_clean_full_evidence()
         ls = ev["suites"]["librispeech_150"]
-        ls["candidate"]["errors"] = 86
-        ls["candidate"]["wer"] = 86 / 3539
-        ls["comparison"]["error_delta"] = 1
-        ls["comparison"]["wer_delta_pp"] = round((1 / 3539) * 100.0, 3)  # +0.028 pp <= +0.05 pp
         ls["comparison"]["exact_formatted_matches"] = 149
         res = qc.judge_qualification(ev, qc.QualificationPolicy(mode="full"))
         self.assertEqual(res["verdict"], qc.VERDICT_PASS_NEEDS_REVIEW)
         self.assertEqual(res["exit_code"], 0)
         self.assertEqual(res["metrics"]["total_formatted_transcript_diffs"], 1)
+
+    def test_even_one_extra_librispeech_word_error_rejects(self):
+        ev = make_clean_full_evidence()
+        ev["suites"]["librispeech_150"] = make_suite(
+            "librispeech-150", n=150, ref_words=3539, base_errors=85, cand_errors=86, fmt_diffs=1
+        )
+        self.assertEqual(qc.judge_qualification(ev)["verdict"], qc.VERDICT_REJECT)
 
     def test_pass_needs_review_declared_default_change(self):
         ev = make_clean_full_evidence()
@@ -420,7 +423,7 @@ class VerdictEngineTests(unittest.TestCase):
         self.assertEqual(res2["exit_code"], 1)
         self.assertTrue(any("p99" in r and "latency_regression" in r for r in res2["reasons"]))
 
-    def test_reject_on_50ms_budget_breach_normal_pauses_only(self):
+    def test_reject_on_50ms_budget_breach_normal_pauses(self):
         ev = make_clean_full_evidence()
         # Even though candidate improved from 58 ms -> 50.8 ms, normal pauses > 50 ms must REJECT.
         sw = ev["suites"]["stop_workload_typical"]
@@ -432,6 +435,81 @@ class VerdictEngineTests(unittest.TestCase):
         self.assertEqual(res["verdict"], qc.VERDICT_REJECT)
         self.assertEqual(res["exit_code"], 1)
         self.assertTrue(any("stop_budget_breach" in r for r in res["reasons"]))
+
+    def test_absolute_budget_applies_to_abrupt_even_with_significant_improvement(self):
+        ev = make_clean_full_evidence()
+        ev["suites"]["stop_workload_abrupt50"] = make_suite(
+            "stop-workload", abrupt_ms=50, base_p50=52, cand_p50=44,
+            base_p95=70, cand_p95=62, base_p99=78, cand_p99=69,
+        )
+        result = qc.judge_qualification(ev)
+        self.assertEqual(result["verdict"], qc.VERDICT_REJECT)
+        self.assertEqual(sum("stop_budget_breach" in r for r in result["reasons"]), 2)
+        budget = result["metrics"]["suites"]["stop_workload_abrupt50"]["stop_budget"]
+        self.assertFalse(budget["candidate"]["within_budget"])
+        self.assertIsNone(budget["candidate"]["over_budget"])
+        self.assertEqual(budget["candidate"]["requests"], 24)
+
+    def test_paced_budget_counts_actual_requests_including_repeats(self):
+        rows = [{"stop_to_text_ms": x} for x in (40, 45, 50, 50.001)]
+        budget = qc.paced_budget({"rows": rows}, 50)
+        self.assertEqual(budget["over_budget"], 1)
+        self.assertEqual(budget["p99"], 50.001)
+        self.assertTrue(budget["tail_sample_warning"])
+        self.assertTrue(qc.paced_budget({"rows": rows[:3]}, 50)["within_budget"])
+
+    def test_unpaced_reference_cannot_establish_paced_speedup_or_regression(self):
+        ev = make_clean_full_evidence()
+        for key in qc.STOP_WORKLOAD_SUITES:
+            ev["suites"][key] = make_suite("stop-workload", cand_p50=24, cand_p95=36, cand_p99=42)
+        self.assertEqual(qc.judge_qualification(ev)["verdict"], qc.VERDICT_INCONCLUSIVE)
+        ev = make_clean_full_evidence()
+        ev["suites"]["librispeech_150"] = make_suite("librispeech-150", n=150, cand_p99=200)
+        result = qc.judge_qualification(ev)
+        self.assertEqual(result["verdict"], qc.VERDICT_PASS_EXACT)
+        self.assertNotIn("stop_budget", result["metrics"]["suites"]["librispeech_150"])
+        self.assertNotIn("200.0 ms", result["pr_markdown"])
+        self.assertIn("Unpaced LibriSpeech-150", result["pr_markdown"])
+
+    def test_missing_or_invalid_pairs_cannot_pass(self):
+        for case in ("missing", "unpaced", "parity", "order", "incomplete"):
+            with self.subTest(case=case):
+                ev = make_clean_full_evidence()
+                abrupt = ev["suites"]["stop_workload_abrupt50"]
+                if case == "missing":
+                    del ev["suites"]["stop_workload_abrupt50"]
+                elif case == "unpaced":
+                    abrupt["unpaced"] = True
+                elif case == "parity":
+                    del abrupt["comparison"]["exact_formatted_matches"]
+                elif case == "order":
+                    abrupt["baseline"]["rows"] = [{"clip": "a", "audio_sha256": "a"}]
+                    abrupt["candidate"]["rows"] = [{"clip": "a", "audio_sha256": "b"}]
+                else:
+                    abrupt["complete"] = False
+                self.assertEqual(qc.judge_qualification(ev)["verdict"], qc.VERDICT_INCONCLUSIVE)
+
+    def test_abrupt_p95_target_does_not_accept_only_normal_win(self):
+        ev = make_clean_full_evidence()
+        ev["suites"]["stop_workload_abrupt50"]["comparison"]["p95_ms_delta_ci95"] = [-10.0, 0.1]
+        policy = qc.QualificationPolicy(target_metric="abrupt_p95")
+        self.assertEqual(qc.judge_qualification(ev, policy)["verdict"], qc.VERDICT_INCONCLUSIVE)
+
+    def test_mislabeled_pacing_partial_or_profiled_evidence_cannot_pass(self):
+        for case in ("mislabeled", "too_few", "profiled"):
+            with self.subTest(case=case):
+                ev = make_clean_full_evidence()
+                ev.update(schema_version=2, paced_human=True)
+                for key, frames in qc.PACED_HUMAN_SUITES.items():
+                    ev["suites"][key] = dict(make_suite("librispeech-paced", n=8), capture_frames_at_48khz=frames)
+                panel = ev["suites"]["librispeech_paced_512"]
+                if case == "mislabeled":
+                    panel["capture_frames_at_48khz"] = 480
+                elif case == "too_few":
+                    panel["comparison"]["unique_clips"] = 4
+                else:
+                    panel["profiled"] = True
+                self.assertEqual(qc.judge_qualification(ev)["verdict"], qc.VERDICT_INCONCLUSIVE)
 
     def test_battery_allowed_by_default_and_require_ac_power(self):
         ev = make_clean_full_evidence()
@@ -991,6 +1069,9 @@ class CLIDryRunAndLiveTests(unittest.TestCase):
         self.assertIn("## Benchmarks", md)
         self.assertNotIn("/Users/", md)
         self.assertNotIn("/tmp/", md)
+        proc_roundtrip, roundtrip, _ = self._run_dry_cli(data)
+        self.assertEqual(proc_roundtrip.returncode, 0)
+        self.assertEqual(roundtrip["metrics"], data["metrics"])
 
         # Exit 0: PASS_NEEDS_REVIEW via --declared-default-change
         proc_rev, data_rev, _ = self._run_dry_cli(ev_pass, ["--declared-default-change"])
@@ -1045,7 +1126,24 @@ class CLIDryRunAndLiveTests(unittest.TestCase):
                 "idle_guard_interrupted": False,
                 "idle_guard_exit_code": 0,
             }
-            with mock.patch.object(qc, "collect_host_state", return_value=fake_host):
+            run_suite = qc.run_replay_suite
+
+            def run_mock_screen(**kwargs):
+                # Run the real CLI against fake recognizers. The subprocess reads
+                # host sensors independently. Use the same simulated conditions
+                # for these arms as for preflight, even on a busy or hot host.
+                panel = run_suite(**kwargs)
+                for name in ("baseline", "candidate"):
+                    panel[name]["energy"] = {
+                        "thermal_before": 0, "thermal_after": 0,
+                        "gpu_plus_dram_joules": 1.0, "gpu_top_share": 0.0,
+                    }
+                return panel
+
+            with (
+                mock.patch.object(qc, "collect_host_state", return_value=fake_host),
+                mock.patch.object(qc, "run_replay_suite", side_effect=run_mock_screen),
+            ):
                 rc = qc.main(
                     [
                         "--control-bin",
@@ -1069,8 +1167,6 @@ class CLIDryRunAndLiveTests(unittest.TestCase):
                 )
             self.assertEqual(rc, 0)
             data = json.loads(out_json.read_text(encoding="utf-8"))
-            # Live libIOReport desktop idle jitter during a ~50 ms mock run can occasionally
-            # exceed +3% relative Joules noise; verify passing exit, exact parity, and win.
             self.assertIn(data["verdict"], ("PASS_EXACT", "PASS_NEEDS_REVIEW"))
             self.assertTrue(data["gates"]["exact_transcript_parity"])
             self.assertTrue(data["gates"]["significant_improvement"])
@@ -1196,6 +1292,8 @@ class CLIDryRunAndLiveTests(unittest.TestCase):
 
             def fake_run_replay(**kwargs):
                 calls.append(dict(kwargs))
+                if kwargs["suite"] == "librispeech-paced":
+                    return dict(make_suite("librispeech-paced", n=8), capture_frames_at_48khz=kwargs["capture_frames"])
                 if kwargs["suite"] == "librispeech-150":
                     return make_suite(
                         "librispeech-150",
@@ -1244,8 +1342,8 @@ class CLIDryRunAndLiveTests(unittest.TestCase):
                 )
 
             self.assertEqual(rc, 0)
-            self.assertEqual(len(calls), 3)
-            typical_call, abrupt_call, ls_call = calls
+            self.assertEqual(len(calls), 5)
+            typical_call, abrupt_call, ls_call, *human = calls
             self.assertEqual(typical_call["suite"], "stop-workload")
             self.assertIsNone(typical_call.get("abrupt_ms"))
             self.assertGreaterEqual(typical_call["budget_seconds"], 540)
@@ -1254,6 +1352,9 @@ class CLIDryRunAndLiveTests(unittest.TestCase):
             self.assertGreaterEqual(abrupt_call["budget_seconds"], 540)
             self.assertEqual(ls_call["suite"], "librispeech-150")
             self.assertGreaterEqual(ls_call["budget_seconds"], 360)
+            self.assertEqual([p["suite"] for p in human], ["librispeech-paced"] * 2)
+            self.assertEqual([p["capture_frames"] for p in human], [480, 512])
+            self.assertEqual([p["callback_jitter_ms"] for p in human], [2, 2])
 
 
 if __name__ == "__main__":

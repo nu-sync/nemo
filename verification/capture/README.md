@@ -77,6 +77,12 @@ Expected exit code is **0** (`status: "passed"`).
    did not match `Phase::Starting`. Updated `on_audio_terminated` and `on_stream_closed` to
    handle `Phase::Starting`, eliminating the deadlock.
 
+The abstract ControllerReceiveStarted corresponds to a first input event in
+the normal path. With Stop queued it can also represent the open acknowledgment
+that triggers immediate finalization. A queued Stop before the worker opens
+the stream can retire the permit without opening an input. The abstract gate
+excludes samples after either form of Stop.
+
 ## Statechart
 
 ```mermaid
@@ -84,7 +90,9 @@ stateDiagram-v2
     [*] --> Idle
     Idle --> Starting: UserStart (mints linear RecordingPermit)
     Starting --> Idle: StartFailed / StreamError (StreamClosedReceipt)
-    Starting --> Recording: AudioStarted (activeGate = true)
+    Starting --> Starting: QueueStop (freeze gate immediately)
+    Starting --> Idle: AudioStoppedBeforeOpen (StreamClosedReceipt)
+    Starting --> Recording: First input accepted (activeGate = true)
     Starting --> Transcribing: AudioStarted with queued Stop (activeGate = false)
     Starting --> Canceling: UserCancel (canceled = true, activeGate = false)
     Recording --> Transcribing: UserStop (activeGate = false) / AutoFinalize
