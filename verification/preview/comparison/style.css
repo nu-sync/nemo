@@ -1,0 +1,166 @@
+:root {
+  font:15px/1.4 -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif;
+  letter-spacing:-.012em;
+}
+* { box-sizing:border-box }
+body {
+  --fg:#1b1c20; --bg:#f5f5f7; --muted:#686a70; --track:#e3e3e6; --chip:#fff;
+  --hint:#47484c; --soft:#e6e6e9; --surface:#fff; --accent:#ed522f; --focus:#1d80d1;
+  --rule:#18191b19; --art:url(coast.jpg); --gap:12px;
+  color:var(--fg); background:var(--bg); margin:0;
+}
+body.dark {
+  color-scheme:dark;
+  --fg:#f6f6f7; --bg:#151517; --muted:#a8a8ae; --track:#424246; --chip:#525255;
+  --hint:#d5d5da; --soft:#2c2c2f; --surface:#212123; --accent:#ff7755; --focus:#62abfc;
+  --rule:#ffffff1c; --art:url(dusk.jpg);
+}
+main { padding:clamp(8px, 2vh, 24px) 24px 16px; max-width:1200px; margin:auto }
+button, input, label { font:inherit; color:inherit; cursor:pointer; letter-spacing:inherit }
+button {
+  display:inline-flex; justify-content:center; align-items:center; background:transparent;
+  border:none; padding:0; border-radius:8px; white-space:nowrap;
+}
+button:focus-visible, input:focus-visible, label input:focus-visible+span { outline:3px solid var(--focus); outline-offset:2px }
+button:where(:not(.scene)):hover { background:var(--rule) }
+button.scene:hover { box-shadow:inset 0 0 0 2px var(--accent) }
+button:active { opacity:.78 }
+header, nav, .title, .controls, .transport, footer {
+  display:flex; align-items:center; justify-content:space-between;
+}
+.toolbar { position:sticky; top:0; z-index:2; background:var(--bg) }
+header { padding:16px 0; gap:18px }
+.title { gap:11px; justify-content:flex-start }
+h1 { margin:0; font-size:22px; font-weight:670; letter-spacing:-.04em; display:flex; align-items:baseline; gap:15px }
+h1 span { color:var(--muted); font-size:17px; font-weight:510; letter-spacing:-.02em }
+.controls { gap:12px }
+fieldset {
+  min-width:0; display:flex; align-items:center; border:none; border-radius:11px;
+  background:var(--soft); padding:3px; margin:0; color:var(--hint);
+}
+label { position:relative; color:inherit }
+label span, #compare {
+  font-size:13px; font-weight:530; padding:6px 11px;
+  display:flex; align-items:center; gap:6px; border-radius:8px;
+}
+label input { position:absolute; pointer-events:none; opacity:0 }
+label input:checked+span { background:var(--chip); color:var(--fg); box-shadow:0 1px 3px #0002,0 0 0 1px #00000007 }
+label svg, button svg {
+  width:16px; height:16px; fill:none; stroke:currentColor;
+  stroke-width:1.6; stroke-linecap:round; stroke-linejoin:round;
+}
+nav, .player {
+  background:var(--surface); border:1px solid var(--rule);
+}
+nav { border-radius:20px 20px 0 0; border-bottom:none; padding:11px var(--gap); gap:10px }
+#designs { display:flex; flex-wrap:wrap; align-items:center; gap:3px; flex:1 }
+#designs button, #compare {
+  color:var(--hint); font-weight:530; font-size:14px; border-radius:24px; padding:7px 14px;
+}
+#compare { gap:7px; font-size:13px }
+#designs [aria-pressed=true], #compare[aria-pressed=true] { background:var(--fg); color:var(--surface) }
+.player { border-radius:0 0 20px 20px; padding:0 var(--gap); border-top:none }
+#scenes { display:grid; grid-template-columns:1fr; gap:var(--gap) }
+.scene {
+  position:relative; overflow:hidden; background:var(--art) center/cover no-repeat;
+  border-radius:12px; box-shadow:inset 0 0 0 1px var(--rule); width:100%;
+  min-height:max(var(--draft-height, 0px), clamp(290px, calc(100svh - 335px), 575px));
+  cursor:default; scroll-margin:155px 0 126px;
+}
+.scene canvas, .scene .lens {
+  position:absolute; left:50%; transform:translateX(-50%); pointer-events:none;
+}
+.scene canvas { filter:drop-shadow(0 5px 9px #02071529) }
+.scene .lens {
+  -webkit-backdrop-filter:blur(15px) saturate(130%);
+  backdrop-filter:blur(15px) saturate(130%);
+}
+[data-edge=Top] .scene canvas { top:0 }
+[data-edge=Bottom] .scene canvas { bottom:0 }
+.compare #scenes { grid-template-columns:repeat(2, minmax(0,1fr)) }
+.compare .scene { cursor:zoom-in; min-height:max(210px, var(--draft-height, 0px)); scroll-margin:246px 0 16px }
+.compare .scene:focus-visible { outline-offset:-4px }
+.scene span {
+  position:absolute; left:12px; top:11px; color:white; font-weight:570;
+  font-size:13px; border-radius:7px; padding:3px 8px; background:#10151d99;
+  backdrop-filter:blur(8px); pointer-events:none;
+}
+[data-edge=Top] .scene span { top:auto; bottom:11px }
+.playback { position:sticky; bottom:0; z-index:1; background:var(--surface); border-radius:0 0 18px 18px }
+.compare .playback { position:static; border-radius:0; border:1px solid var(--rule); border-block:none; padding:0 var(--gap) }
+.compare .transport { padding-top:1px }
+.compare .player { padding-bottom:var(--gap) }
+.transport { gap:14px; padding:15px 11px 9px }
+#play { background:var(--fg); color:var(--surface); width:38px; height:38px; border-radius:50%; flex:none }
+#play svg { width:19px; height:19px; stroke:none; fill:currentColor }
+#play .pause, .playing #play .play { display:none }
+.playing #play .pause { display:block }
+#replay { width:32px; height:32px; flex:none; margin-left:-7px }
+#replay svg { width:19px; height:19px; stroke-width:1.9 }
+time { font-variant-numeric:tabular-nums; font-size:13px; font-weight:510; text-align:center; min-width:46px }
+#duration { color:var(--muted) }
+#seek {
+  flex:1; min-width:0; appearance:none; outline-offset:0;
+  background:linear-gradient(90deg,var(--accent) var(--progress),var(--track) var(--progress)) center/100% 4px no-repeat;
+  height:26px; margin:0; touch-action:none; cursor:ew-resize;
+}
+#seek::-webkit-slider-thumb { appearance:none; background:var(--accent); width:13px; height:13px; border-radius:50% }
+#seek::-moz-range-thumb { background:var(--accent); width:13px; height:13px; border-radius:50%; border:none }
+#chapters { padding:0 6px 14px; display:flex; flex-wrap:wrap; gap:2px 3px; align-items:center; justify-content:center }
+#chapters button { padding:5px 10px; color:var(--muted); font-size:13px; font-weight:510 }
+#chapters [aria-current=true] { background:var(--bg); color:var(--fg) }
+#error { padding:10px 10px 16px; text-align:center; color:var(--hint) }
+footer { padding:17px 8px; color:var(--muted); font-size:13px }
+kbd { font:500 12px -apple-system,BlinkMacSystemFont,sans-serif; border:1px solid var(--rule); border-radius:5px; padding:2px 6px; margin:0 3px 0 12px }
+kbd+kbd { margin-left:0 }
+@media (max-width:1030px) {
+  #designs button, #compare { font-size:13px; padding:7px 10px }
+  main { padding:10px 16px }
+}
+@media (max-width:906px) {
+  #compare span { display:none }
+  #chapters button { font-size:12px; padding:4px 7px }
+  #designs button { padding:6px 8px }
+  .compare #scenes { grid-template-columns:1fr }
+}
+@media (max-width:775px) {
+  main { padding:0 10px 14px }
+  header { padding:12px 4px; gap:10px; flex-wrap:wrap }
+  h1 { font-size:20px; gap:10px }
+  h1 span { font-size:15px }
+  .controls { gap:7px }
+  .title svg { width:30px; height:30px }
+  #designs { display:grid; grid-template-columns:repeat(5,auto); gap:2px }
+  #designs button { padding:6px 5px }
+  #compare { padding:9px }
+  .transport { gap:8px; padding:14px 5px 10px }
+  footer { justify-content:center }
+  footer div { display:none }
+  .scene { scroll-margin-top:186px }
+}
+@media (max-width:650px) {
+  header { justify-content:center }
+  .controls { justify-content:center }
+  label span { padding:5px 8px; gap:4px; font-size:12px }
+}
+@media (max-width:565px) {
+  body { --gap:8px }
+  nav { padding:8px var(--gap); gap:4px }
+  #designs button, #compare { font-size:12px; padding:6px 3px }
+  #compare { width:32px }
+  .scene { min-height:max(var(--draft-height, 0px), clamp(255px, calc(100svh - 418px), 460px)) }
+  .compare .scene { scroll-margin-top:305px }
+  #seek { width:60px }
+  #play { width:32px; height:32px }
+  #play svg { width:16px; height:16px }
+  #replay { margin-left:-3px; width:26px }
+  #replay svg { width:16px; height:16px }
+  time { font-size:12px; min-width:41px }
+}
+@media (max-width:375px) {
+  #designs button { font-size:11px; padding:5px 1px }
+  label svg { display:none }
+}
+@media (max-height:610px) {
+  .toolbar, .playback { position:static }
+}

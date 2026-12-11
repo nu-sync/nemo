@@ -6,11 +6,14 @@ EXTENDS TLC
 VARIABLES phase, choice, latched, drawn, show, words, controls
 vars == <<phase, choice, latched, drawn, show, words, controls>>
 
-Shapes == {"Classic", "Split"}
+Shapes == {"Classic", "Split", "Slate", "Linen", "Tide", "Ember",
+           "Iris", "Fern", "Quartz", "Ink", "Halo", "Aurora"}
 Edges == {"Top", "Bottom"}
 Looks == [shape: Shapes, edge: Edges]
 Idle == "Hidden"
 Active == {"Opening", "Listening", "Finishing"}
+\* Controls describe available actions. Escape provides Cancel even when
+\* the preview has no on-screen Cancel button.
 Both == {"Stop", "Cancel"}
 Finishing == {"Cancel"}
 

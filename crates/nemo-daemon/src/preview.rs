@@ -7,46 +7,88 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum Shape {
     Split,
+    Slate,
+    Linen,
+    Tide,
+    Ember,
+    Iris,
+    Fern,
+    Quartz,
+    Ink,
+    Halo,
+    Aurora,
     #[default]
     #[serde(other)]
     Classic,
 }
 
 impl Shape {
-    pub const ALL: [Self; 2] = [Self::Classic, Self::Split];
+    pub const ALL: [Self; 12] = [
+        Self::Classic,
+        Self::Split,
+        Self::Slate,
+        Self::Linen,
+        Self::Tide,
+        Self::Ember,
+        Self::Iris,
+        Self::Fern,
+        Self::Quartz,
+        Self::Ink,
+        Self::Halo,
+        Self::Aurora,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Classic => "Classic",
             Self::Split => "Split",
+            Self::Slate => "Slate",
+            Self::Linen => "Linen",
+            Self::Tide => "Tide",
+            Self::Ember => "Ember",
+            Self::Iris => "Iris",
+            Self::Fern => "Fern",
+            Self::Quartz => "Quartz",
+            Self::Ink => "Ink",
+            Self::Halo => "Halo",
+            Self::Aurora => "Aurora",
         }
     }
 
-    /// Geometry is in points, measured away from the pinned control strip.
-    /// A new silhouette can change the path and text area, never the controls.
+    /// Only the original two shapes have a scrollable, line-limited draft.
     pub const fn geometry(self) -> Geometry {
-        match self {
-            Self::Classic => Geometry {
-                inset: 6.,
-                gap: 0.,
-                lines: 9,
-                radius: 12.,
-            },
-            Self::Split => Geometry {
-                inset: 26.,
-                gap: 9.,
-                lines: 4,
-                radius: 18.,
-            },
+        let (width, inset, gap, line_limit, line_height, radius) = match self {
+            Self::Classic => (464., 6., 0., Some(9), 21., 12.),
+            Self::Split => (464., 26., 9., Some(4), 21., 18.),
+            Self::Slate => (416., 18., 0., None, 22., 22.),
+            Self::Linen => (464., 20., 0., None, 25., 14.),
+            Self::Tide => (452., 19., 0., None, 23., 19.),
+            Self::Ember => (420., 20., 0., None, 23., 17.),
+            Self::Iris => (442., 20., 0., None, 24., 23.),
+            Self::Fern => (456., 19., 0., None, 23., 15.),
+            Self::Quartz => (478., 20., 0., None, 24., 20.),
+            Self::Ink => (480., 16., 0., None, 22., 10.),
+            Self::Halo => (414., 21., 0., None, 23., 23.),
+            Self::Aurora => (472., 21., 0., None, 24., 21.),
+        };
+        Geometry {
+            width,
+            inset,
+            gap,
+            line_limit,
+            line_height,
+            radius,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Geometry {
+    pub width: f64,
     pub inset: f64,
     pub gap: f64,
-    pub lines: u8,
+    pub line_limit: Option<u8>,
+    pub line_height: f64,
     pub radius: f64,
 }
 

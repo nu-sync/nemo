@@ -5,7 +5,7 @@ description: Design, implement, or review a custom live draft, recording overlay
 
 # Design a Nemo live preview
 
-Start with the user's visual direction. If they leave it open, choose a design system suited to their task. You can change the silhouette, layout, typography, palette, material, metering, iconography and motion. The overlay can have a visual identity independent of [Settings](../nemo-design-system/SKILL.md). Classic and Split are examples. For instance, a compact ribbon and a spacious caption panel can both work if people can tell when to speak, follow corrections and stop without hunting for a moving target.
+Use a single connected panel centered at the top or bottom of the desktop. A top panel grows downward and a bottom panel grows upward. Keep the entire draft readable. Put the red recording indicator, elapsed time, audio visualization and square Stop icon together on one horizontal row. Use Escape to cancel. Keep status text, keyboard hints, button captions and a separate Cancel control out of new recording panels. Keep accessibility labels. Explore variations through the meter, surface, typography and silhouette. Classic and Split retain their original layouts for existing users.
 
 ## What every design must do
 
@@ -13,11 +13,11 @@ Use the [dictation spec](../../../docs/dictation-spec.md) and [preview statechar
 
 | Moment | What the person needs |
 | --- | --- |
-| Opening | Distinguish microphone startup from recording. Show Listening and the red recording indicator only after the worker accepts input. Stop and Cancel already work. |
-| Listening | Show recording status, responsive audio levels, elapsed time and the final ten-second countdown. Allow pauses. Keep Stop and Cancel reachable in fixed screen positions while words wrap or change. |
-| Live draft | Identify words as provisional. Handle corrections anywhere, bound the draft to the visible display and scroll long text. Follow new words unless the reader has scrolled back. |
+| Opening | Distinguish microphone startup from recording. Show the red recording indicator only after the worker accepts input. Stop and Escape already work. |
+| Listening | Show recording status, responsive audio levels, elapsed time and the final ten-second countdown. Allow pauses. Keep Stop and the recording row in fixed screen positions while words wrap or change. |
+| Live draft | Allow corrections anywhere. Keep the full text visible, widening and then scaling to fit the usable screen when necessary. Avoid line caps. |
 | Meter only | Retain recording feedback and controls. Immediately clear provisional text, including the native accessibility value. Streaming and final verification continue. |
-| Finishing | On Stop, including a queued Stop, clear the draft immediately. Disable Stop, keep Cancel available and show Transcribing for longer waits. Finish as soon as the result is ready. |
+| Finishing | On Stop, including a queued Stop, clear the draft immediately. Disable Stop, keep Escape available and show progress dots for longer waits. Finish as soon as the result is ready. |
 | Exit or recovery | Clear stale words and actions. Make fades and recovery hints click-through. Give an actionable recovery hint when needed. A new Start can interrupt either. Stop animation ticks when hidden. |
 
 - Keep the editor focused. Use a nonactivating panel, accept the first click, and preserve Right Option, Escape and the guarded Return shortcut. Send actions to the coordinator. Keep provisional text out of the editor, clipboard and logs.
@@ -26,9 +26,11 @@ Use the [dictation spec](../../../docs/dictation-spec.md) and [preview statechar
 
 ## Implement a variant
 
-Start with [preview.rs](../../../crates/nemo-daemon/src/preview.rs) for session projection and shape registration, [ui.rs](../../../crates/nemo-daemon/src/ui.rs) for AppKit drawing and hit targets, and [pages.rs](../../../crates/nemo-daemon/src/preferences/pages.rs) for the Settings example. Use the [shape extension steps](../../../verification/preview/README.md#add-a-shape) for a new silhouette.
+Start with [preview.rs](../../../crates/nemo-daemon/src/preview.rs) for session projection and shape registration, [ui.rs](../../../crates/nemo-daemon/src/ui.rs) for AppKit drawing and hit targets, and [pages.rs](../../../crates/nemo-daemon/src/preferences/pages.rs) for Settings. Use the [shape extension steps](../../../verification/preview/README.md#add-a-shape) for a new silhouette.
 
-The current host provides a 464 × 46 pt control strip. If a design needs different geometry, extend the host layout and its tests together. The invariant is stable, accessible actions throughout a recording. Keep Classic as the default and fallback for existing configurations unless the user requests a migration. Render the same design in Settings with synthetic words and levels. Keep that example inert and isolated from actual dictation.
+Each `Shape` appears as a theme in **Settings → Customization**. Include it in the visual picker and check the selected state and accessibility label. The example should show both preview positions and reflect **Dictation → While speaking** immediately.
+
+The host provides a 46 pt control row with a width chosen by the shape. If a design needs different geometry, extend the host layout and its tests together. The invariant is stable, accessible actions throughout a recording. Keep Classic as the default and fallback for existing configurations unless the user requests a migration. Render the same design in Settings with synthetic words and levels. Keep that example inert and isolated from actual dictation.
 
 ## Verify the experience
 

@@ -42,10 +42,10 @@ sequenceDiagram
 
 | What I need | Expected behavior |
 | --- | --- |
-| Know when I can speak | Right Option starts capture. Opening mic precedes Listening, the red indicator and the Start cue. Listening means the audio worker has accepted input. Speech from that point counts, even while the model loads. If capture fails, explain how to recover. |
+| Know when I can speak | Right Option starts capture. The red indicator and Start cue follow the first input accepted by the audio worker. Speech from that point counts, even while the model loads. If capture fails, explain how to recover. |
 | Think between phrases | Silence leaves the recording open within its configured limit. A pause can give inference time to catch up. It never commits a sentence. |
-| Watch or hide the words | A visible draft may change anywhere. Hiding it keeps streaming active. The panel preserves keyboard focus and keeps Stop and Cancel accessible as text grows. Drafts stay out of the clipboard and editor. |
-| Finish in one action | Right Option again or the Stop button ends capture. Freeze capture even while the microphone opens. Clear the draft immediately and show Transcribing for longer waits. Deliver as soon as ready, without a confirmation, animation delay, or minimum spinner duration. |
+| Watch or hide the words | A visible draft may change anywhere. Hiding it keeps streaming active. Full-draft panels grow inward from the chosen screen edge and keep every line visible. The panel preserves editor focus and keeps Stop and Escape available as text grows. Drafts stay out of the clipboard and editor. |
+| Finish in one action | Right Option again or the Stop button ends capture. Freeze capture even while the microphone opens. Clear the draft immediately and indicate progress for longer waits. Deliver as soon as ready, without a confirmation, animation delay, or minimum spinner duration. |
 | Continue in my document | I keep the destination focused through delivery. Nemo formats and copies the text, then sends one paste if the same app remains active and no window or field change is detected. A hidden field alone permits an ordinary paste. Clipboard-only mode ends after copying. Clear the busy indicator on completion. |
 | Send deliberately | Right Command + Right Option requests Return only after exact insertion in the original field. Skip Return on uncertainty, intervening input or cancellation. |
 | Hear completion | Keep Stop and finish cues separate by default. An optional compact setting skips finish for successful deliveries within 120 ms. |

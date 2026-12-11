@@ -31,7 +31,8 @@ Run the same isolated `install --no-launch` command again to verify payload reus
 
 Choose **Settings…** from Nemo’s menu bar icon (or run `~/Applications/Nemo.app/Contents/MacOS/nemo settings`). Changes save immediately to `~/Library/Application Support/Nemo/settings.json` with `0600` permissions. When upgrading from an earlier release that used `config.toml`, Nemo imports compatible preferences automatically.
 
-- **Dictation** groups the microphone, live draft, shape, position and shortcuts. If a saved microphone disconnects, Nemo uses an available input and returns to the preferred device when it reconnects.
+- **Dictation** groups the microphone, **While speaking** (`show_live_draft`), shortcuts and a link to **Customization**. If a saved microphone disconnects, Nemo uses an available input and returns to the preferred device when it reconnects.
+- **Customization** lets you compare [twelve recording themes](live-preview.md#customize-the-panel) (`preview.shape`) and choose the preview position (`preview.edge`). The example updates immediately. The live panel uses the new theme and position on the next dictation.
 - **Text & paste** controls automatic paste (`paste`), trailing period removal (`remove_trailing_period`) and filler reduction (`clean_transcript`). All three default to on.
 - **Sounds** lets you choose a pack or Off and preview Start, Stop and Finish separately. **Compact finish** (`compact_finish_cue`, default off) keeps Stop and skips Finish for successful delivery within 120 ms.
 - **General** shows the model, offers **Open Nemo at login** when running Nemo.app and sets the idle unload interval to Never, 1 minute, 5 minutes (default) or 15 minutes.
@@ -130,7 +131,7 @@ See [release preparation](releasing.md) for source publication and signed app di
 ~/Applications/Nemo.app/Contents/MacOS/nemo preview-preferences --output artifacts/preferences-preview
 ```
 
-The [isolated preview commands](live-preview.md#inspect-without-recording) render every shape and position and the five Settings pages. The harness checks native control actions and frames using synthetic data. It leaves live recording and paste untested.
+The [isolated preview commands](live-preview.md#inspect-without-recording) render every theme at both positions and all six Settings pages. The harness checks native control actions and frames using synthetic data. It leaves live recording and paste untested.
 
 ### Safe upgrades
 
@@ -197,9 +198,9 @@ Use the project skill [$verify-nemo](../.agents/skills/verify-nemo/SKILL.md) to 
 
 The app and `xtask` share the Rust native builder, packaging, and installer library; the developer command does not wrap Python or Bash scripts. The main event loop owns the recording state, indicator, and all menu updates. Microphone opening and model work happen off the UI thread. Starting, recording, and working are explicit states; busy toggles cannot create overlapping inference jobs. Working records the job kind so only transcription shows the processing indicator. Cancellation marks a job before stopping its owned subprocess, so a late result cannot paste text. One authenticated loopback server serves the daemon's requests; the control socket is in a private directory. No window takes focus during dictation.
 
-The [recording panel](live-preview.md) stays on the pointer’s display, centered along the chosen edge of the visible area. It accepts the first click without activating Nemo. The Stop and Cancel controls stay pinned as words wrap. Only Stop during opening or recording can request finalization. During transcription, Cancel discards the pending result. A stale click cannot start a recording.
+The [recording panel](live-preview.md) stays on the pointer’s display, centered along the chosen edge of the visible area. It accepts the first click without activating Nemo. Stop stays pinned as words wrap. Only Stop during opening or recording can request finalization. Escape cancels dictation, including a pending result during transcription. Classic and Split also show a Cancel button. A stale click cannot start a recording.
 
-The [preview statechart](../verification/preview/README.md) describes which changes take effect immediately and which wait until Start. Levels cross from the audio callback through an atomic peak meter. The panel uses 16 ms ticks during transitions and 40 ms while steady. Stop clears provisional text immediately. Long waits show Transcribing. Once hidden, the panel stops requesting animation ticks.
+The [preview statechart](../verification/preview/README.md) describes which changes take effect immediately and which wait until Start. The audio worker publishes RMS and both peak magnitudes for each 5 ms of speech to a lock-free ring with room for 160 ms. The UI receives only those measurements. An AppKit display link interpolates the waveform history at up to 120 Hz. Stop clears provisional text immediately. Long waits show progress dots or Transcribing. The display link pauses when hidden or showing a static recovery hint. See [profiling the preview](live-preview.md#measure-motion) for the synthetic release fixture.
 
 This adapts [Handy's documented overlay](https://handy.computer/docs/advanced#overlay-position) and its macOS [panel](https://github.com/cjpais/Handy/blob/7bfb2e2c934b798bcf6e3627653aed2439996f89/src-tauri/src/overlay.rs#L450-L485), [placement](https://github.com/cjpais/Handy/blob/7bfb2e2c934b798bcf6e3627653aed2439996f89/src-tauri/src/overlay.rs#L180-L277), and [stop transition](https://github.com/cjpais/Handy/blob/7bfb2e2c934b798bcf6e3627653aed2439996f89/src-tauri/src/actions.rs#L640-L652) at commit `7bfb2e2c934b798bcf6e3627653aed2439996f89`. Handy uses a Tauri webview; Nemo draws its own native panel without reusing Handy code or assets. Handy's live docs describe position and visibility together, while that source revision separates overlay style and position.
 

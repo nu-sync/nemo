@@ -1,6 +1,6 @@
 # Nemo
 
-Nemo is a local dictation app for Apple Silicon Macs powered by **Cohere Transcribe 2 (2B)**. Tap **Right Option**, wait for **Listening**, speak naturally, then tap again on your last word. Nemo copies the final text and pastes it into your editor. After the initial model download, inference runs offline inside a macOS Seatbelt sandbox. No account or API key is required.
+Nemo is a local dictation app for Apple Silicon Macs powered by **Cohere Transcribe 2 (2B)**. Tap **Right Option**, wait for the red recording light, speak naturally, then tap again on your last word. Nemo copies the final text and pastes it into your editor. After the initial model download, inference runs offline inside a macOS Seatbelt sandbox. No account or API key is required.
 
 For 5–15 second recordings, the goal is **50 ms or less from Stop to paste dispatch** at p50, p95 and p99. A December sample on an M5 Max measured **45.6 / 64.0 / 68.1 ms** across 121 pastes. See the [measurements and limits](docs/instant-dictation-results.md).
 
@@ -29,7 +29,7 @@ cargo xtask setup
 
 Open **Setup & Repair** from Nemo’s menu bar icon. Enable **Accessibility** for the shortcut and automatic paste (Nemo relaunches automatically to activate auto-paste when granted while idle), allow **Microphone** access when prompted, and try dictating in the test field. **Clean transcript** is on by default to drop `"uh"`/`"um"` fillers and repeated words. You can change it in **Settings → Text & paste**.
 
-In **Settings → Dictation**, try the [live preview](docs/live-preview.md) with example text. Classic stays at the bottom by default. Choose Split for a separate draft bubble, move the panel to the top, or use Meter only to hide the words.
+Open **Settings → Customization** to compare [twelve recording themes](docs/live-preview.md#customize-the-panel) and choose where the preview appears. Nemo starts with Classic at the bottom center. Ten themes, including Slate and Tide, keep every line visible as the panel grows upward from the bottom or downward from the top. To hide the words, choose **Settings → Dictation → While speaking → Meter only**.
 
 If something goes wrong, open **Setup & Repair** from the menu or run `~/Applications/Nemo.app/Contents/MacOS/nemo readiness`. To recover your last transcript, choose **Copy Last Dictation** from the menu.
 

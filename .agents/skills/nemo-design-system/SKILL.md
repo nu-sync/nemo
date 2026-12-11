@@ -5,7 +5,7 @@ description: Design and review Nemo’s native Settings and Setup & Repair panes
 
 # Design Nemo preferences
 
-Start with **Dictation**. Its example should make the effect of a change visible without starting a recording. Keep delivery and formatting in **Text & paste**, cues in **Sounds**, and startup and model behavior in **General**. **Setup & repair** shows the next required action first. Once ready, it puts the optional test first.
+Start with **Dictation** for the microphone, **While speaking**, shortcuts and a link to **Customization**. Keep the visual theme picker and preview position in **Customization**. Its example should show the selected theme, placement and draft visibility without starting a recording. Keep delivery and formatting in **Text & paste**, cues in **Sounds**, and startup and model behavior in **General**. **Setup & repair** shows the next required action first. Once ready, it puts the optional test first.
 
 ## Compose the pane
 

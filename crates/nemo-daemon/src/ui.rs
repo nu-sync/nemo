@@ -4,24 +4,27 @@
 //! - `MenuSnapshot` / `MenuDiff` mutates individual menu items ONLY when their value changes.
 //! - `OverlaySnapshot` / `OverlayDiff` updates layout and draft content ONLY when phase or
 //!   visible draft text actually changes.
-//! - One continuous `464 pt` bottom-anchored dock across `Starting`, `Recording`, `Transcribing`,
-//!   and the non-blocking `120 ms` Clean Dissolve exit (zero `210 ↔ 464 pt` width snaps).
-//! - `OverlayController::tick` runs at 60 fps (`16 ms`) only while transitions (entrance glide,
-//!   upward height easing, Stop decay, or exit dissolve) are in flight, drops to 25 fps (`40 ms`)
-//!   during steady active capture, and returns `tick_interval() == None` once ordered out so the
-//!   event loop sleeps indefinitely in `ControlFlow::Wait` (zero idle wakeups).
+//! - The display link drives visible animation independently of capture and delivery.
+//!   Meter history is measured in time, independent of the display refresh rate.
 //! - The control strip stays pinned to the chosen edge as the draft expands inward. Multi-line
-//!   drafts wrap, cap their height and auto-scroll to the newest words when a long utterance
-//!   exceeds the maximum sheet height.
+//!   drafts stay complete, widening and fitting the text to the available screen.
+//!   Classic and Split retain the original scrolling viewport.
 //! - The overlay is `NonactivatingPanel` (`canBecomeKeyWindow() == false`) so keyboard focus
 //!   stays in the user's editor throughout recording and delivery, and becomes click-through
 //!   (`setIgnoresMouseEvents(true)`) on frame 0 of exit dissolve.
+
+pub mod display_link;
+mod meter;
+mod shapes;
+mod waves;
+pub(crate) use shapes::ThemeSwatch;
 
 use crate::preview::{Appearance, Edge, Shape};
 pub use crate::preview::{OverlayPhase, OverlaySnapshot};
 use objc2_app_kit::NSAffineTransformNSAppKitAdditions;
 use objc2_foundation::NSAffineTransform;
 
+use crate::capture::{VoiceBin, VoiceFrame};
 use crate::state::Activity;
 use anyhow::{Context, Result};
 use objc2::{
@@ -35,6 +38,7 @@ use objc2_app_kit::{
     NSFontWeightSemibold, NSForegroundColorAttributeName, NSGraphicsContext, NSLineBreakMode,
     NSLineCapStyle, NSMutableParagraphStyle, NSPanel, NSParagraphStyleAttributeName,
     NSPopUpMenuWindowLevel, NSScreen, NSScrollView, NSTextAlignment, NSTextField, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
     NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
@@ -42,8 +46,7 @@ use objc2_foundation::{
     NSString,
 };
 use std::{
-    cell::RefCell,
-    collections::VecDeque,
+    cell::{Cell, RefCell},
     path::{Path, PathBuf},
     rc::Rc,
     time::{Duration, Instant},
@@ -436,12 +439,7 @@ const WELL_TOP_PAD: f64 = 10.0;
 const DRAFT_HEADER_HEIGHT: f64 = 15.0;
 const DRAFT_HEADER_GAP: f64 = 4.0;
 const WELL_BOTTOM_PAD: f64 = 12.0;
-const DRAFT_CHROME_HEIGHT: f64 =
-    WELL_INSET + WELL_TOP_PAD + DRAFT_HEADER_HEIGHT + DRAFT_HEADER_GAP + WELL_BOTTOM_PAD;
-const DRAFT_LINE_HEIGHT: f64 = 21.0;
-const MIN_DRAFT_TEXT_HEIGHT: f64 = DRAFT_LINE_HEIGHT;
-#[cfg(test)]
-const MAX_DRAFT_TEXT_HEIGHT: f64 = DRAFT_LINE_HEIGHT * 9.0;
+
 const TOP_FADE_HEIGHT: f64 = 24.0;
 const WAVE_BARS: usize = 34;
 const SLOW_MIC_WAVE_BARS: usize = 24;
@@ -460,9 +458,6 @@ const DRAFT_REVEAL_SECS: f64 = 0.060;
 const STOP_ALPHA_TAU_SECS: f64 = 0.036;
 const STOP_ALPHA_STARTING: f64 = 0.82;
 const STOP_ALPHA_CALM: f64 = 0.35;
-const TICK_TRANSITION_MS: u64 = 16;
-const TICK_STEADY_MS: u64 = 40;
-
 /// Cubic ease-out deceleration curve used for entrance glide and Clean Dissolve exit.
 pub fn ease_out_cubic(t: f64) -> f64 {
     let u = 1.0 - t.clamp(0.0, 1.0);
@@ -601,26 +596,6 @@ impl OverlayMotion {
             FooterVisualMode::Opening => STOP_ALPHA_STARTING,
             FooterVisualMode::CalmHold => STOP_ALPHA_CALM,
             FooterVisualMode::SlowTranscribing | FooterVisualMode::Hidden => 0.0,
-        }
-    }
-
-    /// Adaptive tick cadence: 60 fps (`16 ms`) during active transitions, 25 fps (`40 ms`)
-    /// during steady active states, and `None` (0% CPU) once fully hidden.
-    pub fn tick_interval(&self) -> Option<Duration> {
-        if !self.is_panel_visible() {
-            return None;
-        }
-        let transitioning = self.exiting
-            || self.enter_progress < 1.0
-            || (self.target_height - self.current_height).abs() > 0.25
-            || (self.has_draft_well && self.draft_reveal_alpha < 0.99)
-            || (self.target_stop_alpha() - self.current_stop_alpha).abs() > 0.02
-            || (self.phase == OverlayPhase::Transcribing
-                && self.transcribing_elapsed < TRANSCRIBING_LABEL_DELAY_SECS);
-        if transitioning {
-            Some(Duration::from_millis(TICK_TRANSITION_MS))
-        } else {
-            Some(Duration::from_millis(TICK_STEADY_MS))
         }
     }
 
@@ -872,12 +847,15 @@ fn layout_for_shape(shape: Shape, has_draft: bool, measured_text_height: f64) ->
             needs_scroll: false,
         };
     }
-    let full_text_height = (measured_text_height.ceil() + 2.0).max(MIN_DRAFT_TEXT_HEIGHT);
     let geometry = shape.geometry();
-    let max_height = DRAFT_LINE_HEIGHT * f64::from(geometry.lines);
-    let visible_text_height = full_text_height.min(max_height);
-    let needs_scroll = full_text_height > max_height;
-    let draft_sheet_height = DRAFT_CHROME_HEIGHT + geometry.gap + visible_text_height;
+    let full_text_height = (measured_text_height.ceil() + 2.0).max(geometry.line_height);
+    let visible_text_height = geometry.line_limit.map_or(full_text_height, |lines| {
+        full_text_height.min(geometry.line_height * f64::from(lines))
+    });
+    let needs_scroll = full_text_height > visible_text_height;
+    let (near, far) = shape.text_padding();
+    let draft_sheet_height =
+        (shape.draft_start() + near + visible_text_height + far - FOOTER_HEIGHT).max(0.);
     OverlayLayout {
         total_height: FOOTER_HEIGHT + draft_sheet_height,
         draft_sheet_height,
@@ -885,14 +863,6 @@ fn layout_for_shape(shape: Shape, has_draft: bool, measured_text_height: f64) ->
         full_text_height,
         needs_scroll,
     }
-}
-
-/// Target floating panel width for a given overlay phase.
-///
-/// Unified at `OVERLAY_WIDTH` (464 pt) across all phases so Start, Recording,
-/// Transcribing, and Clean Dissolve share one continuous dock with zero width snaps.
-pub fn overlay_panel_width(_phase: OverlayPhase) -> f64 {
-    OVERLAY_WIDTH
 }
 
 /// Center `width` horizontally on the same screen axis as `anchor` (computed for `OVERLAY_WIDTH`),
@@ -1090,14 +1060,13 @@ fn build_alpha_lut(r: f64, g: f64, b: f64) -> [Retained<NSColor>; ALPHA_LUT_LEN]
 }
 
 /// Pre-allocated AppKit `NSColor` palette for the overlay, eliminating ~40–60
-/// Objective-C color allocations on every 25–60 fps `drawRect` frame.
+/// Objective-C color allocations on every display frame.
 struct CachedPalette {
-    outer_frame: Retained<NSColor>,
-    outer_border: Retained<NSColor>,
     divider: Retained<NSColor>,
     ink_primary: Retained<NSColor>,
     ink_secondary: Retained<NSColor>,
     ink_muted: Retained<NSColor>,
+    record: Retained<NSColor>,
     stop_coral_normal: Retained<NSColor>,
     stop_coral_hi: Retained<NSColor>,
     cancel_bg_normal: Retained<NSColor>,
@@ -1114,12 +1083,11 @@ struct CachedPalette {
 impl CachedPalette {
     fn new() -> Self {
         Self {
-            outer_frame: srgb(0.067, 0.067, 0.078, 1.0),   // #111114
-            outer_border: srgb(0.141, 0.141, 0.165, 1.0),  // #24242A
             divider: srgb(0.133, 0.133, 0.149, 1.0),       // #222226
             ink_primary: srgb(1.0, 1.0, 1.0, 1.0),         // #FFFFFF
             ink_secondary: srgb(0.737, 0.741, 0.773, 1.0), // #BCBDC5
             ink_muted: srgb(0.529, 0.533, 0.561, 1.0),     // #87888F
+            record: srgb(1., 0.245, 0.245, 1.),
             stop_coral_normal: srgb(0.851, 0.231, 0.231, 1.0), // #D93B3B
             stop_coral_hi: srgb(0.720, 0.188, 0.188, 1.0),
             cancel_bg_normal: srgb(0.122, 0.122, 0.141, 1.0), // #1F1F24
@@ -1326,21 +1294,30 @@ fn styled_button_string(
 
 fn styled_draft_string(
     text: &str,
-    font: &NSFont,
-    ink: &NSColor,
+    shape: Shape,
+    draft: &shapes::ShapeStyle,
+    scale: f64,
 ) -> Retained<NSMutableAttributedString> {
     let value = NSMutableAttributedString::initWithString(
         NSMutableAttributedString::alloc(),
         &NSString::from_str(text),
     );
     let style = NSMutableParagraphStyle::new();
-    style.setMinimumLineHeight(DRAFT_LINE_HEIGHT);
-    style.setMaximumLineHeight(DRAFT_LINE_HEIGHT);
+    let line_height = shape.geometry().line_height * scale;
+    style.setMinimumLineHeight(line_height);
+    style.setMaximumLineHeight(line_height);
+    // Keep the leading edge still as words arrive or get corrected.
+    style.setAlignment(NSTextAlignment::Natural);
     style.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
     let range = NSRange::new(0, value.length());
+    let font = if scale == 1. {
+        draft.font.clone()
+    } else {
+        draft.font.fontWithSize(draft.font.pointSize() * scale)
+    };
     unsafe {
-        value.addAttribute_value_range(NSFontAttributeName, font, range);
-        value.addAttribute_value_range(NSForegroundColorAttributeName, ink, range);
+        value.addAttribute_value_range(NSFontAttributeName, &font, range);
+        value.addAttribute_value_range(NSForegroundColorAttributeName, &draft.ink, range);
         value.addAttribute_value_range(NSParagraphStyleAttributeName, &style, range);
     }
     value
@@ -1422,6 +1399,8 @@ fn draw_horizon_glow(
 }
 
 struct PillButtonIvars {
+    compact: Cell<bool>,
+    light: Cell<bool>,
     action: OverlayAction,
     palette: Rc<CachedPalette>,
     on_action: Rc<dyn Fn(OverlayAction)>,
@@ -1452,6 +1431,10 @@ define_class!(
             let highlighted = self.isHighlighted();
             let radius = bounds.size.height * 0.5;
             let palette = &self.ivars().palette;
+            if self.ivars().compact.get() {
+                self.draw_compact(highlighted);
+                return;
+            }
             match self.ivars().action {
                 OverlayAction::Stop => {
                     let pill = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
@@ -1534,6 +1517,31 @@ define_class!(
 );
 
 impl PillButton {
+    fn set_appearance(&self, shape: Shape) {
+        let ivars = self.ivars();
+        let changed = ivars.compact.replace(shape.compact()) != shape.compact();
+        if ivars.light.replace(shape.is_light()) != shape.is_light() || changed {
+            NSView::setNeedsDisplay(self, true);
+        }
+    }
+
+    fn draw_compact(&self, highlighted: bool) {
+        let centered = |size| {
+            let inset = (self.bounds().size.width - size) * 0.5;
+            NSRect::new(NSPoint::new(inset, inset), NSSize::new(size, size))
+        };
+        let ink = if self.ivars().light.get() {
+            NSColor::blackColor()
+        } else {
+            NSColor::whiteColor()
+        };
+        ink.colorWithAlphaComponent(if highlighted { 0.23 } else { 0.11 })
+            .setFill();
+        NSBezierPath::bezierPathWithOvalInRect(centered(28.)).fill();
+        ink.colorWithAlphaComponent(0.92).setFill();
+        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(centered(10.), 2.5, 2.5).fill();
+    }
+
     fn new(
         action: OverlayAction,
         frame: NSRect,
@@ -1542,6 +1550,8 @@ impl PillButton {
         mtm: MainThreadMarker,
     ) -> Retained<Self> {
         let btn = Self::alloc(mtm).set_ivars(PillButtonIvars {
+            compact: Cell::new(false),
+            light: Cell::new(false),
             action,
             palette: Rc::clone(&palette),
             on_action,
@@ -1598,49 +1608,17 @@ define_class!(
     }
 );
 
-impl Shape {
-    /// A silhouette owns the clipping path only. AppKit still owns the
-    /// nonactivating window, text accessibility, meter and both hit targets.
-    fn outline(self, w: f64, h: f64, radius: f64, include_sheet: bool) -> Retained<NSBezierPath> {
-        let rect = |x, y, w, h| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
-        match self {
-            Self::Classic => NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                rect(0.5, 0.5, w - 1., h - 1.),
-                radius,
-                radius,
-            ),
-            Self::Split => {
-                let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                    rect(0.5, 0.5, w - 1., FOOTER_HEIGHT - 1.),
-                    CORNER_RADIUS_PILL,
-                    CORNER_RADIUS_PILL,
-                );
-                let geom = self.geometry();
-                let y = FOOTER_HEIGHT + geom.gap;
-                let height = h - y - WELL_INSET;
-                if include_sheet && height > 2. {
-                    path.appendBezierPathWithRoundedRect_xRadius_yRadius(
-                        rect(geom.inset, y, w - 2. * geom.inset, height),
-                        geom.radius,
-                        geom.radius,
-                    );
-                }
-                path
-            }
-        }
-    }
-}
-
 struct CanvasState {
+    style: shapes::ShapeStyle,
     appearance: Appearance,
     palette: Rc<CachedPalette>,
     glow_rep: Option<Retained<NSBitmapImageRep>>,
     footer_mode: FooterVisualMode,
-    levels: VecDeque<f32>,
-    smoothed_rms: f64,
+    meter: meter::Meter,
     pulse_phase: f64,
     dot_phase: f64,
     shimmer_pos: f64,
+    show_countdown: bool,
     has_draft: bool,
     draft_reveal_alpha: f64,
     reduce_motion: bool,
@@ -1658,14 +1636,15 @@ impl CanvasState {
             .flatten();
         Self {
             appearance: Appearance::default(),
+            style: Shape::default().style(),
             palette,
             glow_rep,
             footer_mode: FooterVisualMode::Hidden,
-            levels: VecDeque::from(vec![0.0; WAVE_BARS]),
-            smoothed_rms: 0.0,
+            meter: meter::Meter::default(),
             pulse_phase: 0.0,
             dot_phase: 0.0,
             shimmer_pos: 0.08,
+            show_countdown: false,
             has_draft: false,
             draft_reveal_alpha: 0.0,
             reduce_motion,
@@ -1683,41 +1662,11 @@ impl CanvasState {
     }
 
     fn reset_meter(&mut self) {
-        for v in &mut self.levels {
-            *v = 0.0;
-        }
-        self.smoothed_rms = 0.0;
+        self.show_countdown = false;
+        self.meter = meter::Meter::default();
         self.pulse_phase = 0.0;
         self.dot_phase = 0.0;
         self.shimmer_pos = 0.08;
-    }
-
-    fn push_level(&mut self, level: f32) {
-        if self.levels.len() >= WAVE_BARS {
-            self.levels.pop_front();
-        }
-        let prev = self.levels.back().copied().unwrap_or(0.0);
-        let smoothed = if level > prev {
-            prev * 0.25 + level * 0.75
-        } else {
-            prev * 0.45 + level * 0.55
-        };
-        self.levels.push_back(smoothed);
-        self.smoothed_rms = self.smoothed_rms * 0.80 + f64::from(smoothed) * 0.20;
-    }
-
-    fn decay_meter(&mut self, dt_secs: f64) {
-        let factor = (-dt_secs / 0.024).exp() as f32;
-        for v in &mut self.levels {
-            *v *= factor;
-            if *v < 0.01 {
-                *v = 0.0;
-            }
-        }
-        self.smoothed_rms *= f64::from(factor);
-        if self.smoothed_rms < 0.005 {
-            self.smoothed_rms = 0.0;
-        }
     }
 }
 
@@ -1748,65 +1697,15 @@ define_class!(
                 dirty.origin.y = skin.edge.y(h, dirty.origin.y, dirty.size.height);
             }
             let (draw_footer, draw_well) = classify_canvas_dirty_regions(dirty, h);
-            let geometry = skin.shape.geometry();
-
-            // Smooth corner radius morph (23 pt pill -> 18 pt card) as height eases upward
-            let card_t = ((h - FOOTER_HEIGHT) / 24.0).clamp(0.0, 1.0);
-            let outer_radius =
-                CORNER_RADIUS_PILL - (CORNER_RADIUS_PILL - CORNER_RADIUS_CARD) * card_t;
-
-            let outline = skin.shape.outline(w, h, outer_radius, state.has_draft && draw_well);
-
-            NSGraphicsContext::saveGraphicsState_class();
-            outline.addClip();
-
-            // Continuous Antigravity outer chrome shell (#111114)
-            palette.outer_frame.setFill();
-            outline.fill();
-
-            if draw_footer {
-                // Whisper-subtle bottom cobalt horizon sheen across the stationary dock (1 cached blit)
-                let glow_energy = match state.footer_mode {
-                    FooterVisualMode::RecordingLive => state.smoothed_rms,
-                    FooterVisualMode::Opening => 0.28,
-                    FooterVisualMode::CalmHold => state.smoothed_rms * 0.5,
-                    FooterVisualMode::SlowTranscribing => 0.45,
-                    FooterVisualMode::Hidden => 0.0,
-                };
-                draw_horizon_glow(&state.glow_rep, w, glow_energy, state.reduce_motion);
-            }
-
-            // Recessed near-black draft well (#070708) inset inside the outer shell —
-            // skipped completely on footer-only waveform ticks!
-            let well_h = h - FOOTER_HEIGHT - WELL_INSET - geometry.gap - 1.0;
-            if draw_well && state.has_draft && well_h > 2.0 && state.draft_reveal_alpha > 0.01 {
-                let well_rect = NSRect::new(
-                    NSPoint::new(geometry.inset + 0.5, FOOTER_HEIGHT + geometry.gap + 0.5),
-                    NSSize::new((w - geometry.inset * 2.0 - 1.0).max(0.0), well_h.max(0.0)),
-                );
-                let well_path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                    well_rect,
-                    geometry.radius,
-                    geometry.radius,
-                );
-                let da = state.draft_reveal_alpha.clamp(0.0, 1.0);
-                palette.draft_well(da).setFill();
-                well_path.fill();
-                palette.well_border(da).setStroke();
-                well_path.setLineWidth(1.0);
-                well_path.stroke();
-            }
-            NSGraphicsContext::restoreGraphicsState_class();
-
-            // Crisp outer hairline rim (#24242A)
-            palette.outer_border.setStroke();
-            outline.setLineWidth(1.0);
-            outline.stroke();
-
+            state.draw_background(w, h, draw_footer, draw_well);
             if !draw_footer {
                 return;
             }
 
+            if skin.shape.compact() {
+                state.draw_recording_row(w);
+                return;
+            }
             let mid_y = FOOTER_HEIGHT * 0.5;
             match state.footer_mode {
                 FooterVisualMode::Opening => {
@@ -1896,62 +1795,7 @@ define_class!(
                         .fill();
                     }
 
-                    // Leave room for the listening indicator or countdown.
-                    let live = state.footer_mode == FooterVisualMode::RecordingLive;
-                    let left = 92.0;
-                    let right = if live { LIVE_WAVE_RIGHT } else { w - 142.0 };
-                    let visible_bars = if live {
-                        LIVE_WAVE_BARS.min(state.levels.len())
-                    } else {
-                        state.levels.len()
-                    };
-                    let skip = state.levels.len().saturating_sub(visible_bars);
-                    let count = visible_bars.max(2);
-                    let step = (right - left) / (count - 1) as f64;
-                    let bar_w = 2.4;
-                    let mut batch_key: Option<(u8, usize)> = None;
-                    let mut batch_path: Option<Retained<NSBezierPath>> = None;
-                    let flush_batch = |key: Option<(u8, usize)>, path: Option<Retained<NSBezierPath>>| {
-                        if let (Some((kind, bucket)), Some(p)) = (key, path) {
-                            let color = match kind {
-                                0 => &palette.cobalt[bucket],
-                                1 => &palette.cobalt_soft[bucket],
-                                _ => &palette.wave_quiet[bucket],
-                            };
-                            color.setFill();
-                            p.fill();
-                        }
-                    };
-                    for (i, &level) in state.levels.iter().skip(skip).enumerate() {
-                        let age = i as f64 / (count - 1) as f64;
-                        let lv = f64::from(level);
-                        let x = left + i as f64 * step;
-                        let bar_h = 2.8 + 18.0 * lv;
-                        let key = if lv > 0.40 && age > 0.22 {
-                            (0u8, alpha_bucket((0.72 + 0.28 * age).min(1.0)))
-                        } else if lv > 0.18 && age > 0.58 {
-                            (1u8, alpha_bucket((0.58 + 0.36 * age).min(1.0)))
-                        } else {
-                            (2u8, alpha_bucket((0.68 + 0.32 * age).min(1.0)))
-                        };
-                        if batch_key != Some(key) {
-                            flush_batch(batch_key, batch_path.take());
-                            batch_key = Some(key);
-                            batch_path = Some(NSBezierPath::bezierPath());
-                        }
-                        let rect = NSRect::new(
-                            NSPoint::new(x - bar_w * 0.5, mid_y - bar_h * 0.5),
-                            NSSize::new(bar_w, bar_h),
-                        );
-                        if let Some(p) = batch_path.as_ref() {
-                            p.appendBezierPathWithRoundedRect_xRadius_yRadius(
-                                rect,
-                                bar_w * 0.5,
-                                bar_w * 0.5,
-                            );
-                        }
-                    }
-                    flush_batch(batch_key, batch_path);
+                    state.draw_levels(w, mid_y);
 
                     // Hairline vertical separator between waveform and Stop/Cancel cluster
                     palette.divider.setFill();
@@ -2012,12 +1856,12 @@ pub struct OverlayController {
     appearance: Appearance,
     panel: Retained<OverlayNSPanel>,
     canvas: Retained<OverlayCanvasView>,
+    glass: Option<Retained<NSVisualEffectView>>,
     palette: Rc<CachedPalette>,
     draft_tag: Retained<NSTextField>,
     draft_status: Retained<NSTextField>,
     draft_scroll: Retained<NSScrollView>,
     draft_text: Retained<NSTextField>,
-    draft_font: Retained<NSFont>,
     draft_top_fade: Retained<DraftTopFadeView>,
     timer_label: Retained<NSTextField>,
     compact_status_label: Retained<NSTextField>,
@@ -2025,6 +1869,8 @@ pub struct OverlayController {
     stop_button: Retained<PillButton>,
     cancel_button: Retained<PillButton>,
     anchor: NSPoint,
+    available: NSSize,
+    draft_width: f64,
     current_origin: Option<NSPoint>,
     current_width: f64,
     current_height: f64,
@@ -2033,16 +1879,19 @@ pub struct OverlayController {
     cached_reduce_motion: bool,
     last_panel_alpha: f64,
     last_stop_alpha: f64,
-    last_tick_at: Option<Instant>,
     last_footer_mode: FooterVisualMode,
     notice_until: Option<Instant>,
     countdown: Option<u64>,
-    last_elapsed_text: String,
+    last_tenth: Option<u128>,
     last: Option<OverlaySnapshot>,
     present_on_screen: bool,
 }
 
 impl OverlayController {
+    pub fn display_view(&self) -> &NSView {
+        &self.canvas
+    }
+
     pub fn new(on_action: impl Fn(OverlayAction) + 'static, mtm: MainThreadMarker) -> Self {
         Self::create(on_action, true, mtm)
     }
@@ -2058,7 +1907,7 @@ impl OverlayController {
         present_on_screen: bool,
         mtm: MainThreadMarker,
     ) -> Self {
-        let anchor = screen_anchor(mtm, Edge::Bottom);
+        let (anchor, available) = screen_anchor(mtm, Edge::Bottom);
         let bounds = NSRect::new(anchor, NSSize::new(OVERLAY_WIDTH, FOOTER_HEIGHT));
         let panel = OverlayNSPanel::alloc(mtm).set_ivars(());
         let panel: Retained<OverlayNSPanel> = unsafe {
@@ -2117,12 +1966,11 @@ impl OverlayController {
         draft_status.setHidden(true);
         canvas.addSubview(&draft_status);
 
-        // Editorial 14 pt / 21 pt leading draft text inside transparent auto-scrolling NSScrollView
-        let draft_font = NSFont::systemFontOfSize(14.0);
+        // Use the same native accessible text field for every shape.
         let draft_text = NSTextField::wrappingLabelWithString(&NSString::from_str(""), mtm);
         draft_text.setMaximumNumberOfLines(0);
         draft_text.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
-        draft_text.setFont(Some(&draft_font));
+        draft_text.setFont(Some(&canvas.ivars().borrow().style.font));
         draft_text.setTextColor(Some(&palette.ink_primary));
         draft_text.setAccessibilityLabel(Some(&NSString::from_str("Live dictation draft")));
 
@@ -2216,18 +2064,40 @@ impl OverlayController {
         );
         canvas.addSubview(&stop_button);
         canvas.addSubview(&cancel_button);
-        panel.setContentView(Some(&canvas));
+        // Keep the behind-window blur below the canvas. The offscreen
+        // renderer retains the same translucent tint over its example scene.
+        let glass = if present_on_screen {
+            let root = NSView::initWithFrame(NSView::alloc(mtm), content_rect);
+            let glass =
+                NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), content_rect);
+            glass.setMaterial(NSVisualEffectMaterial::HUDWindow);
+            glass.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+            glass.setState(NSVisualEffectState::Active);
+            glass.setWantsLayer(true);
+            if let Some(layer) = glass.layer() {
+                layer.setCornerRadius(Shape::Quartz.geometry().radius);
+                layer.setMasksToBounds(true);
+            }
+            glass.setHidden(true);
+            root.addSubview(&glass);
+            root.addSubview(&canvas);
+            panel.setContentView(Some(&root));
+            Some(glass)
+        } else {
+            panel.setContentView(Some(&canvas));
+            None
+        };
 
         Self {
             appearance: Appearance::default(),
             panel,
             canvas,
+            glass,
             palette,
             draft_tag,
             draft_status,
             draft_scroll,
             draft_text,
-            draft_font,
             draft_top_fade,
             timer_label,
             compact_status_label,
@@ -2235,6 +2105,8 @@ impl OverlayController {
             stop_button,
             cancel_button,
             anchor,
+            available,
+            draft_width: OVERLAY_WIDTH,
             current_origin: None,
             current_width: OVERLAY_WIDTH,
             current_height: FOOTER_HEIGHT,
@@ -2243,30 +2115,37 @@ impl OverlayController {
             cached_reduce_motion: reduce_motion,
             last_panel_alpha: 1.0,
             last_stop_alpha: STOP_ALPHA_STARTING,
-            last_tick_at: None,
             last_footer_mode: FooterVisualMode::Hidden,
             notice_until: None,
             countdown: None,
-            last_elapsed_text: String::from("0.0s"),
+            last_tenth: None,
             last: None,
             present_on_screen,
         }
     }
 
-    /// Adaptive tick cadence for the daemon event loop:
-    /// - `Some(16 ms)` (60 fps) during smooth transitions (entrance, height ease, Stop decay, Clean Dissolve)
-    /// - `Some(40 ms)` (25 fps) during steady active capture
-    /// - `None` (0% idle CPU) once completely ordered out
-    pub fn tick_interval(&self) -> Option<Duration> {
-        if let Some(until) = self.notice_until {
-            return Some(until.saturating_duration_since(Instant::now()));
+    fn set_appearance(&mut self, appearance: Appearance) {
+        if appearance.shape != self.appearance.shape {
+            let style = appearance.shape.style();
+            if let Some(glass) = &self.glass {
+                glass.setHidden(appearance.shape != Shape::Quartz);
+            }
+            self.draft_text.setFont(Some(&style.font));
+            self.draft_text.setTextColor(Some(&style.ink));
+            self.canvas.ivars().borrow_mut().style = style;
         }
-        self.motion.tick_interval()
+        self.appearance = appearance;
+        self.canvas.ivars().borrow_mut().appearance = appearance;
     }
 
     /// A bounded, click-through recovery hint. No timer runs after it expires.
     pub fn notice(&mut self, message: &'static str) {
         self.finish_exit();
+        // Recovery messages use Classic's full-width high contrast background.
+        self.set_appearance(Appearance {
+            shape: Shape::Classic,
+            edge: self.appearance.edge,
+        });
         self.notice_until = Some(Instant::now() + Duration::from_secs(3));
         self.panel.setIgnoresMouseEvents(true);
         self.compact_status_label.setFrame(NSRect::new(
@@ -2340,7 +2219,6 @@ impl OverlayController {
             self.cancel_button.setEnabled(false);
 
             if self.motion.begin_exit(reduce_motion) {
-                self.last_tick_at = Some(Instant::now());
                 self.sync_controls_for_mode(true);
                 self.sync_draft_subviews();
                 self.apply_panel_frame_and_alpha(false);
@@ -2353,19 +2231,19 @@ impl OverlayController {
             let mut force_reposition = became_visible;
 
             if became_visible {
-                self.appearance = appearance;
-                self.canvas.ivars().borrow_mut().appearance = appearance;
-                let next_anchor = screen_anchor(self.panel.mtm(), appearance.edge);
+                self.set_appearance(appearance);
+                let (next_anchor, available) = screen_anchor(self.panel.mtm(), appearance.edge);
+                self.available = available;
+                self.draft_width = appearance.shape.dock_width().min(available.width);
                 let switched_display = (next_anchor.x - self.anchor.x).abs() > 1.0
                     || (next_anchor.y - self.anchor.y).abs() > 1.0;
                 self.anchor = next_anchor;
-                self.last_elapsed_text.clear();
+                self.last_tenth = None;
                 self.draft_text.setStringValue(&NSString::from_str(""));
                 self.draft_layout = compute_overlay_layout(false, 0.0);
                 self.panel.setIgnoresMouseEvents(false);
                 self.motion
                     .begin_visible(next.phase, switched_display, reduce_motion);
-                self.last_tick_at = Some(Instant::now());
                 {
                     let mut cs = self.canvas.ivars().borrow_mut();
                     cs.reset_meter();
@@ -2376,7 +2254,6 @@ impl OverlayController {
             } else if prev_phase != next.phase {
                 self.motion
                     .transition_visible_phase(prev_phase, next.phase, reduce_motion);
-                self.last_tick_at.get_or_insert_with(Instant::now);
                 {
                     let mut cs = self.canvas.ivars().borrow_mut();
                     if next.phase == OverlayPhase::Recording && prev_phase == OverlayPhase::Starting
@@ -2391,14 +2268,26 @@ impl OverlayController {
             }
 
             if next.phase == OverlayPhase::Recording {
-                if self.last_elapsed_text.is_empty() {
-                    self.timer_label.setStringValue(&NSString::from_str("0.0s"));
-                    self.last_elapsed_text = String::from("0.0s");
+                if self.last_tenth.is_none() {
+                    self.timer_label.setStringValue(&NSString::from_str(
+                        if self.appearance.shape.compact() {
+                            "00:00"
+                        } else {
+                            "0.0s"
+                        },
+                    ));
+                    self.last_tenth = Some(0);
                 }
                 self.update_recording_draft_content(&next.draft_text);
             } else if next.phase == OverlayPhase::Starting {
-                self.timer_label.setStringValue(&NSString::from_str("0.0s"));
-                self.last_elapsed_text = String::from("0.0s");
+                self.timer_label.setStringValue(&NSString::from_str(
+                    if self.appearance.shape.compact() {
+                        "00:00"
+                    } else {
+                        "0.0s"
+                    },
+                ));
+                self.last_tenth = Some(0);
             }
 
             self.sync_controls_for_mode(true);
@@ -2415,31 +2304,20 @@ impl OverlayController {
         true
     }
 
-    /// Advance active or dissolving animation using wall-clock delta since the previous tick.
-    /// Never called while settled in `Hidden`.
-    pub fn tick(&mut self, elapsed: Duration, rms: f32) -> bool {
-        let now = Instant::now();
-        if let Some(until) = self.notice_until {
-            if now < until {
-                return false;
-            }
-            self.notice_until = None;
-            self.compact_status_label
-                .setAlignment(NSTextAlignment::Left);
-            self.finish_exit();
-            return true;
-        }
-        let dt_secs = self
-            .last_tick_at
-            .map(|prev| now.saturating_duration_since(prev).as_secs_f64())
-            .unwrap_or(TICK_TRANSITION_MS as f64 / 1000.0)
-            .clamp(0.001, 0.050);
-        self.last_tick_at = Some(now);
-        self.tick_with_dt(dt_secs, elapsed, rms)
+    /// Scalar levels are only used by the static Settings example and native snapshots.
+    fn tick_with_dt(&mut self, dt_secs: f64, elapsed: Duration, rms: f32) -> bool {
+        let mut voice = VoiceFrame::default();
+        voice.count = ((dt_secs / 0.005).round() as usize).min(voice.bins.len());
+        voice.bins[..voice.count].fill(VoiceBin {
+            rms,
+            high: rms * 2.,
+            low: rms * 2.,
+        });
+        self.tick_with_voice(dt_secs, elapsed, voice)
     }
 
-    /// Deterministic animation step used both by `tick` and by offscreen preview rendering / tests.
-    pub fn tick_with_dt(&mut self, dt_secs: f64, elapsed: Duration, rms: f32) -> bool {
+    /// Live display frames and the comparison use the same audio clock.
+    pub fn tick_with_voice(&mut self, dt_secs: f64, elapsed: Duration, voice: VoiceFrame) -> bool {
         if !self.motion.is_panel_visible() {
             return false;
         }
@@ -2467,22 +2345,47 @@ impl OverlayController {
             FooterVisualMode::RecordingLive => {
                 let remaining = countdown(elapsed);
                 if self.countdown != remaining {
+                    let countdown_changed = self.countdown.is_some() != remaining.is_some();
                     self.countdown = remaining;
-                    let label =
-                        remaining.map_or_else(|| "Listening".to_owned(), |n| format!("{n}s left"));
+                    let label = match remaining {
+                        Some(n) if self.appearance.shape.compact() => format!("−0:{n:02}"),
+                        Some(n) => format!("{n}s left"),
+                        None => "Listening".to_owned(),
+                    };
                     self.listening_label
                         .setStringValue(&NSString::from_str(&label));
+                    if self.appearance.shape.compact() {
+                        self.listening_label.setHidden(remaining.is_none());
+                        if countdown_changed {
+                            self.canvas.ivars().borrow_mut().show_countdown = remaining.is_some();
+                            self.canvas.setNeedsDisplay(true);
+                        }
+                    }
                 }
-                let text = format_elapsed(elapsed);
-                if text != self.last_elapsed_text {
-                    self.timer_label.setStringValue(&NSString::from_str(&text));
-                    self.last_elapsed_text = text;
+                let compact = self.appearance.shape.compact();
+                let tenth = if !compact && elapsed.as_secs() < 60 {
+                    elapsed.as_millis() / 100
+                } else {
+                    u128::from(elapsed.as_secs()) * 10
+                };
+                if self.last_tenth != Some(tenth) {
+                    let label = if compact {
+                        format!(
+                            "{:02}:{:02}",
+                            elapsed.as_secs() / 60,
+                            elapsed.as_secs() % 60
+                        )
+                    } else {
+                        format_elapsed(elapsed)
+                    };
+                    self.timer_label.setStringValue(&NSString::from_str(&label));
+                    self.last_tenth = Some(tenth);
                 }
                 let mut cs = self.canvas.ivars().borrow_mut();
                 cs.footer_mode = mode;
                 cs.pulse_phase = (cs.pulse_phase + dt_secs * 6.6) % std::f64::consts::TAU;
                 cs.dot_phase = (cs.dot_phase + dt_secs * 8.4) % std::f64::consts::TAU;
-                cs.push_level(normalize_rms_level(rms));
+                cs.meter.advance(dt_secs, &voice);
             }
             FooterVisualMode::Opening => {
                 let mut cs = self.canvas.ivars().borrow_mut();
@@ -2493,7 +2396,7 @@ impl OverlayController {
             FooterVisualMode::CalmHold => {
                 let mut cs = self.canvas.ivars().borrow_mut();
                 cs.footer_mode = mode;
-                cs.decay_meter(dt_secs);
+                cs.meter.decay(dt_secs);
             }
             FooterVisualMode::SlowTranscribing => {
                 let mut cs = self.canvas.ivars().borrow_mut();
@@ -2519,22 +2422,39 @@ impl OverlayController {
         if mode_changed || height_changed || reveal_changed {
             self.canvas.setNeedsDisplay(true);
         } else {
-            self.canvas.setNeedsDisplayInRect(NSRect::new(
-                NSPoint::new(
-                    0.0,
-                    self.appearance
-                        .edge
-                        .y(self.current_height, 0., FOOTER_HEIGHT),
-                ),
-                NSSize::new(self.current_width, FOOTER_HEIGHT),
-            ));
+            let mut dirty = if self.appearance.shape.compact() {
+                if self.motion.reduce_motion
+                    && matches!(
+                        mode,
+                        FooterVisualMode::Opening | FooterVisualMode::SlowTranscribing
+                    )
+                {
+                    return true;
+                }
+                self.canvas
+                    .ivars()
+                    .borrow()
+                    .meter_bounds(self.current_width)
+            } else {
+                NSRect::new(
+                    NSPoint::new(0., 0.),
+                    NSSize::new(self.current_width, FOOTER_HEIGHT),
+                )
+            };
+            dirty.origin.y =
+                self.appearance
+                    .edge
+                    .y(self.current_height, dirty.origin.y, dirty.size.height);
+            self.canvas.setNeedsDisplayInRect(dirty);
         }
         true
     }
 
     fn finish_exit(&mut self) {
+        self.notice_until = None;
+        self.compact_status_label
+            .setAlignment(NSTextAlignment::Left);
         self.motion.reset_hidden();
-        self.last_tick_at = None;
         self.last_footer_mode = FooterVisualMode::Hidden;
         self.draft_layout = compute_overlay_layout(false, 0.0);
         {
@@ -2593,14 +2513,47 @@ impl OverlayController {
         }
         self.last_footer_mode = mode;
         let listening = mode == FooterVisualMode::RecordingLive && !self.motion.exiting;
-        self.listening_label.setHidden(!listening);
+        let compact = self.appearance.shape.compact();
+        self.stop_button.set_appearance(self.appearance.shape);
+        self.listening_label
+            .setHidden(!listening || (compact && self.countdown.is_none()));
         if !listening && self.countdown.take().is_some() {
             self.listening_label
                 .setStringValue(&NSString::from_str("Listening"));
+            self.canvas.ivars().borrow_mut().show_countdown = false;
         }
         let controls = self.motion.phase.controls();
         self.stop_button.setEnabled(controls.stop);
-        self.cancel_button.setEnabled(controls.cancel);
+        self.cancel_button.setEnabled(!compact && controls.cancel);
+        if compact {
+            let canvas = self.canvas.ivars().borrow();
+            self.timer_label.setHidden(mode == FooterVisualMode::Hidden);
+            self.timer_label.setTextColor(Some(&canvas.style.ink));
+            self.listening_label
+                .setTextColor(Some(&canvas.style.ink.colorWithAlphaComponent(0.74)));
+            self.timer_label
+                .setAccessibilityLabel(Some(&NSString::from_str(match mode {
+                    FooterVisualMode::Opening => "Opening microphone",
+                    FooterVisualMode::RecordingLive => "Listening, recording duration",
+                    _ => "Transcribing, recording duration",
+                })));
+            self.listening_label
+                .setAccessibilityLabel(Some(&NSString::from_str("Time remaining")));
+            self.compact_status_label.setHidden(true);
+            self.stop_button.setHidden(matches!(
+                mode,
+                FooterVisualMode::SlowTranscribing | FooterVisualMode::Hidden
+            ));
+            self.cancel_button.setHidden(true);
+            drop(canvas);
+            self.set_stop_alpha_if_changed(self.motion.current_stop_alpha);
+            return;
+        }
+        self.listening_label.setAccessibilityLabel(None);
+        self.timer_label
+            .setAccessibilityLabel(Some(&NSString::from_str("Recording duration")));
+        self.listening_label
+            .setTextColor(Some(&self.palette.ink_muted));
         match mode {
             FooterVisualMode::Opening => {
                 self.timer_label.setHidden(true);
@@ -2669,6 +2622,51 @@ impl OverlayController {
         }
     }
 
+    /// Use the entire usable screen before reducing the type. Only run on
+    /// changed words. Measurements and the visible field share the same font,
+    /// attributes and line breaking, including explicit breaks and corrections.
+    fn fit_draft(&mut self, text: &str) -> OverlayLayout {
+        let shape = self.appearance.shape;
+        let set_text = |scale| {
+            let styled =
+                styled_draft_string(text, shape, &self.canvas.ivars().borrow().style, scale);
+            self.draft_text.setAttributedStringValue(&styled);
+        };
+        let measure = |width| {
+            layout_for_shape(
+                shape,
+                true,
+                measure_wrapping_height(&self.draft_text, shape.draft_column(width).1),
+            )
+        };
+        set_text(1.);
+        let mut width = shape.dock_width().min(self.available.width);
+        let mut layout = measure(width);
+        if shape.compact() {
+            let limit = self.available.height;
+            let (near, far) = shape.text_padding();
+            let room = limit - shape.draft_start() - near - far;
+            while layout.total_height > limit && width < self.available.width {
+                let ratio = (layout.full_text_height / room).max(1.10);
+                // Widen in steps so a few extra words won't continuously
+                // reflow the entire draft or move either end of the control row.
+                let steps = ((width * ratio - shape.dock_width()) / 64.).ceil();
+                width = (shape.dock_width() + 64. * steps).min(self.available.width);
+                layout = measure(width);
+            }
+            // Normally even a two-minute recording fits here. Very narrow
+            // desktops and forced line breaks may still require smaller type.
+            let mut scale = 1.;
+            while layout.total_height > limit && scale > 0.01 {
+                scale *= (room / layout.full_text_height).sqrt().min(0.92);
+                set_text(scale);
+                layout = measure(width);
+            }
+        }
+        self.draft_width = width;
+        layout
+    }
+
     fn update_recording_draft_content(&mut self, text: &str) {
         if text.is_empty() {
             self.draft_text.setStringValue(&NSString::from_str(""));
@@ -2678,29 +2676,30 @@ impl OverlayController {
         }
 
         let shown = self.draft_text.visibleRect();
-        let follow = !self.draft_scroll.hasVerticalScroller()
+        // A hidden draft can leave its scroll view behind through Meter only
+        // or an interrupted fade. Only preserve scrollback while it is visible.
+        let first_draft = !self.motion.has_draft_well;
+        let follow = first_draft
+            || !self.draft_scroll.hasVerticalScroller()
             || if self.draft_text.isFlipped() {
                 shown.origin.y + shown.size.height >= self.draft_text.frame().size.height - 2.0
             } else {
                 shown.origin.y <= 2.0
             };
 
-        let styled = styled_draft_string(text, &self.draft_font, &self.palette.ink_primary);
-        self.draft_text.setAttributedStringValue(&styled);
-
-        let geometry = self.appearance.shape.geometry();
-        let text_x = geometry.inset + WELL_PAD_X;
-        let col_w = OVERLAY_WIDTH - text_x * 2.0;
-        let measured_h = measure_wrapping_height(&self.draft_text, col_w);
-        let layout = layout_for_shape(self.appearance.shape, true, measured_h);
+        let shape = self.appearance.shape;
+        let layout = self.fit_draft(text);
+        let (_, col_w) = shape.draft_column(self.draft_width);
         self.draft_layout = layout;
         self.motion.set_recording_draft(true, layout.total_height);
 
-        self.draft_scroll
-            .setHasVerticalScroller(layout.needs_scroll);
-        // A prior recording may have used a different silhouette. Measure
-        // against this column before accounting for non-overlay scrollers.
-        if (self.draft_scroll.frame().size.width - col_w).abs() > 0.5 {
+        if self.draft_scroll.hasVerticalScroller() != layout.needs_scroll {
+            self.draft_scroll
+                .setHasVerticalScroller(layout.needs_scroll);
+        }
+        // Even shapes with equal widths can have different line caps.
+        // Size the viewport before computing the scroll point and scroller width.
+        if first_draft || (self.draft_scroll.frame().size.width - col_w).abs() > 0.5 {
             self.draft_scroll
                 .setFrameSize(NSSize::new(col_w, layout.visible_text_height));
         }
@@ -2722,7 +2721,7 @@ impl OverlayController {
         ));
 
         if follow || !layout.needs_scroll {
-            let target_y = if self.draft_text.isFlipped() {
+            let target_y = if self.draft_text.isFlipped() && layout.needs_scroll {
                 (doc_h - content.height).max(0.0)
             } else {
                 0.0
@@ -2734,7 +2733,8 @@ impl OverlayController {
     fn sync_draft_subviews(&mut self) {
         let h = self.motion.current_height;
         let da = self.motion.draft_reveal_alpha.clamp(0.0, 1.0);
-        if !self.motion.has_draft_well || h <= FOOTER_HEIGHT + WELL_INSET + 2.0 || da <= 0.01 {
+        let shape = self.appearance.shape;
+        if !self.motion.has_draft_well || h <= shape.draft_start() + 2.0 || da <= 0.01 {
             {
                 let mut cs = self.canvas.ivars().borrow_mut();
                 cs.has_draft = false;
@@ -2747,15 +2747,37 @@ impl OverlayController {
             return;
         }
 
-        let geometry = self.appearance.shape.geometry();
-        let text_x = geometry.inset + WELL_PAD_X;
-        let col_w = OVERLAY_WIDTH - text_x * 2.0;
+        let (text_x, col_w) = shape.draft_column(self.draft_width);
+        let (mut near, mut far) = shape.text_padding();
+        if shape.compact() {
+            // Give the glyphs room first. The margins can settle as the panel
+            // finishes expanding without cutting through the first line.
+            let free = (h - shape.draft_start() - self.draft_layout.visible_text_height).max(0.);
+            let scale = (free / (near + far)).min(1.);
+            near *= scale;
+            far *= scale;
+        }
         let (bottom, top) = match self.appearance.edge {
-            Edge::Bottom => (FOOTER_HEIGHT + geometry.gap, h - WELL_INSET),
-            Edge::Top => (WELL_INSET, h - FOOTER_HEIGHT - geometry.gap),
+            Edge::Bottom => (shape.draft_start() + near, h - far),
+            // The original panels keep the header above the words on both edges.
+            Edge::Top if !shape.compact() => (
+                WELL_INSET + near,
+                h - shape.draft_start() - (far - WELL_INSET),
+            ),
+            Edge::Top => (far, h - shape.draft_start() - near),
         };
-        let header_y = top - WELL_TOP_PAD - DRAFT_HEADER_HEIGHT;
-        let show_header = header_y >= bottom + 4.0;
+        let header_y = if self.appearance.edge == Edge::Bottom {
+            top + DRAFT_HEADER_GAP
+        } else {
+            h - shape.draft_start() - WELL_TOP_PAD - DRAFT_HEADER_HEIGHT
+        };
+        let show_header = !shape.compact()
+            && header_y
+                >= if self.appearance.edge == Edge::Bottom {
+                    shape.draft_start() + 4.
+                } else {
+                    WELL_INSET + 4.
+                };
         let show_live_status =
             show_header && self.motion.phase == OverlayPhase::Recording && !self.motion.exiting;
         {
@@ -2768,7 +2790,7 @@ impl OverlayController {
             self.draft_tag.setAlphaValue(da);
             self.draft_tag.setFrame(NSRect::new(
                 NSPoint::new(text_x, header_y),
-                NSSize::new(110.0, DRAFT_HEADER_HEIGHT),
+                NSSize::new(110., DRAFT_HEADER_HEIGHT),
             ));
         }
 
@@ -2782,18 +2804,29 @@ impl OverlayController {
             ));
         }
 
-        let scroll_bottom = bottom + WELL_BOTTOM_PAD;
-        let avail_h = (header_y - DRAFT_HEADER_GAP - scroll_bottom)
-            .max(0.0)
+        let avail_h = (top - bottom)
+            .max(0.)
             .min(self.draft_layout.visible_text_height);
-        if avail_h >= 6.0 {
+        let scroll_bottom = bottom;
+        if avail_h
+            >= if shape.compact() {
+                shape.geometry().line_height
+            } else {
+                6.
+            }
+        {
             self.draft_scroll.setHidden(false);
             self.draft_scroll.setAlphaValue(da);
-            self.draft_scroll.setFrame(NSRect::new(
+            let frame = NSRect::new(
                 NSPoint::new(text_x, scroll_bottom),
                 NSSize::new(col_w, avail_h),
-            ));
-            let show_fade = self.draft_layout.needs_scroll && avail_h >= TOP_FADE_HEIGHT + 4.0;
+            );
+            if frame != self.draft_scroll.frame() {
+                self.draft_scroll.setFrame(frame);
+            }
+            let show_fade = matches!(shape, Shape::Classic | Shape::Split)
+                && self.draft_layout.needs_scroll
+                && avail_h >= TOP_FADE_HEIGHT + 4.0;
             self.draft_top_fade.setHidden(!show_fade);
             if show_fade {
                 self.draft_top_fade.setAlphaValue(da);
@@ -2810,7 +2843,11 @@ impl OverlayController {
     }
 
     fn apply_panel_frame_and_alpha(&mut self, force_reposition: bool) {
-        let width = OVERLAY_WIDTH;
+        let width = if self.motion.has_draft_well {
+            self.draft_width
+        } else {
+            self.appearance.shape.dock_width().min(self.available.width)
+        };
         let height = self.motion.current_height;
         let base_origin = overlay_panel_origin(self.anchor, width);
         let dy = self.motion.panel_y_offset();
@@ -2825,6 +2862,23 @@ impl OverlayController {
         self.resize_panel_to(origin, width, height, force_reposition);
         self.set_panel_alpha_if_changed(self.motion.panel_alpha());
         self.set_stop_alpha_if_changed(self.motion.current_stop_alpha);
+    }
+
+    fn layout_compact_timer(&self) {
+        let x = ((self.current_width - self.appearance.shape.dock_width()) * 0.5).max(0.) + 33.;
+        let y = self
+            .appearance
+            .edge
+            .y(self.current_height, 0., FOOTER_HEIGHT);
+        self.timer_label.setFrame(NSRect::new(
+            NSPoint::new(x, y + 13.5),
+            NSSize::new(46., 18.),
+        ));
+        self.listening_label.setAlignment(NSTextAlignment::Left);
+        self.listening_label.setFrame(NSRect::new(
+            NSPoint::new(x + 46., y + 14.),
+            NSSize::new(46., 17.),
+        ));
     }
 
     fn resize_panel_to(
@@ -2864,9 +2918,32 @@ impl OverlayController {
             NSPoint::new(0.0, 0.0),
             NSSize::new(width, height),
         ));
+        let shape = self.appearance.shape;
+        if let Some(glass) = &self.glass
+            && shape == Shape::Quartz
+        {
+            glass.setFrame(self.canvas.bounds());
+        }
         let dock_y = self.appearance.edge.y(height, 0., FOOTER_HEIGHT);
+        if shape.compact() && self.motion.is_panel_visible() {
+            let inset = ((width - shape.dock_width()) * 0.5).max(0.);
+            self.stop_button.setFrame(NSRect::new(
+                NSPoint::new(width - inset - 43., dock_y + 6.),
+                NSSize::new(34., 34.),
+            ));
+            self.layout_compact_timer();
+            return;
+        }
+        self.listening_label.setAlignment(NSTextAlignment::Right);
+        self.listening_label.setFrame(NSRect::new(
+            NSPoint::new(236., dock_y + 14.),
+            NSSize::new(94., 17.),
+        ));
+        self.timer_label.setFrame(NSRect::new(
+            NSPoint::new(34., dock_y + 13.5),
+            NSSize::new(50., 18.),
+        ));
         for (label, y) in [
-            (&self.timer_label, 13.5),
             (&self.compact_status_label, 13.),
             (&self.listening_label, 14.),
         ] {
@@ -2928,8 +3005,44 @@ impl OverlayController {
         Ok(image)
     }
 
+    /// Capture the opacity normally applied by WindowServer as well as the canvas.
+    pub fn snapshot_frame_png(&self, path: &Path) -> Result<()> {
+        let bitmap = self.bitmap()?;
+        let alpha = self.motion.panel_alpha();
+        if alpha < 1. {
+            // Draw into an AppKit-owned transparent backing store. This also
+            // clears any stale pixels after the panel has been ordered out.
+            let size = self.canvas.bounds().size;
+            let w = bitmap.pixelsWide() as usize;
+            let h = bitmap.pixelsHigh() as usize;
+            let target =
+                build_rgba_bitmap_rep(w, h, size, &vec![0; w * h * 4]).context("allocate frame")?;
+            let context = NSGraphicsContext::graphicsContextWithBitmapImageRep(&target)
+                .context("create frame context")?;
+            NSGraphicsContext::saveGraphicsState_class();
+            NSGraphicsContext::setCurrentContext(Some(&context));
+            unsafe {
+                bitmap.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
+                    self.canvas.bounds(),
+                    NSRect::default(),
+                    NSCompositingOperation::SourceOver,
+                    alpha,
+                    true,
+                    None,
+                );
+            }
+            NSGraphicsContext::restoreGraphicsState_class();
+            return Self::write_png(&target, path);
+        }
+        Self::write_png(&bitmap, path)
+    }
+
     pub fn snapshot_png(&self, path: &Path) -> Result<()> {
         let bitmap = self.bitmap()?;
+        Self::write_png(&bitmap, path)
+    }
+
+    fn write_png(bitmap: &NSBitmapImageRep, path: &Path) -> Result<()> {
         let png = unsafe {
             bitmap.representationUsingType_properties(
                 NSBitmapImageFileType::PNG,
@@ -2942,13 +3055,14 @@ impl OverlayController {
     }
 }
 
-/// Render an offscreen visual verification suite covering every unified 464 pt overlay state
+/// Render an offscreen visual verification suite covering all panel shapes and states
 /// without touching any live daemon or screen.
 pub fn render_overlay_preview_suite(
     output_dir: &Path,
     mtm: MainThreadMarker,
 ) -> Result<Vec<PathBuf>> {
     std::fs::create_dir_all(output_dir)?;
+    display_link::verify_display_link(mtm)?;
     let mut overlay = OverlayController::new_offscreen(mtm);
     if std::env::var("NEMO_PREVIEW_REDUCE_MOTION").as_deref() == Ok("1") {
         overlay.cached_reduce_motion = true;
@@ -3058,6 +3172,14 @@ pub fn render_overlay_preview_suite(
     // Reuse the NSPanel just as the daemon does when preferences change.
     let mut sample = OverlayController::new_offscreen(mtm);
     sample.cached_reduce_motion = overlay.cached_reduce_motion;
+    let at_tail = |sample: &OverlayController| {
+        let visible = sample.draft_scroll.documentVisibleRect();
+        if sample.draft_text.isFlipped() {
+            visible.origin.y + visible.size.height >= sample.draft_text.frame().size.height - 2.
+        } else {
+            visible.origin.y <= 2.
+        }
+    };
     for shape in Shape::ALL {
         for edge in Edge::ALL {
             let appearance = Appearance { shape, edge };
@@ -3067,37 +3189,127 @@ pub fn render_overlay_preview_suite(
                     appearance,
                 );
             };
+            // Interrupt the previous appearance's fade and queue Stop before first input.
+            update(&mut sample, Activity::Starting, true, "");
+            anyhow::ensure!(
+                sample.appearance == appearance
+                    && !sample.panel.canBecomeKeyWindow()
+                    && !sample.panel.ignoresMouseEvents()
+                    && sample.draft_text.stringValue().is_empty()
+                    && sample.draft_scroll.isHidden()
+                    && sample.listening_label.isHidden()
+                    && !sample.motion.red_mic_visible()
+                    && sample.stop_button.isEnabled()
+                    && sample.cancel_button.isEnabled() != shape.compact()
+                    && sample.cancel_button.isHidden() == shape.compact()
+                    && sample.motion.phase.controls().cancel,
+                "{appearance:?} did not open cleanly"
+            );
+            update(&mut sample, Activity::Transcribing, true, "late draft");
+            feed_wave(&mut sample, Duration::ZERO, 0, 6);
+            anyhow::ensure!(
+                sample.compact_status_label.isHidden() == shape.compact()
+                    && (shape.compact()
+                        || sample.compact_status_label.stringValue().to_string()
+                            == "Transcribing…")
+                    && sample.draft_text.stringValue().is_empty()
+                    && !sample.stop_button.isEnabled()
+                    && sample.cancel_button.isEnabled() != shape.compact()
+                    && sample.cancel_button.isHidden() == shape.compact()
+                    && sample.motion.phase.controls().cancel,
+                "{appearance:?} could not finish an early Stop"
+            );
+            update(&mut sample, Activity::Canceling, true, "");
+            feed_wave(&mut sample, Duration::ZERO, 0, 8);
+            anyhow::ensure!(
+                !sample.motion.is_panel_visible(),
+                "Hidden preview still ticking"
+            );
+
             update(&mut sample, Activity::Starting, true, "");
             feed_wave(&mut sample, Duration::ZERO, 0, 10);
-            anyhow::ensure!(
-                !sample.panel.canBecomeKeyWindow()
-                    && sample.stop_button.isEnabled()
-                    && sample.cancel_button.isEnabled(),
-                "Opening must stay nonactivating and cancellable"
-            );
             let targets = |sample: &OverlayController| {
                 let pos = sample.panel.frame().origin;
-                [&sample.stop_button, &sample.cancel_button].map(|button| {
-                    let p = button.frame().origin;
+                let second = if shape.compact() {
+                    sample.timer_label.frame()
+                } else {
+                    sample.cancel_button.frame()
+                };
+                [sample.stop_button.frame(), second].map(|frame| {
+                    let p = frame.origin;
                     NSPoint::new(pos.x + p.x, pos.y + p.y)
                 })
             };
             let start = targets(&sample);
             let long = "When the draft wraps, the controls must stay put. ".repeat(18);
+            update(&mut sample, Activity::Recording, true, "A short draft");
+            feed_wave(&mut sample, Duration::from_secs(2), 0, 10);
+            if shape.compact() {
+                anyhow::ensure!(
+                    sample.draft_tag.isHidden()
+                        && sample.draft_status.isHidden()
+                        && sample.listening_label.isHidden()
+                        && sample.compact_status_label.isHidden()
+                        && !sample.timer_label.isHidden()
+                        && !sample.stop_button.isHidden()
+                        && sample.motion.red_mic_visible(),
+                    "{appearance:?} lost the compact recording state"
+                );
+            }
             update(&mut sample, Activity::Recording, true, &long);
-            feed_wave(&mut sample, Duration::from_secs(115), 4, 28);
+            feed_wave(&mut sample, Duration::from_secs(18), 4, 28);
             for (before, after) in start.into_iter().zip(targets(&sample)) {
                 anyhow::ensure!(
                     (before.x - after.x).abs() < 1. && (before.y - after.y).abs() < 1.,
                     "{appearance:?} moved a control: {before:?} -> {after:?}"
                 );
             }
+            feed_wave(&mut sample, Duration::from_secs(115), 4, 1);
             anyhow::ensure!(
-                sample.draft_scroll.hasVerticalScroller()
+                at_tail(&sample)
+                    && sample.draft_scroll.hasVerticalScroller() != shape.compact()
                     && !sample.draft_scroll.isHidden()
-                    && sample.listening_label.stringValue().to_string() == "5s left",
-                "Missing long draft or countdown"
+                    && !sample.timer_label.isHidden()
+                    && !sample.listening_label.isHidden()
+                    && sample.listening_label.stringValue().to_string()
+                        == if shape.compact() {
+                            "−0:05"
+                        } else {
+                            "5s left"
+                        },
+                "{appearance:?} missing newest words or countdown"
             );
+            if shape.compact() {
+                let meter = sample
+                    .canvas
+                    .ivars()
+                    .borrow()
+                    .meter_bounds(sample.current_width);
+                let timer_end = sample.listening_label.frame().max().x;
+                anyhow::ensure!(
+                    timer_end <= meter.min().x
+                        && (sample.timer_label.frame().origin.y
+                            - sample.listening_label.frame().origin.y)
+                            .abs()
+                            < 1.
+                        && meter.max().x <= sample.stop_button.frame().min().x
+                        && sample.cancel_button.isHidden()
+                        && sample.draft_scroll.documentVisibleRect().size.height + 1.
+                            >= sample.draft_text.frame().size.height
+                        && match edge {
+                            Edge::Bottom => sample.draft_scroll.frame().min().y >= FOOTER_HEIGHT,
+                            Edge::Top =>
+                                sample.draft_scroll.frame().max().y
+                                    <= sample.current_height - FOOTER_HEIGHT + 0.5,
+                        },
+                    "{appearance:?} obscured the recording row or a line of the draft"
+                );
+            } else {
+                anyhow::ensure!(
+                    sample.draft_tag.frame().min().y >= sample.draft_scroll.frame().max().y,
+                    "{appearance:?} header overlaps the draft"
+                );
+            }
             anyhow::ensure!(
                 (sample.draft_scroll.contentSize().width - sample.draft_text.frame().size.width)
                     .abs()
@@ -3107,18 +3319,55 @@ pub fn render_overlay_preview_suite(
             let path = output_dir.join(format!("{}-{:?}-long.png", shape.label(), edge));
             sample.snapshot_png(&path)?;
             outputs.push(path);
-            update(&mut sample, Activity::Recording, false, &long);
+
+            let revised = format!("Correction. {long}New words after the original draft. {long}");
+            if shape.compact() {
+                // A small desktop forces expansion and finally smaller type.
+                sample.available = NSSize::new(640., 375.);
+            }
+            update(&mut sample, Activity::Recording, true, &revised);
+            feed_wave(&mut sample, Duration::from_secs(115), 4, 28);
+            anyhow::ensure!(
+                sample.draft_text.stringValue().to_string() == revised.trim() && at_tail(&sample),
+                "{appearance:?} lost a correction or stopped following the newest words"
+            );
+            if shape.compact() {
+                anyhow::ensure!(
+                    sample.current_width <= sample.available.width
+                        && sample.current_height <= sample.available.height + 0.5
+                        && !sample.draft_scroll.hasVerticalScroller()
+                        && sample.draft_scroll.documentVisibleRect().size.height + 1.
+                            >= sample.draft_text.frame().size.height,
+                    "{appearance:?} failed to fit an entire draft within a small desktop"
+                );
+            } else {
+                sample.draft_text.scrollPoint(NSPoint::new(0., 40.));
+            }
+            let extended = format!("{revised}A final sentence while reading earlier words.");
+            update(&mut sample, Activity::Recording, true, &extended);
+            anyhow::ensure!(
+                shape.compact() || !at_tail(&sample),
+                "{appearance:?} jumped to the end while reading earlier words"
+            );
+            update(&mut sample, Activity::Recording, false, &extended);
             anyhow::ensure!(
                 sample.draft_text.stringValue().is_empty() && sample.draft_scroll.isHidden(),
                 "Draft leaked after hiding"
             );
-            update(&mut sample, Activity::Recording, true, "A revised draft");
+            update(&mut sample, Activity::Recording, true, &extended);
+            feed_wave(&mut sample, Duration::from_secs(116), 0, 28);
+            anyhow::ensure!(
+                !sample.draft_scroll.isHidden() && at_tail(&sample),
+                "{appearance:?} retained a stale scroll position after Meter only"
+            );
             update(&mut sample, Activity::Transcribing, true, "late draft");
             anyhow::ensure!(
                 sample.draft_text.stringValue().is_empty()
                     && sample.draft_scroll.isHidden()
                     && !sample.stop_button.isEnabled()
-                    && sample.cancel_button.isEnabled(),
+                    && sample.cancel_button.isEnabled() != shape.compact()
+                    && sample.cancel_button.isHidden() == shape.compact()
+                    && sample.motion.phase.controls().cancel,
                 "Stop must remove words and preserve Cancel"
             );
             update(&mut sample, Activity::Canceling, true, "late draft");
@@ -3128,12 +3377,31 @@ pub fn render_overlay_preview_suite(
                     && !sample.cancel_button.isEnabled(),
                 "Exit intercepted an action"
             );
-            feed_wave(&mut sample, Duration::ZERO, 0, 8);
-            anyhow::ensure!(
-                sample.tick_interval().is_none(),
-                "Hidden preview still ticking"
-            );
+            // Leave the dissolve in progress for the next edge or shape.
+            feed_wave(&mut sample, Duration::ZERO, 0, 1);
         }
+    }
+
+    // A shorter draft surface must use the new viewport on the first frame.
+    for shape in [Shape::Classic, Shape::Split] {
+        let appearance = Appearance {
+            shape,
+            edge: Edge::Bottom,
+        };
+        let draft = "The newest words should be in view. ".repeat(20);
+        sample.apply_with_appearance(
+            &OverlaySnapshot::from_state(Activity::Recording, true, &draft),
+            appearance,
+        );
+        feed_wave(&mut sample, Duration::from_secs(8), 4, 28);
+        anyhow::ensure!(
+            at_tail(&sample),
+            "{shape:?} used the previous viewport height"
+        );
+        sample.apply_with_appearance(
+            &OverlaySnapshot::from_state(Activity::Idle, true, ""),
+            appearance,
+        );
     }
 
     Ok(outputs)
@@ -3149,10 +3417,10 @@ fn measure_wrapping_height(field: &NSTextField, width: f64) -> f64 {
             ))
             .height
         })
-        .unwrap_or(MIN_DRAFT_TEXT_HEIGHT)
+        .unwrap_or_default()
 }
 
-fn screen_anchor(mtm: MainThreadMarker, edge: Edge) -> NSPoint {
+fn screen_anchor(mtm: MainThreadMarker, edge: Edge) -> (NSPoint, NSSize) {
     let cursor = NSEvent::mouseLocation();
     let screens: Vec<(NSRect, NSRect)> = NSScreen::screens(mtm)
         .iter()
@@ -3162,9 +3430,15 @@ fn screen_anchor(mtm: MainThreadMarker, edge: Edge) -> NSPoint {
     if let Some(vf) = select_display_visible_frame(cursor, &screens, main_visible) {
         let mut point = anchor_for_visible_frame(vf);
         point.y = vf.origin.y + edge.y(vf.size.height, 36., FOOTER_HEIGHT);
-        point
+        (
+            point,
+            NSSize::new(
+                (vf.size.width - 48.).max(240.),
+                (vf.size.height - 72.).max(120.),
+            ),
+        )
     } else {
-        NSPoint::new(200.0, 80.0)
+        (NSPoint::new(200.0, 80.0), NSSize::new(960., 680.))
     }
 }
 
@@ -3273,19 +3547,28 @@ mod tests {
     fn geometry_keeps_text_on_screen_and_actions_pinned() {
         for shape in Shape::ALL {
             let g = shape.geometry();
-            assert!(g.inset >= 0. && g.inset + WELL_PAD_X < OVERLAY_WIDTH / 4.);
-            assert!(g.gap >= 0. && (1..=9).contains(&g.lines));
+            let (left, width) = shape.draft_column(g.width);
+            assert!(left >= g.inset && left + width <= g.width - g.inset && width >= 220.);
+            assert!(g.gap >= 0.);
             for height in [0., 1., 21., 42., 143., 309., 10000.] {
                 let layout = layout_for_shape(shape, true, height);
-                assert!(layout.visible_text_height <= DRAFT_LINE_HEIGHT * f64::from(g.lines));
+                if let Some(lines) = g.line_limit {
+                    assert!(layout.visible_text_height <= g.line_height * f64::from(lines));
+                    assert!(layout.total_height <= 282.);
+                } else {
+                    assert_eq!(layout.visible_text_height, layout.full_text_height);
+                    assert!(!layout.needs_scroll);
+                }
                 assert_eq!(
                     layout.needs_scroll,
                     layout.full_text_height > layout.visible_text_height
                 );
-                assert_eq!(
-                    layout.total_height - FOOTER_HEIGHT - g.gap - DRAFT_CHROME_HEIGHT,
-                    layout.visible_text_height
+                let (near, far) = shape.text_padding();
+                assert!(
+                    layout.total_height
+                        >= shape.draft_start() + near + far + layout.visible_text_height
                 );
+                assert!(layout.total_height >= FOOTER_HEIGHT);
                 for edge in Edge::ALL {
                     let origin = edge.y(900., 36., layout.total_height);
                     let offset = edge.y(layout.total_height, 0., FOOTER_HEIGHT);
@@ -3311,27 +3594,21 @@ mod tests {
 
         let long = compute_overlay_layout(true, 340.0);
         assert!(long.needs_scroll);
-        assert_eq!(long.visible_text_height, MAX_DRAFT_TEXT_HEIGHT);
-        assert_eq!(
-            long.total_height,
-            FOOTER_HEIGHT + DRAFT_CHROME_HEIGHT + MAX_DRAFT_TEXT_HEIGHT
-        );
-        assert!(long.full_text_height > MAX_DRAFT_TEXT_HEIGHT);
+        assert_eq!(long.visible_text_height, 9. * 21.);
+        assert_eq!(long.total_height, 282.);
+        assert!(long.full_text_height > long.visible_text_height);
     }
 
     #[test]
-    fn overlay_width_is_unified_across_all_phases() {
-        assert_eq!(overlay_panel_width(OverlayPhase::Starting), OVERLAY_WIDTH);
-        assert_eq!(overlay_panel_width(OverlayPhase::Recording), OVERLAY_WIDTH);
-        assert_eq!(
-            overlay_panel_width(OverlayPhase::Transcribing),
-            OVERLAY_WIDTH
-        );
-        assert_eq!(overlay_panel_width(OverlayPhase::Hidden), OVERLAY_WIDTH);
-
-        let anchor = NSPoint::new(300.0, 36.0);
-        let origin = overlay_panel_origin(anchor, OVERLAY_WIDTH);
-        assert_eq!(origin, anchor);
+    fn controls_stay_centered_even_when_the_draft_is_wider() {
+        let anchor = NSPoint::new(300., 36.);
+        for shape in Shape::ALL {
+            let dock = shape.dock_width();
+            let start = overlay_panel_origin(anchor, dock);
+            let words = overlay_panel_origin(anchor, 980.);
+            assert_eq!(start.x, words.x + (980. - dock) * 0.5);
+            assert_eq!(start.y, words.y);
+        }
     }
 
     #[test]
@@ -3388,7 +3665,6 @@ mod tests {
     fn overlay_motion_clean_dissolve_fast_dictation_lifecycle() {
         let mut m = OverlayMotion::new(false);
         assert!(!m.is_panel_visible());
-        assert_eq!(m.tick_interval(), None);
         assert!(!m.red_mic_visible());
 
         // Start: opens at 464 pt, glides up from -6 pt with alpha 0 -> 1 over 110 ms, red dot OFF.
@@ -3398,10 +3674,6 @@ mod tests {
         assert!(!m.red_mic_visible());
         assert_eq!(m.panel_alpha(), 0.0);
         assert_eq!(m.panel_y_offset(), ENTER_SLIDE_OFFSET);
-        assert_eq!(
-            m.tick_interval(),
-            Some(Duration::from_millis(TICK_TRANSITION_MS))
-        );
 
         // Advance 120 ms (typical mic open time): entrance complete, still opening.
         for _ in 0..6 {
@@ -3445,10 +3717,6 @@ mod tests {
         assert!(m.exiting);
         assert!(m.is_panel_visible());
         assert!(!m.red_mic_visible());
-        assert_eq!(
-            m.tick_interval(),
-            Some(Duration::from_millis(TICK_TRANSITION_MS))
-        );
 
         // Halfway through dissolve (60 ms): fading & gently settling downward.
         assert!(!m.advance(0.060));
@@ -3459,7 +3727,6 @@ mod tests {
         assert!(m.advance(0.060));
         assert!(!m.exiting);
         assert!(!m.is_panel_visible());
-        assert_eq!(m.tick_interval(), None);
         assert_eq!(m.current_height, FOOTER_HEIGHT);
     }
 
@@ -3723,17 +3990,6 @@ mod tests {
         assert_eq!(top_a, 255);
         assert!(top_a > mid_a && mid_a > bot_a);
         assert!(bot_a < 10);
-    }
-
-    #[test]
-    fn steady_recording_tick_cadence_is_capped_to_25_fps() {
-        let mut m = OverlayMotion::new(false);
-        m.begin_visible(OverlayPhase::Recording, false, false);
-        // Settle entrance glide.
-        for _ in 0..10 {
-            m.advance(0.020);
-        }
-        assert_eq!(m.tick_interval(), Some(Duration::from_millis(40)));
     }
 
     #[test]

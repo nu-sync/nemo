@@ -19,6 +19,10 @@
 //!   teardown ~18 ms never sits on the Stop-to-paste critical path), and then emitting
 //!   `AudioEvent::StreamClosed { receipt }`.
 
+mod levels;
+use levels::MeterLevel;
+pub use levels::{VoiceBin, VoiceFrame};
+
 use crate::{
     audio_devices::{Inputs, Microphone},
     engine_worker::{EngineCmd, EngineWorkerHandle},
@@ -39,7 +43,7 @@ use nemo_protocol::Crc32;
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -488,9 +492,7 @@ pub struct AudioWorker {
     active_gate: Arc<AtomicBool>,
     /// Set even when Stop wins before the worker begins processing Start.
     frozen: Arc<AtomicBool>,
-    /// Latest drained input RMS level (`f32::to_bits()`) for the live waveform meter.
-    /// Updated lock-free every 20 ms while recording; zero overhead while idle.
-    live_rms: Arc<AtomicU32>,
+    levels: Arc<MeterLevel>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -503,16 +505,16 @@ impl AudioWorker {
     ) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
         let active_gate = Arc::new(AtomicBool::new(false));
-        let live_rms = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
+        let levels = Arc::new(MeterLevel::default());
         let gate_worker = Arc::clone(&active_gate);
-        let rms_worker = Arc::clone(&live_rms);
+        let worker_levels = Arc::clone(&levels);
         let handle = thread::Builder::new()
             .name("nemo-audio-worker".into())
             .spawn(move || {
                 run_audio_worker(
                     rx,
                     gate_worker,
-                    rms_worker,
+                    worker_levels,
                     backend,
                     engine,
                     telemetry,
@@ -524,14 +526,17 @@ impl AudioWorker {
             tx,
             active_gate,
             frozen: Arc::new(AtomicBool::new(false)),
-            live_rms,
+            levels,
             handle: Some(handle),
         })
     }
 
-    /// Read the most recent captured RMS amplitude (`0.0..=1.0`) without locking.
-    pub fn live_rms(&self) -> f32 {
-        f32::from_bits(self.live_rms.load(Ordering::Relaxed))
+    /// The display consumes completed 5 ms bins without retaining the
+    /// worker or posting an event per frame.
+    pub fn level_reader(&self) -> impl Fn() -> VoiceFrame + 'static {
+        let levels = Arc::clone(&self.levels);
+        let cursor = std::cell::Cell::new(0);
+        move || levels.read(&cursor)
     }
 
     /// Inspect whether the real-time capture gate is currently open.
@@ -620,7 +625,7 @@ struct ActiveSession {
 fn run_audio_worker(
     rx: mpsc::Receiver<AudioCmd>,
     active_gate: Arc<AtomicBool>,
-    live_rms: Arc<AtomicU32>,
+    levels: Arc<MeterLevel>,
     backend: Arc<dyn CaptureBackend>,
     engine: EngineWorkerHandle,
     telemetry: Telemetry,
@@ -676,7 +681,7 @@ fn run_audio_worker(
             && let Some(sess) = active.as_mut()
         {
             let awaiting_first = sess.total_input_samples == 0;
-            let drain = drain_and_stream(sess, &mut drain_buf, &mut full_16k, &engine, &live_rms)
+            let drain = drain_and_stream(sess, &mut drain_buf, &mut full_16k, &engine, &levels)
                 .and_then(|()| {
                     ensure!(
                         !sess.stream_error.load(Ordering::Acquire),
@@ -693,7 +698,7 @@ fn run_audio_worker(
             if let Err(err) = drain {
                 let sid = sess.session_id;
                 active_gate.store(false, Ordering::Release);
-                live_rms.store(0.0_f32.to_bits(), Ordering::Relaxed);
+                levels.reset();
                 let sess = active.take().unwrap();
                 let consumer = sess.consumer;
                 let receipt = sess.stream.close();
@@ -717,7 +722,7 @@ fn run_audio_worker(
                     session_id: sess.session_id,
                     stopped_at,
                 });
-                live_rms.store(0.0_f32.to_bits(), Ordering::Relaxed);
+                levels.reset();
                 let sess = active.take().unwrap();
                 recycled_ring = finalize_session(
                     sess,
@@ -787,6 +792,7 @@ fn run_audio_worker(
                     pooled.clear();
                     full_16k = pooled;
                 }
+                levels.reset();
                 full_16k.clear();
                 if full_16k.capacity() < 16_000 * 16 {
                     full_16k.reserve(16_000 * 16);
@@ -939,9 +945,9 @@ fn run_audio_worker(
                 stopped_at,
                 auto_submit,
             } => {
-                live_rms.store(0.0_f32.to_bits(), Ordering::Relaxed);
                 if let Some(sess) = active.take() {
                     if sess.session_id == session_id {
+                        levels.reset();
                         recycled_ring = finalize_session(
                             sess,
                             stopped_at,
@@ -962,7 +968,7 @@ fn run_audio_worker(
             }
             AudioCmd::Cancel { session_id } => {
                 active_gate.store(false, Ordering::Release);
-                live_rms.store(0.0_f32.to_bits(), Ordering::Relaxed);
+                levels.reset();
                 full_16k = Vec::new();
                 if let Ok(mut slot) = full_16k_pool.lock() {
                     *slot = None;
@@ -978,6 +984,7 @@ fn run_audio_worker(
             }
             AudioCmd::Shutdown => {
                 active_gate.store(false, Ordering::Release);
+                levels.reset();
                 if let Ok(mut slot) = full_16k_pool.lock() {
                     *slot = None;
                 }
@@ -995,21 +1002,19 @@ fn drain_and_stream(
     drain_buf: &mut Vec<f32>,
     full_16k: &mut Vec<f32>,
     engine: &EngineWorkerHandle,
-    live_rms: &AtomicU32,
+    levels: &MeterLevel,
 ) -> Result<()> {
     drain_buf.clear();
     let count = sess.consumer.drain_into(drain_buf);
     if count == 0 {
         return Ok(());
     }
-    let sum_sq: f32 = drain_buf.iter().map(|&s| s * s).sum();
-    let rms = (sum_sq / count as f32).sqrt().clamp(0.0, 1.0);
-    live_rms.store(rms.to_bits(), Ordering::Relaxed);
     sess.total_input_samples += count;
     let prev_len = full_16k.len();
     sess.resampler.push_f32(drain_buf, full_16k)?;
     if full_16k.len() > prev_len {
         sess.crc.update_f32(&full_16k[prev_len..]);
+        levels.publish(full_16k, prev_len);
     }
     // Stream 50 ms deltas (`AUDIO_16K`) while recording is open.
     if full_16k.len().saturating_sub(sess.sent_offset) >= STREAM_STRIDE_16K {

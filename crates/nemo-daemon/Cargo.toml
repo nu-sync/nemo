@@ -46,6 +46,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSEvent",
     "NSFont",
     "NSFontDescriptor",
+    "NSGradient",
     "NSGraphics",
     "NSGraphicsContext",
     "NSImageRep",
@@ -63,10 +64,12 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSText",
     "NSTextField",
     "NSView",
+    "NSVisualEffectView",
     "NSWindow",
     "NSWorkspace",
     "block2",
     "objc2-core-foundation",
+    "objc2-quartz-core",
 ] }
 objc2-av-foundation = { version = "0.3", default-features = false, features = [
     "AVCaptureDevice",
@@ -92,8 +95,15 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSDictionary",
     "NSGeometry",
     "NSObject",
+    "NSRunLoop",
     "NSString",
     "NSURL",
+] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = [
+    "CADisplayLink",
+    "CAFrameRateRange",
+    "CALayer",
+    "objc2-core-foundation",
 ] }
 objc2-service-management = { version = "0.3", default-features = false, features = [
     "std",
