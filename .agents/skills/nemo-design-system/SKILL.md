@@ -14,7 +14,7 @@ Use [window_style.rs](../../../crates/nemo-daemon/src/window_style.rs) and [page
 - Align the title with the left edge of the cards. Use a trailing control column, semantic system fonts, dynamic foreground colors and native focus indicators.
 - Group related controls in a card with inset separators. Use labels that explain consequences. Keep a visible name and an accessibility label for each action.
 - Show readiness with a symbol and text. Count microphone permission and input together, shortcut and paste access together, and the speech model as the third check. Leave the optional test out of the count.
-- Share the [preview rules](../../../verification/preview/README.md) across shapes. Use only synthetic input for the Settings example. Keep it separate from the live field.
+- For the overlay itself, use [nemo-live-preview](../nemo-live-preview/SKILL.md). Its design system can differ from Settings. Render its example with synthetic input and keep it separate from the live field.
 
 ## Verify a change
 

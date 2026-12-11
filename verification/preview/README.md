@@ -91,13 +91,17 @@ timers remain outside the shape API.
 
 ## Add a shape
 
+Use the [live preview skill](../../.agents/skills/nemo-live-preview/SKILL.md)
+to design a variant and check the behavior it must preserve.
+
 1. Give the new `Shape` variant a stable serialized name, add it to `ALL`,
    and define its label, text inset, gap, corner radius and line cap. Keep
    Classic as the fallback for missing or unknown names.
 2. Define its AppKit outline in bottom-oriented points. The host mirrors
    the background for the top edge and repositions upright text and buttons.
-   Leave the 464 × 46 pt control strip intact. Reserve room for the status,
-   countdown, scrollable text, Stop and Cancel.
+   The current host provides a 464 × 46 pt control strip. A design that
+   changes it must also adapt the layout and hit target tests. Reserve room
+   for the status, countdown, scrollable text, Stop and Cancel.
 3. Add the name to `Shapes` in [Preview.tla](Preview.tla). Regenerate the
    diagram and update the checked bounds. Run the [native preview suite](../../docs/live-preview.md#inspect-without-recording)
    at both edges, with and without Reduce Motion. Check clipping and contrast
