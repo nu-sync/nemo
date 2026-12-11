@@ -1,5 +1,8 @@
+mod coordinator;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
+use coordinator::{Coordinator, Workers, compact_finish};
+use nemo_daemon::session::{Origin, Outcome};
 use nemo_daemon::{
     audio_devices::{DeviceChangeListener, Inputs},
     capture::{AudioEvent, AudioWorker, CoreAudioCapture},
@@ -32,10 +35,7 @@ use nemo_daemon::{
     settings::{Settings, SoundPack},
     sounds::{Cue, SoundPlayer},
     startup,
-    state::{
-        Activity, AudioCloseTransition, CancelTarget, DaemonState, PauseLease,
-        SessionFinishTransition,
-    },
+    state::{Activity, AudioCloseTransition, CancelTarget, DaemonState, PauseLease},
     telemetry::Telemetry,
     transcribe::{TranscribeConfig, transcribe_wavs},
     ui::{
@@ -280,11 +280,11 @@ impl Cli {
 
 #[derive(Debug)]
 enum DaemonEvent {
-    Hotkey(HotkeyAction),
-    Overlay(OverlayAction),
-    Menu(MenuId),
-    Preferences(PreferencesAction),
-    Control(ControlRequest),
+    Hotkey(HotkeyAction, Instant),
+    Overlay(OverlayAction, Instant),
+    Menu(MenuId, Instant),
+    Preferences(PreferencesAction, Instant),
+    Control(ControlRequest, Instant),
     AudioDevicesChanged,
     AccessibilityChanged,
     PermissionsChanged,
@@ -337,7 +337,7 @@ fn classify_daemon_event_impact(ev: &DaemonEvent) -> EventUiImpact {
             overlay: false,
             prefs: true,
         },
-        DaemonEvent::Control(req) => match req.command {
+        DaemonEvent::Control(req, _) => match req.command {
             ControlCommand::Identity
             | ControlCommand::Status
             | ControlCommand::StatusJson
@@ -808,7 +808,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
     let control_server = {
         let ctl_proxy = proxy.clone();
         ControlServer::bind(&data_dir, move |req| {
-            let _ = ctl_proxy.send_event(DaemonEvent::Control(req));
+            let _ = ctl_proxy.send_event(DaemonEvent::Control(req, Instant::now()));
         })?
     };
 
@@ -879,7 +879,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
 
     let menu_proxy = proxy.clone();
     MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
-        let _ = menu_proxy.send_event(DaemonEvent::Menu(ev.id));
+        let _ = menu_proxy.send_event(DaemonEvent::Menu(ev.id, Instant::now()));
     }));
 
     let mtm = MainThreadMarker::new().context("daemon UI must run on the macOS main thread")?;
@@ -893,13 +893,14 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
         .ok()
     };
     let mut inputs = Inputs::current().unwrap_or_default();
-    let mut state = DaemonState::new();
+    let mut coordinator = Coordinator::default();
     let mut unloaded_status_hint = false;
     let mut mic_prompt = MicrophonePrompt::default();
     let mut downloading = false;
     let mut download_progress: Option<u8> = None;
     let mut download_cancel = Arc::new(AtomicBool::new(false));
-    let mut test_transcript = String::new();
+    let mut test_message = String::new();
+    let mut pending_test: Option<PendingTest> = None;
     let mut settings_message = String::new();
 
     let app_bundle = app_bundle_path(&exe);
@@ -909,8 +910,8 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
     let app_path_display = app_path_for_reveal.display().to_string();
 
     let initial_menu = build_menu_snapshot(
-        &state,
-        state.engine_loaded(),
+        &coordinator.state,
+        coordinator.state.engine_loaded(),
         last_dictation.is_available(),
         &settings,
         &inputs,
@@ -923,7 +924,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
     let overlay_proxy = proxy.clone();
     let mut overlay = OverlayController::new(
         move |act| {
-            let _ = overlay_proxy.send_event(DaemonEvent::Overlay(act));
+            let _ = overlay_proxy.send_event(DaemonEvent::Overlay(act, Instant::now()));
         },
         mtm,
     );
@@ -937,10 +938,10 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
     if permissions::take_reopen_setup(&data_dir) {
         let prefs_proxy = proxy.clone();
         if let Ok(win) = PreferencesWindow::new(&event_loop, move |act| {
-            let _ = prefs_proxy.send_event(DaemonEvent::Preferences(act));
+            let _ = prefs_proxy.send_event(DaemonEvent::Preferences(act, Instant::now()));
         }) {
             win.show(Pane::Setup);
-            let setup_snap = build_setup_snapshot(
+            let mut setup_snap = build_setup_snapshot(
                 observed_perms,
                 mic_prompt,
                 can_relaunch,
@@ -949,11 +950,12 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                 model_state,
                 downloading,
                 download_progress,
-                state.engine_loaded(),
+                coordinator.state.engine_loaded(),
                 false,
-                &test_transcript,
+                &test_message,
                 &app_path_display,
             );
+            setup_snap.paste_enabled = settings.paste;
             let _ = win.apply_setup(&setup_snap);
             prefs = Some(win);
         }
@@ -971,7 +973,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
     let mut recording_started_at: Option<Instant> = None;
     let mut next_overlay_tick: Option<Instant> = None;
     let mut auto_relaunched_for_paste = false;
-    let mut queued_stop_auto_submit = false;
+    let dry_run = cli.dry_run_delivery;
 
     event_loop.run(move |event, window_target, control_flow| {
         let run_timers = should_run_loop_timers(&event);
@@ -979,7 +981,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
             if prefs.is_none() {
                 let prefs_proxy = proxy.clone();
                 if let Ok(win) = PreferencesWindow::new(window_target, move |act| {
-                    let _ = prefs_proxy.send_event(DaemonEvent::Preferences(act));
+                    let _ = prefs_proxy.send_event(DaemonEvent::Preferences(act, Instant::now()));
                 }) {
                     *prefs = Some(win);
                 }
@@ -989,6 +991,13 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
             }
         };
 
+        let Some(audio) = audio_worker.as_ref() else { return };
+        let workers = Workers {
+            audio,
+            engine: &engine_handle,
+            sounds: sound_player.as_ref(),
+            telemetry: &telemetry,
+        };
         match event {
             TaoEvent::WindowEvent {
                 window_id,
@@ -996,6 +1005,10 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                 ..
             } if prefs.as_ref().is_some_and(|p| p.window_id() == window_id) => {
                 if let Some(p) = prefs.as_ref() {
+                    coordinator.lose_test_focus(&workers);
+                    p.clear_test();
+                    test_message.clear();
+                    pending_test = None;
                     p.hide();
                 }
             }
@@ -1007,189 +1020,71 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                 let _ = proxy.send_event(DaemonEvent::PermissionsRefresh);
             }
             TaoEvent::UserEvent(daemon_ev) => {
+                let mut notice: Option<&'static str> = None;
+                let was_idle = !coordinator.state.is_busy();
                 let mut should_quit = false;
                 let mut should_relaunch = false;
                 let mut impact = classify_daemon_event_impact(&daemon_ev);
 
                 match daemon_ev {
-                    DaemonEvent::Hotkey(HotkeyAction::Toggle) => match state.activity() {
-                        Activity::Idle => {
-                            if state.is_paused(Instant::now(), pid_is_alive) {
+                    DaemonEvent::Hotkey(HotkeyAction::Toggle, at) => {
+                        if coordinator.state.activity() == Activity::Idle {
+                            if coordinator.state.is_paused(Instant::now(), pid_is_alive) {
                                 if let Some(sp) = sound_player.as_ref() {
                                     sp.play_warning();
                                 }
-                                status_note = Some(pause_status_note(&state));
+                                status_note = Some(pause_status_note(&coordinator.state));
                             } else if !model_ready {
                                 status_note =
                                     Some("Speech model not ready — open Setup & Repair".into());
                                 ensure_prefs_show(&mut prefs, Pane::Setup);
-                            } else if let Some((handle, permit)) = state.begin_start() {
-                                queued_stop_auto_submit = false;
-                                status_note = None;
-                                unloaded_status_hint = false;
-                                if let Some(sp) = sound_player.as_ref() {
-                                    sp.play_recording(
-                                        settings.sound_pack,
-                                        Cue::Start,
-                                        Arc::clone(&handle.canceled),
-                                    );
-                                }
-                                engine_handle.send(EngineCmd::Prepare {
-                                    session_id: Some(handle.session_id),
-                                    canceled: Arc::clone(&handle.canceled),
-                                });
-                                if let Some(aw) = audio_worker.as_ref() {
-                                    aw.start(
-                                        permit,
-                                        settings.microphone.clone(),
-                                        settings.show_live_draft,
-                                        handle.canceled,
-                                    );
-                                } else {
-                                    let _ = state.on_start_failed(permit.revoke());
+                            } else {
+                                let testing =
+                                    prefs.as_ref().is_some_and(PreferencesWindow::test_focused);
+                                if !testing || (pending_test.is_none()
+                                    && prefs.as_ref().is_some_and(PreferencesWindow::begin_test))
+                                {
+                                    let origin = if testing {
+                                        Origin::Setup
+                                    } else {
+                                        Origin::Shortcut
+                                    };
+                                    coordinator.start(&workers, origin, at, dry_run, &settings);
                                 }
                             }
-                        }
-                        Activity::Starting => {
-                            state.queue_stop_during_start();
-                        }
-                        Activity::Recording => {
-                            queued_stop_auto_submit = false;
-                            let stopped_at = Instant::now();
-                            if let Some(handle) = state.begin_stop(stopped_at) {
-                                // Dispatch audio stop BEFORE sound cue so critical-path capture
-                                // finalization begins immediately.
-                                if let Some(aw) = audio_worker.as_ref() {
-                                    aw.stop(handle.session_id, stopped_at);
-                                }
-                                if let Some(sp) = sound_player.as_ref() {
-                                    sp.play_stop(
-                                        settings.sound_pack,
-                                        handle.session_id,
-                                        Arc::clone(&handle.canceled),
-                                    );
-                                }
-                            }
-                        }
-                        _ => {}
-                    },
-                    DaemonEvent::Hotkey(HotkeyAction::StopAndSubmit) => match state.activity() {
-                        Activity::Starting => {
-                            state.queue_stop_during_start();
-                            queued_stop_auto_submit = true;
-                        }
-                        Activity::Recording => {
-                            queued_stop_auto_submit = false;
-                            let stopped_at = Instant::now();
-                            if let Some(handle) = state.begin_stop(stopped_at) {
-                                if let Some(aw) = audio_worker.as_ref() {
-                                    aw.stop_with_submit(handle.session_id, stopped_at, true);
-                                }
-                                if let Some(sp) = sound_player.as_ref() {
-                                    sp.play_stop(
-                                        settings.sound_pack,
-                                        handle.session_id,
-                                        Arc::clone(&handle.canceled),
-                                    );
-                                }
-                            }
-                        }
-                        _ => {}
-                    },
-                    DaemonEvent::Hotkey(HotkeyAction::Cancel)
-                    | DaemonEvent::Overlay(OverlayAction::Cancel) => {
-                        queued_stop_auto_submit = false;
-                        trigger_cancel(
-                            &mut state,
-                            audio_worker.as_ref(),
-                            &engine_handle,
-                            sound_player.as_ref(),
-                        );
-                    }
-                    DaemonEvent::Overlay(OverlayAction::Stop) => {
-                        let stopped_at = Instant::now();
-                        if let Some(handle) = state.begin_stop(stopped_at) {
-                            if let Some(aw) = audio_worker.as_ref() {
-                                aw.stop(handle.session_id, stopped_at);
-                            }
-                            if let Some(sp) = sound_player.as_ref() {
-                                sp.play_stop(
-                                    settings.sound_pack,
-                                    handle.session_id,
-                                    Arc::clone(&handle.canceled),
-                                );
-                            }
+                        } else {
+                            coordinator.stop(&workers, at, false, settings.sound_pack);
                         }
                     }
-                    DaemonEvent::Menu(menu_id) => {
+                    DaemonEvent::Hotkey(HotkeyAction::StopAndSubmit, at) => {
+                        coordinator.stop(&workers, at, true, settings.sound_pack);
+                    }
+                    DaemonEvent::Hotkey(HotkeyAction::Cancel, _)
+                    | DaemonEvent::Overlay(OverlayAction::Cancel, _) => {
+                        coordinator.cancel(&workers);
+                    }
+                    DaemonEvent::Overlay(OverlayAction::Stop, at) => {
+                        coordinator.stop(&workers, at, false, settings.sound_pack);
+                    }
+                    DaemonEvent::Menu(menu_id, at) => {
                         if let Some(action) = tray.classify_menu_id(&menu_id) {
                             match action {
-                                MenuAction::Toggle => match state.activity() {
-                                    Activity::Idle => {
-                                        if state.is_paused(Instant::now(), pid_is_alive) {
-                                            // Manual menu-bar override clears pause immediately.
-                                            state.clear_pause_lease();
+                                MenuAction::Toggle => {
+                                    if coordinator.state.activity() == Activity::Idle {
+                                        if coordinator.state.is_paused(Instant::now(), pid_is_alive) {
+                                            coordinator.state.clear_pause_lease();
                                             status_note = None;
                                         } else if !model_ready {
-                                            status_note = Some(
-                                                "Speech model not ready — open Setup & Repair"
-                                                    .into(),
-                                            );
+                                            status_note = Some("Speech model not ready — open Setup & Repair".into());
                                             ensure_prefs_show(&mut prefs, Pane::Setup);
-                                        } else if let Some((handle, permit)) = state.begin_start() {
-                                            status_note = None;
-                                            unloaded_status_hint = false;
-                                            if let Some(sp) = sound_player.as_ref() {
-                                                sp.play_recording(
-                                                    settings.sound_pack,
-                                                    Cue::Start,
-                                                    Arc::clone(&handle.canceled),
-                                                );
-                                            }
-                                            engine_handle.send(EngineCmd::Prepare {
-                                                session_id: Some(handle.session_id),
-                                                canceled: Arc::clone(&handle.canceled),
-                                            });
-                                            if let Some(aw) = audio_worker.as_ref() {
-                                                aw.start(
-                                                    permit,
-                                                    settings.microphone.clone(),
-                                                    settings.show_live_draft,
-                                                    handle.canceled,
-                                                );
-                                            } else {
-                                                let _ = state.on_start_failed(permit.revoke());
-                                            }
+                                        } else {
+                                            coordinator.start(&workers, Origin::Menu, at, dry_run, &settings);
                                         }
+                                    } else {
+                                        coordinator.stop(&workers, at, false, settings.sound_pack);
                                     }
-                                    Activity::Starting => {
-                                        state.queue_stop_during_start();
-                                    }
-                                    Activity::Recording => {
-                                        let stopped_at = Instant::now();
-                                        if let Some(handle) = state.begin_stop(stopped_at) {
-                                            if let Some(aw) = audio_worker.as_ref() {
-                                                aw.stop(handle.session_id, stopped_at);
-                                            }
-                                            if let Some(sp) = sound_player.as_ref() {
-                                                sp.play_stop(
-                                                    settings.sound_pack,
-                                                    handle.session_id,
-                                                    Arc::clone(&handle.canceled),
-                                                );
-                                            }
-                                        }
-                                    }
-                                    _ => {}
-                                },
-                                MenuAction::Cancel => {
-                                    trigger_cancel(
-                                        &mut state,
-                                        audio_worker.as_ref(),
-                                        &engine_handle,
-                                        sound_player.as_ref(),
-                                    );
                                 }
+                                MenuAction::Cancel => { coordinator.cancel(&workers); }
                                 MenuAction::CopyLast => {
                                     if let Err(err) = copy_last_dictation(
                                         &last_dictation,
@@ -1208,7 +1103,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                     let _ = settings.save_to_dir(&data_dir);
                                 }
                                 MenuAction::ToggleModel => {
-                                    if state.engine_loaded() {
+                                    if coordinator.state.engine_loaded() {
                                         engine_handle.send(EngineCmd::Unload);
                                     } else if model_ready {
                                         engine_handle.send(EngineCmd::Prepare {
@@ -1234,7 +1129,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                     );
                                 }
                                 MenuAction::Relaunch => {
-                                    if state.is_busy() || downloading {
+                                    if coordinator.state.is_busy() || downloading {
                                         status_note = Some(
                                             "Finish active dictation or download before relaunching"
                                                 .into(),
@@ -1256,10 +1151,19 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                             }
                         }
                     }
-                    DaemonEvent::Preferences(action) => {
+                    DaemonEvent::Preferences(action, at) => {
                         settings_message.clear();
                         match action {
+                            PreferencesAction::ToggleDetails => {
+                                if let Some(p) = &prefs { p.toggle_details(); }
+                            }
                             PreferencesAction::SelectPane(pane) => {
+                                if pane != Pane::Setup {
+                                    coordinator.lose_test_focus(&workers);
+                                    if let Some(p) = &prefs { p.clear_test(); }
+                                    pending_test = None;
+                                    test_message.clear();
+                                }
                                 if let Some(p) = prefs.as_ref() {
                                     p.select(pane);
                                 }
@@ -1336,8 +1240,8 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                     settings_message = format!("{err:#}");
                                 }
                             }
-                            PreferencesAction::ToggleKeepRecentRecordings(keep) => {
-                                settings.keep_recent_recordings = keep;
+                            PreferencesAction::ToggleCompactFinishCue(compact) => {
+                                settings.compact_finish_cue = compact;
                                 if let Err(err) = settings.save_to_dir(&data_dir) {
                                     settings_message = format!("Save failed: {err:#}");
                                 }
@@ -1362,7 +1266,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                 permission_recheck.arm(Instant::now());
                             }
                             PreferencesAction::RelaunchApp => {
-                                if state.is_busy() || downloading {
+                                if coordinator.state.is_busy() || downloading {
                                     status_note = Some(
                                         "Finish active dictation or download before relaunching"
                                             .into(),
@@ -1378,7 +1282,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                 }
                             }
                             PreferencesAction::ResetAccessibility => {
-                                if state.is_busy() || downloading {
+                                if coordinator.state.is_busy() || downloading {
                                     status_note = Some(
                                         "Finish active dictation or download before resetting Accessibility"
                                             .into(),
@@ -1484,53 +1388,36 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                 }
                             }
                             PreferencesAction::StartTest => {
-                                if state.activity() == Activity::Idle
+                                if coordinator.state.activity() == Activity::Idle
+                                    && pending_test.is_none()
                                     && model_ready
-                                    && let Some((handle, permit)) = state.begin_start()
+                                    && !coordinator.state.is_paused(Instant::now(), pid_is_alive)
+                                    && prefs.as_ref().is_some_and(PreferencesWindow::begin_test)
                                 {
-                                    test_transcript.clear();
-                                    engine_handle.send(EngineCmd::Prepare {
-                                        session_id: Some(handle.session_id),
-                                        canceled: Arc::clone(&handle.canceled),
-                                    });
-                                    if let Some(aw) = audio_worker.as_ref() {
-                                        aw.start(
-                                            permit,
-                                            settings.microphone.clone(),
-                                            settings.show_live_draft,
-                                            handle.canceled,
-                                        );
-                                    } else {
-                                        let _ = state.on_start_failed(permit.revoke());
-                                    }
+                                    coordinator.start(&workers, Origin::Setup, at, dry_run, &settings);
                                 }
                             }
                             PreferencesAction::StopTest => {
-                                if state.activity() == Activity::Recording {
-                                    let stopped_at = Instant::now();
-                                    if let Some(handle) = state.begin_stop(stopped_at)
-                                        && let Some(aw) = audio_worker.as_ref()
-                                    {
-                                        aw.stop(handle.session_id, stopped_at);
-                                    }
+                                if coordinator.testing() {
+                                    coordinator.stop(&workers, at, false, settings.sound_pack);
                                 }
                             }
                         }
                     }
-                    DaemonEvent::Control(req) => match req.command {
+                    DaemonEvent::Control(req, at) => match req.command {
                         ControlCommand::Identity => {
                             req.respond(identity_payload.clone());
                         }
                         ControlCommand::Status => {
                             let label = if downloading {
                                 "Downloading model"
-                            } else if state.activity() == Activity::Idle
-                                && state.is_paused(Instant::now(), pid_is_alive)
+                            } else if coordinator.state.activity() == Activity::Idle
+                                && coordinator.state.is_paused(Instant::now(), pid_is_alive)
                             {
                                 "Paused"
                             } else {
-                                match state.activity() {
-                                    Activity::Idle if state.engine_loaded() => "Model loaded",
+                                match coordinator.state.activity() {
+                                    Activity::Idle if coordinator.state.engine_loaded() => "Model loaded",
                                     Activity::Idle if unloaded_status_hint => "Model unloaded",
                                     Activity::Idle => "Idle",
                                     Activity::Starting => "Opening microphone",
@@ -1543,9 +1430,9 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                         }
                         ControlCommand::StatusJson => {
                             let payload = StatusJson {
-                                activity: activity_wire_name(state.activity()).into(),
-                                active_dictation_id: state.active_session_id(),
-                                last_completed: state.last_completed().cloned(),
+                                activity: activity_wire_name(coordinator.state.activity()).into(),
+                                active_dictation_id: coordinator.state.active_session_id(),
+                                last_completed: coordinator.state.last_completed().cloned(),
                                 can_copy_last: last_dictation.is_available(),
                             };
                             req.respond(
@@ -1563,8 +1450,8 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                             );
                             let perms = observed_perms;
                             let payload = ReadinessJson {
-                                activity: activity_wire_name(state.activity()).into(),
-                                engine_loaded: state.engine_loaded(),
+                                activity: activity_wire_name(coordinator.state.activity()).into(),
+                                engine_loaded: coordinator.state.engine_loaded(),
                                 engine_pid: engine_handle.engine_pid(),
                                 model_ready,
                                 microphone_ready: perms.recording_allowed(),
@@ -1591,40 +1478,17 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                     .unwrap_or_else(|_| "{}".into()),
                             );
                         }
-                        ControlCommand::Start => match state.activity() {
+                        ControlCommand::Start => match coordinator.state.activity() {
                             Activity::Idle => {
-                                if state.is_paused(Instant::now(), pid_is_alive) {
+                                if coordinator.state.is_paused(Instant::now(), pid_is_alive) {
                                     if let Some(sp) = sound_player.as_ref() {
                                         sp.play_warning();
                                     }
-                                    status_note = Some(pause_status_note(&state));
+                                    status_note = Some(pause_status_note(&coordinator.state));
                                     req.respond("ERR:paused");
                                 } else if !model_ready {
                                     req.respond("ERR:model not ready");
-                                } else if let Some((handle, permit)) = state.begin_start() {
-                                    status_note = None;
-                                    unloaded_status_hint = false;
-                                    if let Some(sp) = sound_player.as_ref() {
-                                        sp.play_recording(
-                                            settings.sound_pack,
-                                            Cue::Start,
-                                            Arc::clone(&handle.canceled),
-                                        );
-                                    }
-                                    engine_handle.send(EngineCmd::Prepare {
-                                        session_id: Some(handle.session_id),
-                                        canceled: Arc::clone(&handle.canceled),
-                                    });
-                                    if let Some(aw) = audio_worker.as_ref() {
-                                        aw.start(
-                                            permit,
-                                            settings.microphone.clone(),
-                                            settings.show_live_draft,
-                                            handle.canceled,
-                                        );
-                                    } else {
-                                        let _ = state.on_start_failed(permit.revoke());
-                                    }
+                                } else if coordinator.start(&workers, Origin::Control, at, dry_run, &settings) {
                                     req.respond("starting");
                                 } else {
                                     req.respond("ERR:busy");
@@ -1634,43 +1498,13 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                             Activity::Recording => req.respond("recording"),
                             Activity::Transcribing | Activity::Canceling => req.respond("ERR:busy"),
                         },
-                        ControlCommand::Stop => match state.activity() {
-                            Activity::Starting => {
-                                if state.queue_stop_during_start() {
-                                    req.respond("stopping");
-                                } else {
-                                    req.respond("already-stopped");
-                                }
-                            }
-                            Activity::Recording => {
-                                let stopped_at = Instant::now();
-                                if let Some(handle) = state.begin_stop(stopped_at) {
-                                    if let Some(aw) = audio_worker.as_ref() {
-                                        aw.stop(handle.session_id, stopped_at);
-                                    }
-                                    if let Some(sp) = sound_player.as_ref() {
-                                        sp.play_stop(
-                                            settings.sound_pack,
-                                            handle.session_id,
-                                            Arc::clone(&handle.canceled),
-                                        );
-                                    }
-                                    req.respond("stopping");
-                                } else {
-                                    req.respond("already-stopped");
-                                }
-                            }
-                            Activity::Idle | Activity::Transcribing | Activity::Canceling => {
-                                req.respond("already-stopped");
-                            }
-                        },
+                        ControlCommand::Stop => {
+                            req.respond(if coordinator.stop(&workers, at, false, settings.sound_pack) {
+                                "stopping"
+                            } else { "already-stopped" });
+                        }
                         ControlCommand::Cancel => {
-                            let target = trigger_cancel(
-                                &mut state,
-                                audio_worker.as_ref(),
-                                &engine_handle,
-                                sound_player.as_ref(),
-                            );
+                            let target = coordinator.cancel(&workers);
                             if target == CancelTarget::None {
                                 req.respond("idle");
                             } else {
@@ -1678,7 +1512,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                             }
                         }
                         ControlCommand::CopyLast => {
-                            if state.is_busy() {
+                            if coordinator.state.is_busy() {
                                 req.respond("ERR:copy-last: busy");
                             } else {
                                 match copy_last_dictation(&last_dictation, delivery_sink.as_ref()) {
@@ -1721,7 +1555,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                             req.respond("ok");
                         }
                         ControlCommand::Relaunch => {
-                            if state.is_busy() || downloading {
+                            if coordinator.state.is_busy() || downloading {
                                 req.respond("ERR:busy");
                             } else if !can_relaunch {
                                 req.respond("ERR:relaunch requires packaged .app bundle");
@@ -1765,7 +1599,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                             should_quit = true;
                         }
                         ControlCommand::QuitIfIdle => {
-                            if state.is_busy() || downloading {
+                            if coordinator.state.is_busy() || downloading {
                                 req.respond("busy");
                             } else {
                                 req.respond("accepted");
@@ -1790,31 +1624,26 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                 holder_pid: pid,
                                 reason: reason.clone(),
                             };
-                            if state.is_busy() {
+                            if coordinator.state.is_busy() {
                                 if !preempt {
                                     req.respond("ERR:busy");
                                 } else {
-                                    let _ = trigger_cancel(
-                                        &mut state,
-                                        audio_worker.as_ref(),
-                                        &engine_handle,
-                                        sound_player.as_ref(),
-                                    );
+                                    let _ = coordinator.cancel(&workers);
                                     if let Some(sp) = sound_player.as_ref() {
                                         sp.play_warning();
                                     }
-                                    state.set_pause_lease(lease);
-                                    status_note = Some(pause_status_note(&state));
+                                    coordinator.state.set_pause_lease(lease);
+                                    status_note = Some(pause_status_note(&coordinator.state));
                                     req.respond("paused:preempted");
                                 }
                             } else {
-                                state.set_pause_lease(lease);
-                                status_note = Some(pause_status_note(&state));
+                                coordinator.state.set_pause_lease(lease);
+                                status_note = Some(pause_status_note(&coordinator.state));
                                 req.respond("paused");
                             }
                         }
                         ControlCommand::Resume => {
-                            let was_paused = state.clear_pause_lease();
+                            let was_paused = coordinator.state.clear_pause_lease();
                             if was_paused {
                                 status_note = None;
                                 req.respond("resumed");
@@ -1830,7 +1659,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                         if let Ok(refreshed) = Inputs::current() {
                             inputs = refreshed;
                             telemetry.emit(
-                                state.active_session_id(),
+                                coordinator.state.active_session_id(),
                                 "audio_devices_changed",
                                 serde_json::json!({ "device_count": inputs.devices.len() }),
                             );
@@ -1850,7 +1679,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                         if should_auto_relaunch_for_paste(
                             granted_edge,
                             observed_perms,
-                            state.activity(),
+                            coordinator.state.activity(),
                             downloading,
                             prefs.as_ref().is_some_and(|p| p.is_visible(Pane::Setup)),
                             can_relaunch,
@@ -1891,7 +1720,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                         if should_auto_relaunch_for_paste(
                             granted_edge,
                             observed_perms,
-                            state.activity(),
+                            coordinator.state.activity(),
                             downloading,
                             prefs.as_ref().is_some_and(|p| p.is_visible(Pane::Setup)),
                             can_relaunch,
@@ -1931,151 +1760,176 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                     }
                     DaemonEvent::Audio(audio_ev) => match audio_ev {
                         AudioEvent::Started { session_id, .. } => {
-                            if let Some(stop_queued) =
-                                state.on_recording_started_with_queued_stop(
-                                    session_id,
-                                    Instant::now(),
-                                )
-                                && stop_queued
-                            {
-                                let auto_submit = std::mem::take(&mut queued_stop_auto_submit);
-                                let stopped_at = Instant::now();
-                                if let Some(handle) = state.begin_stop(stopped_at)
-                                    && let Some(aw) = audio_worker.as_ref()
-                                {
-                                    aw.stop_with_submit(handle.session_id, stopped_at, auto_submit);
-                                }
-                            }
+                            coordinator.opened(&workers, session_id)
                         }
-                        AudioEvent::StartFailed { receipt, error } => {
-                            let session_id = receipt.session_id();
-                            match state.on_start_failed(receipt) {
-                                AudioCloseTransition::BecameIdle { canceled: false } => {
-                                    state.record_completed(session_id, "failed");
-                                    status_note = Some(error);
-                                }
-                                AudioCloseTransition::BecameIdle { canceled: true } => {
-                                    state.record_completed(session_id, "canceled");
-                                }
-                                AudioCloseTransition::StillBusy | AudioCloseTransition::Ignored => {
+                        AudioEvent::Ready {
+                            session_id,
+                            accepted_at,
+                        } => {
+                            coordinator.ready(
+                                &workers,
+                                session_id,
+                                accepted_at,
+                                settings.sound_pack,
+                            );
+                        }
+                        AudioEvent::LimitReached {
+                            session_id,
+                            stopped_at,
+                        } => {
+                            coordinator.limit(
+                                session_id,
+                                stopped_at,
+                                &workers,
+                                settings.sound_pack,
+                            );
+                        }
+                        AudioEvent::StartFailed { receipt, .. }
+                        | AudioEvent::StreamError { receipt, .. } => {
+                            let id = receipt.session_id();
+                            if let AudioCloseTransition::BecameIdle { canceled } =
+                                coordinator.state.on_audio_terminated(receipt)
+                            {
+                                coordinator.audio_ended(
+                                    id,
+                                    if canceled {
+                                        Outcome::Canceled
+                                    } else {
+                                        Outcome::Failed
+                                    },
+                                );
+                                if !canceled {
+                                    notice = Some("Check the mic in Setup & Repair");
+                                    status_note = notice.map(str::to_owned);
                                 }
                             }
                         }
                         AudioEvent::StreamClosed { receipt } => {
-                            let session_id = receipt.session_id();
-                            if let AudioCloseTransition::BecameIdle { canceled: true } =
-                                state.on_stream_closed(receipt, Instant::now())
+                            let id = receipt.session_id();
+                            let now = Instant::now();
+                            if coordinator.state.on_stream_closed(receipt, now)
+                                != AudioCloseTransition::Ignored
                             {
-                                state.record_completed(session_id, "canceled");
+                                let elapsed = coordinator
+                                    .session()
+                                    .and_then(|s| s.stopped.get())
+                                    .map(|stop| {
+                                        now.saturating_duration_since(stop.at).as_secs_f64() * 1000.
+                                    });
+                                telemetry.emit(
+                                    Some(id),
+                                    "stream_closed",
+                                    serde_json::json!({"stop_to_close_ms": elapsed}),
+                                );
                             }
                         }
                         AudioEvent::FinishedSilence { receipt, .. } => {
-                            let session_id = receipt.session_id();
+                            let id = receipt.session_id();
                             if let AudioCloseTransition::BecameIdle { canceled } =
-                                state.on_audio_terminated(receipt)
+                                coordinator.state.on_audio_terminated(receipt)
                             {
-                                state.record_completed(
-                                    session_id,
-                                    if canceled { "canceled" } else { "delivered" },
+                                coordinator.audio_ended(
+                                    id,
+                                    if canceled {
+                                        Outcome::Canceled
+                                    } else {
+                                        Outcome::Empty
+                                    },
                                 );
-                                if let Some(sp) = sound_player.as_ref()
-                                    && canceled
-                                {
-                                    sp.cancel_session(session_id);
-                                }
-                            }
-                        }
-                        AudioEvent::StreamError { receipt, error } => {
-                            let session_id = receipt.session_id();
-                            match state.on_audio_terminated(receipt) {
-                                AudioCloseTransition::BecameIdle { canceled: false } => {
-                                    state.record_completed(session_id, "failed");
-                                    status_note = Some(error);
-                                }
-                                AudioCloseTransition::BecameIdle { canceled: true } => {
-                                    state.record_completed(session_id, "canceled");
-                                    if let Some(sp) = sound_player.as_ref() {
-                                        sp.cancel_session(session_id);
-                                    }
-                                }
-                                AudioCloseTransition::StillBusy | AudioCloseTransition::Ignored => {
+                                if coordinator.testing() {
+                                    test_message = "No speech detected. Try again.".into();
                                 }
                             }
                         }
                         AudioEvent::Canceled { receipt } => {
-                            let session_id = receipt.session_id();
-                            if let Some(sp) = sound_player.as_ref() {
-                                sp.cancel_session(session_id);
-                            }
-                            if let AudioCloseTransition::BecameIdle { .. } =
-                                state.on_audio_canceled(receipt)
-                            {
-                                state.record_completed(session_id, "canceled");
-                            }
+                            let _ = coordinator.state.on_audio_canceled(receipt);
                         }
                     },
                     DaemonEvent::Engine(engine_ev) => match engine_ev {
                         EngineEvent::Loaded { .. } => {
-                            state.set_engine_loaded(true);
+                            coordinator.state.set_engine_loaded(true);
                             unloaded_status_hint = false;
                         }
                         EngineEvent::Unloaded { .. } => {
-                            state.set_engine_loaded(false);
+                            coordinator.state.set_engine_loaded(false);
                             unloaded_status_hint = true;
                         }
                         EngineEvent::Draft {
                             session_id, text, ..
                         } => {
-                            if !state.on_draft(session_id, text) {
+                            if !coordinator.state.on_draft(session_id, text) {
                                 impact.overlay = false;
                             }
                         }
                         EngineEvent::Delivered {
                             session_id,
                             outcome,
+                            stop_to_dispatch_ms,
+                            submit_skipped,
+                            dispatched_at,
                             ..
                         } => {
-                            let _ = state.on_session_finished(session_id);
-                            match outcome {
-                                DeliveryOutcome::Pasted | DeliveryOutcome::CopiedOnly => {
-                                    state.record_completed(session_id, "delivered");
-                                    status_note = None;
-                                    if let Some(sp) = sound_player.as_ref() {
-                                        sp.resolve_complete(settings.sound_pack, session_id);
+                            if coordinator.engine_finished(session_id, outcome.into(), "delivery") {
+                                let canceled = coordinator
+                                    .session()
+                                    .is_some_and(|s| s.canceled.load(Ordering::Acquire));
+                                if let Some(test) =
+                                    coordinator.session().and_then(|s| s.test.as_ref())
+                                {
+                                    test_message = match outcome {
+                                        DeliveryOutcome::Pasted if !canceled => {
+                                            pending_test = Some(PendingTest::new(
+                                                session_id,
+                                                test.expected.get().unwrap_or_default(),
+                                                dispatched_at,
+                                            ));
+                                            "Checking insertion…"
+                                        }
+                                        DeliveryOutcome::Empty => "No speech detected. Try again.",
+                                        DeliveryOutcome::CanceledBeforeCopy
+                                        | DeliveryOutcome::CanceledBeforePaste
+                                        | DeliveryOutcome::Pasted => "Test canceled.",
+                                        _ => "Copied only. Paste was not tested.",
                                     }
-                                    if let Some(text) = last_dictation.get() {
-                                        test_transcript = text;
-                                    }
+                                    .into();
                                 }
-                                DeliveryOutcome::CopiedAccessibilityMissing => {
-                                    state.record_completed(session_id, "delivered");
-                                    sync_permissions_and_hotkey(
-                                        &mut observed_perms,
-                                        &mut hotkey_monitor,
-                                        &mut status_note,
-                                        &mut permission_recheck,
-                                        &proxy,
-                                        &telemetry,
-                                    );
-                                    status_note = Some(if observed_perms.needs_relaunch_for_paste()
-                                    {
-                                        "Copied — relaunch Nemo to activate auto-paste".into()
-                                    } else {
-                                        "Copied; enable Accessibility permission to auto-paste"
-                                            .into()
-                                    });
-                                    if let Some(text) = last_dictation.get() {
-                                        test_transcript = text;
-                                    }
-                                }
-                                DeliveryOutcome::Empty => {
-                                    state.record_completed(session_id, "delivered");
-                                }
-                                DeliveryOutcome::CanceledBeforeCopy
-                                | DeliveryOutcome::CanceledBeforePaste => {
-                                    state.record_completed(session_id, "canceled");
-                                    if let Some(sp) = sound_player.as_ref() {
-                                        sp.cancel_session(session_id);
+                                if !canceled {
+                                    match outcome {
+                                        DeliveryOutcome::Pasted | DeliveryOutcome::CopiedOnly => {
+                                            status_note = None;
+                                            if let Some(sp) = sound_player.as_ref()
+                                                && !compact_finish(
+                                                    settings.compact_finish_cue,
+                                                    stop_to_dispatch_ms,
+                                                )
+                                            {
+                                                sp.resolve_complete(
+                                                    settings.sound_pack,
+                                                    session_id,
+                                                );
+                                            }
+                                            if submit_skipped {
+                                                notice = Some("Return skipped. Check the field.");
+                                            }
+                                        }
+                                        DeliveryOutcome::CopiedAccessibilityMissing
+                                        | DeliveryOutcome::CopiedTargetChanged => {
+                                            if outcome
+                                                == DeliveryOutcome::CopiedAccessibilityMissing
+                                            {
+                                                sync_permissions_and_hotkey(
+                                                    &mut observed_perms,
+                                                    &mut hotkey_monitor,
+                                                    &mut status_note,
+                                                    &mut permission_recheck,
+                                                    &proxy,
+                                                    &telemetry,
+                                                );
+                                            }
+                                            notice = Some("Copied. Press ⌘V to paste.");
+                                            status_note = notice.map(str::to_owned);
+                                        }
+                                        _ => {}
                                     }
                                 }
                             }
@@ -2084,29 +1938,45 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                             session_id,
                             engine_reaped,
                         } => {
-                            if let Some(sp) = sound_player.as_ref() {
-                                sp.cancel_session(session_id);
-                            }
-                            if engine_reaped {
-                                state.set_engine_loaded(false);
-                            }
-                            if state.on_session_finished(session_id)
-                                == SessionFinishTransition::BecameIdle
+                            if coordinator.engine_finished(
+                                session_id,
+                                Outcome::Canceled,
+                                "transcription",
+                            ) && engine_reaped
                             {
-                                state.record_completed(session_id, "canceled");
+                                coordinator.state.set_engine_loaded(false);
                             }
                         }
-                        EngineEvent::SessionFailed { session_id, error } => {
-                            state.set_engine_loaded(engine_handle.active_helpers() > 0);
-                            if state.on_session_finished(session_id)
-                                != SessionFinishTransition::Ignored
-                            {
-                                state.record_completed(session_id, "failed");
-                                status_note = Some(error);
+                        EngineEvent::SessionFailed {
+                            session_id,
+                            delivery,
+                            ..
+                        } => {
+                            if coordinator.engine_finished(
+                                session_id,
+                                Outcome::Failed,
+                                if delivery {
+                                    "delivery"
+                                } else {
+                                    "transcription"
+                                },
+                            ) {
+                                coordinator
+                                    .state
+                                    .set_engine_loaded(engine_handle.active_helpers() > 0);
+                                notice = Some(if coordinator.testing() {
+                                    test_message = "Test failed. Try again.".into();
+                                    "Test failed. Try again."
+                                } else if delivery {
+                                    "Delivery failed. Try Copy Last Dictation."
+                                } else {
+                                    "Transcription failed. Try again."
+                                });
+                                status_note = notice.map(str::to_owned);
                             }
                         }
                         EngineEvent::PrepareFailed { error } => {
-                            state.set_engine_loaded(false);
+                            coordinator.state.set_engine_loaded(false);
                             status_note = Some(format!("Model load failed: {error}"));
                         }
                     },
@@ -2115,7 +1985,14 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                     }
                 }
 
+                if was_idle && coordinator.state.is_busy() {
+                    test_message.clear();
+                    pending_test = None;
+                    status_note = None;
+                    unloaded_status_hint = false;
+                }
                 if should_quit {
+                    coordinator.cancel(&workers);
                     // Drop observers and control server first so no new requests arrive
                     // and `daemon.lock` is released before any relaunch starts.
                     let _ = accessibility_observer.take();
@@ -2130,6 +2007,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                     if let Some(mut ew) = engine_worker.take() {
                         ew.shutdown();
                     }
+                    coordinator.shutdown(&telemetry);
                     telemetry.emit(
                         None,
                         "daemon_stopped",
@@ -2164,16 +2042,17 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                     return;
                 }
 
+                coordinator.finish_if_idle(&telemetry);
                 if impact.hotkey
                     && let Some(mon) = hotkey_monitor.as_ref()
                 {
-                    mon.set_cancel_active(state.cancel_hotkey_active());
+                    mon.set_cancel_active(coordinator.state.cancel_hotkey_active());
                 }
 
                 if impact.menu {
                     let next_menu = build_menu_snapshot(
-                        &state,
-                        state.engine_loaded(),
+                        &coordinator.state,
+                        coordinator.state.engine_loaded(),
                         last_dictation.is_available(),
                         &settings,
                         &inputs,
@@ -2185,26 +2064,22 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                 }
 
                 if impact.overlay {
-                    if state.activity() == Activity::Recording {
-                        recording_started_at.get_or_insert_with(Instant::now);
-                    } else {
-                        recording_started_at = None;
-                    }
-
-                    let next_overlay = OverlaySnapshot::from_state_with_warmup(
-                        state.activity(),
-                        settings.show_live_draft,
-                        state.latest_draft(),
-                        state.is_warming_up(),
+                    recording_started_at = coordinator.session().and_then(|s| s.ready.get().copied());
+                    let activity = if coordinator.state.is_closing_audio() { Activity::Idle }
+                        else if coordinator.state.has_queued_stop() { Activity::Transcribing }
+                        else { coordinator.state.activity() };
+                    let next_overlay = OverlaySnapshot::from_state(
+                        activity, settings.show_live_draft, coordinator.state.latest_draft(),
                     );
                     let _ = overlay.apply(&next_overlay);
+                    if let Some(message) = notice.take() { overlay.notice(message); }
                 }
 
                 if impact.prefs
                     && let Some(p) = prefs.as_ref()
                 {
                     if p.is_visible(Pane::Setup) {
-                        let setup_snap = build_setup_snapshot(
+                        let mut setup_snap = build_setup_snapshot(
                             observed_perms,
                             mic_prompt,
                             can_relaunch,
@@ -2213,11 +2088,16 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                             model_state,
                             downloading,
                             download_progress,
-                            state.engine_loaded(),
-                            state.activity() == Activity::Recording,
-                            &test_transcript,
+                            coordinator.state.engine_loaded(),
+                            coordinator.testing() && coordinator.state.activity() == Activity::Recording,
+                            &test_message,
                             &app_path_display,
                         );
+                        setup_snap.test_opening = coordinator.testing()
+                            && coordinator.state.activity() == Activity::Starting
+                            && !coordinator.state.has_queued_stop();
+                        setup_snap.paste_enabled = settings.paste;
+                        setup_snap.busy = coordinator.state.is_busy() || pending_test.is_some();
                         let _ = p.apply_setup(&setup_snap);
                     }
                     if p.is_visible(Pane::Settings) {
@@ -2230,12 +2110,36 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
             _ => {}
         }
 
+        if let Some(p) = &prefs {
+            if coordinator.testing() && !p.test_focused() {
+                coordinator.lose_test_focus(&workers);
+                p.clear_test();
+                test_message.clear();
+            }
+            if !p.is_visible(Pane::Setup) {
+                pending_test = None;
+                test_message.clear();
+            }
+        }
         if !run_timers {
             return;
         }
 
         // Bounded TCC lag follow-up after `com.apple.accessibility.api` (returns to Wait after 1 s).
         let now = Instant::now();
+        if let Some(check) = &mut pending_test {
+            let observed = prefs.as_ref().filter(|p| p.test_focused()).map(PreferencesWindow::test_text);
+            if let Some(confirmed) = check.observe(observed.as_deref(), now) {
+                telemetry.emit(Some(check.id), "setup_insertion", serde_json::json!({
+                    "confirmed": confirmed,
+                    "dispatch_to_observed_ms": check.first_match.map(|d| d.as_secs_f64() * 1000.),
+                    "observation_ms": now.saturating_duration_since(check.sent).as_secs_f64() * 1000.,
+                }));
+                pending_test = None;
+                test_message = if confirmed { "Inserted once. You’re ready to dictate." } else { "Couldn’t confirm insertion. Try again." }.into();
+                let _ = proxy.send_event(DaemonEvent::PermissionsRefresh);
+            }
+        }
         if permission_recheck.poll_due(now) {
             let _ = proxy.send_event(DaemonEvent::PermissionsRefresh);
         }
@@ -2247,7 +2151,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                 let elapsed = recording_started_at
                     .map(|started| now.saturating_duration_since(started))
                     .unwrap_or_default();
-                let rms = if state.activity() == Activity::Recording {
+                let rms = if coordinator.state.activity() == Activity::Recording {
                     audio_worker.as_ref().map(|aw| aw.live_rms()).unwrap_or(0.0)
                 } else {
                     0.0
@@ -2260,7 +2164,9 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
         } else {
             next_overlay_tick = None;
         }
-        let next_deadline = match (next_overlay_tick, permission_recheck.next_deadline()) {
+        let test_tick = pending_test.as_ref().map(|_| now + Duration::from_millis(20));
+        let tick = next_overlay_tick.into_iter().chain(test_tick).min();
+        let next_deadline = match (tick, permission_recheck.next_deadline()) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) | (None, Some(a)) => Some(a),
             (None, None) => None,
@@ -2270,6 +2176,38 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
             None => ControlFlow::Wait,
         };
     });
+}
+
+/// Only the Setup field is observed. Sample for a bounded interval so a
+/// late duplicate, edit or loss of focus cannot receive a success message.
+struct PendingTest {
+    id: u32,
+    expected: String,
+    sent: Instant,
+    first_match: Option<Duration>,
+}
+
+impl PendingTest {
+    fn new(id: u32, expected: String, sent: Instant) -> Self {
+        Self {
+            id,
+            expected,
+            sent,
+            first_match: None,
+        }
+    }
+
+    fn observe(&mut self, observed: Option<&str>, now: Instant) -> Option<bool> {
+        let elapsed = now.saturating_duration_since(self.sent);
+        match observed {
+            Some("") if self.first_match.is_none() && !self.expected.is_empty() => {}
+            Some(text) if text == self.expected && !text.is_empty() => {
+                self.first_match.get_or_insert(elapsed);
+            }
+            _ => return Some(false),
+        }
+        (elapsed >= Duration::from_millis(500)).then_some(self.first_match.is_some())
+    }
 }
 
 fn run_preview_overlay(output_dir: &Path) -> Result<()> {
@@ -2378,7 +2316,7 @@ fn try_register_hotkey(
 ) -> (Option<RightOptionMonitor>, Option<String>) {
     let hotkey_proxy = proxy.clone();
     match RightOptionMonitor::register(move |act| {
-        let _ = hotkey_proxy.send_event(DaemonEvent::Hotkey(act));
+        let _ = hotkey_proxy.send_event(DaemonEvent::Hotkey(act, Instant::now()));
     }) {
         Ok(mon) => (Some(mon), None),
         Err(err) => (None, Some(format!("Hotkey inactive: {err:#}"))),
@@ -2425,7 +2363,7 @@ fn build_setup_snapshot(
     model_progress_fraction: Option<u8>,
     engine_loaded: bool,
     test_recording: bool,
-    test_transcript: &str,
+    test_message: &str,
     app_path_display: &str,
 ) -> SetupSnapshot {
     let microphone_status_text = match perms.microphone {
@@ -2435,11 +2373,11 @@ fn build_setup_snapshot(
         MicrophoneStatus::Restricted => "Restricted by system policy".into(),
     };
     let accessibility_status_text = if perms.paste_allowed() {
-        "Authorized (Right Option hotkey & auto-paste enabled)".into()
+        "Authorized for shortcuts and paste".into()
     } else if perms.needs_relaunch_for_paste() {
         "Right Option active — relaunch Nemo to enable auto-paste".into()
     } else if adhoc_signed {
-        "Needs refresh — ad-hoc build may have a stale Accessibility toggle".into()
+        "Turn on this copy of Nemo in Accessibility.".into()
     } else {
         "Enable in Privacy & Security → Accessibility".into()
     };
@@ -2461,7 +2399,7 @@ fn build_setup_snapshot(
     let engine_status_text = if engine_loaded {
         format!("Warm — {MODEL_LABEL} resident in Seatbelt sandbox")
     } else {
-        format!("On demand — {MODEL_LABEL} loads automatically in Seatbelt sandbox when recording")
+        "Loads on demand in a local sandbox".into()
     };
     SetupSnapshot {
         microphone_authorized: perms.recording_allowed(),
@@ -2479,7 +2417,10 @@ fn build_setup_snapshot(
         model_status_text,
         engine_status_text,
         test_recording,
-        test_transcript: test_transcript.to_owned(),
+        test_opening: false,
+        test_message: test_message.to_owned(),
+        paste_enabled: false,
+        busy: test_recording,
         app_path_display: app_path_display.to_owned(),
     }
 }
@@ -2510,38 +2451,9 @@ fn build_settings_snapshot(
         idle_unload_secs: settings.idle_unload_secs,
         launch_on_startup: startup::is_enabled(),
         launch_on_startup_available: startup::available(),
-        keep_recent_recordings: settings.keep_recent_recordings,
+        compact_finish_cue: settings.compact_finish_cue,
         status_message: status_message.to_owned(),
     }
-}
-
-fn trigger_cancel(
-    state: &mut DaemonState,
-    audio_worker: Option<&AudioWorker>,
-    engine_handle: &nemo_daemon::engine_worker::EngineWorkerHandle,
-    sound_player: Option<&SoundPlayer>,
-) -> CancelTarget {
-    let target = state.request_cancel();
-    match target {
-        CancelTarget::None => {}
-        CancelTarget::Starting(sid) | CancelTarget::Recording(sid) => {
-            if let Some(sp) = sound_player {
-                sp.cancel_session(sid);
-            }
-            engine_handle.wake_cancel();
-            if let Some(aw) = audio_worker {
-                aw.cancel(sid);
-            }
-        }
-        CancelTarget::Transcribing(sid) => {
-            if let Some(sp) = sound_player {
-                sp.cancel_session(sid);
-            }
-            engine_handle.wake_cancel();
-            engine_handle.send(EngineCmd::CancelSession { session_id: sid });
-        }
-    }
-    target
 }
 
 fn pid_is_alive(pid: u32) -> bool {
@@ -2567,6 +2479,27 @@ fn pause_status_note(state: &DaemonState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_only_credits_exactly_one_observed_insertion() {
+        let start = Instant::now();
+        let later = start + Duration::from_millis(500);
+        let mut test = PendingTest::new(7, "ok".into(), start);
+        assert_eq!(test.observe(Some(""), start), None);
+        assert_eq!(
+            test.observe(Some("ok"), start + Duration::from_millis(33)),
+            None
+        );
+        assert_eq!(test.observe(Some("ok"), later), Some(true));
+        assert_eq!(test.first_match, Some(Duration::from_millis(33)));
+        for observed in [Some("okok"), Some(""), Some("earlier"), None] {
+            let mut test = PendingTest::new(7, "ok".into(), start);
+            assert_eq!(test.observe(Some("ok"), start), None);
+            assert_eq!(test.observe(observed, start), Some(false));
+        }
+        let mut missing = PendingTest::new(9, "ok".into(), start);
+        assert_eq!(missing.observe(Some(""), later), Some(false));
+    }
 
     #[test]
     fn cli_parses_quit_if_idle_and_clean_verbatim_flags() {
@@ -2658,7 +2591,11 @@ mod tests {
             "~/Applications/Nemo.app",
         );
         assert!(adhoc_missing.adhoc_signed);
-        assert!(adhoc_missing.accessibility_status_text.contains("stale"));
+        assert!(
+            adhoc_missing
+                .accessibility_status_text
+                .contains("this copy")
+        );
 
         let stale_post = build_setup_snapshot(
             PermissionsSnapshot {
@@ -2703,11 +2640,7 @@ mod tests {
         );
         assert!(ready.shortcut_and_paste_ready());
         assert!(ready.all_ready());
-        assert!(
-            ready
-                .accessibility_status_text
-                .contains("auto-paste enabled")
-        );
+        assert!(ready.accessibility_status_text.contains("Authorized"));
     }
 
     #[test]
@@ -2844,7 +2777,7 @@ mod tests {
             }
         );
 
-        let toggle_ev = DaemonEvent::Hotkey(HotkeyAction::Toggle);
+        let toggle_ev = DaemonEvent::Hotkey(HotkeyAction::Toggle, Instant::now());
         assert_eq!(classify_daemon_event_impact(&toggle_ev), EventUiImpact::ALL);
 
         let loaded_ev = DaemonEvent::Engine(EngineEvent::Loaded { load_ms: 1200.0 });
@@ -2866,7 +2799,7 @@ mod tests {
             &TaoEvent::NewEvents(StartCause::Poll)
         ));
         assert!(!should_run_loop_timers::<DaemonEvent>(
-            &TaoEvent::UserEvent(DaemonEvent::Hotkey(HotkeyAction::Toggle))
+            &TaoEvent::UserEvent(DaemonEvent::Hotkey(HotkeyAction::Toggle, Instant::now()))
         ));
     }
 }

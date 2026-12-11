@@ -34,9 +34,9 @@ Choose **Settings…** from Nemo’s menu bar icon (or run `~/Applications/Nemo.
 - **Speech engine** — Displays the active built-in engine (**Cohere Transcribe 2 (2B)**) and verification status.
 - **Microphone** — Choose the macOS system default or a specific input device. If a saved microphone disconnects, Nemo falls back to the system default and restores your preference once it reconnects.
 - **Delivery & formatting** — Toggle **Auto-paste into active app** (`paste`, default on), **Remove trailing period** (`remove_trailing_period`, default on), **Show live draft while speaking** (`show_live_draft`, default on), and **Clean transcript** (`clean_transcript`, default on — removes `"uh"`/`"um"` fillers and repeated words without restarting the engine).
-- **Sounds** — Choose **Handy Marimba** (default), **macOS Recording**, **Minimal**, **Chime**, or **Off** (`handy_marimba`, `macos_recording`, `minimal`, `chime`, `off`), and preview cues with **Play start**, **Play stop**, and **Play finish**.
+- **Sounds** — Choose a pack or Off. Preview Start, Stop and finish separately. **Skip the finish sound for quick pastes** (`compact_finish_cue`, default off) skips finish if successful delivery takes at most 120 ms. It preserves the immediate Stop sound.
 - **Idle unload** — Automatically unload the speech model after inactivity (`0` / Off, `60` / 1 min, `300` / 5 min default, or `900` / 15 min).
-- **General** — Toggle **Launch on startup** (via macOS Login Items, available when running `Nemo.app`) and **Keep recent recordings**.
+- **General** — Toggle **Launch on startup** (via macOS Login Items, available when running `Nemo.app`).
 
 To inspect the effective configuration from the terminal:
 
@@ -56,6 +56,7 @@ Settings stored in `~/Library/Application Support/Nemo/settings.json`:
   "idle_unload_secs": 300,
   "preload_model": false,
   "sound_pack": "handy_marimba",
+  "compact_finish_cue": false,
   "keep_recent_recordings": false
 }
 ```
@@ -92,7 +93,7 @@ NEMO="$HOME/Applications/Nemo.app/Contents/MacOS/nemo"
 
 `transcribe` runs an isolated, Seatbelt-confined engine subprocess and shuts it down on completion. Use the running daemon for repeated dictation so recordings reuse the loaded model. By default the daemon discards captured audio after delivery, and the clipboard retains the latest transcript.
 
-To keep personal examples for replay, turn on **Keep recent recordings** in **Settings**. This takes effect immediately for new dictations and persists as `keep_recent_recordings` in `settings.json`.
+The older `keep_recent_recordings` key is retained for compatibility. The daemon has no active recording-history writer. Use only explicitly selected private files with the replay harness. Setup test text stays out of Copy Last Dictation, though the macOS clipboard may retain a copy.
 
 **Prepare Model** in **Setup & Repair** (and `model download`) resumes an interrupted download inside a constrained download sandbox. Only files matching the pinned size and SHA-256 digest in `models/manifest.json` become usable weights. `model verify` checks every pinned digest.
 
@@ -165,11 +166,7 @@ Logs: `~/Library/Application Support/Nemo/daemon.log` and `inference.log`. Trans
 
 ### Trace a slow or canceled dictation
 
-Filter daemon events by `dictation`. Compare `monotonic_ms` within one process. Use `ts` and `process_pid` to separate restarts. These events mark the work as it happens, even if the helper never returns a response.
-
-- Follow `stop`, `audio_finalized`, `inference_started`, `final_submitted`, `transcription`, `worker_completed`, `delivery` and `dictation_idle`. A cold helper also records `model_load_started`, `helper_started` and `model_load`. A preload can start before the dictation.
-- Measure Cancel from `cancel_received` (the first callback or control request Nemo sees) to `cancel_handled` (the event loop starts handling it) and separately to `dictation_idle`. This excludes any OS delay before the callback. During retirement, look for `helper_termination_requested` and `helper_exit` with `confirmed` true.
-- Match `helper_pid` and `session` from `stream_started` or `final_submitted` to Fast events in `inference.log`. Whole-file requests can have a null session. Compare the helper's own monotonic times within that process only. Its `unix_ms` is wall time. A gap from `final_queued` to `final_started` is time waiting for the inference owner. Look for `preview_stop_requested`, `preview_stop_observed` and `preview_exited` to see whether an active preview reached a checkpoint or finished. `final_finished` and `final_failed` describe inference before HTTP delivery.
+Use `uv run --no-project scripts/telemetry-report.py --comparison --by build`. Correlate `session_id` or `dictation` within the same build and process. The [timing events](delivery-latency.md#timing-events) distinguish Start, audio readiness, Stop, dispatch, confirmation, closure and idle. Use the automatic paste group for the dispatch goal.
 
 Standalone transcription uses the `cli/` log directory when using the default data directory or sharing a directory with a running daemon. This keeps CLI loads from rotating the daemon’s active log. Isolated replays with an explicit data directory keep their usual paths.
 

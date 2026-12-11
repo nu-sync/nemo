@@ -36,7 +36,7 @@ REPO_ROOT = SCRIPTS_DIR.parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from frontier_budget import supervise_script
+from frontier_budget import BUDGET_ENV, signal_group, supervise_script
 from speech_corpus import DEFAULT_CORPUS, distribution, load_corpus, sha256, word_errors, words
 
 try:
@@ -51,6 +51,9 @@ LIFETIME_MAX_PHYS_FOOTPRINT_SLOT = 2 + 28
 MEMORY_BUDGET_GIB = 38.0
 LIBRISPEECH_150_EXPECTED_WORDS = 3539
 LIBRISPEECH_LONG_EXPECTED_WORDS = 1582
+# Fixed offsets from the last above-threshold sample. Both arms and both
+# callback sizes use the same boundary, including sub-20 ms remainders.
+PACED_ENDINGS_MS = (0, 50, 17, 33, 7, 41, 23, 2)
 ENERGY_SCALE = {"mJ": 1e-3, "uJ": 1e-6, "nJ": 1e-9, "J": 1.0}
 
 
@@ -62,6 +65,7 @@ class BenchCase:
     utterance_id: str | None = None
     audio_sha256: str = ""
     audio_seconds: float = 0.0
+    ending_offset_ms: int | None = None
 
 
 def wav_duration_seconds(path: Path) -> float:
@@ -315,10 +319,30 @@ def make_quick_suite(folder: Path, *, abrupt_trim_ms: int | None = None) -> list
     return cases
 
 
+def select_workload_clips(clips, band=None, limit=None, clip_ids=()):
+    """Retain manifest order across arms. Fail on typos or a mismatched band."""
+    if band:
+        clips = [c for c in clips if c["suite"] == band]
+    if clip_ids:
+        if limit is not None:
+            raise ValueError("Use either specific clips or a limit")
+        wanted = set(clip_ids)
+        if len(wanted) != len(clip_ids):
+            raise ValueError("Duplicate workload clip")
+        clips = [c for c in clips if c["id"] in wanted]
+        if missing := wanted.difference(c["id"] for c in clips):
+            raise ValueError(f"Unknown workload clips in this band: {sorted(missing)}")
+    if limit:
+        step = max(1, len(clips) // limit)
+        clips = clips[::step][:limit]
+    return clips
+
+
 def make_stop_workload_suite(
     folder: Path,
     *,
     band: str | None = None,
+    clip_ids: tuple[str, ...] = (),
     limit: int | None = None,
     abrupt_trim_ms: int | None = None,
 ) -> list[BenchCase]:
@@ -330,13 +354,7 @@ def make_stop_workload_suite(
     decoded_cache: dict[str, array.array] = {}
     cases = []
 
-    clips = manifest["clips"]
-    if band:
-        clips = [c for c in clips if c["suite"] == band]
-    if limit:
-        step = max(1, len(clips) // limit)
-        clips = clips[::step][:limit]
-
+    clips = select_workload_clips(manifest["clips"], band, limit, clip_ids)
     for clip in clips:
         src_id = clip["fixture"]
         if src_id not in decoded_cache:
@@ -431,13 +449,39 @@ def select_librispeech_150_rows(
     return interleaved
 
 
+def select_paced_librispeech_rows(panel: list[dict]) -> list[dict]:
+    """Take two shorter and two longer examples per split in seeded panel order."""
+    rows = []
+    for lo, hi in ((5.5, 10.0), (10.5, 14.95)):
+        halves = [
+            [row for row in panel if row["split"] == split and lo <= row["seconds"] < hi][:2]
+            for split in ("dev-clean", "dev-other")
+        ]
+        if any(len(half) != 2 for half in halves):
+            raise ValueError("Insufficient balanced LibriSpeech clips for paced panel")
+        for pair in zip(*halves, strict=True):
+            rows.extend(pair)
+    return rows
+
+
+def with_ending_offset(pcm: bytes, offset_ms: int) -> bytes:
+    """Place Stop relative to the same PCM16 threshold used for abrupt replay."""
+    samples = memoryview(pcm).cast("h")
+    end = next((i + 1 for i in reversed(range(len(samples))) if abs(samples[i]) >= 260), None)
+    if end is None:
+        raise ValueError("Paced reference speech contains no above-threshold samples")
+    target = (end + offset_ms * 48) * 2
+    return pcm[:target].ljust(target, b"\0")
+
+
 def make_librispeech_150_suite(
     folder: Path,
     source: Path,
     *,
     limit: int | None = None,
+    paced_panel: bool = False,
 ) -> list[BenchCase]:
-    """Build the exact 150-clip 5-15 s LibriSpeech dev panel from docs/expert-precision.md."""
+    """Build the reference 150-clip panel or its balanced, paced subset."""
     import miniaudio
     import numpy as np
     import pyarrow.parquet as pq
@@ -445,7 +489,6 @@ def make_librispeech_150_suite(
 
     excluded = {uid for row in _long_manifest_rows() for uid in row["ids"]}
     split_records: dict[str, list[dict]] = {}
-    decoded_audio: dict[str, np.ndarray] = {}
 
     for split in ("dev-clean", "dev-other"):
         parquet_path = source / f"{split}.parquet"
@@ -459,12 +502,11 @@ def make_librispeech_150_suite(
         for batch in pf.iter_batches(64, columns=["id", "audio", "text"]):
             for row in batch.to_pylist():
                 uid = row["id"]
-                dec = miniaudio.decode(row["audio"]["bytes"], nchannels=1, sample_rate=16000)
-                samples = np.asarray(dec.samples, dtype=np.float64)
-                dur = len(samples) / 16000.0
+                # Read FLAC headers here. Decoding all 5k+ utterances into
+                # float64 arrays used several GiB even for a small subset.
+                info = miniaudio.flac_get_info(row["audio"]["bytes"])
+                dur = info.num_frames / info.sample_rate
                 recs.append({"id": uid, "seconds": dur, "text": row["text"].strip()})
-                if uid not in excluded and 5.0 <= dur <= 15.0:
-                    decoded_audio[uid] = samples
         split_records[split] = recs
 
     selected = select_librispeech_150_rows(split_records, excluded, per_split=75)
@@ -474,14 +516,36 @@ def make_librispeech_150_suite(
             f"LibriSpeech-150 reference word count mismatch: got {total_words}, "
             f"expected {LIBRISPEECH_150_EXPECTED_WORDS} (docs/expert-precision.md)"
         )
+    if paced_panel:
+        selected = select_paced_librispeech_rows(selected)
     if limit is not None:
         selected = selected[:limit]
 
+    # Keep only selected compressed audio and decode a single clip at a time.
+    selected_audio: dict[str, bytes] = {}
+    for split in split_records:
+        wanted = {rec["id"] for rec in selected if rec["split"] == split}
+        pf = pq.ParquetFile(source / f"{split}.parquet")
+        for batch in pf.iter_batches(64, columns=["id", "audio"]):
+            if not wanted:
+                break
+            for row in batch.to_pylist():
+                if row["id"] in wanted:
+                    selected_audio[row["id"]] = row["audio"]["bytes"]
+                    wanted.remove(row["id"])
+
     cases: list[BenchCase] = []
-    for rec in selected:
+    for index, rec in enumerate(selected):
         uid = rec["id"]
         split = rec["split"]
-        pcm = np.clip(np.rint(resample_poly(decoded_audio[uid], 3, 1)), -32768, 32767).astype("<i2").tobytes()
+        dec = miniaudio.decode(selected_audio.pop(uid), nchannels=1, sample_rate=16000)
+        samples = np.asarray(dec.samples, dtype=np.float64)
+        pcm = np.clip(np.rint(resample_poly(samples, 3, 1)), -32768, 32767).astype("<i2").tobytes()
+        offset = PACED_ENDINGS_MS[index] if paced_panel else None
+        if offset is not None:
+            pcm = with_ending_offset(pcm, offset)
+            if not 5 * 96_000 <= len(pcm) <= 15 * 96_000:
+                raise ValueError(f"{uid}: trimmed reference left the 5–15 s window")
         out_path = folder / f"{split}-{uid}.wav"
         with wave.open(str(out_path), "wb") as w:
             w.setparams((1, 2, 48_000, 0, "NONE", ""))
@@ -494,6 +558,7 @@ def make_librispeech_150_suite(
                 utterance_id=uid,
                 audio_sha256=sha256(out_path),
                 audio_seconds=len(pcm) / (2 * 48_000.0),
+                ending_offset_ms=offset,
             )
         )
     return cases
@@ -650,6 +715,10 @@ def _run_streaming_arm_process(
         meter.read()  # Zero baseline right before spawn.
 
     deadline = time.monotonic() + timeout
+    if BUDGET_ENV in os.environ:
+        # Allow time to kill and reap both replay and its MLX child before
+        # the supervisor retires this Python process at its two-second cutoff.
+        deadline = min(deadline, float(os.environ[BUDGET_ENV]) - 3.0)
     replies: list[dict] = []
     warmup_energy = None
     scored_energy = None
@@ -722,18 +791,14 @@ def _run_streaming_arm_process(
                 scored_wall_s = time.monotonic() - scored_t0
         finally:
             if proc.poll() is None:
+                signal_group(proc.pid, signal.SIGINT)
                 try:
-                    os.killpg(proc.pid, signal.SIGINT)
-                    proc.wait(timeout=3)
-                except (ProcessLookupError, subprocess.TimeoutExpired):
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    try:
-                        proc.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        pass
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    pass
+            # A worker can outlive the CLI after an interrupted read.
+            signal_group(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=0.5)
             watch.stop()
 
     stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace")
@@ -802,6 +867,32 @@ def _format_row_text_fields(
     return fields
 
 
+def replay_profiles(stderr: str) -> dict[int, dict]:
+    """Recover structured diagnostics without copying paths, errors or transcripts."""
+    numeric = (
+        "covered_samples", "uncovered_samples", "active_samples", "trailing_quiet_samples",
+        "draft_tokens", "matched_tokens", "rewound_tokens", "output_tokens",
+        "pending_ms", "encode_ms", "score_ms", "total_engine_ms",
+    )
+    profiles = {}
+    for line in stderr.splitlines():
+        if "cohere_stop_profile" not in line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict) or event.get("event") != "cohere_stop_profile":
+            continue
+        if not isinstance(event.get("session_id"), int):
+            continue
+        profile = {k: event[k] for k in numeric if isinstance(event.get(k), (int, float))}
+        if event.get("preview_at_stop") in ("none", "preempt", "adopt"):
+            profile["preview_at_stop"] = event["preview_at_stop"]
+        profiles[event["session_id"]] = profile
+    return profiles
+
+
 def run_replay_arm(
     arm_label: str,
     replay_bin: Path,
@@ -814,6 +905,10 @@ def run_replay_arm(
     engine_cmd: Path | None = None,
     verbatim: bool = False,
     unpaced: bool = False,
+    capture_frames: int = 480,
+    callback_jitter_ms: int = 0,
+    drafts: bool = False,
+    remove_trailing_period: bool = False,
     privacy_hash_only: bool = False,
     omit_raw_text: bool = False,
     run_tag: str = "candidate",
@@ -826,18 +921,22 @@ def run_replay_arm(
     ]
     if not unpaced:
         cmd.append("--replay-recording")
-    cmd.extend([
-        "--keep-period",
-        "--model-dir",
-        str(model_rev_dir.resolve()),
-    ])
+        if capture_frames != 480:
+            cmd.extend(["--capture-frames", str(capture_frames)])
+        if callback_jitter_ms:
+            cmd.extend(["--callback-jitter-ms", str(callback_jitter_ms)])
+        if drafts:
+            cmd.append("--drafts")
+    if not remove_trailing_period:
+        cmd.append("--keep-period")
+    cmd.extend(["--model-dir", str(model_rev_dir.resolve())])
     if engine_cmd is not None:
         cmd.extend(["--engine-cmd", str(engine_cmd.resolve())])
     if verbatim:
         cmd.append("--verbatim")
     cmd.extend(str(c.path) for c in visits)
 
-    replies, _stderr_text, energy, mem = _run_streaming_arm_process(
+    replies, stderr_text, energy, mem = _run_streaming_arm_process(
         run_tag,
         cmd,
         cwd=None,
@@ -848,8 +947,11 @@ def run_replay_arm(
         privacy_hash_only=privacy_hash_only,
     )
 
+    # Each nemo-replay process allocates sessions starting at 1, including
+    # the warmup and silent files that have no engine diagnostic event.
+    profiles = replay_profiles(stderr_text) if os.getenv("NEMO_COHERE_REPLAY_PROFILE") == "1" else {}
     rows = []
-    for case, rep in zip(visits, replies, strict=True):
+    for session_id, (case, rep) in enumerate(zip(visits, replies, strict=True), start=1):
         if Path(rep["file"]).name != case.path.name:
             raise ValueError(f"{arm_label} clip order mismatch: expected {case.path.name}, got {Path(rep['file']).name}")
         m = rep["metrics"]
@@ -859,9 +961,11 @@ def run_replay_arm(
                 "split": case.split,
                 "utterance_id": case.utterance_id,
                 "audio_sha256": case.audio_sha256,
-                "audio_seconds": round(case.audio_seconds, 4),
+                "audio_seconds": case.audio_seconds,
+                "ending_offset_ms": case.ending_offset_ms,
                 "stop_to_text_ms": rep["stop_to_text_ms"],
                 "rust_finalize_ms": rep["rust_finalize_ms"],
+                "tail_samples_sent": rep.get("tail_samples_sent"),
                 "encode_ms": m["encode_ms"],
                 "ctc_ms": m["ctc_ms"],
                 "score_ms": m["score_ms"],
@@ -872,6 +976,7 @@ def run_replay_arm(
                 "commit_updates": m["commit_updates"],
                 "preview_work_ms": m["preview_work_ms"],
                 "phys_footprint_mb": m["phys_footprint_mb"],
+                **({"stop_profile": profiles[session_id]} if session_id in profiles else {}),
                 **_format_row_text_fields(
                     rep,
                     case.reference,
@@ -956,6 +1061,9 @@ def summarize_arm(
         "arm": label,
         "warmup": warmup,
         "rows": scored,
+        "requests": len(scored),
+        "unique_clips": len({r["clip"] for r in scored}),
+        "over_50_ms": sum(r["stop_to_text_ms"] > 50.0 for r in scored),
         "stop_to_text_ms": times,
         "errors": total_err,
         "reference_words": total_words,
@@ -972,6 +1080,24 @@ def summarize_arm(
     }
     if by_split:
         result["by_split"] = by_split
+    # Keep the reference panel intact, while exposing clips whose duration
+    # actually crossed a boundary after trimming (e.g. 5.23 s -> 4.95 s).
+    if all(r.get("audio_seconds") is not None for r in scored):
+        result["by_duration"] = {}
+        for band, include in (
+            ("under_5s", lambda seconds: seconds < 5),
+            ("5_to_15s", lambda seconds: 5 <= seconds <= 15),
+            ("5_to_under_10s", lambda seconds: 5 <= seconds < 10),
+            ("10_to_15s", lambda seconds: 10 <= seconds <= 15),
+            ("over_15s", lambda seconds: seconds > 15),
+        ):
+            group = [r for r in scored if include(r["audio_seconds"])]
+            if group:
+                result["by_duration"][band] = {
+                    "unique_clips": len({r["clip"] for r in group}),
+                    "stop_to_text_ms": distribution([r["stop_to_text_ms"] for r in group]),
+                    "over_50_ms": sum(r["stop_to_text_ms"] > 50.0 for r in group),
+                }
     if blocks is not None:
         result["blocks"] = blocks
     return result
@@ -984,14 +1110,8 @@ def pool_arm_blocks(label: str, block_arms: list[dict], canonical_clip_order: li
     for b_idx, arm in enumerate(block_arms):
         for r in arm["rows"]:
             pooled_rows.append({**r, "block": b_idx})
-    pooled_rows.sort(
-        key=lambda r: (
-            r["block"] if len(block_arms) > 1 and _is_repeated_clip(pooled_rows) else 0,
-            order_rank.get(r["clip"], 10**9),
-        )
-    )
-    if not _is_repeated_clip(pooled_rows):
-        pooled_rows.sort(key=lambda r: order_rank.get(r["clip"], 10**9))
+    repeated = _is_repeated_clip(pooled_rows)
+    pooled_rows.sort(key=lambda r: (r["block"] if repeated else 0, order_rank[r["clip"]]))
 
     def _sum_opt(key: str) -> float | None:
         vals = [a["energy"][key] for a in block_arms if a.get("energy") and a["energy"].get(key) is not None]
@@ -1291,7 +1411,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--suite",
-        choices=("quick", "stop-workload", "librispeech-150", "librispeech-long", "retained"),
+        choices=("quick", "stop-workload", "librispeech-150", "librispeech-paced", "librispeech-long", "retained"),
         default=None,
         help="Benchmark suite (defaults to 'retained' when --retained is given, else 'quick')",
     )
@@ -1309,6 +1429,8 @@ def main() -> int:
     )
     parser.add_argument("--band", choices=("typical", "short", "long"), default=None)
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--clip-id", action="append", default=[],
+                        help="Replay a specific public stop-workload case by ID. Repeat for a fixed panel.")
     parser.add_argument("--abrupt-ms", type=int, default=None, help="Trim trailing silence to N ms (e.g. 50)")
     parser.add_argument(
         "--order",
@@ -1318,6 +1440,13 @@ def main() -> int:
     )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--verbatim", action="store_true")
+    parser.add_argument("--remove-trailing-period", action="store_true",
+                        help="Exercise Nemo’s default formatting instead of preserving periods for historical parity")
+    parser.add_argument("--drafts", action="store_true", help="Request visible drafts during paced replay")
+    parser.add_argument("--capture-frames", type=int, choices=(480, 512), default=480,
+                        help="Frames per 48 kHz callback (default 480, 512 requires 48 kHz inputs)")
+    parser.add_argument("--callback-jitter-ms", type=int, choices=range(5), default=0,
+                        help="Bound on deterministic callback delay, without changing Stop time")
     parser.add_argument("--unpaced", action="store_true")
     parser.add_argument("--bootstrap-iters", type=int, default=10_000)
     args = parser.parse_args()
@@ -1327,6 +1456,14 @@ def main() -> int:
         parser.error("--suite retained requires --retained DIRECTORY")
     if args.retained is not None and suite != "retained":
         parser.error("--retained cannot be combined with a different --suite")
+    if args.unpaced and (args.callback_jitter_ms or args.capture_frames != 480 or args.drafts or suite == "librispeech-paced"):
+        parser.error("callback options, drafts and librispeech-paced require paced replay")
+    if args.abrupt_ms is not None and (suite not in ("quick", "stop-workload") or args.abrupt_ms < 0):
+        parser.error("--abrupt-ms requires quick or stop-workload and a nonnegative offset")
+    if args.clip_id and (suite != "stop-workload" or args.limit is not None):
+        parser.error("--clip-id requires stop-workload without --limit")
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be positive")
 
     order = args.order or ("abba" if args.baseline_bin is not None else "candidate-only")
     if order != "candidate-only" and args.baseline_bin is None:
@@ -1343,11 +1480,13 @@ def main() -> int:
             warmup = next(c for c in cases if c.path.name.startswith("5s"))
         elif suite == "stop-workload":
             cases = make_stop_workload_suite(
-                tmp_path, band=args.band, limit=args.limit, abrupt_trim_ms=args.abrupt_ms
+                tmp_path, band=args.band, limit=args.limit, clip_ids=tuple(args.clip_id), abrupt_trim_ms=args.abrupt_ms
             )
             warmup = cases[0]
-        elif suite == "librispeech-150":
-            cases = make_librispeech_150_suite(tmp_path, args.librispeech_dir, limit=args.limit)
+        elif suite in ("librispeech-150", "librispeech-paced"):
+            cases = make_librispeech_150_suite(
+                tmp_path, args.librispeech_dir, limit=args.limit, paced_panel=suite == "librispeech-paced"
+            )
             warmup = make_warmup_5s(tmp_path)
         elif suite == "librispeech-long":
             cases = make_librispeech_long_suite(tmp_path, args.librispeech_dir, limit=args.limit)
@@ -1360,7 +1499,16 @@ def main() -> int:
         total_audio_s = sum(c.audio_seconds for c in cases)
         report: dict = {
             "suite": suite,
+            "measurement": "whole_file_to_formatted" if args.unpaced else "stop_to_formatted",
+            "profiled": os.getenv("NEMO_COHERE_REPLAY_PROFILE") == "1",
+            "unpaced": args.unpaced,
+            "clean_transcript": not args.verbatim,
+            "remove_trailing_period": args.remove_trailing_period,
+            "drafts": args.drafts,
+            "capture_frames_at_48khz": None if args.unpaced else args.capture_frames,
+            "callback_jitter_ms": None if args.unpaced else args.callback_jitter_ms,
             "abrupt_ms": args.abrupt_ms,
+            "band": args.band,
             "order": order,
             "clips": len(cases),
             "total_audio_seconds": round(total_audio_s, 3),
@@ -1378,34 +1526,22 @@ def main() -> int:
 
         def run_one(arm_name: str, block_cases: list[BenchCase], tag: str) -> dict:
             t_out = block_timeout(block_cases)
-            if arm_name == "baseline":
-                assert args.baseline_bin is not None
-                return run_replay_arm(
-                    "baseline",
-                    args.baseline_bin,
-                    model_rev_dir,
-                    tmp_path,
-                    warmup,
-                    block_cases,
-                    t_out,
-                    engine_cmd=args.baseline_engine,
-                    verbatim=args.verbatim,
-                    unpaced=args.unpaced,
-                    privacy_hash_only=privacy_hash_only,
-                    omit_raw_text=omit_raw_text,
-                    run_tag=tag,
-                )
+            baseline = arm_name == "baseline"
             return run_replay_arm(
-                "candidate",
-                args.candidate_bin,
+                arm_name,
+                args.baseline_bin if baseline else args.candidate_bin,
                 model_rev_dir,
                 tmp_path,
                 warmup,
                 block_cases,
                 t_out,
-                engine_cmd=args.candidate_engine,
+                engine_cmd=args.baseline_engine if baseline else args.candidate_engine,
                 verbatim=args.verbatim,
                 unpaced=args.unpaced,
+                capture_frames=args.capture_frames,
+                callback_jitter_ms=args.callback_jitter_ms,
+                drafts=args.drafts,
+                remove_trailing_period=args.remove_trailing_period,
                 privacy_hash_only=privacy_hash_only,
                 omit_raw_text=omit_raw_text,
                 run_tag=tag,
@@ -1490,7 +1626,9 @@ def main() -> int:
                     else "err=n/a (hashed-only)"
                 )
                 print(
-                    f"{k}: n={t['n']} | p50={t['p50']:.1f}ms p95={t['p95']:.1f}ms p99={t['p99']:.1f}ms "
+                    f"{k}: {report['measurement']} {arm['unique_clips']} clips, n={t['n']} requests "
+                    f"| p50={t['p50']:.1f}ms p95={t['p95']:.1f}ms p99={t['p99']:.1f}ms "
+                    f"| >50ms={arm['over_50_ms']} "
                     f"| {err_s} | decisions={arm['decisions']}{pw}{ej}{fp}"
                 )
         if "comparison" in report:
@@ -1513,4 +1651,8 @@ def main() -> int:
 
 if __name__ == "__main__":
     supervise_script()
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except subprocess.TimeoutExpired:
+        print("Replay exceeded its time budget", file=sys.stderr)
+        sys.exit(124)

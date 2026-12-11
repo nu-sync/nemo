@@ -6,14 +6,17 @@
 //! Safety invariants:
 //! - Silence / empty / whitespace-only transcripts never touch clipboard or paste.
 //! - Cancellation atomic is checked before clipboard write AND at the last instant
-//!   before `CGEventPost(Cmd+V)` (`NoCanceledPaste`).
+//!   before `CGEventPostToPid(Cmd+V)` (`NoCanceledPaste`).
 //! - Unchecked drafts are never passed to this module.
 //! - Completed non-empty transcripts are retained in memory for `Copy Last Dictation`.
 
+mod destination;
+pub use destination::DeliveryTarget;
+
 use crate::format::format_transcript;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
-use objc2_foundation::NSString;
+use objc2_foundation::{NSArray, NSString};
 use std::{
     sync::{
         Arc, Mutex,
@@ -32,7 +35,7 @@ unsafe extern "C" {
         down: bool,
     ) -> *mut std::ffi::c_void;
     fn CGEventSetFlags(event: *mut std::ffi::c_void, flags: u64);
-    fn CGEventPost(tap: u32, event: *mut std::ffi::c_void);
+    fn CGEventPostToPid(pid: i32, event: *mut std::ffi::c_void);
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -43,11 +46,6 @@ unsafe extern "C" {
 const KEYCODE_ANSI_V: u16 = 9;
 const KEYCODE_RETURN: u16 = 36;
 const CG_EVENT_FLAG_COMMAND: u64 = 1 << 20;
-const CG_HID_EVENT_TAP: u32 = 0;
-/// Short settle pause between `Cmd+V` and synthetic `Return` so the target app
-/// commits the pasted text before receiving Enter.
-const AUTO_SUBMIT_DELAY_MS: u64 = 25;
-
 /// Process-wide cached `CGPreflightPostEventAccess()` trust state so the Stop-to-paste
 /// critical path avoids synchronous `tccd` Mach IPC round-trips (0.3–80 ms) while still
 /// checking `AXIsProcessTrusted()` (~0.5 µs) live on every paste and refreshing on `Prepare`.
@@ -67,7 +65,7 @@ pub fn can_post_events() -> bool {
     unsafe { CGPreflightPostEventAccess() }
 }
 
-/// Best-effort name of the currently frontmost macOS application (for post-dispatch telemetry).
+/// Standalone verification probe only. Never include a destination name in telemetry.
 pub fn frontmost_app_name() -> String {
     objc2::rc::autoreleasepool(|_| {
         objc2_app_kit::NSWorkspace::sharedWorkspace()
@@ -117,6 +115,8 @@ pub enum DeliveryOutcome {
     CopiedOnly,
     /// Copied to clipboard, but macOS Accessibility/event-post trust was missing.
     CopiedAccessibilityMissing,
+    /// A changed or unavailable destination stopped automatic delivery.
+    CopiedTargetChanged,
     /// Copied to clipboard and `Cmd+V` dispatched.
     Pasted,
 }
@@ -129,6 +129,7 @@ impl DeliveryOutcome {
             Self::CanceledBeforePaste => "canceled_before_paste",
             Self::CopiedOnly => "copied_only",
             Self::CopiedAccessibilityMissing => "copied_accessibility_missing",
+            Self::CopiedTargetChanged => "copied_target_changed",
             Self::Pasted => "pasted",
         }
     }
@@ -136,11 +137,17 @@ impl DeliveryOutcome {
     pub fn target_str(self) -> &'static str {
         match self {
             Self::Pasted => "frontmost_app",
-            Self::CopiedOnly | Self::CopiedAccessibilityMissing => "clipboard",
+            Self::CopiedOnly | Self::CopiedAccessibilityMissing | Self::CopiedTargetChanged => {
+                "clipboard"
+            }
             Self::Empty | Self::CanceledBeforeCopy | Self::CanceledBeforePaste => "none",
         }
     }
 }
+
+/// The macOS sink supplies its pasteboard generation so we can detect a
+/// concurrent writer without reading clipboard contents.
+pub struct ClipboardWrite(Option<isize>);
 
 /// Abstraction over macOS pasteboard + `CGEventPost` so `--dry-run-delivery` and
 /// integration tests can exercise the exact delivery path without touching the real
@@ -152,19 +159,37 @@ pub trait DeliverySink: Send + Sync {
     /// Optional off-critical-path refresh of OS paste authorization (called at dictation Start).
     fn refresh_paste_trust(&self) {}
     fn copy_to_clipboard(&self, text: &str) -> Result<()>;
+    fn write_for_delivery(&self, text: &str) -> Result<ClipboardWrite> {
+        self.copy_to_clipboard(text)?;
+        Ok(ClipboardWrite(None))
+    }
     fn can_paste(&self) -> bool;
     /// Post `Cmd+V` only if `!canceled.load(Ordering::Acquire)` right before commit.
     /// Returns `Ok(true)` if dispatched, `Ok(false)` if vetoed by `canceled`.
     fn post_paste(&self, canceled: &AtomicBool) -> Result<bool>;
-    /// Post plain `Return` after paste for per-dictation auto-submit,
-    /// unless `canceled` flips true before commit.
+    /// Simulated submission only. The real sink has no unguarded Return path.
     fn post_submit(&self, _canceled: &AtomicBool) -> Result<bool> {
         Ok(false)
     }
 }
 
-/// Real macOS delivery sink writing `NSPasteboard` and posting `CGEventPost(Cmd+V)`.
+/// Real macOS delivery sink writing `NSPasteboard` and posting `CGEventPostToPid(Cmd+V)`.
 pub struct MacOsDeliverySink;
+
+fn write_string(pasteboard: &NSPasteboard, text: &NSString) -> Result<ClipboardWrite> {
+    // Claim this type explicitly so the returned generation belongs to this
+    // write even if another process replaces the clipboard before we can query
+    // changeCount. Never read the user's clipboard.
+    let kind = unsafe { NSPasteboardTypeString };
+    let types = NSArray::from_slice(&[kind]);
+    // SAFETY: nil owner is valid when we provide the data immediately.
+    let generation = unsafe { pasteboard.declareTypes_owner(&types, None) };
+    ensure!(
+        pasteboard.setString_forType(text, kind),
+        "NSPasteboard setString_forType failed"
+    );
+    Ok(ClipboardWrite(Some(generation)))
+}
 
 impl DeliverySink for MacOsDeliverySink {
     fn warm(&self) {
@@ -175,9 +200,7 @@ impl DeliverySink for MacOsDeliverySink {
             // 2. Warm AppKit's pasteboard writer + UTType cache on an isolated throwaway
             //    private pasteboard so Dictation #1 avoids the ~1.5 ms first-write cold penalty.
             let scratch = NSPasteboard::pasteboardWithUniqueName();
-            scratch.clearContents();
-            let empty = NSString::from_str("");
-            let _ = scratch.setString_forType(&empty, unsafe { NSPasteboardTypeString });
+            let _ = write_string(&scratch, &NSString::from_str(""));
             unsafe {
                 let _: () = objc2::msg_send![&*scratch, releaseGlobally];
             }
@@ -213,15 +236,15 @@ impl DeliverySink for MacOsDeliverySink {
     }
 
     fn copy_to_clipboard(&self, text: &str) -> Result<()> {
+        self.write_for_delivery(text).map(|_| ())
+    }
+
+    fn write_for_delivery(&self, text: &str) -> Result<ClipboardWrite> {
         objc2::rc::autoreleasepool(|_| {
-            let ns_text = NSString::from_str(text);
-            let pb = NSPasteboard::generalPasteboard();
-            pb.clearContents();
-            ensure!(
-                pb.setString_forType(&ns_text, unsafe { NSPasteboardTypeString }),
-                "NSPasteboard setString_forType failed"
-            );
-            Ok(())
+            write_string(
+                &NSPasteboard::generalPasteboard(),
+                &NSString::from_str(text),
+            )
         })
     }
 
@@ -245,71 +268,48 @@ impl DeliverySink for MacOsDeliverySink {
     }
 
     fn post_paste(&self, canceled: &AtomicBool) -> Result<bool> {
-        unsafe {
-            let down = CGEventCreateKeyboardEvent(std::ptr::null(), KEYCODE_ANSI_V, true);
-            let up = CGEventCreateKeyboardEvent(std::ptr::null(), KEYCODE_ANSI_V, false);
-            if down.is_null() || up.is_null() {
-                if !down.is_null() {
-                    CFRelease(down);
-                }
-                if !up.is_null() {
-                    CFRelease(up);
-                }
-                bail!("macOS could not create Cmd+V CGEvent");
-            }
-            CGEventSetFlags(down, CG_EVENT_FLAG_COMMAND);
-            CGEventSetFlags(up, CG_EVENT_FLAG_COMMAND);
-
-            // Last-instant cancel check right before commit; once committed, always
-            // post the matching key-up event.
-            let commit = !canceled.load(Ordering::Acquire);
-            if commit {
-                CGEventPost(CG_HID_EVENT_TAP, down);
-                CGEventPost(CG_HID_EVENT_TAP, up);
-            }
-            CFRelease(down);
-            CFRelease(up);
-            Ok(commit)
-        }
+        // Standalone immediate paste for the isolated verification probe.
+        // The dictation path always uses the target bound at Stop.
+        let Some(pid) = destination::frontmost_pid() else {
+            return Ok(false);
+        };
+        post_key_pair(pid, KEYCODE_ANSI_V, CG_EVENT_FLAG_COMMAND, canceled, || {
+            destination::frontmost_pid() == Some(pid)
+        })
     }
+}
 
-    fn post_submit(&self, canceled: &AtomicBool) -> Result<bool> {
-        // Wait briefly in small steps so `Cmd+V` lands before `Return` while still
-        // allowing `Escape` to abort submission cleanly.
-        let step = std::time::Duration::from_millis(5);
-        let steps = AUTO_SUBMIT_DELAY_MS / 5;
-        for _ in 0..steps {
-            if canceled.load(Ordering::Acquire) {
-                return Ok(false);
+fn post_key_pair(
+    pid: i32,
+    key: u16,
+    flags: u64,
+    canceled: &AtomicBool,
+    still_valid: impl FnOnce() -> bool,
+) -> Result<bool> {
+    // SAFETY: the two +1 CGEvent objects are released on every path. Targeting
+    // the PID also prevents the key-up leaking to another app during a switch.
+    unsafe {
+        let down = CGEventCreateKeyboardEvent(std::ptr::null(), key, true);
+        let up = CGEventCreateKeyboardEvent(std::ptr::null(), key, false);
+        if down.is_null() || up.is_null() {
+            if !down.is_null() {
+                CFRelease(down);
             }
-            std::thread::sleep(step);
+            if !up.is_null() {
+                CFRelease(up);
+            }
+            bail!("macOS could not create a keyboard event");
         }
-        unsafe {
-            let down = CGEventCreateKeyboardEvent(std::ptr::null(), KEYCODE_RETURN, true);
-            let up = CGEventCreateKeyboardEvent(std::ptr::null(), KEYCODE_RETURN, false);
-            if down.is_null() || up.is_null() {
-                if !down.is_null() {
-                    CFRelease(down);
-                }
-                if !up.is_null() {
-                    CFRelease(up);
-                }
-                bail!("macOS could not create Return CGEvent");
-            }
-            // Explicitly clear modifier flags so Return is delivered cleanly even if
-            // the user's finger is still lifting off Right Command/Option.
-            CGEventSetFlags(down, 0);
-            CGEventSetFlags(up, 0);
-
-            let commit = !canceled.load(Ordering::Acquire);
-            if commit {
-                CGEventPost(CG_HID_EVENT_TAP, down);
-                CGEventPost(CG_HID_EVENT_TAP, up);
-            }
-            CFRelease(down);
-            CFRelease(up);
-            Ok(commit)
+        CGEventSetFlags(down, flags);
+        CGEventSetFlags(up, flags);
+        let commit = still_valid() && !canceled.load(Ordering::Acquire);
+        if commit {
+            CGEventPostToPid(pid, down);
+            CGEventPostToPid(pid, up);
         }
+        CFRelease(down);
+        CFRelease(up);
+        Ok(commit)
     }
 }
 
@@ -387,16 +387,90 @@ impl DeliverySink for DryRunDeliverySink {
     }
 }
 
-/// Per-stage timing breakdown for clipboard copy vs synthetic paste dispatch.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmitOutcome {
+    Submitted,
+    Canceled,
+    Changed,
+    Unconfirmed,
+    TimedOut,
+    Failed,
+}
+
+impl SubmitOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Submitted => "submitted",
+            Self::Canceled => "canceled",
+            Self::Changed => "changed",
+            Self::Unconfirmed => "unconfirmed",
+            Self::TimedOut => "timed_out",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+enum PendingSubmit {
+    Simulated,
+    Real(destination::Confirmation, Instant),
+}
+
+/// Per-stage timings end at paste dispatch. A pending submission is single-use
+/// and may hold private text, so never include it in debug output or telemetry.
 pub struct DeliveryReport {
     pub outcome: DeliveryOutcome,
     pub clipboard_ms: f64,
     pub paste_ms: f64,
+    pub(crate) formatted_at: Instant,
+    pub(crate) completed_at: Instant,
+    pending: Option<PendingSubmit>,
 }
 
-/// Format and deliver a finalized transcript directly from the worker thread, returning
-/// both the outcome and separated clipboard vs `CGEventPost` timings.
+impl std::fmt::Debug for DeliveryReport {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("DeliveryReport")
+            .field("outcome", &self.outcome)
+            .field("clipboard_ms", &self.clipboard_ms)
+            .field("paste_ms", &self.paste_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DeliveryReport {
+    fn new(outcome: DeliveryOutcome) -> Self {
+        Self {
+            outcome,
+            clipboard_ms: 0.0,
+            paste_ms: 0.0,
+            formatted_at: Instant::now(),
+            completed_at: Instant::now(),
+            pending: None,
+        }
+    }
+
+    /// Call on the worker only, after capturing the Stop-to-dispatch clock.
+    pub fn submit_if_confirmed(
+        &mut self,
+        sink: &dyn DeliverySink,
+        canceled: &AtomicBool,
+    ) -> SubmitOutcome {
+        match self.pending.take() {
+            Some(PendingSubmit::Real(confirmation, posted_at)) => {
+                confirmation.submit(canceled, posted_at)
+            }
+            Some(PendingSubmit::Simulated) => match sink.post_submit(canceled) {
+                Ok(true) => SubmitOutcome::Submitted,
+                Ok(false) if canceled.load(Ordering::Acquire) => SubmitOutcome::Canceled,
+                Ok(false) => SubmitOutcome::Unconfirmed,
+                Err(_) => SubmitOutcome::Failed,
+            },
+            None => SubmitOutcome::Unconfirmed,
+        }
+    }
+}
+
+/// Immediate delivery for callers without a Stop event, including the standalone
+/// verification probe. Daemon dictations must use `deliver_transcript_to`.
 pub fn deliver_transcript_timed(
     raw_text: &str,
     remove_trailing_period: bool,
@@ -405,71 +479,113 @@ pub fn deliver_transcript_timed(
     sink: &dyn DeliverySink,
     last_dictation: &LastDictation,
 ) -> Result<DeliveryReport> {
-    let trimmed = raw_text.trim();
-    let formatted = format_transcript(trimmed, remove_trailing_period);
+    deliver(
+        raw_text,
+        remove_trailing_period,
+        paste,
+        canceled,
+        sink,
+        last_dictation,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn deliver_transcript_to(
+    raw_text: &str,
+    remove_trailing_period: bool,
+    paste: bool,
+    canceled: &AtomicBool,
+    sink: &dyn DeliverySink,
+    last_dictation: &LastDictation,
+    target: &DeliveryTarget,
+    auto_submit: bool,
+) -> Result<DeliveryReport> {
+    deliver(
+        raw_text,
+        remove_trailing_period,
+        paste,
+        canceled,
+        sink,
+        last_dictation,
+        Some((target, auto_submit)),
+    )
+}
+
+fn deliver(
+    raw_text: &str,
+    remove_trailing_period: bool,
+    paste: bool,
+    canceled: &AtomicBool,
+    sink: &dyn DeliverySink,
+    last_dictation: &LastDictation,
+    intent: Option<(&DeliveryTarget, bool)>,
+) -> Result<DeliveryReport> {
+    let formatted = format_transcript(raw_text.trim(), remove_trailing_period);
     if formatted.trim().is_empty() {
-        return Ok(DeliveryReport {
-            outcome: DeliveryOutcome::Empty,
-            clipboard_ms: 0.0,
-            paste_ms: 0.0,
-        });
+        return Ok(DeliveryReport::new(DeliveryOutcome::Empty));
+    }
+    if canceled.load(Ordering::Acquire) || intent.is_some_and(|(target, _)| !target.valid()) {
+        return Ok(DeliveryReport::new(DeliveryOutcome::CanceledBeforeCopy));
     }
 
-    if canceled.load(Ordering::Acquire) {
-        return Ok(DeliveryReport {
-            outcome: DeliveryOutcome::CanceledBeforeCopy,
-            clipboard_ms: 0.0,
-            paste_ms: 0.0,
-        });
-    }
-
-    let copy_started = Instant::now();
-    sink.copy_to_clipboard(formatted)?;
-    let clipboard_ms = copy_started.elapsed().as_secs_f64() * 1000.0;
-
-    if !paste {
-        last_dictation.set(formatted);
-        return Ok(DeliveryReport {
-            outcome: DeliveryOutcome::CopiedOnly,
-            clipboard_ms,
-            paste_ms: 0.0,
-        });
-    }
-    if canceled.load(Ordering::Acquire) {
-        last_dictation.set(formatted);
-        return Ok(DeliveryReport {
-            outcome: DeliveryOutcome::CanceledBeforePaste,
-            clipboard_ms,
-            paste_ms: 0.0,
-        });
-    }
-    let paste_started = Instant::now();
-    if !sink.can_paste() {
-        let paste_ms = paste_started.elapsed().as_secs_f64() * 1000.0;
-        last_dictation.set(formatted);
-        return Ok(DeliveryReport {
-            outcome: DeliveryOutcome::CopiedAccessibilityMissing,
-            clipboard_ms,
-            paste_ms,
-        });
-    }
-
-    // Dispatch `Cmd+V` BEFORE updating `last_dictation` so neither `String` allocation
-    // nor `Mutex` acquisition sits between clipboard copy and `CGEventPost`, while still
-    // recording `last_dictation` even if `post_paste` returns an error (dictation-spec.md).
-    let paste_res = sink.post_paste(canceled);
-    let paste_ms = paste_started.elapsed().as_secs_f64() * 1000.0;
-    last_dictation.set(formatted);
-    let posted = paste_res?;
-    Ok(DeliveryReport {
-        outcome: if posted {
-            DeliveryOutcome::Pasted
+    let mut report = DeliveryReport::new(DeliveryOutcome::CopiedOnly);
+    let copy_started = report.formatted_at;
+    let receipt = match sink.write_for_delivery(formatted) {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            last_dictation.set(formatted);
+            return Err(error).context("Couldn’t copy. Try Copy Last Dictation.");
+        }
+    };
+    report.clipboard_ms = copy_started.elapsed().as_secs_f64() * 1000.0;
+    // Store recovery after dispatch so its allocation and lock stay off the
+    // hot path. Do this even if the OS refuses to construct the event.
+    let result = if !paste {
+        Ok(DeliveryOutcome::CopiedOnly)
+    } else if canceled.load(Ordering::Acquire) {
+        Ok(DeliveryOutcome::CanceledBeforePaste)
+    } else {
+        let paste_started = Instant::now();
+        let result = if !sink.can_paste() {
+            Ok(DeliveryOutcome::CopiedAccessibilityMissing)
+        } else if intent.is_some_and(|(target, _)| !target.valid()) {
+            Ok(DeliveryOutcome::CopiedTargetChanged)
+        } else if let ClipboardWrite(Some(generation)) = receipt {
+            let immediate;
+            let (target, submit) = match intent {
+                Some(intent) => intent,
+                None => {
+                    immediate = DeliveryTarget::capture();
+                    (&immediate, false)
+                }
+            };
+            target
+                .paste(canceled, formatted, submit, generation)
+                .map(|(outcome, confirmation)| {
+                    report.pending =
+                        confirmation.map(|guard| PendingSubmit::Real(guard, Instant::now()));
+                    outcome
+                })
         } else {
-            DeliveryOutcome::CanceledBeforePaste
-        },
-        clipboard_ms,
-        paste_ms,
-    })
+            sink.post_paste(canceled).map(|posted| {
+                if posted {
+                    if intent.is_some_and(|(target, submit)| submit && !target.is_setup()) {
+                        report.pending = Some(PendingSubmit::Simulated);
+                    }
+                    DeliveryOutcome::Pasted
+                } else {
+                    DeliveryOutcome::CanceledBeforePaste
+                }
+            })
+        };
+        report.paste_ms = paste_started.elapsed().as_secs_f64() * 1000.0;
+        result
+    };
+    report.completed_at = Instant::now();
+    last_dictation.set(formatted);
+    report.outcome = result?;
+    Ok(report)
 }
 
 /// Format and deliver a finalized transcript directly from the worker thread.
@@ -697,6 +813,95 @@ mod tests {
         assert!(err.to_string().contains("synthetic CGEventPost failure"));
         assert_eq!(last.get().as_deref(), Some("Third phrase"));
         assert!(last.is_available());
+    }
+
+    #[test]
+    fn copy_error_retains_latest_formatted_result_for_manual_recovery() {
+        struct BrokenClipboard;
+        impl DeliverySink for BrokenClipboard {
+            fn copy_to_clipboard(&self, _: &str) -> Result<()> {
+                bail!("unavailable")
+            }
+            fn can_paste(&self) -> bool {
+                panic!("copy failed")
+            }
+            fn post_paste(&self, _: &AtomicBool) -> Result<bool> {
+                panic!("copy failed")
+            }
+        }
+        let last = LastDictation::default();
+        last.set("earlier");
+        let canceled = AtomicBool::new(false);
+        let err = deliver_transcript(" latest. ", true, true, &canceled, &BrokenClipboard, &last)
+            .unwrap_err();
+        assert!(err.to_string().contains("Copy Last Dictation"));
+        assert!(!err.to_string().contains("latest"));
+        let sink = DryRunDeliverySink::new(true);
+        assert!(copy_last_dictation(&last, &sink).unwrap());
+        assert_eq!(sink.copied(), ["latest"]);
+        assert!(sink.pasted().is_empty());
+    }
+
+    #[test]
+    fn setup_uses_its_own_recovery_and_can_never_submit_or_paste_after_focus_loss() {
+        let sink = DryRunDeliverySink::new(true);
+        let canceled = AtomicBool::new(false);
+        let focused = Arc::new(AtomicBool::new(true));
+        let target = DeliveryTarget::setup(Arc::clone(&focused));
+        let expected = LastDictation::default();
+        for (focus, outcome) in [
+            (true, DeliveryOutcome::Pasted),
+            (false, DeliveryOutcome::CanceledBeforeCopy),
+        ] {
+            focused.store(focus, Ordering::Release);
+            let mut report = deliver_transcript_to(
+                "Test.", true, true, &canceled, &sink, &expected, &target, true,
+            )
+            .unwrap();
+            assert_eq!(report.outcome, outcome);
+            assert_eq!(
+                report.submit_if_confirmed(&sink, &canceled),
+                SubmitOutcome::Unconfirmed
+            );
+        }
+        assert_eq!(expected.get().as_deref(), Some("Test"));
+        assert_eq!(sink.copied(), ["Test"]);
+        assert_eq!(sink.pasted(), ["Test"]);
+        assert!(sink.submitted().is_empty());
+    }
+
+    #[test]
+    fn submit_is_opt_in_and_single_use_after_paste_only() {
+        let sink = DryRunDeliverySink::new(true);
+        let last = LastDictation::default();
+        let target = DeliveryTarget::default();
+        for (paste, submit, cancel, outcome) in [
+            (false, true, false, SubmitOutcome::Unconfirmed),
+            (true, false, false, SubmitOutcome::Unconfirmed),
+            (true, true, true, SubmitOutcome::Canceled),
+            (true, true, false, SubmitOutcome::Submitted),
+        ] {
+            let canceled = AtomicBool::new(false);
+            let mut report = deliver_transcript_to(
+                "Send this.",
+                true,
+                paste,
+                &canceled,
+                &sink,
+                &last,
+                &target,
+                submit,
+            )
+            .unwrap();
+            canceled.store(cancel, Ordering::Release);
+            assert_eq!(report.submit_if_confirmed(&sink, &canceled), outcome);
+            assert_eq!(
+                report.submit_if_confirmed(&sink, &canceled),
+                SubmitOutcome::Unconfirmed
+            );
+            assert!(!format!("{report:?}").contains("Send this"));
+        }
+        assert_eq!(sink.submitted(), ["Send this"]);
     }
 
     #[test]

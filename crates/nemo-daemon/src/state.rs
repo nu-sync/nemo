@@ -12,7 +12,10 @@
 //! - `NoPrematureIdle`: canceling an in-flight session enters `Canceling` until BOTH
 //!   the audio worker confirms stream closure and the engine worker confirms drain/reap.
 
-use crate::control::CompletedResult;
+use crate::{
+    control::CompletedResult,
+    session::{Origin, Session},
+};
 use std::{
     sync::{
         Arc,
@@ -28,16 +31,20 @@ use std::{
 /// when transitioning out of `Phase::Idle`.
 #[derive(Debug)]
 pub struct RecordingPermit {
-    session_id: u32,
+    context: Arc<Session>,
 }
 
 impl RecordingPermit {
-    fn mint(session_id: u32) -> Self {
-        Self { session_id }
+    fn mint(context: Arc<Session>) -> Self {
+        Self { context }
+    }
+
+    pub fn context(&self) -> &Arc<Session> {
+        &self.context
     }
 
     pub fn session_id(&self) -> u32 {
-        self.session_id
+        self.context.id
     }
 
     /// Retire this capability token after ensuring no live OS microphone stream
@@ -45,7 +52,7 @@ impl RecordingPermit {
     /// return to `Phase::Idle`.
     pub fn revoke(self) -> StreamClosedReceipt {
         StreamClosedReceipt {
-            session_id: self.session_id,
+            session_id: self.context.id,
         }
     }
 }
@@ -312,11 +319,11 @@ impl DaemonState {
         !matches!(self.phase, Phase::Idle)
     }
 
-    /// True while Escape cancellation should be monitored (`Recording` or `Transcribing`).
+    /// Escape also cancels a pending microphone open.
     pub fn cancel_hotkey_active(&self) -> bool {
         matches!(
             self.phase,
-            Phase::Recording { .. } | Phase::Transcribing { .. }
+            Phase::Starting { .. } | Phase::Recording { .. } | Phase::Transcribing { .. }
         )
     }
 
@@ -329,8 +336,18 @@ impl DaemonState {
 
     /// Attempt to start a new dictation session. Returns `None` if already busy.
     ///
-    /// This is the sole minting site for [`RecordingPermit`].
     pub fn begin_start(&mut self) -> Option<(SessionHandle, RecordingPermit)> {
+        self.begin_session(Origin::Control, Instant::now(), true, true)
+    }
+
+    /// Sole minting site. Tests default to a simulated destination.
+    pub fn begin_session(
+        &mut self,
+        origin: Origin,
+        requested: Instant,
+        dry_run: bool,
+        paste: bool,
+    ) -> Option<(SessionHandle, RecordingPermit)> {
         if !matches!(self.phase, Phase::Idle) {
             return None;
         }
@@ -342,12 +359,20 @@ impl DaemonState {
             canceled: Arc::clone(&canceled),
             stop_queued: false,
         };
+        let context = Arc::new(Session::new(
+            session_id,
+            Arc::clone(&canceled),
+            origin,
+            requested,
+            dry_run,
+            paste,
+        ));
         Some((
             SessionHandle {
                 session_id,
                 canceled,
             },
-            RecordingPermit::mint(session_id),
+            RecordingPermit::mint(context),
         ))
     }
 
@@ -661,7 +686,7 @@ impl DaemonState {
                 session_id: cur,
                 awaiting_audio,
                 awaiting_engine,
-            } if *cur == session_id => {
+            } if *cur == session_id && *awaiting_engine => {
                 *awaiting_engine = false;
                 if !*awaiting_audio {
                     self.phase = Phase::Idle;

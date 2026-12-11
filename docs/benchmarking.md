@@ -7,7 +7,8 @@ you want to improve.
 | Question | Where to start |
 | --- | --- |
 | How long do people actually wait? | [Live telemetry](#observe-real-usage-separately) measures Stop to paste dispatch. [Installed verification](verification.md) checks visible insertion when authorized. |
-| Did a Nemo Fast change help? | Compare isolated packaged builds with [paced replay](nemo-fast.md#measure-the-right-interval). Replay ends at formatted text. The [projection comparison](nemo-fast.md#reproduce-the-projection-comparison) illustrates a larger workload with energy, memory and transcript checks. |
+| Did a Cohere streaming change help? | Use [paired local replay](#paired-local-replay) and check the [December evaluation](instant-dictation-results.md). |
+| Did a historical Nemo Fast change help? | Compare isolated packaged builds with [paced replay](nemo-fast.md#measure-the-right-interval). Replay ends at formatted text. The [projection comparison](nemo-fast.md#reproduce-the-projection-comparison) illustrates a larger workload with energy, memory and transcript checks. |
 | Did the older MLX Audio helper improve? | The [Stop benchmark](#hill-climb-the-request-after-stop) targets that helper. |
 | Did a Rust/Metal change qualify? | Follow the [native controls and qualification criteria](performance.md#rustmetal-performance-frontier). |
 | How does a whole-file request behave? | The [corpus harness](../.agents/skills/benchmark-nemo/SKILL.md) measures HTTP latency on synthetic speech from 1 to 300 seconds with pinned audio and reference text. |
@@ -15,6 +16,53 @@ you want to improve.
 For the **50 ms** target report live p50, p95 and p99 and the sample size for
 5–15 second recordings. Keep failures, cancellations and clipboard-only results
 separate. If a build cannot distinguish delivery modes, label the uncertainty.
+
+## Paired local replay
+
+Use two isolated engines, the same release replay binary, pinned local model and
+the same closing audio sample. The Stop workloads contain 24 normal and 24
+abrupt clips. Unpaced LibriSpeech-150 covers word quality. The separate paced
+human panel balances clean and other speech, shorter and longer clips, with
+eight fixed endings at 0, 50, 17, 33, 7, 41, 23 and 2 ms after the last PCM16
+sample of magnitude at least 260. Each callback schedule receives identical
+PCM. A threshold crossing is a reproducible cut point, not a hand annotation.
+
+```sh
+export NEMO_PYTHON="$(uv python find --offline --script engine/nemo-engine.py)"
+out="$(mktemp -d)"
+export NEMO_DATA_DIR="$out/data" NEMO_APP_PATH="$out/Nemo.app"
+mbx build --release --locked -p nemo-replay
+runner="$PWD/target/release/nemo-replay"
+mkdir "$out/control"
+git archive a4e7f68 engine | tar -xC "$out/control"
+guard=.agents/skills/continuous-hill-climbing/scripts/while_idle.py
+uv run --no-project "$guard" --pause-live checkpoint --reason qualification --seconds 1800 -- \
+  uv run --no-project scripts/qualify-candidate.py --mode full --allow-battery \
+  --control-bin "$runner" --candidate-bin "$runner" --candidate-dir "$PWD" \
+  --control-engine "$out/control/engine/run-engine.sh" --candidate-engine "$PWD/engine/run-engine.sh" \
+  --target-metric abrupt_p95 --output "$out/results.json" --markdown-out "$out/results.md"
+```
+
+The guard waits for an idle pause lease and releases it after the run. Use
+`--drafts --remove-trailing-period` for user-default visibility and formatting.
+Historical comparisons keep periods and hide drafts. The paced human panel
+runs at 480 and 512 frames per callback with deterministic jitter up to 2 ms.
+Use `scripts/benchmark-replay.py --suite librispeech-paced --capture-frames 512 --callback-jitter-ms 2`
+to isolate that schedule with the same paired bin and engine arguments.
+To target a measured outlier, pass `--suite stop-workload --clip-id typical-21-river-restoration`.
+Repeat `--clip-id` for a panel. The harness retains manifest order and checks
+each ID. Subsets cannot establish a full qualification result.
+
+For a CPU-only comparison of preview scheduling, run
+`"$NEMO_PYTHON" -B scripts/benchmark-preview-schedule.py --control-engine "$out/control/engine"`.
+The synthetic 12-second signal uses an immediately available preview worker.
+The test compares exact scheduled sample offsets before reporting costs.
+
+For diagnosis only, set `NEMO_COHERE_REPLAY_PROFILE=1` to record coverage,
+trailing quiet samples, preview state and verified or rewound tokens in replay
+rows. Turn it off for qualification. Record over-budget counts and p50, p95
+and p99 for each paced panel. Report energy, peak physical memory and every
+raw or formatted change. Keep the field dispatch check separate.
 
 ## Experiment cycle time for Rust/Metal
 

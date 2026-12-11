@@ -46,6 +46,8 @@ struct TranscribeArgs {
     /// Replay 48 kHz mono PCM16 WAVs at real-time speaking pace and measure Stop-to-text.
     #[arg(long)]
     replay_recording: bool,
+    #[command(flatten)]
+    pacing: replay::Pacing,
     /// Preserve trailing period instead of Nemo's default removal.
     #[arg(long)]
     keep_period: bool,
@@ -186,6 +188,9 @@ fn main() -> Result<()> {
 
 fn run_transcribe(args: TranscribeArgs, force_replay: bool) -> Result<()> {
     let replay_recording = force_replay || args.replay_recording;
+    if !replay_recording && !args.pacing.is_default() {
+        bail!("callback timing options require replay or --replay-recording");
+    }
     let clean_mode = !args.verbatim;
     let model_dir = resolve_model_dir(args.model_dir)?;
     check_model_dir(&model_dir)?;
@@ -219,7 +224,14 @@ fn run_transcribe(args: TranscribeArgs, force_replay: bool) -> Result<()> {
     let remove_period = !args.keep_period;
     for file in &args.files {
         let report = if replay_recording {
-            replay::transcribe_replay(file, &mut engine, remove_period, args.drafts, clean_mode)?
+            replay::transcribe_replay(
+                file,
+                &mut engine,
+                remove_period,
+                args.drafts,
+                clean_mode,
+                args.pacing,
+            )?
         } else {
             replay::transcribe_whole_file(file, &mut engine, remove_period, clean_mode)?
         };
@@ -307,5 +319,24 @@ mod tests {
         let cohere = embedded_profile().unwrap();
         assert_eq!(cohere.repository, "CohereLabs/cohere-transcribe-2.0");
         assert_eq!(cohere.revision, "48365bd792a8542f8a833ee468c261106a9dc80d");
+    }
+
+    #[test]
+    fn cli_bounds_callback_schedules() {
+        let parse = |frames: &str, jitter: &str| {
+            Cli::try_parse_from([
+                "nemo-replay",
+                "replay",
+                "--capture-frames",
+                frames,
+                "--callback-jitter-ms",
+                jitter,
+                "clip.wav",
+            ])
+        };
+        assert!(parse("480", "0").is_ok());
+        assert!(parse("512", "4").is_ok());
+        assert!(parse("511", "2").is_err());
+        assert!(parse("512", "5").is_err());
     }
 }

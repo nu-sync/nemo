@@ -286,7 +286,7 @@ impl Drop for WakePipe {
 
 /// Single-instance owner-only Unix domain socket server for daemon control commands.
 pub struct ControlServer {
-    _lock: File,
+    lock: File,
     socket_path: PathBuf,
     shutting_down: Arc<AtomicBool>,
     wake: Arc<WakePipe>,
@@ -342,7 +342,7 @@ impl ControlServer {
             .context("spawn nemo-control-server thread")?;
 
         Ok(Self {
-            _lock: lock,
+            lock,
             socket_path: sock_path,
             shutting_down,
             wake,
@@ -362,8 +362,12 @@ impl Drop for ControlServer {
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
-        // Remove the socket while `_lock` is still held so a successor instance cannot race.
+        // Remove the socket while `lock` is still held so a successor instance cannot race.
         let _ = fs::remove_file(&self.socket_path);
+        // A concurrent fork can briefly retain a duplicate until exec closes
+        // it. Release the advisory lock here so a relaunch can bind at once.
+        // SAFETY: this server still owns the locked file descriptor.
+        unsafe { libc::flock(self.lock.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 
@@ -674,7 +678,8 @@ mod tests {
         assert_eq!(send(tmp.path(), "quit --if-idle").unwrap(), "accepted");
         assert_eq!(send(tmp.path(), "nonsense").unwrap(), "unknown command");
 
-        // Drop stops accept thread cleanly and removes control.sock, releasing the lock.
+        // Model a concurrent spawn holding an inherited descriptor through shutdown.
+        let inherited = server.lock.try_clone().unwrap();
         drop(server);
         assert!(!socket_path(tmp.path()).exists());
         assert!(send(tmp.path(), "status").is_err());
@@ -682,6 +687,7 @@ mod tests {
         // Re-binding succeeds immediately after drop.
         let server2 = ControlServer::bind(tmp.path(), |req| req.respond("rebound")).unwrap();
         assert_eq!(send(tmp.path(), "status").unwrap(), "rebound");
+        drop(inherited);
         drop(server2);
     }
 

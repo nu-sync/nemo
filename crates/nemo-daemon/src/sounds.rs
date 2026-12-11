@@ -79,12 +79,18 @@ impl Cues {
     }
 }
 
+struct ReadyTiming {
+    session_id: u32,
+    requested: Instant,
+    telemetry: crate::telemetry::Telemetry,
+}
+
 enum Command {
     PlayNow {
         pack: SoundPack,
         cue: Cue,
         canceled: Option<Arc<AtomicBool>>,
-        interrupt_previous: bool,
+        ready: Option<ReadyTiming>,
     },
     PlayStop {
         session_id: u32,
@@ -187,7 +193,7 @@ impl SoundPlayer {
                                     pack,
                                     cue,
                                     canceled,
-                                    interrupt_previous,
+                                    ready,
                                 } => {
                                     if cue == Cue::Start || cue == Cue::Blocked {
                                         pending_complete = None;
@@ -199,7 +205,14 @@ impl SoundPlayer {
                                     if canceled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                                         continue;
                                     }
-                                    autoreleasepool(|_| play(pack, cue, interrupt_previous));
+                                    let start = Instant::now();
+                                    autoreleasepool(|_| play(pack, cue, true));
+                                    if let Some(clock) = ready {
+                                        clock.telemetry.emit(Some(clock.session_id), "ready_cue", serde_json::json!({
+                                            "start_to_cue_play_ms": start.saturating_duration_since(clock.requested).as_secs_f64() * 1000.,
+                                            "cue_play_call_ms": start.elapsed().as_secs_f64() * 1000.,
+                                        }));
+                                    }
                                 }
                                 Command::PlayStop {
                                     session_id,
@@ -297,11 +310,41 @@ impl SoundPlayer {
             pack,
             cue,
             canceled: None,
-            interrupt_previous: true,
+            ready: None,
         });
     }
 
-    pub fn play_recording(&self, pack: SoundPack, cue: Cue, canceled: Arc<AtomicBool>) {
+    /// Time the worker's call to the player. macOS can buffer output after it returns.
+    pub fn play_ready(
+        &self,
+        pack: SoundPack,
+        session: &crate::session::Session,
+        telemetry: &crate::telemetry::Telemetry,
+    ) {
+        self.enqueue_recording(
+            pack,
+            Cue::Start,
+            session.start_cue_canceled.clone(),
+            Some(ReadyTiming {
+                session_id: session.id,
+                requested: session.requested,
+                telemetry: telemetry.clone(),
+            }),
+        );
+    }
+
+    #[cfg(test)]
+    fn play_recording(&self, pack: SoundPack, cue: Cue, canceled: Arc<AtomicBool>) {
+        self.enqueue_recording(pack, cue, canceled, None);
+    }
+
+    fn enqueue_recording(
+        &self,
+        pack: SoundPack,
+        cue: Cue,
+        canceled: Arc<AtomicBool>,
+        ready: Option<ReadyTiming>,
+    ) {
         if pack == SoundPack::Off {
             return;
         }
@@ -309,7 +352,7 @@ impl SoundPlayer {
             pack,
             cue,
             canceled: Some(canceled),
-            interrupt_previous: true,
+            ready,
         });
     }
 
@@ -345,7 +388,7 @@ impl SoundPlayer {
             pack: SoundPack::MacosRecording,
             cue: Cue::Blocked,
             canceled: None,
-            interrupt_previous: true,
+            ready: None,
         });
     }
 }
@@ -611,6 +654,35 @@ mod tests {
 
     // NSSound initializes a shared macOS file-type cache during player construction.
     static SOUND_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn ready_event_records_the_player_call_only_for_live_cues() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("events");
+        let telemetry = crate::telemetry::Telemetry::start(Some(&log), false, None).unwrap();
+        let (handled, calls) = mpsc::channel();
+        let player =
+            SoundPlayer::spawn(move || Ok(move |_, cue| handled.send(cue).unwrap())).unwrap();
+        let session = crate::session::Session::new(
+            7,
+            Arc::default(),
+            crate::session::Origin::Shortcut,
+            Instant::now(),
+            true,
+            true,
+        );
+        player.play_ready(SoundPack::Off, &session, &telemetry);
+        player.play_ready(SoundPack::Chime, &session, &telemetry);
+        player.play(SoundPack::Chime, Cue::Stop);
+        for cue in [Cue::Start, Cue::Stop] {
+            assert_eq!(calls.recv_timeout(Duration::from_secs(2)).unwrap(), cue);
+        }
+        telemetry.shutdown();
+        let data = std::fs::read_to_string(log).unwrap();
+        let event: serde_json::Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(event["event"], "ready_cue");
+        assert!(event["start_to_cue_play_ms"].is_number());
+    }
 
     #[test]
     fn queued_cues_preserve_order_while_playback_is_blocked() {

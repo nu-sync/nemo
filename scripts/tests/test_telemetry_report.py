@@ -139,6 +139,67 @@ RECORDED_LOG = [
 
 
 class TelemetryReportTests(unittest.TestCase):
+    def test_modern_streaming_clocks_and_non_live_exclusion(self):
+        def record(kind, sid, **fields):
+            return event(kind, at(5000), session_id=sid, process_pid=7, **fields)
+        log = []
+        for sid, kind in enumerate(["live", "setup", "dry_run"], 1):
+            log += [
+                record("dictation_requested", sid, session_kind=kind, start_enqueue_ms=1.2),
+                record("capture_first_input", sid, start_to_first_input_ms=100),
+                record("capture_ready", sid, start_to_cue_request_ms=101),
+                record("model_load", sid, monotonic_ms=6007, load_ms=300),
+                record("delivery", sid, speech_profile="cohere", audio_seconds=6,
+                       decision="score", pending_ms=2, total_engine_ms=33, ipc_and_engine_ms=35,
+                       audio_finalize_ms=1, stop_monotonic_ms=6000, stop_to_dispatch_ms=45,
+                       success=True, delivery_target="frontmost_app", pulse_updates=8),
+                record("dictation", sid, outcome="delivered", phase="delivery", stop_to_idle_ms=56),
+            ]
+        events, _ = telemetry.stamped_events(log)
+        row = telemetry.dictation_rows(events)[0]
+        self.assertEqual((row["request_ms"], row["finalization_ms"], row["pulse_updates"]), (35, 1, 8))
+        self.assertEqual((row["gap_source"], row["seconds_past_preview"]), ("unknown", None))
+        self.assertTrue(row["waited_for_load"])
+        self.assertEqual(row["load_wait_ms"], 6)
+        comparison = telemetry.report(log, view=telemetry.comparison)
+        self.assertEqual(comparison["non_live_sessions_excluded"], 2)
+        panel = comparison["groups"]["all"]["cohere"]["all"]
+        self.assertEqual(panel["automatic_paste"]["stop_to_dispatch_ms"]["n"], 1)
+        self.assertEqual(panel["timings"]["start_to_first_input_ms"]["p50"], 100)
+        self.assertEqual(panel["timings"]["stop_to_idle_ms"]["p95"], 56)
+        self.assertEqual(telemetry.report(log)["groups"]["all"]["model_loads"]["n"], 1)
+
+    def test_dispatch_budget_requires_successful_frontmost_pastes(self):
+        row = dict(delivery_target="frontmost_app", delivery_success=True, stop_to_dispatch_ms=50)
+        self.assertIsNone(telemetry.automatic_paste([{**row, "delivery_outcome": "empty"}])["within_50_ms"])
+        self.assertTrue(telemetry.automatic_paste([row])["within_50_ms"])
+        failed = telemetry.automatic_paste([row, {**row, "stop_to_dispatch_ms": 51}])
+        self.assertFalse(failed["within_50_ms"])
+        self.assertEqual(failed["over_50_ms"], 1)
+
+    def test_only_terminal_events_close_new_sessions(self):
+        events = [
+            event("dictation_requested", at(0), session_id=1, process_pid=7, session_kind="live"),
+            event("ready_cue", at(10), session_id=1, process_pid=7, start_to_cue_play_ms=9),
+            event("audio_silence", at(20), session_id=1, process_pid=7),
+            event("delivery", at(30), session_id=2, process_pid=7, session_kind="live", outcome="empty"),
+        ]
+        rows = telemetry.dictation_rows(telemetry.stamped_events(events)[0])
+        self.assertEqual([r["outcome"] for r in rows], [None, None])
+        self.assertEqual(rows[0]["start_to_cue_play_ms"], 9)
+
+    def test_silence_and_missing_modern_clocks(self):
+        log = [event("audio_silence", at(20), session_id=1, process_pid=7, audio_seconds=0.02),
+               event("model_load", at(30), session_id=2, process_pid=7, load_ms=3),
+               event("delivery", at(50), session_id=2, process_pid=7, outcome="empty", decision="whole"),
+               event("dictation", at(51), session_id=2, process_pid=7, outcome="delivered")]
+        rows = telemetry.dictation_rows(telemetry.stamped_events(log)[0])
+        self.assertEqual([row["outcome"] for row in rows], ["empty", "empty"])
+        self.assertIsNone(rows[-1]["waited_for_load"])
+        self.assertNotIn("load_wait_ms", rows[-1])
+        self.assertIsNone(telemetry.report(log)["groups"]["all"]["ready_at_stop_rate"])
+
+
     def test_joins_each_dictation_and_counts_outcomes_and_failure_reasons(self):
         summary = telemetry.report(LOG)
         group = summary["groups"]["all"]

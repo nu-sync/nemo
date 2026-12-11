@@ -13,9 +13,13 @@
 //!   (ZERO AppKit runloop bounce, ZERO ephemeral thread spawns).
 
 use crate::{
-    delivery::{DeliveryOutcome, DeliverySink, LastDictation, deliver_transcript_timed},
+    delivery::{
+        DeliveryOutcome, DeliverySink, DeliveryTarget, LastDictation, SubmitOutcome,
+        deliver_transcript_to,
+    },
     engine_launcher::{EngineLauncher, LauncherEvent},
     sandbox::{ENGINE_LOCAL_ONLY_PROFILE, LOCAL_ONLY_PROFILE},
+    session::Session,
     telemetry::Telemetry,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -391,6 +395,7 @@ pub enum EngineCmd {
     /// Zero-copy variant of [`Self::StopTail`] where the unsent tail is sliced directly from
     /// `&full_16k[tail_offset..]` and `full_16k` is recycled back into `recycle_pool` after use.
     StopTailSliced {
+        context: Arc<Session>,
         session_id: u32,
         total_samples: u64,
         crc32: u32,
@@ -440,6 +445,8 @@ pub enum EngineEvent {
     Delivered {
         session_id: u32,
         outcome: DeliveryOutcome,
+        dispatched_at: Instant,
+        submit_skipped: bool,
         stop_to_dispatch_ms: f64,
         audio_finalize_ms: f64,
         ipc_and_engine_ms: f64,
@@ -451,6 +458,7 @@ pub enum EngineEvent {
         engine_reaped: bool,
     },
     SessionFailed {
+        delivery: bool,
         session_id: u32,
         error: String,
     },
@@ -2054,10 +2062,12 @@ fn run_engine_worker(
                                 audio_finalize_ms,
                                 audio_seconds,
                                 dropped_frames,
+                                None,
                                 false,
                             );
                         }
                         Some(EngineCmd::StopTailSliced {
+                            context,
                             session_id,
                             total_samples,
                             crc32,
@@ -2100,6 +2110,7 @@ fn run_engine_worker(
                                 audio_finalize_ms,
                                 audio_seconds,
                                 dropped_frames,
+                                Some(&context),
                                 auto_submit,
                             );
                             recycle_full_16k(full_16k, recycle_pool, &mut last_recycle_pool);
@@ -2180,10 +2191,12 @@ fn run_engine_worker(
                     audio_finalize_ms,
                     audio_seconds,
                     dropped_frames,
+                    None,
                     false,
                 );
             }
             EngineCmd::StopTailSliced {
+                context,
                 session_id,
                 total_samples,
                 crc32,
@@ -2226,6 +2239,7 @@ fn run_engine_worker(
                     audio_finalize_ms,
                     audio_seconds,
                     dropped_frames,
+                    Some(&context),
                     auto_submit,
                 );
                 recycle_full_16k(full_16k, recycle_pool, &mut last_recycle_pool);
@@ -2239,15 +2253,6 @@ fn run_engine_worker(
                 canceled_sessions.insert(session_id);
                 prune_canceled_sessions(&mut canceled_sessions, session_id);
                 let reaped = sup.cancel_warm_session(session_id);
-                telemetry.emit(
-                    Some(session_id),
-                    "dictation",
-                    serde_json::json!({
-                        "outcome": "canceled",
-                        "phase": "recording",
-                        "engine_reaped": reaped,
-                    }),
-                );
                 on_event(EngineEvent::SessionCanceled {
                     session_id,
                     engine_reaped: reaped,
@@ -2255,8 +2260,8 @@ fn run_engine_worker(
             }
             EngineCmd::DiscardSession { session_id } => {
                 active_session = None;
-                canceled_sessions.insert(session_id);
-                prune_canceled_sessions(&mut canceled_sessions, session_id);
+                // Discard has no completion event. A racing CancelSession still owes
+                // the controller an acknowledgement after the helper drains.
                 let _ = sup.cancel_warm_session(session_id);
             }
             EngineCmd::SetPasteEnabled(enabled) => {
@@ -2366,6 +2371,7 @@ fn handle_stop_tail(
     audio_finalize_ms: f64,
     audio_seconds: f64,
     dropped_frames: u64,
+    context: Option<&Session>,
     auto_submit: bool,
 ) {
     *active_session = None;
@@ -2398,16 +2404,8 @@ fn handle_stop_tail(
         }
         Ok(None) => false,
         Err(err) => {
-            telemetry.emit(
-                Some(session_id),
-                "dictation",
-                serde_json::json!({
-                    "outcome": "failed",
-                    "phase": "transcription",
-                    "error": format!("{err:#}"),
-                }),
-            );
             on_event(EngineEvent::SessionFailed {
+                delivery: false,
                 session_id,
                 error: format!("{err:#}"),
             });
@@ -2452,15 +2450,6 @@ fn handle_stop_tail(
             let reaped = sup.force_reap();
             canceled_sessions.insert(session_id);
             prune_canceled_sessions(canceled_sessions, session_id);
-            telemetry.emit(
-                Some(session_id),
-                "dictation",
-                serde_json::json!({
-                    "outcome": "canceled",
-                    "phase": "transcription",
-                    "engine_reaped": reaped,
-                }),
-            );
             on_event(EngineEvent::SessionCanceled {
                 session_id,
                 engine_reaped: reaped,
@@ -2475,36 +2464,56 @@ fn handle_stop_tail(
 
             // ---- DIRECT-FROM-WORKER DELIVERY (ZERO UI RUNLOOP BOUNCE) ----
             let delivery_start = Instant::now();
-            let delivery_res = deliver_transcript_timed(
+            let stop = context.and_then(|s| s.stopped.get());
+            let fallback = DeliveryTarget::default();
+            let target = stop.map(|s| &s.target).unwrap_or(&fallback);
+            let auto_submit = auto_submit && stop.is_some_and(|s| s.submit);
+            let recovery = context
+                .and_then(|s| s.test.as_ref())
+                .map_or(last_dictation, |t| &t.expected);
+            let delivery_res = deliver_transcript_to(
                 &text,
                 remove_trailing_period,
-                paste_enabled,
+                paste_enabled && context.is_none_or(Session::paste_allowed),
                 &canceled,
                 delivery_sink.as_ref(),
-                last_dictation,
+                recovery,
+                target,
+                auto_submit,
             );
-            let delivery_ms = delivery_start.elapsed().as_secs_f64() * 1000.0;
-            let stop_to_dispatch_ms = stopped_at.elapsed().as_secs_f64() * 1000.0;
             *last_dictation_end_at = Some(Instant::now());
 
             // ---- ONLY AFTER DISPATCH: NOTIFY UI + OPTIONAL AUTO-SUBMIT + TELEMETRY ----
             match delivery_res {
-                Ok(report) => {
+                Ok(mut report) => {
                     let outcome = report.outcome;
-                    let auto_submitted = if auto_submit && outcome == DeliveryOutcome::Pasted {
-                        match delivery_sink.post_submit(&canceled) {
-                            Ok(posted) => posted,
-                            Err(err) => {
-                                eprintln!("Auto-submit Return dispatch failed: {err:#}");
-                                false
-                            }
-                        }
-                    } else {
-                        false
-                    };
+                    let delivery_ms = report
+                        .completed_at
+                        .saturating_duration_since(delivery_start)
+                        .as_secs_f64()
+                        * 1000.;
+                    let stop_to_dispatch_ms = report
+                        .completed_at
+                        .saturating_duration_since(stopped_at)
+                        .as_secs_f64()
+                        * 1000.;
+                    let stop_to_formatted_text_ms = report
+                        .formatted_at
+                        .saturating_duration_since(stopped_at)
+                        .as_secs_f64()
+                        * 1000.;
+                    let confirm_start = Instant::now();
+                    let submit = (auto_submit && outcome == DeliveryOutcome::Pasted)
+                        .then(|| report.submit_if_confirmed(delivery_sink.as_ref(), &canceled));
+                    let auto_submitted = submit == Some(SubmitOutcome::Submitted);
+                    let confirmation_ms = submit
+                        .as_ref()
+                        .map(|_| confirm_start.elapsed().as_secs_f64() * 1000.0);
                     on_event(EngineEvent::Delivered {
                         session_id,
                         outcome,
+                        dispatched_at: report.completed_at,
+                        submit_skipped: submit.is_some() && !auto_submitted,
                         stop_to_dispatch_ms,
                         audio_finalize_ms,
                         ipc_and_engine_ms,
@@ -2515,6 +2524,7 @@ fn handle_stop_tail(
                         outcome,
                         DeliveryOutcome::Pasted
                             | DeliveryOutcome::CopiedOnly
+                            | DeliveryOutcome::CopiedTargetChanged
                             | DeliveryOutcome::CopiedAccessibilityMissing
                     );
                     let tail_samples_16k: usize =
@@ -2530,6 +2540,8 @@ fn handle_stop_tail(
                         "outcome": outcome.as_str(),
                         "delivery_target": outcome.target_str(),
                         "stop_to_dispatch_ms": stop_to_dispatch_ms,
+                        "stop_to_formatted_text_ms": stop_to_formatted_text_ms,
+                        "stop_monotonic_ms": telemetry.offset_ms(stopped_at),
                         "audio_finalize_ms": audio_finalize_ms,
                         "audio_to_engine_queue_ms": audio_to_engine_queue_ms,
                         "ipc_and_engine_ms": ipc_and_engine_ms,
@@ -2557,6 +2569,9 @@ fn handle_stop_tail(
                         "coalesced_audio_chunks": coalesced_audio_chunks,
                         "auto_submit": auto_submit,
                         "auto_submitted": auto_submitted,
+                        "submit_outcome": submit.map(|s| s.as_str()),
+                        "confirmation_ms": confirmation_ms,
+                        "session_kind": context.map_or("dry_run", Session::kind),
                     });
                     if let Some(obj) = fields.as_object_mut() {
                         if let Some(gap) = gap_since_last_draft_ms {
@@ -2570,42 +2585,14 @@ fn handle_stop_tail(
                         }
                     }
                     telemetry.emit(Some(session_id), "delivery", fields);
-                    telemetry.emit(
-                        Some(session_id),
-                        "dictation",
-                        serde_json::json!({
-                            "dictation": session_id,
-                            "speech_profile": crate::model_store::PROFILE_NAME,
-                            "clean_transcript": clean_transcript,
-                            "outcome": if delivered_ok {
-                                "delivered"
-                            } else if outcome == DeliveryOutcome::Empty {
-                                "empty"
-                            } else {
-                                "canceled"
-                            },
-                            "phase": "delivery",
-                            "audio_seconds": audio_seconds,
-                            "stop_to_dispatch_ms": stop_to_dispatch_ms,
-                            "decision": metrics.decision().as_str(),
-                        }),
-                    );
                 }
                 Err(err) => {
                     let msg = format!("{err:#}");
                     on_event(EngineEvent::SessionFailed {
+                        delivery: true,
                         session_id,
-                        error: msg.clone(),
+                        error: msg,
                     });
-                    telemetry.emit(
-                        Some(session_id),
-                        "dictation",
-                        serde_json::json!({
-                            "outcome": "failed",
-                            "phase": "delivery",
-                            "error": msg,
-                        }),
-                    );
                 }
             }
         }
@@ -2613,18 +2600,10 @@ fn handle_stop_tail(
             let _ = sup.force_reap();
             let msg = format!("{err:#}");
             on_event(EngineEvent::SessionFailed {
+                delivery: false,
                 session_id,
-                error: msg.clone(),
+                error: msg,
             });
-            telemetry.emit(
-                Some(session_id),
-                "dictation",
-                serde_json::json!({
-                    "outcome": "failed",
-                    "phase": "transcription",
-                    "error": msg,
-                }),
-            );
         }
     }
 }

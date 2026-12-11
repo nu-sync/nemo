@@ -488,6 +488,11 @@ fn end_to_end_spsc_resample_uds_drafts_direct_worker_delivery_and_telemetry() {
         other => panic!("expected AudioEvent::Started, got {other:?}"),
     }
 
+    assert!(matches!(
+        aev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        AudioEvent::Ready { session_id: 1, .. }
+    ));
+
     // Let SPSC stream several 50 ms deltas + drafts before pressing Stop.
     thread::sleep(Duration::from_millis(260));
     audio.stop(1, Instant::now());
@@ -583,6 +588,13 @@ fn end_to_end_spsc_resample_uds_drafts_direct_worker_delivery_and_telemetry() {
         !log_text.contains("Draft rev"),
         "draft leaked into telemetry!"
     );
+    assert_eq!(
+        log_text
+            .matches("\"event\":\"capture_first_input\"")
+            .count(),
+        1
+    );
+    assert!(log_text.contains("\"start_to_first_input_ms\""));
     assert!(log_text.contains("\"event\":\"delivery\""));
     assert!(log_text.contains("\"stop_to_dispatch_ms\""));
     assert!(log_text.contains("\"speech_profile\":\"cohere-transcribe-2\""));
@@ -666,6 +678,111 @@ fn need_full_crc_recovery_end_to_end() {
 }
 
 #[test]
+fn queued_stop_while_opening_cannot_accept_a_late_buffer_or_emit_ready() {
+    // Hold open() until the controller freezes the gate, then attempt a real
+    // write through the exact RT helper used in production. Session 2 verifies
+    // the gate reopens and even digital silence counts as an accepted buffer.
+    struct PausedOpen {
+        opening: mpsc::Sender<()>,
+        proceed: Mutex<mpsc::Receiver<()>>,
+    }
+    impl CaptureBackend for PausedOpen {
+        fn open(
+            &self,
+            permit: RecordingPermit,
+            _selected: Option<&Microphone>,
+            producer: Producer<f32>,
+            active: Arc<AtomicBool>,
+            _canceled: Arc<AtomicBool>,
+            dropped: Arc<AtomicU64>,
+            _stream_error: Arc<AtomicBool>,
+        ) -> std::result::Result<LiveStream, (anyhow::Error, RecordingPermit)> {
+            self.opening.send(()).unwrap();
+            self.proceed
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            rt_push_interleaved(&[0.0_f32; 512], 1, &active, &producer, &dropped);
+            Ok(LiveStream::new(
+                permit,
+                48_000,
+                Microphone {
+                    id: "mock".into(),
+                    name: "mock".into(),
+                },
+                Box::new(producer),
+            ))
+        }
+    }
+
+    let (_tmp, script, model_dir) = create_mock_fixture();
+    let mut engine = EngineWorker::spawn(
+        base_cfg(&script, &model_dir, false, vec![], Duration::from_secs(60)),
+        Arc::new(DryRunDeliverySink::new(true)),
+        LastDictation::default(),
+        Telemetry::noop(),
+        Arc::new(|_| {}),
+    )
+    .unwrap();
+    let (opened_tx, opened_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+    let (event_tx, event_rx) = mpsc::channel();
+    let mut audio = AudioWorker::spawn(
+        Arc::new(PausedOpen {
+            opening: opened_tx,
+            proceed: Mutex::new(go_rx),
+        }),
+        engine.handle(),
+        Telemetry::noop(),
+        Arc::new(move |event| event_tx.send(event).unwrap()),
+    )
+    .unwrap();
+    let mut state = DaemonState::new();
+    let next = || event_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    for id in [1, 2] {
+        let (handle, permit) = state.begin_start().unwrap();
+        audio.start(permit, None, false, handle.canceled);
+        opened_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let started = Instant::now();
+        if id == 1 {
+            assert!(state.queue_stop_during_start());
+            audio.freeze();
+            assert!(!audio.is_gate_open());
+        }
+        go_tx.send(()).unwrap();
+        assert!(matches!(next(), AudioEvent::Started { session_id, .. } if session_id == id));
+        assert_eq!(
+            state.on_recording_started_with_queued_stop(id, started),
+            Some(id == 1)
+        );
+        if id == 2 {
+            assert!(
+                matches!(next(), AudioEvent::Ready {session_id: 2, accepted_at} if accepted_at >= started)
+            );
+        }
+        let stopped = if id == 1 { started } else { Instant::now() };
+        assert!(state.begin_stop(stopped).is_some());
+        audio.stop(id, stopped);
+        let AudioEvent::FinishedSilence {
+            receipt,
+            audio_seconds,
+            ..
+        } = next()
+        else {
+            panic!("expected only terminal silence after Stop");
+        };
+        assert_eq!(audio_seconds, if id == 1 { 0.0 } else { 512.0 / 48_000.0 });
+        assert_eq!(
+            state.on_audio_terminated(receipt),
+            AudioCloseTransition::BecameIdle { canceled: false }
+        );
+    }
+    audio.shutdown();
+    engine.shutdown();
+}
+
+#[test]
 fn silence_recording_never_touches_clipboard_or_last_dictation() {
     let (_tmp, script, model_dir) = create_mock_fixture();
     let sink = Arc::new(DryRunDeliverySink::new(true));
@@ -707,6 +824,10 @@ fn silence_recording_never_touches_clipboard_or_last_dictation() {
     assert!(matches!(
         aev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
         AudioEvent::Started { .. }
+    ));
+    assert!(matches!(
+        aev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        AudioEvent::Ready { session_id: 1, .. }
     ));
     thread::sleep(Duration::from_millis(80));
     audio.stop(1, Instant::now());
@@ -857,6 +978,10 @@ fn cancel_during_recording_retains_warm_engine_and_only_delivers_next_session() 
     assert!(matches!(
         aev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
         AudioEvent::Started { session_id: 1, .. }
+    ));
+    assert!(matches!(
+        aev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        AudioEvent::Ready { session_id: 1, .. }
     ));
     assert!(state.on_recording_started(1, Instant::now()));
     thread::sleep(Duration::from_millis(120));
@@ -1667,6 +1792,10 @@ fn deferred_stream_close_keeps_daemon_out_of_idle_until_receipt_without_delaying
         aev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
         AudioEvent::Started { session_id: 1, .. }
     ));
+    assert!(matches!(
+        aev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        AudioEvent::Ready { session_id: 1, .. }
+    ));
     assert!(state.on_recording_started(1, Instant::now()));
     assert!(stream_open.load(Ordering::Acquire));
 
@@ -1782,6 +1911,10 @@ fn cancel_during_transcribing_waits_for_slow_stream_close_before_idle() {
     assert!(matches!(
         aev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
         AudioEvent::Started { session_id: 1, .. }
+    ));
+    assert!(matches!(
+        aev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        AudioEvent::Ready { session_id: 1, .. }
     ));
     assert!(state.on_recording_started(1, Instant::now()));
 

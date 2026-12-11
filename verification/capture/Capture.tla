@@ -56,7 +56,7 @@ Init ==
     /\ sampleOutsideWindow = FALSE
 
 \* Explicit user Start (`Hotkey::Toggle`, `Menu::Toggle`, `StartTest`, `Control::Start`)
-\* calls `DaemonState::begin_start()` and mints the single linear `RecordingPermit`.
+\* calls `DaemonState::begin_session()` and mints the single linear `RecordingPermit`.
 UserStart ==
     /\ phase = "idle"
     /\ audioState = "idle"
@@ -117,7 +117,7 @@ AudioOpenStream ==
     /\ audioState = "cmd_start"
     /\ (~canceled \/ ~DekkerCancelGate)
     /\ streamOpen' = TRUE
-    /\ activeGate' = TRUE
+    /\ activeGate' = ~(stopQueued /\ GateBeforeStop)
     /\ audioState' = "open"
     /\ startedPending' = ~canceled
     /\ UNCHANGED <<phase, userAuthorized, stopQueued, canceled,
@@ -137,17 +137,32 @@ AudioStartFailed ==
                    awaitingAudio, awaitingEngine, startedPending,
                    enginePending, micCapable, sampleOutsideWindow>>
 
+\* A Stop that wins before backend.open returns the permit without opening.
+AudioStoppedBeforeOpen ==
+    /\ stopQueued
+    /\ ~canceled
+    /\ audioState = "cmd_start"
+    /\ audioState' = "closed_pending"
+    /\ activeGate' = FALSE
+    /\ streamOpen' = FALSE
+    /\ permitCount' = permitCount - 1
+    /\ receiptPending' = "audio_terminated"
+    /\ UNCHANGED <<phase, userAuthorized, stopQueued, canceled,
+                   awaitingAudio, awaitingEngine, startedPending,
+                   enginePending, micCapable, sampleOutsideWindow>>
+
 \* User presses Stop while microphone is still opening (`queue_stop_during_start`).
 UserQueueStopDuringStart ==
     /\ phase = "starting"
     /\ ~stopQueued
     /\ stopQueued' = TRUE
+    /\ activeGate' = IF GateBeforeStop THEN FALSE ELSE activeGate
     /\ UNCHANGED <<phase, userAuthorized, canceled, awaitingAudio,
                    awaitingEngine, permitCount, audioState, streamOpen,
-                   activeGate, startedPending, receiptPending, enginePending,
+                   startedPending, receiptPending, enginePending,
                    micCapable, sampleOutsideWindow>>
 
-\* Controller processes `AudioEvent::Started`, firing any queued Stop immediately.
+\* Controller observes Ready, or Started when Stop is already queued.
 ControllerReceiveStarted ==
     /\ startedPending
     /\ startedPending' = FALSE
@@ -237,7 +252,7 @@ AudioTerminateSilenceOrError ==
                    awaitingAudio, awaitingEngine, enginePending,
                    micCapable, sampleOutsideWindow>>
 
-\* User presses Escape / Cancel (`trigger_cancel`): sets monotonic `canceled = TRUE`
+\* User presses Escape / Cancel (`Coordinator::cancel`): sets monotonic `canceled = TRUE`
 \* and `activeGate = FALSE` synchronously, preserving `awaitingAudio` during `transcribing`.
 UserCancel ==
     /\ phase \in {"starting", "recording", "transcribing"}
@@ -433,7 +448,7 @@ ControllerReceiveEngineFinished ==
 RtAudioCallback ==
     /\ streamOpen
     /\ LET accepted == activeGate /\ (~canceled \/ ~DekkerCancelGate)
-           inWindow == phase \in {"starting", "recording"} /\ userAuthorized /\ ~canceled
+           inWindow == phase \in {"starting", "recording"} /\ userAuthorized /\ ~canceled /\ ~stopQueued
        IN sampleOutsideWindow' = (sampleOutsideWindow \/ (accepted /\ ~inWindow))
     /\ UNCHANGED <<phase, userAuthorized, stopQueued, canceled,
                    awaitingAudio, awaitingEngine, permitCount, audioState,
@@ -473,6 +488,7 @@ Next ==
     \/ AudioStartCanceledBeforeOpen
     \/ AudioOpenStream
     \/ AudioStartFailed
+    \/ AudioStoppedBeforeOpen
     \/ UserQueueStopDuringStart
     \/ ControllerReceiveStarted
     \/ UserStop

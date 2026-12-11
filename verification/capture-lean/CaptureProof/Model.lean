@@ -138,7 +138,7 @@ def toIdle (s : State) (audioIdle : Bool) (engineIdle : Bool) : State :=
 
 /-- Whether `s` is currently inside an authorized, active, non-canceled recording window. -/
 def inRecordingWindow (s : State) : Bool :=
-  (s.phase == .starting || s.phase == .recording) && s.userAuthorized && !s.canceled
+  (s.phase == .starting || s.phase == .recording) && s.userAuthorized && !s.canceled && !s.stopQueued
 
 /-- Single-step inductive transition relation faithfully mirroring Rust `state.rs` & `capture.rs`. -/
 inductive Step : State → Action → State → Prop where
@@ -183,11 +183,12 @@ inductive Step : State → Action → State → Prop where
         { s with
           streamOpen := true
           streamSessionId := s.activeSessionId
-          activeGate := true
+          activeGate := !s.stopQueued
           audioState := .openStream
           startedPending := true }
 
-  /-- `AudioWorker` fails to open microphone/resampler and revokes `RecordingPermit`. -/
+  /-- Startup without an active stream. A queued Stop can retire the permit before open.
+      Both receipts have the same effect on the controller during startup. -/
   | audioStartFailed {s : State} :
       s.audioState = .cmdStart →
       Step s .audioStartFailed
@@ -197,15 +198,15 @@ inductive Step : State → Action → State → Prop where
           streamOpen := false
           streamSessionId := none
           permitCount := s.permitCount - 1
-          receiptPending := .startFailed }
+          receiptPending := if s.stopQueued then .audioTerminated else .startFailed }
 
   /-- User queues Stop while microphone is opening (`queue_stop_during_start`). -/
   | userQueueStopDuringStart {s : State} :
       s.phase = .starting →
       s.stopQueued = false →
-      Step s .userQueueStopDuringStart { s with stopQueued := true }
+      Step s .userQueueStopDuringStart { s with stopQueued := true, activeGate := false }
 
-  /-- Controller receives `AudioEvent::Started` with no queued Stop (`Starting -> Recording`). -/
+  /-- Controller receives `AudioEvent::Ready` with no queued Stop (`Starting -> Recording`). -/
   | controllerReceiveStartedNormal {s : State} :
       s.startedPending = true →
       s.phase = .starting →

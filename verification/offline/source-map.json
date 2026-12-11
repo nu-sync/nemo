@@ -1,8 +1,8 @@
 {
   "crates/nemo-daemon/src/main.rs": {
-    "sha256": "62530f991df4e8b35f69336939abc240633e04b3060afa59052355a0689ec22e",
-    "symbols": "run; Downloader; recording worker",
-    "mapping": "ChooseStartup, LockSuccess/Failure, BeginDownload, DropDownloadHelper, ReapDownloadHelper, Record"
+    "sha256": "f31d53781ab62af34c50653e2517a96edceece07aff027a5e88fd1cd7b3ed47a",
+    "symbols": "run_daemon; Downloader; sandbox::confine_local_only",
+    "mapping": "ChooseStartup, LockSuccess/Failure, BeginDownload, DropDownloadHelper, ReapDownloadHelper. Live recording requires the confined event loop."
   },
   "crates/nemo-daemon/src/downloader.rs": {
     "sha256": "b8e23a955aa834a2bcedecd8d60f516097f4b4147cfaaca9e7017dcb27fb4a45",
@@ -10,7 +10,7 @@
     "mapping": "HelperReady, CancelPublishedResult, DropDownloadHelper, ReapDownloadHelper, ParentWatchdog, HelperKilled; fixed pipe has no audio parameter"
   },
   "crates/nemo-daemon/src/engine_worker.rs": {
-    "sha256": "25c4e1b3b337070b893fd07d79a1ce194499b7720f46c644d92229fbd06a1ae5",
+    "sha256": "ec3b28b02ffb3f6bbdeabc57f62cd610941a70b22fb93d341ce0500c1ee40a7a",
     "symbols": "EngineWorker::spawn/shutdown; build_engine_command; build_engine_command_with_python; resolve_direct_python_exec; spawn_engine",
     "mapping": "Infer, InferenceExits; one confined inference owner"
   },
@@ -28,5 +28,10 @@
     "sha256": "9b2b67ed29061f401e568640f8c948fa61e0a006acdb11a9e748fb864a84da42",
     "symbols": "ModelStore::state/download/verify/verify_state; allowed_download_url",
     "mapping": "StartTransfer, TransferCompletes, CancelCompletes, VerifySuccess/Failure; helper owns HTTP, cached readiness checks pinned sizes and sha256"
+  },
+  "crates/nemo-daemon/src/coordinator.rs": {
+    "symbols": "Coordinator::start",
+    "mapping": "Record hands a permit only to the local audio worker. Worker preparation passes only a session ID and cancellation flag to the confined inference owner.",
+    "sha256": "8b10b8beb972063223fd2102a7abc792c6c00723627117b7bb50c05ae552ddc8"
   }
 }

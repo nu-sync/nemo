@@ -1,5 +1,47 @@
 # Dictation delivery latency
 
+## Timing events
+
+The current Rust daemon joins events by build, process and session ID.
+Compare monotonic times within a single daemon process. The [performance
+map](performance-mapping.md) links each step to its implementation.
+
+| Event | Meaning |
+| --- | --- |
+| `dictation_requested` | Origin and session kind. Setup and dry-run sessions stay out of live aggregates. |
+| `capture_start` | Stream open duration and device discovery, configuration, build and play times when available. |
+| `capture_first_input` | Audio worker first observed accepted input. This includes time to the drain tick. |
+| `capture_ready`, `ready_cue` | UI readiness, optional Start sound request and the worker call to the player. Neither a pixel presentation timestamp nor audible speaker onset is available. |
+| `stop_requested` | Original Stop clock and enqueue cost, including Stops while opening. |
+| `delivery` | Finalization, queue, IPC and engine, format, clipboard and dispatch. Check success, target and outcome. Confirmation and optional Return are recorded separately from dispatch. |
+| `stream_closed` | Controller received the close receipt for a finalized stream. This can follow dispatch. |
+| `dictation` | One terminal record per accepted Start on normal shutdown or completion. Empty, failed and canceled sessions remain distinct. The result field distinguishes copies and paste dispatches. Both retain the control API's delivered status. |
+| `setup_insertion` | Bounded test field observation. Time to first observed match is distinct from the end of the duplicate check. |
+
+An ordinary paste requires the original process to remain frontmost and no
+detected field or window change. An editor can hide field identity. Return
+additionally requires a matching field, an unambiguous selection change,
+the expected character count and caret, and an exact readback of the inserted
+UTF-16 range within 250 ms. Focus, intervening input, clipboard generation
+and cancellation are checked again. Editors that transform text or do not
+expose this evidence receive no automatic Return. macOS cannot make a focus
+check and subsequent event delivery atomic.
+
+```sh
+uv run --no-project scripts/telemetry-report.py --comparison --by build
+```
+
+The automatic paste group is the field latency measure. The replay clock
+ends at formatted text. The test field gives separate evidence about insertion.
+Fallback to Copy Last Dictation is manual and never repeats a paste.
+
+---
+
+## Historical implementation and measurements
+
+The following October notes describe the previous helper architecture.
+Use the table above for current event names and ordering.
+
 The October 30 source update reduces paste overhead and moves audio finalization
 and delivery off the menu event loop. It starts model preparation when microphone
 opening is requested, overlapping both operations. The existing five-minute
@@ -30,7 +72,7 @@ clipboard writes are followed by the existing Command-V event pair without the
 former fixed 100 ms wait. Accessibility checks and copy-only behavior remain.
 Microphone setup failure or declined device fallback cancels speculative preparation.
 
-## Timing events
+### Earlier timing events
 
 The existing backend events still measure inference and loading. Additional local,
 content-free JSON events cover these boundaries:
