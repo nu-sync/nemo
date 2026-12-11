@@ -1,7 +1,7 @@
 //! Persistent user settings for Nemo with atomic `0600` JSON storage
 //! and lenient v1 `config.toml` fallback.
 
-use crate::audio_devices::Microphone;
+use crate::{audio_devices::Microphone, preview::Appearance};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -68,6 +68,7 @@ pub struct Settings {
     pub paste: bool,
     pub remove_trailing_period: bool,
     pub show_live_draft: bool,
+    pub preview: Appearance,
     pub idle_unload_secs: u64,
     pub preload_model: bool,
     pub sound_pack: SoundPack,
@@ -83,6 +84,7 @@ impl Default for Settings {
             paste: true,
             remove_trailing_period: true,
             show_live_draft: true,
+            preview: Appearance::default(),
             idle_unload_secs: 300,
             preload_model: false,
             sound_pack: SoundPack::HandyMarimba,
@@ -101,6 +103,7 @@ struct LegacyConfigToml {
     remove_trailing_period: Option<bool>,
     hide_live_draft: Option<bool>,
     show_live_draft: Option<bool>,
+    preview: Option<Appearance>,
     idle_unload_seconds: Option<u64>,
     idle_unload_secs: Option<u64>,
     preload_model: Option<bool>,
@@ -117,6 +120,7 @@ struct ConfigTomlSummary<'a> {
     paste: bool,
     remove_trailing_period: bool,
     show_live_draft: bool,
+    preview: Appearance,
     idle_unload_secs: u64,
     preload_model: bool,
     sound_pack: SoundPack,
@@ -180,6 +184,9 @@ impl Settings {
             settings.show_live_draft = !hide_live_draft;
         } else if let Some(show_live_draft) = legacy.show_live_draft {
             settings.show_live_draft = show_live_draft;
+        }
+        if let Some(preview) = legacy.preview {
+            settings.preview = preview;
         }
         if let Some(idle) = legacy.idle_unload_seconds.or(legacy.idle_unload_secs) {
             settings.idle_unload_secs = idle;
@@ -249,6 +256,7 @@ impl Settings {
             paste: self.paste,
             remove_trailing_period: self.remove_trailing_period,
             show_live_draft: self.show_live_draft,
+            preview: self.preview,
             idle_unload_secs: self.idle_unload_secs,
             preload_model: self.preload_model,
             sound_pack: self.sound_pack,
@@ -263,6 +271,40 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shape_and_placement_survive_upgrade_and_unknown_shape_names() {
+        use crate::preview::{Edge, Shape};
+        let old: Settings = serde_json::from_str(r#"{"show_live_draft":false}"#).unwrap();
+        assert!(!old.show_live_draft);
+        assert_eq!(old.preview, Appearance::default());
+        let future: Settings =
+            serde_json::from_str(r#"{"preview":{"shape":"future","edge":"top"},"paste":false}"#)
+                .unwrap();
+        assert_eq!(
+            future.preview,
+            Appearance {
+                shape: Shape::Classic,
+                edge: Edge::Top
+            }
+        );
+        assert!(!future.paste);
+        let new = Settings {
+            preview: Appearance {
+                shape: Shape::Split,
+                edge: Edge::Top,
+            },
+            ..old
+        };
+        let roundtrip: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&new).unwrap()).unwrap();
+        assert_eq!(roundtrip, new);
+        let summary = new.to_config_toml(Path::new("model"), Path::new("engine"));
+        assert_eq!(
+            Settings::from_legacy(toml::from_str(&summary).unwrap()).preview,
+            new.preview
+        );
+    }
 
     #[test]
     fn default_values_match_spec() {
@@ -353,6 +395,7 @@ mod tests {
             paste: false,
             remove_trailing_period: false,
             show_live_draft: false,
+            preview: Appearance::default(),
             idle_unload_secs: 600,
             preload_model: true,
             sound_pack: SoundPack::Off,
@@ -416,6 +459,7 @@ opacity_percent = 90
                 paste: false,
                 remove_trailing_period: false,
                 show_live_draft: false,
+                preview: Appearance::default(),
                 idle_unload_secs: 1200,
                 preload_model: true,
                 sound_pack: SoundPack::Minimal,
@@ -437,6 +481,7 @@ opacity_percent = 90
         let json_settings = Settings {
             paste: true,
             show_live_draft: true,
+            preview: Appearance::default(),
             sound_pack: SoundPack::Chime,
             ..Settings::default()
         };

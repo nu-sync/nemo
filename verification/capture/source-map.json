@@ -12,7 +12,7 @@
   "crates/nemo-daemon/src/main.rs": {
     "symbols": "HotkeyAction::Toggle; MenuAction::Toggle; PreferencesAction::StartTest; ControlCommand::Start; DaemonEvent::Audio/Engine; should_quit",
     "mapping": "Only explicit user actions invoke Coordinator::start. Route worker events and quit to the owner.",
-    "sha256": "f31d53781ab62af34c50653e2517a96edceece07aff027a5e88fd1cd7b3ed47a"
+    "sha256": "8befd8808b39eb4b94e58b06e7dd14a7488f0dea50e2406653e1633a0d472e2f"
   },
   "crates/nemo-daemon/src/sandbox.rs": {
     "symbols": "ENGINE_LOCAL_ONLY_PROFILE; confine_engine_local_only; confine_download_only",

@@ -27,7 +27,9 @@ cargo xtask setup
 
 `cargo xtask setup` prepares the local speech runtime, downloads and verifies Cohere Transcribe 2 (2B), and installs and opens `~/Applications/Nemo.app`. If you prefer to download the model inside the app instead, run `cargo xtask install` and use **Setup & Repair**. To keep macOS Microphone and Accessibility permissions intact across future rebuilds without an Apple Developer account, run `cargo xtask setup-signing` once before installing (or see [Upgrade Nemo](docs/upgrading.md#avoid-permission-resets-across-upgrades)).
 
-Open **Setup & Repair** from Nemo’s menu bar icon. Enable **Accessibility** for the shortcut and automatic paste (Nemo relaunches automatically to activate auto-paste when granted while idle), allow **Microphone** access when prompted, and try dictating in the test field. **Clean transcript** is on by default to drop `"uh"`/`"um"` fillers and repeated words; toggle it anytime in **Settings**.
+Open **Setup & Repair** from Nemo’s menu bar icon. Enable **Accessibility** for the shortcut and automatic paste (Nemo relaunches automatically to activate auto-paste when granted while idle), allow **Microphone** access when prompted, and try dictating in the test field. **Clean transcript** is on by default to drop `"uh"`/`"um"` fillers and repeated words. You can change it in **Settings → Text & paste**.
+
+In **Settings → Dictation**, try the [live preview](docs/live-preview.md) with example text. Classic stays at the bottom by default. Choose Split for a separate draft bubble, move the panel to the top, or use Meter only to hide the words.
 
 If something goes wrong, open **Setup & Repair** from the menu or run `~/Applications/Nemo.app/Contents/MacOS/nemo readiness`. To recover your last transcript, choose **Copy Last Dictation** from the menu.
 

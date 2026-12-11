@@ -31,12 +31,11 @@ Run the same isolated `install --no-launch` command again to verify payload reus
 
 Choose **Settings…** from Nemo’s menu bar icon (or run `~/Applications/Nemo.app/Contents/MacOS/nemo settings`). Changes save immediately to `~/Library/Application Support/Nemo/settings.json` with `0600` permissions. When upgrading from an earlier release that used `config.toml`, Nemo imports compatible preferences automatically.
 
-- **Speech engine** — Displays the active built-in engine (**Cohere Transcribe 2 (2B)**) and verification status.
-- **Microphone** — Choose the macOS system default or a specific input device. If a saved microphone disconnects, Nemo falls back to the system default and restores your preference once it reconnects.
-- **Delivery & formatting** — Toggle **Auto-paste into active app** (`paste`, default on), **Remove trailing period** (`remove_trailing_period`, default on), **Show live draft while speaking** (`show_live_draft`, default on), and **Clean transcript** (`clean_transcript`, default on — removes `"uh"`/`"um"` fillers and repeated words without restarting the engine).
-- **Sounds** — Choose a pack or Off. Preview Start, Stop and finish separately. **Skip the finish sound for quick pastes** (`compact_finish_cue`, default off) skips finish if successful delivery takes at most 120 ms. It preserves the immediate Stop sound.
-- **Idle unload** — Automatically unload the speech model after inactivity (`0` / Off, `60` / 1 min, `300` / 5 min default, or `900` / 15 min).
-- **General** — Toggle **Launch on startup** (via macOS Login Items, available when running `Nemo.app`).
+- **Dictation** groups the microphone, live draft, shape, position and shortcuts. If a saved microphone disconnects, Nemo uses an available input and returns to the preferred device when it reconnects.
+- **Text & paste** controls automatic paste (`paste`), trailing period removal (`remove_trailing_period`) and filler reduction (`clean_transcript`). All three default to on.
+- **Sounds** lets you choose a pack or Off and preview Start, Stop and Finish separately. **Compact finish** (`compact_finish_cue`, default off) keeps Stop and skips Finish for successful delivery within 120 ms.
+- **General** shows the model, offers **Open Nemo at login** when running Nemo.app and sets the idle unload interval to Never, 1 minute, 5 minutes (default) or 15 minutes.
+- **Setup & repair** shows permission, input and model readiness. Once ready, you can test dictation in a dedicated field.
 
 To inspect the effective configuration from the terminal:
 
@@ -52,6 +51,7 @@ Settings stored in `~/Library/Application Support/Nemo/settings.json`:
   "paste": true,
   "remove_trailing_period": true,
   "show_live_draft": true,
+  "preview": { "shape": "classic", "edge": "bottom" },
   "clean_transcript": true,
   "idle_unload_secs": 300,
   "preload_model": false,
@@ -130,7 +130,7 @@ See [release preparation](releasing.md) for source publication and signed app di
 ~/Applications/Nemo.app/Contents/MacOS/nemo preview-preferences --output artifacts/preferences-preview
 ```
 
-These commands render the native AppKit recording indicator (listening, single-line draft, multi-line upward-growing draft, transcribing) and Settings / Setup & Repair panes offscreen into PNGs without starting the daemon, opening the microphone, loading a model, or modifying configuration. Use them for visual review when an audible dictation test would be disruptive; they do not verify the microphone, shortcut, transcription, or paste path.
+The [isolated preview commands](live-preview.md#inspect-without-recording) render every shape and position and the five Settings pages. The harness checks native control actions and frames using synthetic data. It leaves live recording and paste untested.
 
 ### Safe upgrades
 
@@ -197,9 +197,13 @@ Use the project skill [$verify-nemo](../.agents/skills/verify-nemo/SKILL.md) to 
 
 The app and `xtask` share the Rust native builder, packaging, and installer library; the developer command does not wrap Python or Bash scripts. The main event loop owns the recording state, indicator, and all menu updates. Microphone opening and model work happen off the UI thread. Starting, recording, and working are explicit states; busy toggles cannot create overlapping inference jobs. Working records the job kind so only transcription shows the processing indicator. Cancellation marks a job before stopping its owned subprocess, so a late result cannot paste text. One authenticated loopback server serves the daemon's requests; the control socket is in a private directory. No window takes focus during dictation.
 
-The indicator is a borderless, nonactivating AppKit panel centered at the selected edge of the visible area on the pointer's display. The controls stay fixed as the draft grows toward the opposite edge. Click the square button to stop recording and transcribe, or × to cancel and discard the recording. During transcription, × cancels the pending result. The buttons accept the first click without activating Nemo or taking keyboard focus, so the original application remains the paste target. A stop click only applies to an active recording; stale clicks cannot start a new one. Recording appears only after microphone startup succeeds and shows a scrolling history of the captured mono audio's RMS level. Levels cross from the audio callback through an atomic peak meter, so UI reads do not lock the recording buffer. Each frame adds the peak RMS measured since the previous sample. The Cloud curve connects adjacent levels without overshooting them. Silence returns to baseline immediately. Stopping switches to Transcribing with a continuously rotating spinner. Animation redraws run at most once every 33 ms while visible; completion, cancellation, errors, and shutdown hide the panel and stop animation wakeups. It joins Spaces and full-screen apps. This adapts [Handy's documented overlay](https://handy.computer/docs/advanced#overlay-position) and its macOS [panel](https://github.com/cjpais/Handy/blob/7bfb2e2c934b798bcf6e3627653aed2439996f89/src-tauri/src/overlay.rs#L450-L485), [placement](https://github.com/cjpais/Handy/blob/7bfb2e2c934b798bcf6e3627653aed2439996f89/src-tauri/src/overlay.rs#L180-L277), and [stop transition](https://github.com/cjpais/Handy/blob/7bfb2e2c934b798bcf6e3627653aed2439996f89/src-tauri/src/actions.rs#L640-L652) at commit `7bfb2e2c934b798bcf6e3627653aed2439996f89`. Handy uses a Tauri webview; Nemo draws its own native panel without reusing Handy code or assets. Handy's live docs describe position and visibility together, while that source revision separates overlay style and position.
+The [recording panel](live-preview.md) stays on the pointer’s display, centered along the chosen edge of the visible area. It accepts the first click without activating Nemo. The Stop and Cancel controls stay pinned as words wrap. Only Stop during opening or recording can request finalization. During transcription, Cancel discards the pending result. A stale click cannot start a recording.
 
-Handy's recording visualization receives `mic-level` events, smooths frequency buckets, and renders reactive bars in [RecordingOverlay.tsx](https://github.com/cjpais/Handy/blob/7bfb2e2c934b798bcf6e3627653aed2439996f89/src/overlay/RecordingOverlay.tsx#L137-L148). Its [spinner CSS](https://github.com/cjpais/Handy/blob/7bfb2e2c934b798bcf6e3627653aed2439996f89/src/overlay/RecordingOverlay.css#L385-L399) rotates every 0.7 seconds. Nemo uses a time history of audio amplitude and an elapsed-time native arc instead; it adds no webview, FFT, VAD model, or copied assets. These mechanisms were inspected at the pinned commit; Handy itself was not run as part of this comparison.
+The [preview statechart](../verification/preview/README.md) describes which changes take effect immediately and which wait until Start. Levels cross from the audio callback through an atomic peak meter. The panel uses 16 ms ticks during transitions and 40 ms while steady. Stop clears provisional text immediately. Long waits show Transcribing. Once hidden, the panel stops requesting animation ticks.
+
+This adapts [Handy's documented overlay](https://handy.computer/docs/advanced#overlay-position) and its macOS [panel](https://github.com/cjpais/Handy/blob/7bfb2e2c934b798bcf6e3627653aed2439996f89/src-tauri/src/overlay.rs#L450-L485), [placement](https://github.com/cjpais/Handy/blob/7bfb2e2c934b798bcf6e3627653aed2439996f89/src-tauri/src/overlay.rs#L180-L277), and [stop transition](https://github.com/cjpais/Handy/blob/7bfb2e2c934b798bcf6e3627653aed2439996f89/src-tauri/src/actions.rs#L640-L652) at commit `7bfb2e2c934b798bcf6e3627653aed2439996f89`. Handy uses a Tauri webview; Nemo draws its own native panel without reusing Handy code or assets. Handy's live docs describe position and visibility together, while that source revision separates overlay style and position.
+
+Handy's recording visualization receives `mic-level` events, smooths frequency buckets, and renders reactive bars in [RecordingOverlay.tsx](https://github.com/cjpais/Handy/blob/7bfb2e2c934b798bcf6e3627653aed2439996f89/src/overlay/RecordingOverlay.tsx#L137-L148). Its [spinner CSS](https://github.com/cjpais/Handy/blob/7bfb2e2c934b798bcf6e3627653aed2439996f89/src/overlay/RecordingOverlay.css#L385-L399) rotates every 0.7 seconds. Nemo draws a history of audio amplitude directly in AppKit. These mechanisms were inspected at the pinned commit; Handy itself was not run as part of this comparison.
 
 The controller is MIT licensed. Cohere Transcribe 2 weights and MLX model code are Apache-2.0. Bundled license notices (`Nemo-MIT.txt`, `Handy-MIT.txt`, and `Cohere-Transcribe-2-Apache-2.0.txt`) are under `Nemo.app/Contents/Resources/licenses`.
 
@@ -209,7 +213,7 @@ Uses [Cohere Transcribe 2 (2B)](https://huggingface.co/CohereLabs/cohere-transcr
 
 ## Microphone selection
 
-Choose **Settings → Microphone** to use the system default or a specific input.
+Choose **Settings → Dictation → Microphone** to use the system default or a specific input.
 Nemo saves the device ID and name in `settings.json` (and imports existing `microphone` preferences from `config.toml`); a `null` microphone entry uses the system default. The menu and Settings show the current input, updated via CoreAudio device-change notifications without polling.
 
 If the saved microphone is unavailable or fails to open, Nemo tries the macOS
@@ -218,7 +222,7 @@ new recordings when it becomes usable again. Settings marks the preferred mic
 as disconnected and shows the fallback input. The menu shows the mic in use
 while recording. If the active mic disconnects, Nemo discards that recording. Start
 dictation again to use the fallback. If the default cannot be used, choose another
-input in **Settings → Microphone** or connect one and retry.
+input in **Settings → Dictation → Microphone** or connect one and retry.
 
 To verify on macOS, select a removable input, disconnect it, and start dictation
 with the system default. Reconnect it and confirm that the next recording uses

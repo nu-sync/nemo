@@ -39,8 +39,8 @@ use nemo_daemon::{
     telemetry::Telemetry,
     transcribe::{TranscribeConfig, transcribe_wavs},
     ui::{
-        MenuAction, MenuSnapshot, OverlayAction, OverlayController, OverlaySnapshot,
-        TrayController, render_overlay_preview_suite,
+        MenuAction, MenuSnapshot, OverlayAction, OverlayController, TrayController,
+        render_overlay_preview_suite,
     },
 };
 use objc2::MainThreadMarker;
@@ -922,6 +922,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
     let mut tray = TrayController::new(&initial_menu)?;
 
     let overlay_proxy = proxy.clone();
+    let mut preview_session = nemo_daemon::preview::PreviewSession::default();
     let mut overlay = OverlayController::new(
         move |act| {
             let _ = overlay_proxy.send_event(DaemonEvent::Overlay(act, Instant::now()));
@@ -944,6 +945,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
             let mut setup_snap = build_setup_snapshot(
                 observed_perms,
                 mic_prompt,
+                inputs.resolve(settings.microphone.as_ref()).is_some(),
                 can_relaunch,
                 adhoc_signed,
                 model_ready,
@@ -1115,7 +1117,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                     }
                                 }
                                 MenuAction::OpenSettings => {
-                                    ensure_prefs_show(&mut prefs, Pane::Settings);
+                                    ensure_prefs_show(&mut prefs, Pane::Dictation);
                                 }
                                 MenuAction::OpenSetup => {
                                     ensure_prefs_show(&mut prefs, Pane::Setup);
@@ -1198,6 +1200,18 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                             }
                             PreferencesAction::ToggleShowLiveDraft(show) => {
                                 settings.show_live_draft = show;
+                                if let Err(err) = settings.save_to_dir(&data_dir) {
+                                    settings_message = format!("Save failed: {err:#}");
+                                }
+                            }
+                            PreferencesAction::SelectShape(shape) => {
+                                settings.preview.shape = shape;
+                                if let Err(err) = settings.save_to_dir(&data_dir) {
+                                    settings_message = format!("Save failed: {err:#}");
+                                }
+                            }
+                            PreferencesAction::SelectEdge(edge) => {
+                                settings.preview.edge = edge;
                                 if let Err(err) = settings.save_to_dir(&data_dir) {
                                     settings_message = format!("Save failed: {err:#}");
                                 }
@@ -1539,7 +1553,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                             req.respond("unloading");
                         }
                         ControlCommand::Settings | ControlCommand::Menu => {
-                            ensure_prefs_show(&mut prefs, Pane::Settings);
+                            ensure_prefs_show(&mut prefs, Pane::Dictation);
                             req.respond("ok");
                         }
                         ControlCommand::Setup => {
@@ -2068,39 +2082,42 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                     let activity = if coordinator.state.is_closing_audio() { Activity::Idle }
                         else if coordinator.state.has_queued_stop() { Activity::Transcribing }
                         else { coordinator.state.activity() };
-                    let next_overlay = OverlaySnapshot::from_state(
-                        activity, settings.show_live_draft, coordinator.state.latest_draft(),
+                    let (appearance, next_overlay) = preview_session.project(
+                        activity,
+                        settings.preview,
+                        settings.show_live_draft,
+                        coordinator.state.latest_draft(),
                     );
-                    let _ = overlay.apply(&next_overlay);
+                    let _ = overlay.apply_with_appearance(&next_overlay, appearance);
                     if let Some(message) = notice.take() { overlay.notice(message); }
                 }
 
                 if impact.prefs
                     && let Some(p) = prefs.as_ref()
+                    && p.visible()
                 {
-                    if p.is_visible(Pane::Setup) {
-                        let mut setup_snap = build_setup_snapshot(
-                            observed_perms,
-                            mic_prompt,
-                            can_relaunch,
-                            adhoc_signed,
-                            model_ready,
-                            model_state,
-                            downloading,
-                            download_progress,
-                            coordinator.state.engine_loaded(),
-                            coordinator.testing() && coordinator.state.activity() == Activity::Recording,
-                            &test_message,
-                            &app_path_display,
-                        );
-                        setup_snap.test_opening = coordinator.testing()
-                            && coordinator.state.activity() == Activity::Starting
-                            && !coordinator.state.has_queued_stop();
-                        setup_snap.paste_enabled = settings.paste;
-                        setup_snap.busy = coordinator.state.is_busy() || pending_test.is_some();
-                        let _ = p.apply_setup(&setup_snap);
-                    }
-                    if p.is_visible(Pane::Settings) {
+                    let mut setup_snap = build_setup_snapshot(
+                        observed_perms,
+                        mic_prompt,
+                        inputs.resolve(settings.microphone.as_ref()).is_some(),
+                        can_relaunch,
+                        adhoc_signed,
+                        model_ready,
+                        model_state,
+                        downloading,
+                        download_progress,
+                        coordinator.state.engine_loaded(),
+                        coordinator.testing() && coordinator.state.activity() == Activity::Recording,
+                        &test_message,
+                        &app_path_display,
+                    );
+                    setup_snap.test_opening = coordinator.testing()
+                        && coordinator.state.activity() == Activity::Starting
+                        && !coordinator.state.has_queued_stop();
+                    setup_snap.paste_enabled = settings.paste;
+                    setup_snap.busy = coordinator.state.is_busy() || pending_test.is_some();
+                    let _ = p.apply_setup(&setup_snap);
+                    if p.selected() != Pane::Setup {
                         let settings_snap =
                             build_settings_snapshot(&settings, &inputs, &settings_message);
                         let _ = p.apply_settings(&settings_snap);
@@ -2355,6 +2372,7 @@ fn build_menu_snapshot(
 fn build_setup_snapshot(
     perms: PermissionsSnapshot,
     mic_prompt: MicrophonePrompt,
+    input_available: bool,
     can_relaunch: bool,
     adhoc_signed: bool,
     model_ready: bool,
@@ -2403,6 +2421,7 @@ fn build_setup_snapshot(
     };
     SetupSnapshot {
         microphone_authorized: perms.recording_allowed(),
+        input_available,
         microphone_status_text,
         microphone_can_request: perms.microphone == MicrophoneStatus::NotDetermined
             && mic_prompt == MicrophonePrompt::Available,
@@ -2445,6 +2464,7 @@ fn build_settings_snapshot(
         paste_enabled: settings.paste,
         remove_trailing_period: settings.remove_trailing_period,
         show_live_draft: settings.show_live_draft,
+        preview: settings.preview,
         clean_transcript: settings.clean_transcript,
         sound_pack_index,
         sound_pack_labels,
@@ -2554,6 +2574,7 @@ mod tests {
                 microphone: MicrophoneStatus::Authorized,
             },
             MicrophonePrompt::Finished,
+            true, // Input connected.
             true,
             false,
             true,
@@ -2579,6 +2600,7 @@ mod tests {
                 microphone: MicrophoneStatus::Authorized,
             },
             MicrophonePrompt::Finished,
+            true, // Input connected.
             true,
             true,
             true,
@@ -2604,6 +2626,7 @@ mod tests {
                 microphone: MicrophoneStatus::Authorized,
             },
             MicrophonePrompt::Finished,
+            true, // Input connected.
             true,
             false,
             true,
@@ -2627,6 +2650,7 @@ mod tests {
                 microphone: MicrophoneStatus::Authorized,
             },
             MicrophonePrompt::Finished,
+            true, // Input connected.
             true,
             false,
             true,

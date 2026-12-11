@@ -1,7 +1,7 @@
 # Live dictation preview
 
 The panel stays out of the way of the active editor. Its controls keep the
-same positions as the draft expands upward. Right Option toggles dictation.
+same positions as the draft expands away from the chosen edge. Right Option toggles dictation.
 Escape cancels pending work.
 
 | What you see | What to do |
@@ -13,16 +13,33 @@ Escape cancels pending work.
 | Stop | Provisional text disappears immediately, including its accessibility value. Short waits leave the controls still. Longer waits show Transcribing. |
 | Recovery hint | Read the action in the panel. Use ⌘V for a copy-only fallback or Copy Last Dictation from the menu after a delivery error. |
 
-**Show live draft while speaking** controls visibility. Streaming, reuse of prior
-work and final verification continue when the draft is hidden. Drafts stay out
-of the clipboard and logs. The panel honors Reduce Motion and stops scheduling
-updates once it is hidden and idle.
+## Customize the panel
+
+Open **Settings → Dictation**. The example uses the same renderer as the
+live panel, with a fixed sentence and simulated levels. It never displays a
+previous recording. The buttons inside the example are illustrative.
+**Try dictation…** opens the real test field in Setup & repair.
+
+| Setting | Choices | Takes effect |
+| --- | --- | --- |
+| While speaking | **Live draft** (default) or **Meter only** | Immediately. Hiding words clears the native text value. |
+| Preview shape | **Classic** (default) joins the draft and controls. **Split** detaches a narrower bubble. | On the next dictation |
+| Preview position | **Bottom center** (default) or **Top center** | On the next dictation |
+
+Classic shows up to nine lines and Split up to four. Longer drafts scroll.
+The active panel keeps its shape and position through Stop, even if you
+change Settings mid-sentence. Streaming and final verification continue
+in Meter only. Drafts stay out of the clipboard and logs. The panel honors
+Reduce Motion and stops scheduling updates once hidden and idle.
+
+See the [statechart and shape requirements](../verification/preview/README.md)
+for the session rules and the checks every new shape must pass.
 
 ## Sounds
 
 The Start cue follows the worker's first accepted input. A Stop or Cancel
 before the cue plays can suppress it. Stop and finish are separate by default.
-**Skip the finish sound for quick pastes** keeps Stop and skips the separate
+**Settings → Sounds → Compact finish** keeps Stop and skips the separate
 completion sound for successful pastes or configured clipboard-only copies
 within 120 ms. Sound spacing never delays dispatch. Select Off to disable
 recording cues.

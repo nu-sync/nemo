@@ -8,8 +8,9 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
-pub const WIDTH: f64 = 520.0;
-pub const GUTTER: f64 = 28.0;
+pub const SIDEBAR: f64 = 214.;
+pub const WIDTH: f64 = 648.;
+pub const GUTTER: f64 = 32.;
 pub const CONTENT: f64 = WIDTH - 2.0 * GUTTER;
 pub const ROW_TEXT_X: f64 = GUTTER + 46.0;
 pub const PANEL_TEXT_X: f64 = GUTTER + 52.0;
@@ -101,10 +102,10 @@ pub fn card(view: &NSView, mtm: MainThreadMarker, bounds: NSRect) {
     let card = NSBox::new(mtm);
     card.setBoxType(NSBoxType::Custom);
     card.setFrame(bounds);
-    card.setCornerRadius(14.0);
-    card.setBorderWidth(1.0);
+    card.setCornerRadius(13.0);
+    card.setBorderWidth(0.6);
     card.setBorderColor(&NSColor::separatorColor());
-    card.setFillColor(&NSColor::quaternaryLabelColor().colorWithAlphaComponent(0.055));
+    card.setFillColor(&NSColor::controlBackgroundColor());
     view.addSubview(&card);
 }
 
@@ -145,18 +146,14 @@ pub fn image(
     image
 }
 
-/// Add the accent-tinted waveform mark and 24 pt page title at the top of a pane.
+/// Keep headings at a consistent offset from the top of each pane.
 pub fn page_heading(view: &NSView, title: &str) {
-    let mtm = view.mtm();
-    let top = view.bounds().size.height;
-    image(view, mtm, "waveform", frame(GUTTER, top - 64.0, 38.0, 38.0))
-        .setContentTintColor(Some(&NSColor::controlAccentColor()));
     label(
         view,
-        mtm,
+        view.mtm(),
         title,
-        frame(PANEL_TEXT_X, top - 48.0, CONTENT - 52.0, 31.0),
-        24.0,
+        frame(GUTTER, view.bounds().size.height - 59., CONTENT - 175., 32.),
+        25.,
         Font::Heading,
     );
 }
@@ -165,7 +162,7 @@ pub fn page_heading(view: &NSView, title: &str) {
 pub fn row_heading(view: &NSView, y: f64, title: &str, topic: Topic, width: f64) {
     let mtm = view.mtm();
     let (icon, color) = topic.icon();
-    image(view, mtm, icon, frame(GUTTER + 8.0, y + 7.0, 23.0, 23.0))
+    image(view, mtm, icon, frame(GUTTER + 15.0, y + 7.0, 23.0, 23.0))
         .setContentTintColor(Some(&color));
     label(
         view,
@@ -205,11 +202,11 @@ mod tests {
 
     #[test]
     fn layout_constants_match_design_system() {
-        assert_eq!(WIDTH, 520.0);
-        assert_eq!(GUTTER, 28.0);
-        assert_eq!(CONTENT, 464.0);
-        assert_eq!(ROW_TEXT_X, 74.0);
-        assert_eq!(PANEL_TEXT_X, 80.0);
+        assert_eq!(WIDTH + SIDEBAR, 862.);
+        assert_eq!(GUTTER, 32.);
+        assert_eq!(CONTENT, 584.);
+        assert_eq!(ROW_TEXT_X, 78.);
+        assert_eq!(PANEL_TEXT_X, 84.);
     }
 
     #[test]

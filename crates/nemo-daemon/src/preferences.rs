@@ -1,17 +1,17 @@
-//! Native AppKit Preferences window hosting **Settings** and **Setup & Repair** panes
-//! inside a centered, top-aligned 520 pt column below a shared `NSSegmentedControl`.
-//!
-//! Strictly follows `.agents/skills/nemo-design-system/SKILL.md` and decouples UI state
-//! through pure `SetupSnapshot`, `SettingsSnapshot`, and `PreferencesAction` types with
-//! snapshot diffing so idle refreshes never churn AppKit views.
+//! Native, lazily built Settings. Pane controls emit typed actions and consume
+//! diffed daemon snapshots. The inert preview never borrows real dictation text.
+mod pages;
+use crate::preview::{Appearance, Edge, Shape};
+use crate::window_style::SIDEBAR;
+use pages::{Navigation, SettingsViews};
 
 use crate::{
     audio_devices::{Inputs, Microphone},
     model_store::{MODEL_LABEL, MODEL_STATUS_LABEL},
     settings::SoundPack,
     window_style::{
-        CONTENT, Font, GUTTER, PANEL_TEXT_X, ROW_TEXT_X, Topic, WIDTH, background, card, frame,
-        image, label, page_heading, panel_heading, row_detail, row_heading,
+        CONTENT, Font, GUTTER, ROW_TEXT_X, Topic, WIDTH, background, card, frame, image, label,
+        page_heading, panel_heading, row_detail, row_heading,
     },
 };
 use anyhow::{Context, Result};
@@ -21,15 +21,15 @@ use objc2::{
 use objc2_app_kit::{
     NSAccessibility, NSAutoresizingMaskOptions as Resize, NSBitmapImageFileType, NSBox, NSBoxType,
     NSButton, NSColor, NSImage, NSImageView, NSPopUpButton, NSProgressIndicator,
-    NSProgressIndicatorStyle, NSSegmentDistribution, NSSegmentStyle, NSSegmentSwitchTracking,
-    NSSegmentedControl, NSTextField, NSView, NSWindowCollectionBehavior,
+    NSProgressIndicatorStyle, NSScrollView, NSSegmentDistribution, NSSegmentStyle,
+    NSSegmentSwitchTracking, NSSegmentedControl, NSSwitch, NSTextField, NSView,
+    NSWindowCollectionBehavior,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSObject, NSObjectProtocol, NSString};
 use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
     path::{Path, PathBuf},
-    rc::Rc,
 };
 use tao::{
     dpi::LogicalSize,
@@ -38,16 +38,17 @@ use tao::{
     window::{Window, WindowBuilder, WindowId},
 };
 
-const PANE_HEIGHT: f64 = 720.0;
-const SETUP_Y_SHIFT: f64 = PANE_HEIGHT - 680.0;
-const CHROME_HEIGHT: f64 = 51.0;
-const PICKER_X: f64 = 222.0;
-const PICKER_WIDTH: f64 = WIDTH - GUTTER - PICKER_X;
-const PANEL_CONTROL_WIDTH: f64 = WIDTH - GUTTER - 18.0 - PANEL_TEXT_X;
+const PANE_HEIGHT: f64 = 696.;
+const SETUP_Y_SHIFT: f64 = PANE_HEIGHT - 680.;
+const PANE_COUNT: usize = 5;
 
 /// Idle auto-unload options presented in the Settings pane picker.
-pub const IDLE_UNLOAD_OPTIONS: &[(u64, &str)] =
-    &[(0, "Off"), (60, "1 min"), (300, "5 min"), (900, "15 min")];
+pub const IDLE_UNLOAD_OPTIONS: [(u64, &str); 4] = [
+    (0, "Never"),
+    (60, "After 1 minute"),
+    (300, "After 5 minutes"),
+    (900, "After 15 minutes"),
+];
 
 /// Map a configured idle-unload duration in seconds to its closest picker index.
 pub fn idle_unload_index(secs: u64) -> usize {
@@ -73,17 +74,29 @@ pub fn idle_unload_secs_for_index(index: usize) -> Option<u64> {
 /// Top-level sections inside the shared Preferences window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pane {
-    Settings,
+    Dictation,
+    TextAndPaste,
+    Sounds,
+    General,
     Setup,
 }
 
 impl Pane {
-    const ALL: [Self; 2] = [Self::Settings, Self::Setup];
+    const ALL: [Self; PANE_COUNT] = [
+        Self::Dictation,
+        Self::TextAndPaste,
+        Self::Sounds,
+        Self::General,
+        Self::Setup,
+    ];
 
     pub const fn title(self) -> &'static str {
         match self {
-            Self::Settings => "Settings",
-            Self::Setup => "Setup & Repair",
+            Self::Dictation => "Dictation",
+            Self::TextAndPaste => "Text & paste",
+            Self::Sounds => "Sounds",
+            Self::General => "General",
+            Self::Setup => "Setup & repair",
         }
     }
 }
@@ -93,6 +106,7 @@ impl Pane {
 pub enum RepairAction {
     RequestMicrophone,
     OpenMicrophoneSettings,
+    ChooseInput,
     OpenAccessibilitySettings,
     ResetAndOpenAccessibility,
     RelaunchApp,
@@ -105,6 +119,7 @@ impl RepairAction {
         match self {
             Self::RequestMicrophone => PreferencesAction::RequestMicrophone,
             Self::OpenMicrophoneSettings => PreferencesAction::OpenMicrophoneSettings,
+            Self::ChooseInput => PreferencesAction::SelectPane(Pane::Dictation),
             Self::OpenAccessibilitySettings => PreferencesAction::OpenAccessibilitySettings,
             Self::ResetAndOpenAccessibility => PreferencesAction::ResetAccessibility,
             Self::RelaunchApp => PreferencesAction::RelaunchApp,
@@ -117,6 +132,7 @@ impl RepairAction {
         match self {
             Self::RequestMicrophone => "Continue",
             Self::OpenMicrophoneSettings => "Open Microphone Settings",
+            Self::ChooseInput => "Show Microphone Options",
             Self::OpenAccessibilitySettings => "Open Accessibility Settings",
             Self::ResetAndOpenAccessibility => "Reset & Open Accessibility…",
             Self::RelaunchApp => "Finish & Relaunch Nemo",
@@ -134,6 +150,7 @@ impl RepairAction {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SetupSnapshot {
     pub microphone_authorized: bool,
+    pub input_available: bool,
     pub microphone_status_text: String,
     pub microphone_can_request: bool,
     pub accessibility_trusted: bool,
@@ -155,6 +172,10 @@ pub struct SetupSnapshot {
 }
 
 impl SetupSnapshot {
+    fn microphone_ready(&self) -> bool {
+        self.microphone_authorized && self.input_available
+    }
+
     /// True iff both Accessibility trust and WindowServer `PostEvent` access are active.
     pub fn shortcut_and_paste_ready(&self) -> bool {
         self.accessibility_trusted && self.post_events_allowed
@@ -163,7 +184,7 @@ impl SetupSnapshot {
     /// Count of completed required checks (Microphone, Shortcut & paste, Speech model).
     /// Optional dictation test state never contributes to setup progress.
     pub fn ready_count(&self) -> usize {
-        usize::from(self.microphone_authorized)
+        usize::from(self.microphone_ready())
             + usize::from(self.shortcut_and_paste_ready())
             + usize::from(self.model_ready && !self.model_downloading)
     }
@@ -185,6 +206,9 @@ impl SetupSnapshot {
                 RepairAction::OpenMicrophoneSettings
             });
         }
+        if !self.input_available {
+            return Some(RepairAction::ChooseInput);
+        }
         if !self.accessibility_trusted {
             return Some(if self.adhoc_signed && self.can_relaunch {
                 RepairAction::ResetAndOpenAccessibility
@@ -204,7 +228,7 @@ impl SetupSnapshot {
     fn active_step_index(&self) -> Option<usize> {
         if self.model_downloading {
             Some(2)
-        } else if !self.microphone_authorized {
+        } else if !self.microphone_ready() {
             Some(0)
         } else if !self.shortcut_and_paste_ready() {
             Some(1)
@@ -225,6 +249,7 @@ pub struct SettingsSnapshot {
     pub paste_enabled: bool,
     pub remove_trailing_period: bool,
     pub show_live_draft: bool,
+    pub preview: Appearance,
     pub clean_transcript: bool,
     pub sound_pack_index: usize,
     pub sound_pack_labels: Vec<String>,
@@ -235,7 +260,7 @@ pub struct SettingsSnapshot {
     pub status_message: String,
 }
 
-/// User actions emitted by controls in either Preferences pane.
+/// User actions emitted by controls in the Settings window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PreferencesAction {
     SelectPane(Pane),
@@ -243,6 +268,8 @@ pub enum PreferencesAction {
     TogglePaste(bool),
     ToggleRemoveTrailingPeriod(bool),
     ToggleShowLiveDraft(bool),
+    SelectShape(Shape),
+    SelectEdge(Edge),
     ToggleCleanTranscript(bool),
     SelectSoundPack(usize),
     /// `0` = start cue, `1` = stop cue, `2` = complete cue.
@@ -322,8 +349,7 @@ impl MicrophoneChoice {
 
 struct TargetIvars {
     on_action: Box<dyn Fn(PreferencesAction)>,
-    selected: Rc<Cell<Pane>>,
-    panes: RefCell<Option<[Retained<NSView>; 2]>>,
+
     microphones: RefCell<Vec<MicrophoneChoice>>,
     repair_action: Cell<Option<RepairAction>>,
 }
@@ -338,20 +364,23 @@ define_class!(
 
     impl PreferencesTarget {
         #[unsafe(method(selectPane:))]
-        fn select_pane(&self, sender: &NSSegmentedControl) {
-            if let Some(&pane) = Pane::ALL.get(sender.selectedSegment() as usize) {
-                let previous = self.ivars().selected.replace(pane);
-                if previous != pane
-                    && let Some(panes) = self.ivars().panes.borrow().as_ref()
-                {
-                    let previous_view = &panes[previous as usize];
-                    if let Some(window) = previous_view.window() {
-                        window.makeFirstResponder(Some(sender));
-                    }
-                    previous_view.setHidden(true);
-                    panes[pane as usize].setHidden(false);
-                }
+        fn select_pane(&self, sender: &NSButton) {
+            if let Some(&pane) = Pane::ALL.get(sender.tag() as usize) {
                 (self.ivars().on_action)(PreferencesAction::SelectPane(pane));
+            }
+        }
+
+        #[unsafe(method(selectShape:))]
+        fn select_shape(&self, sender: &NSPopUpButton) {
+            if let Some(&shape) = Shape::ALL.get(sender.indexOfSelectedItem() as usize) {
+                (self.ivars().on_action)(PreferencesAction::SelectShape(shape));
+            }
+        }
+
+        #[unsafe(method(selectEdge:))]
+        fn select_edge(&self, sender: &NSPopUpButton) {
+            if let Some(&edge) = Edge::ALL.get(sender.indexOfSelectedItem() as usize) {
+                (self.ivars().on_action)(PreferencesAction::SelectEdge(edge));
             }
         }
 
@@ -368,24 +397,24 @@ define_class!(
         }
 
         #[unsafe(method(togglePaste:))]
-        fn toggle_paste(&self, sender: &NSButton) {
-            (self.ivars().on_action)(PreferencesAction::TogglePaste(sender.state() == 1));
+        fn toggle_paste(&self, sender: &NSSegmentedControl) {
+            (self.ivars().on_action)(PreferencesAction::TogglePaste(sender.selectedSegment() == 0));
         }
 
         #[unsafe(method(togglePeriod:))]
-        fn toggle_period(&self, sender: &NSButton) {
+        fn toggle_period(&self, sender: &NSSwitch) {
             (self.ivars().on_action)(PreferencesAction::ToggleRemoveTrailingPeriod(
                 sender.state() == 1,
             ));
         }
 
         #[unsafe(method(toggleLiveDraft:))]
-        fn toggle_live_draft(&self, sender: &NSButton) {
-            (self.ivars().on_action)(PreferencesAction::ToggleShowLiveDraft(sender.state() == 1));
+        fn toggle_live_draft(&self, sender: &NSSegmentedControl) {
+            (self.ivars().on_action)(PreferencesAction::ToggleShowLiveDraft(sender.selectedSegment() == 0));
         }
 
         #[unsafe(method(toggleCleanTranscript:))]
-        fn toggle_clean_transcript(&self, sender: &NSButton) {
+        fn toggle_clean_transcript(&self, sender: &NSSwitch) {
             (self.ivars().on_action)(PreferencesAction::ToggleCleanTranscript(
                 sender.state() == 1,
             ));
@@ -425,14 +454,14 @@ define_class!(
         }
 
         #[unsafe(method(toggleStartup:))]
-        fn toggle_startup(&self, sender: &NSButton) {
+        fn toggle_startup(&self, sender: &NSSwitch) {
             (self.ivars().on_action)(PreferencesAction::ToggleLaunchOnStartup(
                 sender.state() == 1,
             ));
         }
 
         #[unsafe(method(toggleCompactFinishCue:))]
-        fn toggle_compact_finish_cue(&self, sender: &NSButton) {
+        fn toggle_compact_finish_cue(&self, sender: &NSSwitch) {
             (self.ivars().on_action)(PreferencesAction::ToggleCompactFinishCue(
                 sender.state() == 1,
             ));
@@ -490,7 +519,7 @@ impl StepRow {
             view,
             mtm,
             "circle",
-            frame(WIDTH - GUTTER - 24.0, y + 8.0, 18.0, 18.0),
+            frame(WIDTH - GUTTER - 34.0, y + 8.0, 18.0, 18.0),
         );
         Self { detail, status }
     }
@@ -514,317 +543,6 @@ impl StepRow {
             .as_deref(),
         );
         self.status.setContentTintColor(Some(&color));
-    }
-}
-
-struct SettingsViews {
-    engine_value: Retained<NSTextField>,
-    microphone: Retained<NSPopUpButton>,
-    input_status: Retained<NSTextField>,
-    paste: Retained<NSButton>,
-    remove_trailing_period: Retained<NSButton>,
-    show_live_draft: Retained<NSButton>,
-    clean_transcript: Retained<NSButton>,
-    sound_pack: Retained<NSPopUpButton>,
-    sound_pack_labels: RefCell<Vec<String>>,
-    idle_unload: Retained<NSPopUpButton>,
-    launch_on_startup: Retained<NSButton>,
-    compact_finish_cue: Retained<NSButton>,
-    status_message: Retained<NSTextField>,
-}
-
-impl SettingsViews {
-    fn build(view: &NSView, target: &PreferencesTarget) -> Self {
-        let mtm = view.mtm();
-        page_heading(view, "Dictation settings");
-
-        // Speech engine row (single Cohere Transcribe 2 (2B) engine)
-        row_heading(
-            view,
-            602.0,
-            "Speech engine",
-            Topic::Engine,
-            PICKER_X - ROW_TEXT_X,
-        );
-        let engine_value = label(
-            view,
-            mtm,
-            "",
-            frame(PICKER_X, 616.0, PICKER_WIDTH, 22.0),
-            12.0,
-            Font::Medium,
-        );
-        engine_value.setTextColor(Some(&NSColor::secondaryLabelColor()));
-
-        // Microphone row
-        row_heading(
-            view,
-            548.0,
-            "Microphone",
-            Topic::Microphone,
-            PICKER_X - ROW_TEXT_X,
-        );
-        let microphone = NSPopUpButton::new(mtm);
-        microphone.setFrame(frame(PICKER_X, 559.0, PICKER_WIDTH, 30.0));
-        microphone.setAccessibilityLabel(Some(&NSString::from_str("Preferred microphone")));
-        unsafe {
-            microphone.setTarget(Some(target));
-            microphone.setAction(Some(sel!(selectMicrophone:)));
-        }
-        view.addSubview(&microphone);
-        let input_status = row_detail(
-            view,
-            frame(ROW_TEXT_X, 528.0, CONTENT - 46.0, 20.0),
-            "Checking microphones…",
-        );
-
-        // Delivery & formatting inset card
-        card(view, mtm, frame(GUTTER, 336.0, CONTENT, 182.0));
-        panel_heading(view, 484.0, "Delivery & formatting", Topic::Delivery);
-        let paste = unsafe {
-            NSButton::checkboxWithTitle_target_action(
-                &NSString::from_str("Auto-paste into active app"),
-                Some(target),
-                Some(sel!(togglePaste:)),
-                mtm,
-            )
-        };
-        paste.setFrame(frame(PANEL_TEXT_X, 452.0, PANEL_CONTROL_WIDTH, 24.0));
-        view.addSubview(&paste);
-
-        let remove_trailing_period = unsafe {
-            NSButton::checkboxWithTitle_target_action(
-                &NSString::from_str("Remove trailing period"),
-                Some(target),
-                Some(sel!(togglePeriod:)),
-                mtm,
-            )
-        };
-        remove_trailing_period.setFrame(frame(PANEL_TEXT_X, 424.0, PANEL_CONTROL_WIDTH, 24.0));
-        view.addSubview(&remove_trailing_period);
-
-        let show_live_draft = unsafe {
-            NSButton::checkboxWithTitle_target_action(
-                &NSString::from_str("Show live draft while speaking"),
-                Some(target),
-                Some(sel!(toggleLiveDraft:)),
-                mtm,
-            )
-        };
-        show_live_draft.setFrame(frame(PANEL_TEXT_X, 396.0, PANEL_CONTROL_WIDTH, 24.0));
-        view.addSubview(&show_live_draft);
-
-        let clean_transcript = unsafe {
-            NSButton::checkboxWithTitle_target_action(
-                &NSString::from_str("Clean transcript"),
-                Some(target),
-                Some(sel!(toggleCleanTranscript:)),
-                mtm,
-            )
-        };
-        clean_transcript.setFrame(frame(PANEL_TEXT_X, 368.0, PANEL_CONTROL_WIDTH, 24.0));
-        clean_transcript.setAccessibilityLabel(Some(&NSString::from_str("Clean transcript")));
-        view.addSubview(&clean_transcript);
-        row_detail(
-            view,
-            frame(PANEL_TEXT_X, 344.0, PANEL_CONTROL_WIDTH, 24.0),
-            "Removes \"uh\"/\"um\" fillers and repetitions automatically.",
-        );
-
-        // Sounds inset card
-        card(view, mtm, frame(GUTTER, 164.0, CONTENT, 160.0));
-        panel_heading(view, 290.0, "Sounds", Topic::Sounds);
-        let sound_pack = NSPopUpButton::new(mtm);
-        sound_pack.setFrame(frame(PANEL_TEXT_X, 248.0, PANEL_CONTROL_WIDTH, 30.0));
-        sound_pack.setAccessibilityLabel(Some(&NSString::from_str("Sound pack")));
-        unsafe {
-            sound_pack.setTarget(Some(target));
-            sound_pack.setAction(Some(sel!(selectSoundPack:)));
-        }
-        view.addSubview(&sound_pack);
-
-        let preview_width = (PANEL_CONTROL_WIDTH - 16.0) / 3.0;
-        for (index, (title, selector)) in [
-            ("Play start", sel!(previewStart:)),
-            ("Play stop", sel!(previewStop:)),
-            ("Play finish", sel!(previewComplete:)),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let button = unsafe {
-                NSButton::buttonWithTitle_target_action(
-                    &NSString::from_str(title),
-                    Some(target),
-                    Some(selector),
-                    mtm,
-                )
-            };
-            let x = PANEL_TEXT_X + index as f64 * (preview_width + 8.0);
-            button.setFrame(frame(x, 206.0, preview_width, 30.0));
-            view.addSubview(&button);
-        }
-
-        let compact_finish_cue = unsafe {
-            NSButton::checkboxWithTitle_target_action(
-                &NSString::from_str("Skip the finish sound for quick pastes"),
-                Some(target),
-                Some(sel!(toggleCompactFinishCue:)),
-                mtm,
-            )
-        };
-        compact_finish_cue.setFrame(frame(PANEL_TEXT_X, 174.0, PANEL_CONTROL_WIDTH, 24.0));
-        view.addSubview(&compact_finish_cue);
-
-        // Idle unload row
-        row_heading(
-            view,
-            106.0,
-            "Idle unload",
-            Topic::Engine,
-            PICKER_X - ROW_TEXT_X,
-        );
-        let idle_unload = NSPopUpButton::new(mtm);
-        idle_unload.setFrame(frame(PICKER_X, 117.0, PICKER_WIDTH, 30.0));
-        idle_unload.setAccessibilityLabel(Some(&NSString::from_str("Idle model unload timeout")));
-        for &(_, title) in IDLE_UNLOAD_OPTIONS {
-            idle_unload.addItemWithTitle(&NSString::from_str(title));
-        }
-        unsafe {
-            idle_unload.setTarget(Some(target));
-            idle_unload.setAction(Some(sel!(selectIdleUnload:)));
-        }
-        view.addSubview(&idle_unload);
-        row_detail(
-            view,
-            frame(ROW_TEXT_X, 90.0, CONTENT - 46.0, 18.0),
-            "Unload the speech model after inactivity to release memory.",
-        );
-
-        // General rows
-        row_heading(view, 46.0, "General", Topic::General, CONTENT - 46.0);
-        let launch_on_startup = unsafe {
-            NSButton::checkboxWithTitle_target_action(
-                &NSString::from_str("Launch on startup"),
-                Some(target),
-                Some(sel!(toggleStartup:)),
-                mtm,
-            )
-        };
-        launch_on_startup.setFrame(frame(ROW_TEXT_X, 34.0, CONTENT - 46.0, 24.0));
-        view.addSubview(&launch_on_startup);
-
-        let status_message = label(
-            view,
-            mtm,
-            "",
-            frame(GUTTER, 8.0, CONTENT, 20.0),
-            11.0,
-            Font::Body,
-        );
-        status_message.setTextColor(Some(&NSColor::systemOrangeColor()));
-
-        Self {
-            engine_value,
-            microphone,
-            input_status,
-            paste,
-            remove_trailing_period,
-            show_live_draft,
-            clean_transcript,
-            sound_pack,
-            sound_pack_labels: RefCell::new(Vec::new()),
-            idle_unload,
-            launch_on_startup,
-            compact_finish_cue,
-            status_message,
-        }
-    }
-
-    fn render(&self, snapshot: &SettingsSnapshot, target: &PreferencesTarget) {
-        let engine_ns = NSString::from_str(&snapshot.engine_label);
-        self.engine_value.setStringValue(&engine_ns);
-        self.engine_value.setToolTip(Some(&engine_ns));
-
-        // Update microphone picker only when device list or disconnected entry changes.
-        let choices =
-            MicrophoneChoice::list(&snapshot.inputs, snapshot.selected_microphone.as_ref());
-        if *target.ivars().microphones.borrow() != choices {
-            self.microphone.removeAllItems();
-            for title in MicrophoneChoice::unique_titles(&choices) {
-                self.microphone
-                    .addItemWithTitle(&NSString::from_str(&title));
-            }
-            *target.ivars().microphones.borrow_mut() = choices;
-        }
-        let mic_idx = target
-            .ivars()
-            .microphones
-            .borrow()
-            .iter()
-            .position(|choice| {
-                choice.microphone().map(|d| &d.id)
-                    == snapshot.selected_microphone.as_ref().map(|d| &d.id)
-            })
-            .unwrap_or(0);
-        self.microphone.selectItemAtIndex(mic_idx as isize);
-
-        let input_msg = match snapshot
-            .inputs
-            .resolve(snapshot.selected_microphone.as_ref())
-        {
-            Some(device) => format!("Input: {}", device.name),
-            None => "No microphone available. Connect one or choose an input above.".into(),
-        };
-        let input_ns = NSString::from_str(&input_msg);
-        self.input_status.setStringValue(&input_ns);
-        self.input_status.setToolTip(Some(&input_ns));
-
-        self.paste.setState(isize::from(snapshot.paste_enabled));
-        self.remove_trailing_period
-            .setState(isize::from(snapshot.remove_trailing_period));
-        self.show_live_draft
-            .setState(isize::from(snapshot.show_live_draft));
-        self.clean_transcript
-            .setState(isize::from(snapshot.clean_transcript));
-
-        // Update sound pack list only when labels change.
-        if *self.sound_pack_labels.borrow() != snapshot.sound_pack_labels {
-            self.sound_pack.removeAllItems();
-            for label_text in &snapshot.sound_pack_labels {
-                self.sound_pack
-                    .addItemWithTitle(&NSString::from_str(label_text));
-            }
-            *self.sound_pack_labels.borrow_mut() = snapshot.sound_pack_labels.clone();
-        }
-        if !snapshot.sound_pack_labels.is_empty() {
-            let idx = snapshot
-                .sound_pack_index
-                .min(snapshot.sound_pack_labels.len() - 1);
-            self.sound_pack.selectItemAtIndex(idx as isize);
-        }
-
-        self.idle_unload
-            .selectItemAtIndex(idle_unload_index(snapshot.idle_unload_secs) as isize);
-
-        self.launch_on_startup
-            .setState(isize::from(snapshot.launch_on_startup));
-        self.launch_on_startup
-            .setEnabled(snapshot.launch_on_startup_available);
-        if snapshot.launch_on_startup_available {
-            self.launch_on_startup.setToolTip(None);
-        } else {
-            self.launch_on_startup.setToolTip(Some(&NSString::from_str(
-                "Open Nemo.app to change launch on startup.",
-            )));
-        }
-
-        self.compact_finish_cue
-            .setState(isize::from(snapshot.compact_finish_cue));
-
-        let status_ns = NSString::from_str(&snapshot.status_message);
-        self.status_message.setStringValue(&status_ns);
-        self.status_message.setToolTip(Some(&status_ns));
     }
 }
 
@@ -856,13 +574,13 @@ struct SetupViews {
 impl SetupViews {
     fn build(view: &NSView, target: &PreferencesTarget) -> Self {
         let mtm = view.mtm();
-        page_heading(view, "Setup & Repair");
+        page_heading(view, Pane::Setup.title());
 
         let summary = label(
             view,
             mtm,
             "0 of 3 required steps complete",
-            frame(PANEL_TEXT_X, 608.0 + SETUP_Y_SHIFT, CONTENT - 52.0, 20.0),
+            frame(GUTTER, 600.0 + SETUP_Y_SHIFT, CONTENT, 20.0),
             13.0,
             Font::Medium,
         );
@@ -871,7 +589,7 @@ impl SetupViews {
         let setup_progress = progress_bar(
             view,
             mtm,
-            frame(GUTTER, 588.0 + SETUP_Y_SHIFT, CONTENT, 10.0),
+            frame(GUTTER, 585.0 + SETUP_Y_SHIFT, CONTENT, 10.0),
             "Setup progress",
         );
 
@@ -883,6 +601,7 @@ impl SetupViews {
             panel
         };
         let checks = group(182.);
+        card(&checks, mtm, frame(GUTTER, 0., CONTENT, 182.));
         let helpers = group(168.);
         let test_panel = group(188.);
         let disclosure = unsafe {
@@ -893,7 +612,7 @@ impl SetupViews {
                 mtm,
             )
         };
-        disclosure.setFrame(frame(GUTTER, 192., 246., 28.));
+        disclosure.setFrame(frame(GUTTER, 181., 246., 28.));
         view.addSubview(&disclosure);
         let shortcut_hint = label(
             view,
@@ -911,7 +630,7 @@ impl SetupViews {
             StepRow::new(&checks, mtm, 28.0, "Speech model", Topic::Engine),
         ];
 
-        let engine_status = row_detail(&checks, frame(ROW_TEXT_X, 2.0, CONTENT - 46.0, 18.0), "");
+        let engine_status = row_detail(&checks, frame(ROW_TEXT_X, 5.0, CONTENT - 68.0, 18.0), "");
 
         // Repair & App Helpers inset card
         card(&helpers, mtm, frame(GUTTER, 0.0, CONTENT, 168.0));
@@ -1011,7 +730,7 @@ impl SetupViews {
         test_guidance.setTextColor(Some(&NSColor::secondaryLabelColor()));
 
         // Labeled green Start and red Stop buttons per nemo-design-system conventions.
-        let start_fill = colored_button_fill(&test_panel, mtm, frame(46.0, 78.0, 110.0, 28.0));
+        let start_fill = colored_button_fill(&test_panel, mtm, frame(50.0, 78.0, 110.0, 28.0));
         let start_button = unsafe {
             NSButton::buttonWithTitle_target_action(
                 &NSString::from_str("Start"),
@@ -1020,13 +739,13 @@ impl SetupViews {
                 mtm,
             )
         };
-        start_button.setFrame(frame(46.0, 78.0, 110.0, 28.0));
+        start_button.setFrame(frame(50.0, 78.0, 110.0, 28.0));
         start_button.setBordered(false);
         start_button.setContentTintColor(Some(&NSColor::whiteColor()));
         start_button.setAccessibilityLabel(Some(&NSString::from_str("Start dictation test")));
         test_panel.addSubview(&start_button);
 
-        let stop_fill = colored_button_fill(&test_panel, mtm, frame(166.0, 78.0, 110.0, 28.0));
+        let stop_fill = colored_button_fill(&test_panel, mtm, frame(170.0, 78.0, 110.0, 28.0));
         let stop_button = unsafe {
             NSButton::buttonWithTitle_target_action(
                 &NSString::from_str("Stop"),
@@ -1035,14 +754,14 @@ impl SetupViews {
                 mtm,
             )
         };
-        stop_button.setFrame(frame(166.0, 78.0, 110.0, 28.0));
+        stop_button.setFrame(frame(170.0, 78.0, 110.0, 28.0));
         stop_button.setBordered(false);
         stop_button.setContentTintColor(Some(&NSColor::whiteColor()));
         stop_button.setAccessibilityLabel(Some(&NSString::from_str("Stop dictation test")));
         test_panel.addSubview(&stop_button);
 
         let test_transcript = NSTextField::new(mtm);
-        test_transcript.setFrame(frame(46.0, 14.0, CONTENT - 36.0, 52.0));
+        test_transcript.setFrame(frame(GUTTER + 18., 14.0, CONTENT - 36.0, 52.0));
         test_transcript.setEditable(true);
         test_transcript.setBezeled(true);
         test_transcript.setDrawsBackground(true);
@@ -1081,20 +800,21 @@ impl SetupViews {
         let ready = snapshot.ready_count();
         self.setup_progress.setDoubleValue(ready as f64 / 3.0);
         let ready_for_test = snapshot.all_ready();
+        self.setup_progress.setHidden(ready_for_test);
         let expanded = self.details_open.get();
         let show_helpers = !ready_for_test || expanded;
         self.checks.setFrameOrigin(objc2_foundation::NSPoint::new(
             0.,
-            if ready_for_test { 220. } else { 440. },
+            if ready_for_test { 213. } else { 221. },
         ));
         self.test_panel
             .setFrameOrigin(objc2_foundation::NSPoint::new(
                 0.,
-                if ready_for_test { 418. } else { 60. },
+                if ready_for_test { 406. } else { 20. },
             ));
         self.helpers.setFrameOrigin(objc2_foundation::NSPoint::new(
             0.,
-            if ready_for_test { 16. } else { 264. },
+            if ready_for_test { 12. } else { 414. },
         ));
         self.helpers.setHidden(!show_helpers);
         self.shortcut_hint
@@ -1116,8 +836,12 @@ impl SetupViews {
         let active = snapshot.active_step_index();
         let model_complete = snapshot.model_ready && !snapshot.model_downloading;
         self.steps[0].render(
-            &snapshot.microphone_status_text,
-            snapshot.microphone_authorized,
+            if snapshot.microphone_authorized && !snapshot.input_available {
+                "No input. Connect a microphone."
+            } else {
+                &snapshot.microphone_status_text
+            },
+            snapshot.microphone_ready(),
             active == Some(0),
         );
         self.steps[1].render(
@@ -1153,6 +877,10 @@ impl SetupViews {
         target.ivars().repair_action.set(next_repair);
 
         let (card_title, guidance) = match next_repair {
+            Some(RepairAction::ChooseInput) => (
+                "Connect a microphone",
+                "Nemo has permission, but there’s no audio input. Connect a microphone, then check the selected input in Dictation.".to_owned(),
+            ),
             Some(RepairAction::RequestMicrophone) => (
                 "Set up your microphone",
                 "Nemo needs microphone access to record your voice. Continue to open the macOS prompt."
@@ -1313,9 +1041,9 @@ fn colored_button_fill(
 /// Shared native macOS Preferences window hosting **Settings** and **Setup & Repair**.
 pub struct PreferencesWindow {
     pub window: Window,
-    panes: [Retained<NSView>; 2],
-    selected: Rc<Cell<Pane>>,
-    navigation: Retained<NSSegmentedControl>,
+    panes: [Retained<NSView>; PANE_COUNT],
+    selected: Cell<Pane>,
+    navigation: Navigation,
     settings: SettingsViews,
     setup: SetupViews,
     target: Retained<PreferencesTarget>,
@@ -1323,17 +1051,30 @@ pub struct PreferencesWindow {
     last_settings: RefCell<Option<SettingsSnapshot>>,
 }
 
+// Keep the page anchored to its top edge as the window shrinks or grows.
+// The inner page retains standard bottom-left AppKit coordinates.
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    struct PageDocument;
+    unsafe impl NSObjectProtocol for PageDocument {}
+    impl PageDocument {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool { true }
+    }
+);
+
 impl PreferencesWindow {
     /// Construct the hidden Preferences window on the macOS main thread.
     pub fn new<T>(
         event_loop: &EventLoopWindowTarget<T>,
         on_action: impl Fn(PreferencesAction) + 'static,
     ) -> Result<Self> {
-        let size = LogicalSize::new(WIDTH, PANE_HEIGHT + CHROME_HEIGHT);
+        let size = LogicalSize::new(WIDTH + SIDEBAR, PANE_HEIGHT);
         let window = WindowBuilder::new()
             .with_title("Nemo")
             .with_inner_size(size)
-            .with_min_inner_size(size)
+            .with_min_inner_size(LogicalSize::new(WIDTH + SIDEBAR, 500.))
             .with_visible(false)
             .with_focused(false)
             .build(event_loop)?;
@@ -1347,51 +1088,38 @@ impl PreferencesWindow {
         }
         background(view, mtm);
 
-        // Centered, top-aligned 520 pt column supporting native resize and full-screen spaces.
-        let column = NSView::initWithFrame(NSView::alloc(mtm), view.bounds());
-        column.setAutoresizingMask(
-            Resize::ViewMinXMargin | Resize::ViewMaxXMargin | Resize::ViewMinYMargin,
-        );
-        view.addSubview(&column);
-
-        let selected = Rc::new(Cell::new(Pane::Settings));
+        let selected = Cell::new(Pane::Dictation);
         let target = PreferencesTarget::alloc(mtm).set_ivars(TargetIvars {
             on_action: Box::new(on_action),
-            selected: Rc::clone(&selected),
-            panes: RefCell::new(None),
             microphones: RefCell::new(Vec::new()),
             repair_action: Cell::new(None),
         });
         let target: Retained<PreferencesTarget> = unsafe { msg_send![super(target), init] };
-
-        let titles = Pane::ALL.map(|pane| NSString::from_str(pane.title()));
-        let navigation = unsafe {
-            NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
-                &NSArray::from_slice(&titles.each_ref().map(|t| &**t)),
-                NSSegmentSwitchTracking::SelectOne,
-                Some(&target),
-                Some(sel!(selectPane:)),
-                mtm,
-            )
-        };
-        navigation.setFrame(frame(GUTTER, PANE_HEIGHT + 9.0, CONTENT, 29.0));
-        navigation.setSegmentStyle(NSSegmentStyle::Rounded);
-        navigation.setSegmentDistribution(NSSegmentDistribution::FillEqually);
-        navigation.setAccessibilityLabel(Some(&NSString::from_str("Nemo sections")));
-        navigation.setSelectedSegment(Pane::Settings as isize);
-        column.addSubview(&navigation);
-
+        let navigation = Navigation::new(view, &target);
         let panes = Pane::ALL.map(|pane| {
-            let page =
-                NSView::initWithFrame(NSView::alloc(mtm), frame(0.0, 0.0, WIDTH, PANE_HEIGHT));
-            page.setHidden(pane != Pane::Settings);
-            column.addSubview(&page);
-            page
+            let page = NSView::initWithFrame(NSView::alloc(mtm), frame(0., 0., WIDTH, PANE_HEIGHT));
+            let scroll = NSScrollView::initWithFrame(
+                NSScrollView::alloc(mtm),
+                frame(SIDEBAR, 0., WIDTH, PANE_HEIGHT),
+            );
+            scroll.setDrawsBackground(false);
+            scroll.setHasVerticalScroller(true);
+            scroll.setAutohidesScrollers(true);
+            scroll.setAutoresizingMask(
+                Resize::ViewMinXMargin | Resize::ViewMaxXMargin | Resize::ViewHeightSizable,
+            );
+            let doc: Retained<PageDocument> = unsafe {
+                msg_send![super(PageDocument::alloc(mtm).set_ivars(())), initWithFrame: page.frame()]
+            };
+            doc.addSubview(&page);
+            scroll.setDocumentView(Some(&doc));
+            scroll.setHidden(pane != Pane::Dictation);
+            view.addSubview(&scroll);
+            (page, scroll)
         });
-        *target.ivars().panes.borrow_mut() = Some([panes[0].clone(), panes[1].clone()]);
-
-        let settings = SettingsViews::build(&panes[Pane::Settings as usize], &target);
-        let setup = SetupViews::build(&panes[Pane::Setup as usize], &target);
+        let settings = SettingsViews::build(&panes, &target);
+        let setup = SetupViews::build(&panes[Pane::Setup as usize].0, &target);
+        let panes = panes.map(|(_, scroll)| Retained::into_super(scroll));
 
         Ok(Self {
             window,
@@ -1414,9 +1142,13 @@ impl PreferencesWindow {
         self.selected.get()
     }
 
+    pub fn visible(&self) -> bool {
+        self.window.is_visible() && !self.window.is_minimized()
+    }
+
     /// True iff the window is visible, not minimized, and currently displaying `pane`.
     pub fn is_visible(&self, pane: Pane) -> bool {
-        self.window.is_visible() && !self.window.is_minimized() && self.selected() == pane
+        self.visible() && self.selected() == pane
     }
 
     /// Switch the displayed pane programmatically without firing a redundant callback.
@@ -1428,11 +1160,11 @@ impl PreferencesWindow {
             }
             let previous_view = &self.panes[previous as usize];
             if let Some(window) = previous_view.window() {
-                window.makeFirstResponder(Some(&self.navigation));
+                window.makeFirstResponder(Some(&self.navigation.buttons[pane as usize]));
             }
             previous_view.setHidden(true);
             self.panes[pane as usize].setHidden(false);
-            self.navigation.setSelectedSegment(pane as isize);
+            self.navigation.select(pane);
         }
     }
 
@@ -1501,6 +1233,7 @@ impl PreferencesWindow {
         if self.last_setup.borrow().as_ref() == Some(snapshot) {
             return false;
         }
+        self.navigation.ready(snapshot.all_ready());
         self.setup.render(snapshot, &self.target);
         *self.last_setup.borrow_mut() = Some(snapshot.clone());
         true
@@ -1551,7 +1284,9 @@ pub fn render_preferences_preview_suite<T>(
     output_dir: &Path,
 ) -> Result<Vec<PathBuf>> {
     std::fs::create_dir_all(output_dir)?;
-    let prefs = PreferencesWindow::new(event_loop, |_| {})?;
+    let actions = std::rc::Rc::new(RefCell::new(Vec::new()));
+    let sink = actions.clone();
+    let prefs = PreferencesWindow::new(event_loop, move |action| sink.borrow_mut().push(action))?;
     // Set appearance on the hidden preview window only. Leave system and
     // application preferences untouched.
     if let Ok(theme) = std::env::var("NEMO_PREVIEW_APPEARANCE") {
@@ -1583,6 +1318,7 @@ pub fn render_preferences_preview_suite<T>(
         paste_enabled: true,
         remove_trailing_period: true,
         show_live_draft: true,
+        preview: Appearance::default(),
         clean_transcript: true,
         sound_pack_index: 0,
         sound_pack_labels: SoundPack::ALL
@@ -1597,6 +1333,7 @@ pub fn render_preferences_preview_suite<T>(
     };
     let setup_snap = SetupSnapshot {
         microphone_authorized: true,
+        input_available: true,
         microphone_status_text: "Authorized".into(),
         microphone_can_request: false,
         accessibility_trusted: true,
@@ -1636,13 +1373,38 @@ pub fn render_preferences_preview_suite<T>(
         ..setup_snap.clone()
     };
 
-    let mut outputs = Vec::with_capacity(4);
+    let mut outputs = Vec::new();
+    prefs.apply_setup(&setup_snap);
 
-    prefs.select(Pane::Settings);
+    prefs.select(Pane::Dictation);
     prefs.apply_settings(&settings_snap);
     let settings_path = output_dir.join("settings-cohere-2b.png");
     prefs.snapshot_png(&settings_path)?;
     outputs.push(settings_path);
+    for (pane, name) in [
+        (Pane::TextAndPaste, "text"),
+        (Pane::Sounds, "sounds"),
+        (Pane::General, "general"),
+    ] {
+        prefs.select(pane);
+        let path = output_dir.join(format!("settings-{name}.png"));
+        prefs.snapshot_png(&path)?;
+        outputs.push(path);
+    }
+    prefs.select(Pane::Dictation);
+    let mut alternate = settings_snap.clone();
+    for shape in Shape::ALL {
+        for edge in Edge::ALL {
+            alternate.preview = Appearance { shape, edge };
+            for (show, mode) in [(true, "draft"), (false, "meter")] {
+                alternate.show_live_draft = show;
+                prefs.apply_settings(&alternate);
+                let path = output_dir.join(format!("settings-{shape:?}-{edge:?}-{mode}.png"));
+                prefs.snapshot_png(&path)?;
+                outputs.push(path);
+            }
+        }
+    }
 
     prefs.select(Pane::Setup);
     prefs.apply_setup(&setup_snap);
@@ -1670,6 +1432,64 @@ pub fn render_preferences_preview_suite<T>(
     prefs.snapshot_png(&adhoc_path)?;
     outputs.push(adhoc_path);
 
+    prefs.select(Pane::Dictation);
+    prefs.apply_setup(&SetupSnapshot {
+        input_available: false,
+        ..setup_snap.clone()
+    });
+    alternate = settings_snap.clone();
+    alternate.inputs = Inputs {
+        devices: vec![],
+        default: None,
+    };
+    alternate.paste_enabled = false;
+    alternate.sound_pack_index = SoundPack::ALL
+        .iter()
+        .position(|s| *s == SoundPack::Off)
+        .unwrap();
+    alternate.launch_on_startup_available = false;
+    prefs.apply_settings(&alternate);
+    prefs.settings.verify_unavailable()?;
+    anyhow::ensure!(
+        !prefs.setup.start_button.isEnabled(),
+        "Test dictation must be disabled without an input"
+    );
+    let path = output_dir.join("settings-disconnected.png");
+    prefs.snapshot_png(&path)?;
+    outputs.push(path);
+    // Send only to the private target above. Never invoke daemon services.
+    prefs.apply_setup(&setup_snap);
+    prefs.apply_settings(&settings_snap);
+    prefs.settings.verify_controls(&actions)?;
+    for (i, btn) in prefs.navigation.buttons.iter().enumerate() {
+        unsafe {
+            btn.sendAction_to(btn.action(), btn.target().as_deref());
+        }
+        anyhow::ensure!(
+            actions.borrow_mut().pop() == Some(PreferencesAction::SelectPane(Pane::ALL[i])),
+            "Navigation action mismatch"
+        );
+    }
+    anyhow::ensure!(actions.borrow().is_empty(), "Duplicate settings action");
+    // Discard the simulated edits before inspecting the short layout.
+    prefs.settings.render(&settings_snap, &prefs.target);
+    if let Some(window) = prefs.panes[0].window() {
+        window.setContentSize(objc2_foundation::NSSize::new(SIDEBAR + WIDTH, 500.));
+        let path = output_dir.join("settings-short.png");
+        prefs.snapshot_png(&path)?;
+        outputs.push(path);
+        for pane in &prefs.panes {
+            let scroll = pane
+                .downcast_ref::<NSScrollView>()
+                .context("Settings scroll view")?;
+            let visible = scroll.documentVisibleRect();
+            anyhow::ensure!(
+                visible.size.height <= 500. && visible.origin.y.abs() < 1.,
+                "Short window opened off the top of the page: {visible:?}"
+            );
+        }
+    }
+
     Ok(outputs)
 }
 
@@ -1680,6 +1500,7 @@ mod tests {
     fn ready_setup() -> SetupSnapshot {
         SetupSnapshot {
             microphone_authorized: true,
+            input_available: true,
             microphone_status_text: "Ready".into(),
             microphone_can_request: false,
             accessibility_trusted: true,
@@ -1699,6 +1520,17 @@ mod tests {
             paste_enabled: true,
             app_path_display: "/Applications/Nemo.app".into(),
         }
+    }
+
+    #[test]
+    fn microphone_permission_without_a_device_is_not_ready() {
+        let mut snap = ready_setup();
+        snap.input_available = false;
+        assert_eq!(snap.ready_count(), 2);
+        assert_eq!(snap.next_repair_action(), Some(RepairAction::ChooseInput));
+        assert_eq!(snap.active_step_index(), Some(0));
+        snap.input_available = true;
+        assert!(snap.all_ready());
     }
 
     #[test]
@@ -1730,6 +1562,7 @@ mod tests {
     fn setup_snapshot_next_repair_action_follows_priority_order() {
         let mut snap = SetupSnapshot {
             microphone_authorized: false,
+            input_available: true,
             microphone_status_text: "Permission needed".into(),
             microphone_can_request: true,
             accessibility_trusted: false,
@@ -1892,7 +1725,12 @@ mod tests {
     fn idle_unload_options_roundtrip_and_map_custom_values() {
         assert_eq!(
             IDLE_UNLOAD_OPTIONS,
-            &[(0, "Off"), (60, "1 min"), (300, "5 min"), (900, "15 min")]
+            [
+                (0, "Never"),
+                (60, "After 1 minute"),
+                (300, "After 5 minutes"),
+                (900, "After 15 minutes")
+            ]
         );
         for (idx, &(secs, _)) in IDLE_UNLOAD_OPTIONS.iter().enumerate() {
             assert_eq!(idle_unload_index(secs), idx);
@@ -1914,6 +1752,7 @@ mod tests {
             paste_enabled: true,
             remove_trailing_period: true,
             show_live_draft: true,
+            preview: Appearance::default(),
             clean_transcript: true,
             sound_pack_index: 0,
             sound_pack_labels: vec!["Handy Marimba".into()],
