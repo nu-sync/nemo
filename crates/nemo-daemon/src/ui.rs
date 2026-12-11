@@ -10,12 +10,17 @@
 //!   upward height easing, Stop decay, or exit dissolve) are in flight, drops to 25 fps (`40 ms`)
 //!   during steady active capture, and returns `tick_interval() == None` once ordered out so the
 //!   event loop sleeps indefinitely in `ControlFlow::Wait` (zero idle wakeups).
-//! - The overlay is bottom-anchored (`anchor_y` fixed) and grows smoothly upwards as multi-line
-//!   drafts wrap, capping height and auto-scrolling to the newest words when a long utterance
+//! - The control strip stays pinned to the chosen edge as the draft expands inward. Multi-line
+//!   drafts wrap, cap their height and auto-scroll to the newest words when a long utterance
 //!   exceeds the maximum sheet height.
 //! - The overlay is `NonactivatingPanel` (`canBecomeKeyWindow() == false`) so keyboard focus
 //!   stays in the user's editor throughout recording and delivery, and becomes click-through
 //!   (`setIgnoresMouseEvents(true)`) on frame 0 of exit dissolve.
+
+use crate::preview::{Appearance, Edge, Shape};
+pub use crate::preview::{OverlayPhase, OverlaySnapshot};
+use objc2_app_kit::NSAffineTransformNSAppKitAdditions;
+use objc2_foundation::NSAffineTransform;
 
 use crate::state::Activity;
 use anyhow::{Context, Result};
@@ -425,7 +430,7 @@ pub const FOOTER_HEIGHT: f64 = 46.0;
 const CORNER_RADIUS_CARD: f64 = 18.0;
 const CORNER_RADIUS_PILL: f64 = FOOTER_HEIGHT * 0.5;
 const WELL_INSET: f64 = 6.0;
-const WELL_CORNER_RADIUS: f64 = 12.0; // concentric with 18 pt outer shell
+// concentric with 18 pt outer shell
 const WELL_PAD_X: f64 = 14.0;
 const WELL_TOP_PAD: f64 = 10.0;
 const DRAFT_HEADER_HEIGHT: f64 = 15.0;
@@ -435,6 +440,7 @@ const DRAFT_CHROME_HEIGHT: f64 =
     WELL_INSET + WELL_TOP_PAD + DRAFT_HEADER_HEIGHT + DRAFT_HEADER_GAP + WELL_BOTTOM_PAD;
 const DRAFT_LINE_HEIGHT: f64 = 21.0;
 const MIN_DRAFT_TEXT_HEIGHT: f64 = DRAFT_LINE_HEIGHT;
+#[cfg(test)]
 const MAX_DRAFT_TEXT_HEIGHT: f64 = DRAFT_LINE_HEIGHT * 9.0;
 const TOP_FADE_HEIGHT: f64 = 24.0;
 const WAVE_BARS: usize = 34;
@@ -841,7 +847,7 @@ impl OverlayMotion {
     }
 }
 
-/// Pure geometry computed for the upward-growing overlay card.
+/// Overlay geometry in points, independent of the screen edge.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OverlayLayout {
     pub total_height: f64,
@@ -851,8 +857,12 @@ pub struct OverlayLayout {
     pub needs_scroll: bool,
 }
 
-/// Compute panel and draft-sheet dimensions while keeping the bottom footer fixed.
+/// Compute Classic panel dimensions with a pinned control strip.
 pub fn compute_overlay_layout(has_draft: bool, measured_text_height: f64) -> OverlayLayout {
+    layout_for_shape(Shape::Classic, has_draft, measured_text_height)
+}
+
+fn layout_for_shape(shape: Shape, has_draft: bool, measured_text_height: f64) -> OverlayLayout {
     if !has_draft {
         return OverlayLayout {
             total_height: FOOTER_HEIGHT,
@@ -863,9 +873,11 @@ pub fn compute_overlay_layout(has_draft: bool, measured_text_height: f64) -> Ove
         };
     }
     let full_text_height = (measured_text_height.ceil() + 2.0).max(MIN_DRAFT_TEXT_HEIGHT);
-    let visible_text_height = full_text_height.min(MAX_DRAFT_TEXT_HEIGHT);
-    let needs_scroll = full_text_height > MAX_DRAFT_TEXT_HEIGHT;
-    let draft_sheet_height = DRAFT_CHROME_HEIGHT + visible_text_height;
+    let geometry = shape.geometry();
+    let max_height = DRAFT_LINE_HEIGHT * f64::from(geometry.lines);
+    let visible_text_height = full_text_height.min(max_height);
+    let needs_scroll = full_text_height > max_height;
+    let draft_sheet_height = DRAFT_CHROME_HEIGHT + geometry.gap + visible_text_height;
     OverlayLayout {
         total_height: FOOTER_HEIGHT + draft_sheet_height,
         draft_sheet_height,
@@ -1024,68 +1036,6 @@ pub fn normalize_rms_level(rms: f32) -> f32 {
         return 0.0;
     }
     ((rms - 0.002) * 8.5).sqrt().clamp(0.0, 1.0)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OverlayPhase {
-    Hidden,
-    Starting,
-    Recording,
-    Transcribing,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OverlaySnapshot {
-    pub phase: OverlayPhase,
-    pub status_label: &'static str,
-    pub draft_text: String,
-}
-
-impl OverlaySnapshot {
-    /// Engine readiness is independent of microphone readiness.
-    pub fn from_state(activity: Activity, drafts_enabled: bool, latest_draft: &str) -> Self {
-        match activity {
-            // Show compact non-red capsule immediately while CoreAudio opens the mic (180-337 ms)
-            // so short dictations and quick stops never appear invisible. Per dictation-spec.md,
-            // the red live-recording indicator stays off until `Activity::Recording` begins.
-            Activity::Starting => Self {
-                phase: OverlayPhase::Starting,
-                status_label: "Opening mic…",
-                draft_text: String::new(),
-            },
-            Activity::Recording => {
-                let trimmed = latest_draft.trim();
-                Self {
-                    phase: OverlayPhase::Recording,
-                    status_label: "Listening",
-                    draft_text: if drafts_enabled {
-                        trimmed.to_owned()
-                    } else {
-                        String::new()
-                    },
-                }
-            }
-            // Per dictation-spec.md: clear draft and show Transcribing while work remains.
-            Activity::Transcribing => Self {
-                phase: OverlayPhase::Transcribing,
-                status_label: "Transcribing…",
-                draft_text: String::new(),
-            },
-            Activity::Idle | Activity::Canceling => Self {
-                phase: OverlayPhase::Hidden,
-                status_label: "",
-                draft_text: String::new(),
-            },
-        }
-    }
-
-    pub fn display_text(&self) -> &str {
-        if !self.draft_text.is_empty() {
-            &self.draft_text
-        } else {
-            self.status_label
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1648,7 +1598,41 @@ define_class!(
     }
 );
 
+impl Shape {
+    /// A silhouette owns the clipping path only. AppKit still owns the
+    /// nonactivating window, text accessibility, meter and both hit targets.
+    fn outline(self, w: f64, h: f64, radius: f64, include_sheet: bool) -> Retained<NSBezierPath> {
+        let rect = |x, y, w, h| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+        match self {
+            Self::Classic => NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                rect(0.5, 0.5, w - 1., h - 1.),
+                radius,
+                radius,
+            ),
+            Self::Split => {
+                let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                    rect(0.5, 0.5, w - 1., FOOTER_HEIGHT - 1.),
+                    CORNER_RADIUS_PILL,
+                    CORNER_RADIUS_PILL,
+                );
+                let geom = self.geometry();
+                let y = FOOTER_HEIGHT + geom.gap;
+                let height = h - y - WELL_INSET;
+                if include_sheet && height > 2. {
+                    path.appendBezierPathWithRoundedRect_xRadius_yRadius(
+                        rect(geom.inset, y, w - 2. * geom.inset, height),
+                        geom.radius,
+                        geom.radius,
+                    );
+                }
+                path
+            }
+        }
+    }
+}
+
 struct CanvasState {
+    appearance: Appearance,
     palette: Rc<CachedPalette>,
     glow_rep: Option<Retained<NSBitmapImageRep>>,
     footer_mode: FooterVisualMode,
@@ -1673,6 +1657,7 @@ impl CanvasState {
             })
             .flatten();
         Self {
+            appearance: Appearance::default(),
             palette,
             glow_rep,
             footer_mode: FooterVisualMode::Hidden,
@@ -1752,21 +1737,25 @@ define_class!(
             let h = bounds.size.height;
             let state = self.ivars().borrow();
             let palette = &state.palette;
+            // Mirror only the backdrop. Native controls and text stay upright.
+            let skin = state.appearance;
+            let mut dirty = dirty;
+            if skin.edge == Edge::Top {
+                let mirror = NSAffineTransform::transform();
+                mirror.translateXBy_yBy(0., h);
+                mirror.scaleXBy_yBy(1., -1.);
+                mirror.concat();
+                dirty.origin.y = skin.edge.y(h, dirty.origin.y, dirty.size.height);
+            }
             let (draw_footer, draw_well) = classify_canvas_dirty_regions(dirty, h);
+            let geometry = skin.shape.geometry();
 
             // Smooth corner radius morph (23 pt pill -> 18 pt card) as height eases upward
             let card_t = ((h - FOOTER_HEIGHT) / 24.0).clamp(0.0, 1.0);
             let outer_radius =
                 CORNER_RADIUS_PILL - (CORNER_RADIUS_PILL - CORNER_RADIUS_CARD) * card_t;
 
-            let outline = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                NSRect::new(
-                    NSPoint::new(0.5, 0.5),
-                    NSSize::new((w - 1.0).max(0.0), (h - 1.0).max(0.0)),
-                ),
-                outer_radius,
-                outer_radius,
-            );
+            let outline = skin.shape.outline(w, h, outer_radius, state.has_draft && draw_well);
 
             NSGraphicsContext::saveGraphicsState_class();
             outline.addClip();
@@ -1789,16 +1778,16 @@ define_class!(
 
             // Recessed near-black draft well (#070708) inset inside the outer shell —
             // skipped completely on footer-only waveform ticks!
-            let well_h = h - FOOTER_HEIGHT - WELL_INSET - 1.0;
+            let well_h = h - FOOTER_HEIGHT - WELL_INSET - geometry.gap - 1.0;
             if draw_well && state.has_draft && well_h > 2.0 && state.draft_reveal_alpha > 0.01 {
                 let well_rect = NSRect::new(
-                    NSPoint::new(WELL_INSET + 0.5, FOOTER_HEIGHT + 0.5),
-                    NSSize::new((w - WELL_INSET * 2.0 - 1.0).max(0.0), well_h.max(0.0)),
+                    NSPoint::new(geometry.inset + 0.5, FOOTER_HEIGHT + geometry.gap + 0.5),
+                    NSSize::new((w - geometry.inset * 2.0 - 1.0).max(0.0), well_h.max(0.0)),
                 );
                 let well_path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
                     well_rect,
-                    WELL_CORNER_RADIUS,
-                    WELL_CORNER_RADIUS,
+                    geometry.radius,
+                    geometry.radius,
                 );
                 let da = state.draft_reveal_alpha.clamp(0.0, 1.0);
                 palette.draft_well(da).setFill();
@@ -1806,7 +1795,6 @@ define_class!(
                 palette.well_border(da).setStroke();
                 well_path.setLineWidth(1.0);
                 well_path.stroke();
-
             }
             NSGraphicsContext::restoreGraphicsState_class();
 
@@ -2021,6 +2009,7 @@ define_class!(
 
 /// Minimal diffed floating status/draft overlay panel (AppKit main thread only).
 pub struct OverlayController {
+    appearance: Appearance,
     panel: Retained<OverlayNSPanel>,
     canvas: Retained<OverlayCanvasView>,
     palette: Rc<CachedPalette>,
@@ -2069,7 +2058,7 @@ impl OverlayController {
         present_on_screen: bool,
         mtm: MainThreadMarker,
     ) -> Self {
-        let anchor = centered_bottom_origin(mtm);
+        let anchor = screen_anchor(mtm, Edge::Bottom);
         let bounds = NSRect::new(anchor, NSSize::new(OVERLAY_WIDTH, FOOTER_HEIGHT));
         let panel = OverlayNSPanel::alloc(mtm).set_ivars(());
         let panel: Retained<OverlayNSPanel> = unsafe {
@@ -2230,6 +2219,7 @@ impl OverlayController {
         panel.setContentView(Some(&canvas));
 
         Self {
+            appearance: Appearance::default(),
             panel,
             canvas,
             palette,
@@ -2311,6 +2301,14 @@ impl OverlayController {
     /// Apply a new overlay snapshot strictly via diffing. Returns `true` iff a UI
     /// update/repaint was actually performed.
     pub fn apply(&mut self, next: &OverlaySnapshot) -> bool {
+        self.apply_with_appearance(next, Appearance::default())
+    }
+
+    pub fn apply_with_appearance(
+        &mut self,
+        next: &OverlaySnapshot,
+        appearance: Appearance,
+    ) -> bool {
         let diff = OverlayDiff::compute(self.last.as_ref(), next);
         if !diff.needs_repaint() {
             return false;
@@ -2355,7 +2353,9 @@ impl OverlayController {
             let mut force_reposition = became_visible;
 
             if became_visible {
-                let next_anchor = centered_bottom_origin(self.panel.mtm());
+                self.appearance = appearance;
+                self.canvas.ivars().borrow_mut().appearance = appearance;
+                let next_anchor = screen_anchor(self.panel.mtm(), appearance.edge);
                 let switched_display = (next_anchor.x - self.anchor.x).abs() > 1.0
                     || (next_anchor.y - self.anchor.y).abs() > 1.0;
                 self.anchor = next_anchor;
@@ -2520,7 +2520,12 @@ impl OverlayController {
             self.canvas.setNeedsDisplay(true);
         } else {
             self.canvas.setNeedsDisplayInRect(NSRect::new(
-                NSPoint::new(0.0, 0.0),
+                NSPoint::new(
+                    0.0,
+                    self.appearance
+                        .edge
+                        .y(self.current_height, 0., FOOTER_HEIGHT),
+                ),
                 NSSize::new(self.current_width, FOOTER_HEIGHT),
             ));
         }
@@ -2593,14 +2598,21 @@ impl OverlayController {
             self.listening_label
                 .setStringValue(&NSString::from_str("Listening"));
         }
-        let interactive = !self.motion.exiting;
-
+        let controls = self.motion.phase.controls();
+        self.stop_button.setEnabled(controls.stop);
+        self.cancel_button.setEnabled(controls.cancel);
         match mode {
             FooterVisualMode::Opening => {
                 self.timer_label.setHidden(true);
                 self.compact_status_label.setHidden(false);
                 self.compact_status_label.setFrame(NSRect::new(
-                    NSPoint::new(34.0, 13.0),
+                    NSPoint::new(
+                        34.0,
+                        self.appearance
+                            .edge
+                            .y(self.current_height, 0., FOOTER_HEIGHT)
+                            + 13.,
+                    ),
                     NSSize::new(106.0, 19.0),
                 ));
                 self.compact_status_label
@@ -2608,10 +2620,8 @@ impl OverlayController {
                 self.compact_status_label
                     .setTextColor(Some(&self.palette.ink_secondary));
                 self.stop_button.setHidden(false);
-                self.stop_button.setEnabled(interactive);
                 self.set_stop_alpha_if_changed(self.motion.current_stop_alpha);
                 self.cancel_button.setHidden(false);
-                self.cancel_button.setEnabled(interactive);
             }
             FooterVisualMode::RecordingLive => {
                 self.timer_label.setHidden(false);
@@ -2619,26 +2629,28 @@ impl OverlayController {
                     .setTextColor(Some(&self.palette.ink_secondary));
                 self.compact_status_label.setHidden(true);
                 self.stop_button.setHidden(false);
-                self.stop_button.setEnabled(interactive);
                 self.set_stop_alpha_if_changed(self.motion.current_stop_alpha);
                 self.cancel_button.setHidden(false);
-                self.cancel_button.setEnabled(interactive);
             }
             FooterVisualMode::CalmHold => {
                 self.timer_label.setHidden(false);
                 self.timer_label.setTextColor(Some(&self.palette.ink_muted));
                 self.compact_status_label.setHidden(true);
                 self.stop_button.setHidden(false);
-                self.stop_button.setEnabled(false);
                 self.set_stop_alpha_if_changed(self.motion.current_stop_alpha);
                 self.cancel_button.setHidden(false);
-                self.cancel_button.setEnabled(interactive);
             }
             FooterVisualMode::SlowTranscribing => {
                 self.timer_label.setHidden(true);
                 self.compact_status_label.setHidden(false);
                 self.compact_status_label.setFrame(NSRect::new(
-                    NSPoint::new(40.0, 13.0),
+                    NSPoint::new(
+                        40.0,
+                        self.appearance
+                            .edge
+                            .y(self.current_height, 0., FOOTER_HEIGHT)
+                            + 13.,
+                    ),
                     NSSize::new(126.0, 19.0),
                 ));
                 self.compact_status_label
@@ -2646,17 +2658,13 @@ impl OverlayController {
                 self.compact_status_label
                     .setTextColor(Some(&self.palette.ink_primary));
                 self.stop_button.setHidden(true);
-                self.stop_button.setEnabled(false);
                 self.cancel_button.setHidden(false);
-                self.cancel_button.setEnabled(interactive);
             }
             FooterVisualMode::Hidden => {
                 self.timer_label.setHidden(true);
                 self.compact_status_label.setHidden(true);
                 self.stop_button.setHidden(true);
-                self.stop_button.setEnabled(false);
                 self.cancel_button.setHidden(true);
-                self.cancel_button.setEnabled(false);
             }
         }
     }
@@ -2680,15 +2688,22 @@ impl OverlayController {
         let styled = styled_draft_string(text, &self.draft_font, &self.palette.ink_primary);
         self.draft_text.setAttributedStringValue(&styled);
 
-        let text_x = WELL_INSET + WELL_PAD_X;
+        let geometry = self.appearance.shape.geometry();
+        let text_x = geometry.inset + WELL_PAD_X;
         let col_w = OVERLAY_WIDTH - text_x * 2.0;
         let measured_h = measure_wrapping_height(&self.draft_text, col_w);
-        let layout = compute_overlay_layout(true, measured_h);
+        let layout = layout_for_shape(self.appearance.shape, true, measured_h);
         self.draft_layout = layout;
         self.motion.set_recording_draft(true, layout.total_height);
 
         self.draft_scroll
             .setHasVerticalScroller(layout.needs_scroll);
+        // A prior recording may have used a different silhouette. Measure
+        // against this column before accounting for non-overlay scrollers.
+        if (self.draft_scroll.frame().size.width - col_w).abs() > 0.5 {
+            self.draft_scroll
+                .setFrameSize(NSSize::new(col_w, layout.visible_text_height));
+        }
         let content = self.draft_scroll.contentSize();
         let content_w = if content.width > 1.0 {
             content.width
@@ -2732,10 +2747,15 @@ impl OverlayController {
             return;
         }
 
-        let text_x = WELL_INSET + WELL_PAD_X;
+        let geometry = self.appearance.shape.geometry();
+        let text_x = geometry.inset + WELL_PAD_X;
         let col_w = OVERLAY_WIDTH - text_x * 2.0;
-        let header_y = h - WELL_INSET - WELL_TOP_PAD - DRAFT_HEADER_HEIGHT;
-        let show_header = header_y >= FOOTER_HEIGHT + 4.0;
+        let (bottom, top) = match self.appearance.edge {
+            Edge::Bottom => (FOOTER_HEIGHT + geometry.gap, h - WELL_INSET),
+            Edge::Top => (WELL_INSET, h - FOOTER_HEIGHT - geometry.gap),
+        };
+        let header_y = top - WELL_TOP_PAD - DRAFT_HEADER_HEIGHT;
+        let show_header = header_y >= bottom + 4.0;
         let show_live_status =
             show_header && self.motion.phase == OverlayPhase::Recording && !self.motion.exiting;
         {
@@ -2757,12 +2777,12 @@ impl OverlayController {
             self.draft_status.setAlphaValue(da);
             let label_w = STATUS_LISTENING_LABEL_WIDTH;
             self.draft_status.setFrame(NSRect::new(
-                NSPoint::new(OVERLAY_WIDTH - WELL_INSET - WELL_PAD_X - label_w, header_y),
+                NSPoint::new(OVERLAY_WIDTH - text_x - label_w, header_y),
                 NSSize::new(label_w, DRAFT_HEADER_HEIGHT),
             ));
         }
 
-        let scroll_bottom = FOOTER_HEIGHT + WELL_BOTTOM_PAD;
+        let scroll_bottom = bottom + WELL_BOTTOM_PAD;
         let avail_h = (header_y - DRAFT_HEADER_GAP - scroll_bottom)
             .max(0.0)
             .min(self.draft_layout.visible_text_height);
@@ -2793,7 +2813,15 @@ impl OverlayController {
         let width = OVERLAY_WIDTH;
         let height = self.motion.current_height;
         let base_origin = overlay_panel_origin(self.anchor, width);
-        let origin = NSPoint::new(base_origin.x, base_origin.y + self.motion.panel_y_offset());
+        let dy = self.motion.panel_y_offset();
+        let origin = NSPoint::new(
+            base_origin.x,
+            base_origin.y
+                + match self.appearance.edge {
+                    Edge::Bottom => dy,
+                    Edge::Top => FOOTER_HEIGHT - height - dy,
+                },
+        );
         self.resize_panel_to(origin, width, height, force_reposition);
         self.set_panel_alpha_if_changed(self.motion.panel_alpha());
         self.set_stop_alpha_if_changed(self.motion.current_stop_alpha);
@@ -2836,18 +2864,28 @@ impl OverlayController {
             NSPoint::new(0.0, 0.0),
             NSSize::new(width, height),
         ));
+        let dock_y = self.appearance.edge.y(height, 0., FOOTER_HEIGHT);
+        for (label, y) in [
+            (&self.timer_label, 13.5),
+            (&self.compact_status_label, 13.),
+            (&self.listening_label, 14.),
+        ] {
+            let mut origin = label.frame().origin;
+            origin.y = dock_y + y;
+            label.setFrameOrigin(origin);
+        }
         self.stop_button.setFrame(NSRect::new(
-            NSPoint::new(width - 110.0, 9.0),
+            NSPoint::new(width - 110.0, dock_y + 9.0),
             NSSize::new(68.0, 28.0),
         ));
         self.cancel_button.setFrame(NSRect::new(
-            NSPoint::new(width - 36.0, 9.0),
+            NSPoint::new(width - 36.0, dock_y + 9.0),
             NSSize::new(28.0, 28.0),
         ));
     }
 
     /// Capture the current rendered overlay canvas directly to a PNG file.
-    pub fn snapshot_png(&self, path: &Path) -> Result<()> {
+    fn bitmap(&self) -> Result<Retained<NSBitmapImageRep>> {
         self.canvas.display();
         let bounds = self.canvas.bounds();
         let bitmap = self
@@ -2856,6 +2894,42 @@ impl OverlayController {
             .context("create overlay bitmap image rep")?;
         self.canvas
             .cacheDisplayInRect_toBitmapImageRep(bounds, &bitmap);
+        Ok(bitmap)
+    }
+
+    /// Render an inert example through the real renderer. No live text, audio
+    /// input, timers, display presentation, or focus changes.
+    pub fn example(
+        appearance: Appearance,
+        show: bool,
+        mtm: MainThreadMarker,
+    ) -> Result<Retained<objc2_app_kit::NSImage>> {
+        let mut sample = Self::new_offscreen(mtm);
+        sample.cached_reduce_motion = true;
+        let snapshot = OverlaySnapshot::from_state(
+            Activity::Recording,
+            show,
+            "Let’s take the 8:30 ferry on Thursday and walk up to the lighthouse before lunch",
+        );
+        sample.apply_with_appearance(&snapshot, appearance);
+        for i in 0..LIVE_WAVE_BARS {
+            sample.tick_with_dt(
+                0.04,
+                Duration::from_secs(8),
+                0.003 + 0.065 * (i as f32 * 0.47).sin().powi(4),
+            );
+        }
+        let bitmap = sample.bitmap()?;
+        let image = objc2_app_kit::NSImage::initWithSize(
+            objc2_app_kit::NSImage::alloc(),
+            sample.canvas.bounds().size,
+        );
+        image.addRepresentation(&bitmap);
+        Ok(image)
+    }
+
+    pub fn snapshot_png(&self, path: &Path) -> Result<()> {
+        let bitmap = self.bitmap()?;
         let png = unsafe {
             bitmap.representationUsingType_properties(
                 NSBitmapImageFileType::PNG,
@@ -2979,6 +3053,89 @@ pub fn render_overlay_preview_suite(
     overlay.snapshot_png(&feedback)?;
     outputs.push(feedback);
 
+    // Exercise the native contract, including hit targets and accessibility
+    // values, on the actual NSViews without ever presenting the NSPanel.
+    // Reuse the NSPanel just as the daemon does when preferences change.
+    let mut sample = OverlayController::new_offscreen(mtm);
+    sample.cached_reduce_motion = overlay.cached_reduce_motion;
+    for shape in Shape::ALL {
+        for edge in Edge::ALL {
+            let appearance = Appearance { shape, edge };
+            let update = |sample: &mut OverlayController, activity, show, words: &str| {
+                sample.apply_with_appearance(
+                    &OverlaySnapshot::from_state(activity, show, words),
+                    appearance,
+                );
+            };
+            update(&mut sample, Activity::Starting, true, "");
+            feed_wave(&mut sample, Duration::ZERO, 0, 10);
+            anyhow::ensure!(
+                !sample.panel.canBecomeKeyWindow()
+                    && sample.stop_button.isEnabled()
+                    && sample.cancel_button.isEnabled(),
+                "Opening must stay nonactivating and cancellable"
+            );
+            let targets = |sample: &OverlayController| {
+                let pos = sample.panel.frame().origin;
+                [&sample.stop_button, &sample.cancel_button].map(|button| {
+                    let p = button.frame().origin;
+                    NSPoint::new(pos.x + p.x, pos.y + p.y)
+                })
+            };
+            let start = targets(&sample);
+            let long = "When the draft wraps, the controls must stay put. ".repeat(18);
+            update(&mut sample, Activity::Recording, true, &long);
+            feed_wave(&mut sample, Duration::from_secs(115), 4, 28);
+            for (before, after) in start.into_iter().zip(targets(&sample)) {
+                anyhow::ensure!(
+                    (before.x - after.x).abs() < 1. && (before.y - after.y).abs() < 1.,
+                    "{appearance:?} moved a control: {before:?} -> {after:?}"
+                );
+            }
+            anyhow::ensure!(
+                sample.draft_scroll.hasVerticalScroller()
+                    && !sample.draft_scroll.isHidden()
+                    && sample.listening_label.stringValue().to_string() == "5s left",
+                "Missing long draft or countdown"
+            );
+            anyhow::ensure!(
+                (sample.draft_scroll.contentSize().width - sample.draft_text.frame().size.width)
+                    .abs()
+                    < 1.,
+                "Text column retained the previous shape's width"
+            );
+            let path = output_dir.join(format!("{}-{:?}-long.png", shape.label(), edge));
+            sample.snapshot_png(&path)?;
+            outputs.push(path);
+            update(&mut sample, Activity::Recording, false, &long);
+            anyhow::ensure!(
+                sample.draft_text.stringValue().is_empty() && sample.draft_scroll.isHidden(),
+                "Draft leaked after hiding"
+            );
+            update(&mut sample, Activity::Recording, true, "A revised draft");
+            update(&mut sample, Activity::Transcribing, true, "late draft");
+            anyhow::ensure!(
+                sample.draft_text.stringValue().is_empty()
+                    && sample.draft_scroll.isHidden()
+                    && !sample.stop_button.isEnabled()
+                    && sample.cancel_button.isEnabled(),
+                "Stop must remove words and preserve Cancel"
+            );
+            update(&mut sample, Activity::Canceling, true, "late draft");
+            anyhow::ensure!(
+                sample.panel.ignoresMouseEvents()
+                    && !sample.stop_button.isEnabled()
+                    && !sample.cancel_button.isEnabled(),
+                "Exit intercepted an action"
+            );
+            feed_wave(&mut sample, Duration::ZERO, 0, 8);
+            anyhow::ensure!(
+                sample.tick_interval().is_none(),
+                "Hidden preview still ticking"
+            );
+        }
+    }
+
     Ok(outputs)
 }
 
@@ -2995,7 +3152,7 @@ fn measure_wrapping_height(field: &NSTextField, width: f64) -> f64 {
         .unwrap_or(MIN_DRAFT_TEXT_HEIGHT)
 }
 
-fn centered_bottom_origin(mtm: MainThreadMarker) -> NSPoint {
+fn screen_anchor(mtm: MainThreadMarker, edge: Edge) -> NSPoint {
     let cursor = NSEvent::mouseLocation();
     let screens: Vec<(NSRect, NSRect)> = NSScreen::screens(mtm)
         .iter()
@@ -3003,7 +3160,9 @@ fn centered_bottom_origin(mtm: MainThreadMarker) -> NSPoint {
         .collect();
     let main_visible = NSScreen::mainScreen(mtm).map(|s| s.visibleFrame());
     if let Some(vf) = select_display_visible_frame(cursor, &screens, main_visible) {
-        anchor_for_visible_frame(vf)
+        let mut point = anchor_for_visible_frame(vf);
+        point.y = vf.origin.y + edge.y(vf.size.height, 36., FOOTER_HEIGHT);
+        point
     } else {
         NSPoint::new(200.0, 80.0)
     }
@@ -3108,6 +3267,32 @@ mod tests {
         let trans = OverlaySnapshot::from_state(Activity::Transcribing, true, "Move the review");
         assert_eq!(trans.draft_text, "");
         assert_eq!(trans.phase, OverlayPhase::Transcribing);
+    }
+
+    #[test]
+    fn geometry_keeps_text_on_screen_and_actions_pinned() {
+        for shape in Shape::ALL {
+            let g = shape.geometry();
+            assert!(g.inset >= 0. && g.inset + WELL_PAD_X < OVERLAY_WIDTH / 4.);
+            assert!(g.gap >= 0. && (1..=9).contains(&g.lines));
+            for height in [0., 1., 21., 42., 143., 309., 10000.] {
+                let layout = layout_for_shape(shape, true, height);
+                assert!(layout.visible_text_height <= DRAFT_LINE_HEIGHT * f64::from(g.lines));
+                assert_eq!(
+                    layout.needs_scroll,
+                    layout.full_text_height > layout.visible_text_height
+                );
+                assert_eq!(
+                    layout.total_height - FOOTER_HEIGHT - g.gap - DRAFT_CHROME_HEIGHT,
+                    layout.visible_text_height
+                );
+                for edge in Edge::ALL {
+                    let origin = edge.y(900., 36., layout.total_height);
+                    let offset = edge.y(layout.total_height, 0., FOOTER_HEIGHT);
+                    assert_eq!(origin + offset, edge.y(900., 36., FOOTER_HEIGHT));
+                }
+            }
+        }
     }
 
     #[test]

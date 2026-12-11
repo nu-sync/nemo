@@ -1,0 +1,4 @@
+interface:
+  display_name: "Nemo Live Preview"
+  short_description: "Design and verify custom Nemo dictation overlays"
+  default_prompt: "Use $nemo-live-preview to design a new look for the live draft and check its behavior throughout dictation."

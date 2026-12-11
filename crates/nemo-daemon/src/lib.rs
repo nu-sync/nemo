@@ -31,6 +31,7 @@ pub mod model_store;
 pub mod paths;
 pub mod permissions;
 pub mod preferences;
+pub mod preview;
 pub mod sandbox;
 pub mod session;
 pub mod settings;
