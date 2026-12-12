@@ -14,20 +14,22 @@ flowchart TD
     C --> G[Compute a provisional draft]
     F --> G
     H[Stop] --> I[Freeze capture and retire draft]
-    I --> J[Drain and send StopTail]
+    I --> J[Drain remaining samples]
     F --> J
+    J -->|Text| T[Send StopTail]
+    J -->|Audio| U[Encode AAC and copy file URL]
+    U --> N
     I --> K[Capture destination]
     G --> L[Resolve final text]
-    J --> L
+    T --> L
     L --> M[Format and copy]
     K --> N{Same destination?}
     M --> N
     N -->|Eligible| O[Dispatch one paste]
     N -->|Changed| P[Offer manual paste]
-    O --> Q[Optional Return after confirmed insertion]
     J --> R[Close stream]
     R --> S[Ready for the next session]
-    Q --> S
+    O --> S
     P --> S
 ```
 
@@ -38,9 +40,11 @@ flowchart TD
 | Input to request | [Hotkey](../crates/nemo-daemon/src/hotkey.rs) and [event loop](../crates/nemo-daemon/src/main.rs) stamp actions before queueing them. The [coordinator](../crates/nemo-daemon/src/coordinator.rs) preserves the first Stop across a slow open. Enqueue timings include handling and submission. |
 | Opening the microphone | [Input discovery](../crates/nemo-daemon/src/audio_devices.rs) can reuse device metadata. [Configuration](instant-dictation-results.md#input-configuration-at-start) reads the current format at every Start. [Capture](../crates/nemo-daemon/src/capture.rs) times discovery, configuration, stream build and play separately. Compare the first observed samples at drain time with the UI's Listening transition and the [sound worker](../crates/nemo-daemon/src/sounds.rs) play call. |
 | During speech | [Scheduler](../engine/nemo_engine/cohere_scheduler.py) keeps recording context while [MLX](../engine/nemo_engine/cohere_v2.py) encodes and verifies. [Overlay](../crates/nemo-daemon/src/ui.rs) displays only the current session's optional draft. |
+| Voice cleanup | [Routing](../crates/nemo-daemon/src/capture/paths.rs) runs [one enhancer](../crates/nemo-daemon/src/voice_cleanup.rs) on the capture worker when enabled. At 48 kHz, the first aligned output requires six 10 ms input hops. The filter retains 1 ms of context. Measure startup, live draft age and the final partial block separately. Text Stop skips the clip-only flush. |
 | Stop to formatted text | [Capture](../crates/nemo-daemon/src/capture.rs) drains the ring, flushes the resampler and forwards the tail. [Engine worker](../crates/nemo-daemon/src/engine_worker.rs) handles queued audio, IPC, retries and the final result. Compare total engine time, pending work, encode and score. Asynchronous GPU work can cross the last two timers. |
-| Formatted text to dispatch | [Delivery](../crates/nemo-daemon/src/delivery.rs) records clipboard and paste times. The [destination guard](../crates/nemo-daemon/src/delivery/destination.rs) checks focus and dispatches to the original process. Confirmation for the optional Return happens after this interval. |
+| Formatted text to dispatch | [Delivery](../crates/nemo-daemon/src/delivery.rs) records clipboard and paste times. The [destination guard](../crates/nemo-daemon/src/delivery/destination.rs) checks focus and dispatches to the original process. |
 | Dispatch to insertion | Setup observes its own field for a bounded interval. Dispatch alone cannot tell when another app rendered text. |
+| Audio Stop to dispatch | [Audio clip](../crates/nemo-daemon/src/audio_clip.rs) encodes the native-rate buffer on the delivery worker. The file follows the same destination checks. Preview cleanup follows dispatch. |
 | Stop to next Start | [State](../crates/nemo-daemon/src/state.rs) joins worker completion with the microphone closure receipt. [Session](../crates/nemo-daemon/src/session.rs) carries cancellation and delivery intent. Compare Stop to close and Stop to idle separately. |
 
 ## Judge the result

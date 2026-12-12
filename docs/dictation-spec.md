@@ -35,8 +35,13 @@ sequenceDiagram
     end
     Person->>Nemo: Stop
     Note over Nemo,Editor: The latency clock starts here
-    Nemo->>Nemo: Finish the recording, resolve uncertainty, format
-    Nemo->>Editor: Dispatch one paste
+    alt Right Option or Stop button
+        Nemo->>Nemo: Finalize inference and format the text
+        Nemo->>Editor: Paste the text
+    else Right Command + Right Option
+        Nemo->>Nemo: Encode the complete recording as AAC
+        Nemo->>Editor: Paste one M4A attachment
+    end
     Note over Nemo,Editor: The measured interval ends here
 ```
 
@@ -47,15 +52,53 @@ sequenceDiagram
 | Watch or hide the words | A visible draft may change anywhere. Hiding it keeps streaming active. Full-draft panels grow inward from the chosen screen edge and keep every line visible. The panel preserves editor focus and keeps Stop and Escape available as text grows. Drafts stay out of the clipboard and editor. |
 | Finish in one action | Right Option again or the Stop button ends capture. Freeze capture even while the microphone opens. Clear the draft immediately and indicate progress for longer waits. Deliver as soon as ready, without a confirmation, animation delay, or minimum spinner duration. |
 | Continue in my document | I keep the destination focused through delivery. Nemo formats and copies the text, then sends one paste if the same app remains active and no window or field change is detected. A hidden field alone permits an ordinary paste. Clipboard-only mode ends after copying. Clear the busy indicator on completion. |
-| Send deliberately | Right Command + Right Option requests Return only after exact insertion in the original field. Skip Return on uncertainty, intervening input or cancellation. |
+| Share the sound | Right Command + Right Option stops an active recording and copies the complete audio as an M4A file. Keep streaming the draft until Stop. Paste only the file under the same destination and copy-only rules. Never press Return. Setup remains a text test. |
 | Hear completion | Keep Stop and finish cues separate by default. An optional compact setting skips finish for successful deliveries within 120 ms. |
 | Dictate again | Once ready, Start creates an independent recording. Repeated controls while busy cannot duplicate delivery. Late results from a previous recording cannot appear in the next one. |
 
+## Audio for a listening model
+
+A model such as Astra can use timing, tone and sounds in the room to answer
+questions the words alone cannot resolve. Follow the
+[OpenAI audio understanding guide](https://developers.openai.com/api/docs/guides/audio-understanding)
+by preserving the timeline from capture through Stop. Keep low-level sounds
+during pauses, even with transcript cleanup enabled. Derive the clip from
+microphone samples before the speech model's 16 kHz conversion. Never mix in
+the draft, a generated voice or an automatic prompt.
+
+M4A (`audio/mp4`) is a [supported audio input](https://developers.openai.com/api/docs/guides/audio-understanding#formats-and-limits).
+Nemo only copies or pastes the file locally. The receiving app decides how to
+pass it to the model. Check attachment and understanding separately. For
+example, put a quiet chime between two spoken phrases, paste the clip, and
+ask what happened between the phrases and when. Seeing a file in the composer
+alone cannot establish that the model heard it.
+
+### Optional voice cleanup
+
+Start with the original recording. When the speaker chooses **Voice cleanup** in
+**Settings → Dictation**, use the [selected signal](development.md#voice-cleanup)
+from the next Start through Stop. Preserve the timeline and all pauses. Keep
+one enhancement pass on the capture worker, outside the microphone callback.
+Route it independently to the clip and to the audio used for recognition.
+The live draft, final result and any retry must share the same waveform.
+**Clean transcript** only changes how the recognizer handles spoken words.
+
+Reduce low-frequency noise while retaining the original high frequencies.
+This can keep sibilants and sharp background sounds alike. For questions about
+a chime, music or other sounds, keep the original in the audio clip. Voice
+cleanup cannot reliably remove another person’s speech. If the requested
+processing fails, explain how to disable it and discard the failed take.
+Never substitute an unexpected recording.
+
 ## What streaming owes the person speaking
 
-The complete captured audio through Stop is authoritative. The draft is a
-prediction. Nemo should spend the time available during speech reducing the
-work left at Stop, even when the person never sees a word of the draft.
+The complete captured audio through Stop is authoritative. When I choose audio,
+the recording can stand on its own even if no words were recognized. Nemo ends
+the preview and exports the recording without waiting for final text. Ordinary
+text dictation follows the requirements below.
+
+The draft is a prediction. Nemo should spend the time available during speech
+reducing the work left at Stop, even when the person never sees a word of the draft.
 
 1. **Keep capture independent of inference.** Retain the recording while
    processing incoming audio locally. If inference falls behind, skip obsolete
@@ -89,7 +132,9 @@ and [recording panel behavior](live-preview.md).
 | Final inference fails | Bound the wait. If a configured local retry succeeds, deliver once. Otherwise surface the failure and a recovery action. Never substitute an unchecked draft. |
 | Paste fails or text does not appear | Distinguish known errors from dispatch. Even if the clipboard write fails, keep the latest ordinary result available through **Copy Last Dictation** until replaced or Nemo quits. Let me paste manually without risking an automatic duplicate. |
 
-After setup, dictation must work offline. Discard audio by default after use.
+After setup, dictation must work offline. Text dictation and cancellation write
+no recording file. Only the audio shortcut creates a [temporary attachment](local-only-audit.md#local-data).
+It leaves **Copy Last Dictation** unchanged.
 The daemon has no recording history. Use only explicitly selected private recordings for replay. The system clipboard can
 outlive Nemo. See [privacy](privacy-review.md) and [recovery time limits](nemo-fast.md#when-stop-waits-too-long).
 
@@ -130,6 +175,7 @@ insertion with automatic paste enabled.
 | Switch to Meter only or press Stop during a long draft | Clear the visible words and accessibility value immediately. Keep Cancel available until the result is final. |
 | Delay or drop a preview, then Stop | Finalization includes the gap. Record how much work had to be redone. |
 | Cancel with work pending, then dictate different words | Only the second recording reaches the editor. |
+| Stop with Right Command + Right Option after a pause, then dictate text | One playable file includes both sides of the pause. The next Stop pastes only the new text. Neither Stop presses Return. |
 | Record silence, disable paste, then simulate failed delivery in separate trials | Verify clipboard contents, visible outcome and recovery against the rules above. |
 
 Compare **exact raw and formatted transcripts** on the frozen corpus against

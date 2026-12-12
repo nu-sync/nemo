@@ -297,7 +297,7 @@ impl ExampleMeter {
     }
 }
 
-const SAMPLE_HEIGHT: f64 = 196.;
+const SAMPLE_HEIGHT: f64 = 140.;
 struct Sample {
     meter: Retained<ExampleMeter>,
     image: Retained<NSImageView>,
@@ -491,7 +491,7 @@ fn shortcuts(view: &NSView) -> Retained<NSTextField> {
     card(view, view.mtm(), frame(GUTTER, 29., CONTENT, 156.));
     for (name, cy, keys) in [
         ("Start or stop", 162., &["Right ⌥"][..]),
-        ("Stop and press Return", 120., &["Right ⌥", "Right ⌘"][..]),
+        ("Stop with audio", 120., &["Right ⌥", "Right ⌘"][..]),
         ("Cancel dictation", 52., &["Esc"][..]),
     ] {
         row(view, name, cy);
@@ -520,9 +520,11 @@ pub(super) struct SettingsViews {
     customize: Retained<NSButton>,
     current_theme: Retained<NSTextField>,
     edge: Retained<NSSegmentedControl>,
-    return_hint: Retained<NSTextField>,
+    audio_hint: Retained<NSTextField>,
     engine_value: Retained<NSTextField>,
     microphone: Retained<NSPopUpButton>,
+    voice_cleanup: Retained<NSPopUpButton>,
+    cleanup_hint: Retained<NSTextField>,
     input_status: Retained<NSTextField>,
     paste: Retained<NSSegmentedControl>,
     remove_trailing_period: Retained<NSSwitch>,
@@ -565,41 +567,57 @@ impl SettingsViews {
         let view = &panes[Pane::Dictation as usize].0;
         let mtm = view.mtm();
         let dictation_sample = Sample::new(view, SAMPLE_HEIGHT);
-        card(view, mtm, frame(GUTTER, 226., CONTENT, 178.));
-        row(view, "While speaking", 381.);
+        card(view, mtm, frame(GUTTER, 226., CONTENT, 234.));
+        row(view, "While speaking", 437.);
         let show_live_draft = pair(
             view,
             target,
             "While speaking",
             sel!(toggleLiveDraft:),
-            381.,
+            437.,
             ["Live draft", "Meter only"],
         );
-        rule(view, 358.);
-        row(view, "Recording preview", 336.);
-        let current_theme = hint(view, "", 315.);
+        rule(view, 414.);
+        row(view, "Recording preview", 394.);
+        let current_theme = hint(view, "", 374.);
         let customize = link(
             view,
             target,
             Pane::Customization,
             "Customize…",
-            frame(RIGHT - 124., 310., 124., 30.),
+            frame(RIGHT - 124., 369., 124., 30.),
         );
-        rule(view, 292.);
-        row(view, "Microphone", 270.);
-        let input_status = hint(view, "", 249.);
-        input_status.setFrame(frame(LEFT, 238., 272., 20.));
+        rule(view, 352.);
+        row(view, "Microphone", 332.);
+        let input_status = hint(view, "", 312.);
+        input_status.setFrame(frame(LEFT, 301., 272., 20.));
         input_status.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         let microphone = picker(
             view,
             target,
             "Microphone",
             sel!(selectMicrophone:),
-            259.,
+            322.,
             268.,
             &[],
         );
-        let return_hint = shortcuts(view);
+        rule(view, 290.);
+        row(view, "Voice cleanup", 269.);
+        let cleanup_hint = hint(view, "", 249.);
+        cleanup_hint.setFrame(frame(LEFT, 238., 272., 20.));
+        let voice_cleanup = picker(
+            view,
+            target,
+            "Voice cleanup",
+            sel!(selectVoiceCleanup:),
+            259.,
+            268.,
+            &VoiceCleanup::ALL.map(VoiceCleanup::label),
+        );
+        voice_cleanup.setToolTip(Some(&NSString::from_str(
+            "Reduce background noise on the next recording. Transcription includes the live draft and final text. Choose Off to keep sounds in the room.",
+        )));
+        let audio_hint = shortcuts(view);
 
         let view = &panes[Pane::Customization as usize].0;
         let samples = [dictation_sample, Sample::new(view, 174.)];
@@ -784,9 +802,11 @@ impl SettingsViews {
             customize,
             current_theme,
             edge,
-            return_hint,
+            audio_hint,
             engine_value,
             microphone,
+            voice_cleanup,
+            cleanup_hint,
             input_status,
             paste,
             remove_trailing_period,
@@ -842,15 +862,15 @@ impl SettingsViews {
 
     pub(super) fn render(&self, snapshot: &SettingsSnapshot, target: &PreferencesTarget) {
         self.render_preview(snapshot.preview, snapshot.show_live_draft, target);
-        self.return_hint
+        self.audio_hint
             .setStringValue(&NSString::from_str(if snapshot.paste_enabled {
-                "Only after Nemo confirms insertion."
+                "Pastes an M4A file without sending."
             } else {
-                "Unavailable in copy-only mode."
+                "Copies an M4A file in copy-only mode."
             }));
         self.delivery_note.setStringValue(&NSString::from_str(if snapshot.paste_enabled{
-            "Nemo copies the text and pastes it if the destination still matches. If focus changes, press ⌘V in the intended field."
-        }else{"Paste with ⌘V when you’re ready. The Return shortcut won’t submit anything."}));
+            "Nemo pastes text or audio if the destination still matches. If focus changes, press ⌘V in the intended field."
+        }else{"Nemo copies text or audio. Press ⌘V to paste when you’re ready."}));
         self.output_heading
             .setStringValue(&NSString::from_str(if snapshot.paste_enabled {
                 "Pasted"
@@ -898,6 +918,23 @@ impl SettingsViews {
             })
             .unwrap_or(0);
         self.microphone.selectItemAtIndex(mic_idx as isize);
+        let mode = snapshot.voice_cleanup;
+        self.voice_cleanup
+            .selectItemAtIndex(VoiceCleanup::ALL.iter().position(|&v| v == mode).unwrap() as isize);
+        // A previous build may have included the optional model. Always
+        // leave a way to turn a saved choice off if the model is absent.
+        self.voice_cleanup
+            .setEnabled(snapshot.cleanup_available || mode != VoiceCleanup::Off);
+        self.cleanup_hint.setStringValue(&NSString::from_str(
+            match (snapshot.cleanup_available, mode) {
+                (false, VoiceCleanup::Off) => "Unavailable in this build.",
+                (false, _) => "Unavailable. Choose Off to record.",
+                (true, VoiceCleanup::Off) => "Reduce background noise on this Mac.",
+                (true, VoiceCleanup::AudioClips) => "Keep the original for transcription.",
+                (true, VoiceCleanup::Transcription) => "Keep the original sound in clips.",
+                (true, VoiceCleanup::Both) => "Reduce noise in clips and dictation.",
+            },
+        ));
 
         let input_msg = match snapshot
             .inputs
@@ -996,10 +1033,27 @@ impl SettingsViews {
         Ok(())
     }
 
+    pub(super) fn verify_cleanup_recovery(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.voice_cleanup.isEnabled()
+                && self
+                    .cleanup_hint
+                    .stringValue()
+                    .to_string()
+                    .contains("Choose Off"),
+            "Cannot disable unavailable voice cleanup"
+        );
+        Ok(())
+    }
+
     pub(super) fn verify_unavailable(&self) -> Result<()> {
         anyhow::ensure!(
             self.play.iter().all(|b| !b.isEnabled()) && !self.compact_finish_cue.isEnabled(),
             "Muted pack still offers playback"
+        );
+        anyhow::ensure!(
+            !self.voice_cleanup.isEnabled(),
+            "Cleanup enabled without its bundled model"
         );
         anyhow::ensure!(
             !self.launch_on_startup.isEnabled(),
@@ -1012,7 +1066,7 @@ impl SettingsViews {
                 .starts_with("No input")
                 && self.paste.selectedSegment() == 1
                 && self
-                    .return_hint
+                    .audio_hint
                     .stringValue()
                     .to_string()
                     .contains("copy-only"),
@@ -1070,6 +1124,14 @@ impl SettingsViews {
             &self.compact_finish_cue,
             PreferencesAction::ToggleCompactFinishCue(true),
         )?;
+        anyhow::ensure!(self.voice_cleanup.isEnabled(), "Voice cleanup is disabled");
+        for (index, mode) in VoiceCleanup::ALL.into_iter().enumerate() {
+            self.voice_cleanup.selectItemAtIndex(index as isize);
+            check(
+                &self.voice_cleanup,
+                PreferencesAction::SelectVoiceCleanup(mode),
+            )?;
+        }
         self.microphone.selectItemAtIndex(0);
         check(&self.microphone, PreferencesAction::SelectMicrophone(None))?;
         self.launch_on_startup.setState(0);

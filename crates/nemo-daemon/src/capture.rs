@@ -20,12 +20,19 @@
 //!   `AudioEvent::StreamClosed { receipt }`.
 
 mod levels;
+mod paths;
+mod replay;
 use levels::MeterLevel;
 pub use levels::{VoiceBin, VoiceFrame};
+use paths::AudioPaths;
+pub(crate) use replay::cleaned_speech;
+pub use replay::preview_voice_cleanup;
 
 use crate::{
     audio_devices::{Inputs, Microphone},
     engine_worker::{EngineCmd, EngineWorkerHandle},
+    session::Output,
+    settings::VoiceCleanup,
     state::{RecordingPermit, StreamClosedReceipt},
     telemetry::Telemetry,
 };
@@ -36,7 +43,6 @@ use cpal::{
 };
 use nemo_audio::{
     SILENCE_FLOOR,
-    resample::StreamingResampler,
     spsc::{self, Consumer, Producer},
 };
 use nemo_protocol::Crc32;
@@ -472,13 +478,13 @@ enum AudioCmd {
         permit: RecordingPermit,
         selected_mic: Option<Microphone>,
         want_draft: bool,
+        cleanup: VoiceCleanup,
         canceled: Arc<AtomicBool>,
         frozen: Arc<AtomicBool>,
     },
     Stop {
         session_id: u32,
         stopped_at: Instant,
-        auto_submit: bool,
     },
     Cancel {
         session_id: u32,
@@ -553,12 +559,30 @@ impl AudioWorker {
         want_draft: bool,
         canceled: Arc<AtomicBool>,
     ) {
+        self.start_with_cleanup(
+            permit,
+            selected_mic,
+            want_draft,
+            VoiceCleanup::Off,
+            canceled,
+        );
+    }
+
+    pub fn start_with_cleanup(
+        &self,
+        permit: RecordingPermit,
+        selected_mic: Option<Microphone>,
+        want_draft: bool,
+        cleanup: VoiceCleanup,
+        canceled: Arc<AtomicBool>,
+    ) {
         // The linear permit guarantees the previous stream has already closed.
         self.frozen.store(false, Ordering::SeqCst);
         let _ = self.tx.send(AudioCmd::Start {
             permit,
             selected_mic,
             want_draft,
+            cleanup,
             canceled,
             frozen: Arc::clone(&self.frozen),
         });
@@ -574,17 +598,10 @@ impl AudioWorker {
     /// Immediately freeze the RT audio gate and instruct the persistent audio worker
     /// to finalize the tail and hand off `StopTail` directly to the engine worker.
     pub fn stop(&self, session_id: u32, stopped_at: Instant) {
-        self.stop_with_submit(session_id, stopped_at, false);
-    }
-
-    /// Variant of [`Self::stop`] that optionally requests synthetic `Return`
-    /// auto-submission after paste delivery (`Right Cmd + Right Option` on Stop).
-    pub fn stop_with_submit(&self, session_id: u32, stopped_at: Instant, auto_submit: bool) {
         self.freeze();
         let _ = self.tx.send(AudioCmd::Stop {
             session_id,
             stopped_at,
-            auto_submit,
         });
     }
 
@@ -617,7 +634,7 @@ struct ActiveSession {
     dropped: Arc<AtomicU64>,
     stream_error: Arc<AtomicBool>,
     consumer: Consumer<f32>,
-    resampler: StreamingResampler,
+    audio: AudioPaths,
     crc: Crc32,
     sent_offset: usize,
     total_input_samples: usize,
@@ -682,8 +699,33 @@ fn run_audio_worker(
             && active_gate.load(Ordering::Acquire)
             && let Some(sess) = active.as_mut()
         {
-            let awaiting_first = sess.total_input_samples == 0;
-            let drain = drain_and_stream(sess, &mut drain_buf, &mut full_16k, &engine, &levels)
+            drain_buf.clear();
+            let count = sess.consumer.drain_into(&mut drain_buf);
+            // Signal actual captured input before loading optional cleanup on
+            // this worker. The callback keeps filling the ring during startup.
+            if sess.total_input_samples == 0
+                && count > 0
+                && active_gate.load(Ordering::Acquire)
+                && !sess.canceled.load(Ordering::Acquire)
+                && !sess.stream_error.load(Ordering::Acquire)
+            {
+                let accepted_at = Instant::now();
+                let session_id = sess.session_id;
+                on_event(AudioEvent::Ready {
+                    session_id,
+                    accepted_at,
+                });
+                telemetry.emit(
+                    Some(session_id),
+                    "capture_first_input",
+                    serde_json::json!({
+                        "session_kind": sess.stream.permit.context().kind(),
+                        "open_to_first_input_ms": accepted_at.duration_since(sess.opened_at).as_secs_f64() * 1000.0,
+                        "start_to_first_input_ms": accepted_at.saturating_duration_since(sess.stream.permit.context().requested).as_secs_f64() * 1000.0,
+                    }),
+                );
+            }
+            let drain = drain_and_stream(sess, &drain_buf, &mut full_16k, &engine, &levels)
                 .and_then(|()| {
                     ensure!(
                         !sess.stream_error.load(Ordering::Acquire),
@@ -719,7 +761,7 @@ fn run_audio_worker(
             {
                 // Auto-finalize cleanly if max recording cap is reached.
                 let stopped_at = Instant::now();
-                sess.stream.permit.context().stop(stopped_at, false);
+                sess.stream.permit.context().stop(stopped_at, Output::Text);
                 on_event(AudioEvent::LimitReached {
                     session_id: sess.session_id,
                     stopped_at,
@@ -729,7 +771,6 @@ fn run_audio_worker(
                 recycled_ring = finalize_session(
                     sess,
                     stopped_at,
-                    false,
                     &active_gate,
                     &mut drain_buf,
                     &mut full_16k,
@@ -737,26 +778,6 @@ fn run_audio_worker(
                     &engine,
                     &telemetry,
                     &on_event,
-                );
-            } else if awaiting_first
-                && sess.total_input_samples > 0
-                && active_gate.load(Ordering::Acquire)
-                && !sess.canceled.load(Ordering::Acquire)
-            {
-                let accepted_at = Instant::now();
-                let session_id = sess.session_id;
-                on_event(AudioEvent::Ready {
-                    session_id,
-                    accepted_at,
-                });
-                telemetry.emit(
-                    Some(session_id),
-                    "capture_first_input",
-                    serde_json::json!({
-                        "session_kind": sess.stream.permit.context().kind(),
-                        "open_to_first_input_ms": accepted_at.duration_since(sess.opened_at).as_secs_f64() * 1000.0,
-                        "start_to_first_input_ms": accepted_at.saturating_duration_since(sess.stream.permit.context().requested).as_secs_f64() * 1000.0,
-                    }),
                 );
             }
         }
@@ -770,6 +791,7 @@ fn run_audio_worker(
                 permit,
                 selected_mic,
                 want_draft,
+                cleanup,
                 canceled,
                 frozen,
             } => {
@@ -777,6 +799,17 @@ fn run_audio_worker(
                 if canceled.load(Ordering::Acquire) {
                     let receipt = permit.revoke();
                     on_event(AudioEvent::Canceled { receipt });
+                    continue;
+                }
+                if cleanup != VoiceCleanup::Off
+                    && !crate::voice_cleanup::available()
+                    && (permit.context().test.is_none() || cleanup.transcription())
+                {
+                    on_event(AudioEvent::StartFailed {
+                        receipt: permit.revoke(),
+                        error: "Voice cleanup unavailable. Choose Off in Settings → Dictation."
+                            .into(),
+                    });
                     continue;
                 }
                 // Drop any lingering stream defensively (unreachable under single-permit state).
@@ -846,8 +879,12 @@ fn run_audio_worker(
                             on_event(AudioEvent::Canceled { receipt });
                             continue;
                         }
-                        match StreamingResampler::new_live(stream.sample_rate) {
-                            Ok(resampler) => {
+                        match AudioPaths::new(
+                            stream.sample_rate,
+                            cleanup,
+                            stream.permit.context().test.is_none(),
+                        ) {
+                            Ok(audio) => {
                                 let mic = stream.microphone.clone();
                                 let sr = stream.sample_rate;
                                 let t = stream.timings.as_ref();
@@ -866,6 +903,7 @@ fn run_audio_worker(
                                         "input_cache_hit": t.map(|t| t.cached),
                                         "input_refreshed": t.map(|t| t.refreshed),
                                         "sample_rate": sr,
+                                        "voice_cleanup": cleanup,
                                         "success": true,
                                     }),
                                 );
@@ -878,7 +916,7 @@ fn run_audio_worker(
                                     dropped,
                                     stream_error,
                                     consumer,
-                                    resampler,
+                                    audio,
                                     crc: Crc32::new(),
                                     sent_offset: 0,
                                     total_input_samples: 0,
@@ -945,7 +983,6 @@ fn run_audio_worker(
             AudioCmd::Stop {
                 session_id,
                 stopped_at,
-                auto_submit,
             } => {
                 if let Some(sess) = active.take() {
                     if sess.session_id == session_id {
@@ -953,7 +990,6 @@ fn run_audio_worker(
                         recycled_ring = finalize_session(
                             sess,
                             stopped_at,
-                            auto_submit,
                             &active_gate,
                             &mut drain_buf,
                             &mut full_16k,
@@ -1001,19 +1037,17 @@ fn run_audio_worker(
 
 fn drain_and_stream(
     sess: &mut ActiveSession,
-    drain_buf: &mut Vec<f32>,
+    drain_buf: &[f32],
     full_16k: &mut Vec<f32>,
     engine: &EngineWorkerHandle,
     levels: &MeterLevel,
 ) -> Result<()> {
-    drain_buf.clear();
-    let count = sess.consumer.drain_into(drain_buf);
-    if count == 0 {
+    if drain_buf.is_empty() {
         return Ok(());
     }
-    sess.total_input_samples += count;
+    sess.total_input_samples += drain_buf.len();
     let prev_len = full_16k.len();
-    sess.resampler.push_f32(drain_buf, full_16k)?;
+    sess.audio.push(drain_buf, full_16k)?;
     if full_16k.len() > prev_len {
         sess.crc.update_f32(&full_16k[prev_len..]);
         levels.publish(full_16k, prev_len);
@@ -1038,7 +1072,6 @@ fn drain_and_stream(
 fn finalize_session(
     mut sess: ActiveSession,
     stopped_at: Instant,
-    auto_submit: bool,
     active_gate: &AtomicBool,
     drain_buf: &mut Vec<f32>,
     full_16k: &mut Vec<f32>,
@@ -1054,8 +1087,12 @@ fn finalize_session(
     let remaining = sess.consumer.drain_into(drain_buf);
     sess.total_input_samples += remaining;
     let prev_len = full_16k.len();
-    let push_ok = sess.resampler.push_f32(drain_buf, full_16k);
-    let finish_ok = push_ok.and_then(|()| sess.resampler.finish(full_16k));
+    let context = Arc::clone(sess.stream.permit.context());
+    let audio_stop = context
+        .stopped
+        .get()
+        .is_some_and(|stop| stop.output == Output::Audio);
+    let finish_ok = sess.audio.finish(drain_buf, full_16k, audio_stop);
     if full_16k.len() > prev_len {
         sess.crc.update_f32(&full_16k[prev_len..]);
     }
@@ -1089,7 +1126,7 @@ fn finalize_session(
         return consumer.try_recycle();
     }
 
-    if full_16k.is_empty() || sess.resampler.peak_abs() < SILENCE_FLOOR {
+    if full_16k.is_empty() || sess.audio.peak(audio_stop) < SILENCE_FLOOR {
         *full_16k = Vec::new();
         let receipt = stream_to_close.close();
         engine.send(EngineCmd::DiscardSession { session_id: sid });
@@ -1099,7 +1136,7 @@ fn finalize_session(
             serde_json::json!({
                 "audio_seconds": audio_seconds,
                 "audio_finalize_ms": audio_finalize_ms,
-                "peak_abs": sess.resampler.peak_abs(),
+                "peak_abs": sess.audio.peak(audio_stop),
                 "dropped_frames": dropped_frames,
             }),
         );
@@ -1111,29 +1148,39 @@ fn finalize_session(
         return consumer.try_recycle();
     }
 
-    let total_samples = full_16k.len() as u64;
-    let tail_offset = sess.sent_offset.min(full_16k.len());
-    let crc32 = sess.crc.finalize();
-    // Move `full_16k` with zero copy and slice the unsent tail directly via `tail_offset`
-    // (zero allocation on the Stop critical path); `EngineWorker` recycles the buffer back
-    // into `full_16k_pool` after delivery and releases it on idle unload.
-    let owned_full = std::mem::take(full_16k);
+    if audio_stop {
+        debug_assert_eq!(sess.audio.clip.frames(), sess.total_input_samples);
+        *full_16k = Vec::new();
+        engine.send(EngineCmd::DeliverClip {
+            context,
+            clip: sess.audio.clip,
+            audio_finalize_ms: stopped_at.elapsed().as_secs_f64() * 1000.0,
+            dropped_frames,
+        });
+    } else {
+        let total_samples = full_16k.len() as u64;
+        let tail_offset = sess.sent_offset.min(full_16k.len());
+        let crc32 = sess.crc.finalize();
+        // Move `full_16k` with zero copy and slice the unsent tail directly via `tail_offset`
+        // (zero allocation on the Stop critical path); `EngineWorker` recycles the buffer back
+        // into `full_16k_pool` after delivery and releases it on idle unload.
+        let owned_full = std::mem::take(full_16k);
 
-    engine.send(EngineCmd::StopTailSliced {
-        context: Arc::clone(stream_to_close.permit.context()),
-        session_id: sid,
-        total_samples,
-        crc32,
-        tail_offset,
-        full_16k: owned_full,
-        recycle_pool: Some(Arc::clone(full_16k_pool)),
-        canceled: sess.canceled,
-        stopped_at,
-        audio_finalize_ms,
-        audio_seconds,
-        dropped_frames,
-        auto_submit,
-    });
+        engine.send(EngineCmd::StopTailSliced {
+            context,
+            session_id: sid,
+            total_samples,
+            crc32,
+            tail_offset,
+            full_16k: owned_full,
+            recycle_pool: Some(Arc::clone(full_16k_pool)),
+            canceled: sess.canceled,
+            stopped_at,
+            audio_finalize_ms,
+            audio_seconds,
+            dropped_frames,
+        });
+    }
 
     // Teardown CoreAudio stream OFF the Stop-to-paste critical path, then return
     // the linear receipt unlocking `DaemonState`'s return to `Idle`.

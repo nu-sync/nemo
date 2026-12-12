@@ -18,6 +18,7 @@
 //!   (`preferences` + `window_style`), macOS permissions/startup/sound cues, and content-free
 //!   `0600` background telemetry (`telemetry`).
 
+pub mod audio_clip;
 pub mod audio_devices;
 pub mod capture;
 pub mod control;
@@ -41,6 +42,7 @@ pub mod state;
 pub mod telemetry;
 pub mod transcribe;
 pub mod ui;
+pub mod voice_cleanup;
 pub mod window_style;
 
 /// Request Apple Silicon Performance-core (`QOS_CLASS_USER_INTERACTIVE`) scheduling for

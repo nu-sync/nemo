@@ -1,0 +1,12 @@
+Nemo voice cleanup for Apple Silicon
+
+DPDFNet2 HR (48 kHz), Ceva, Inc.
+https://huggingface.co/Ceva-IP/DPDFNet/tree/dd6818d00f50c836fed43a6243ebe49116de5964
+sherpa-onnx 2.0.4, the sherpa-onnx contributors
+https://github.com/k2-fsa/sherpa-onnx/tree/v2.0.4
+Both are distributed under the Apache License, Version 2.0.
+See sherpa-onnx-Apache-2.0.txt. Nemo adds a separate filter after inference.
+
+ONNX Runtime 1.28.2, Microsoft Corporation
+https://github.com/microsoft/onnxruntime/tree/v1.28.2
+See onnxruntime-MIT.txt and onnxruntime-notices.txt.

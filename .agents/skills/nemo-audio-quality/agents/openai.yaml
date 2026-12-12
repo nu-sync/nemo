@@ -1,0 +1,4 @@
+interface:
+  display_name: "Nemo Audio Quality"
+  short_description: "Compare voice clarity, background sound, and processing cost"
+  default_prompt: "Use $nemo-audio-quality to compare the supplied recordings, isolate what changes, and evaluate efficient voice cleanup without losing speech detail."

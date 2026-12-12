@@ -8,7 +8,7 @@ use pages::{Navigation, SettingsViews};
 use crate::{
     audio_devices::{Inputs, Microphone},
     model_store::{MODEL_LABEL, MODEL_STATUS_LABEL},
-    settings::SoundPack,
+    settings::{SoundPack, VoiceCleanup},
     window_style::{
         CONTENT, Font, GUTTER, ROW_TEXT_X, Topic, WIDTH, background, card, frame, image, label,
         page_heading, panel_heading, row_detail, row_heading,
@@ -249,6 +249,8 @@ pub struct SettingsSnapshot {
     pub engine_label: String,
     pub inputs: Inputs,
     pub selected_microphone: Option<Microphone>,
+    pub voice_cleanup: VoiceCleanup,
+    pub cleanup_available: bool,
     pub paste_enabled: bool,
     pub remove_trailing_period: bool,
     pub show_live_draft: bool,
@@ -268,6 +270,7 @@ pub struct SettingsSnapshot {
 pub enum PreferencesAction {
     SelectPane(Pane),
     SelectMicrophone(Option<Microphone>),
+    SelectVoiceCleanup(VoiceCleanup),
     TogglePaste(bool),
     ToggleRemoveTrailingPeriod(bool),
     ToggleShowLiveDraft(bool),
@@ -401,6 +404,13 @@ define_class!(
                 (self.ivars().on_action)(PreferencesAction::SelectMicrophone(
                     choice.microphone().cloned(),
                 ));
+            }
+        }
+
+        #[unsafe(method(selectVoiceCleanup:))]
+        fn select_voice_cleanup(&self, sender: &NSPopUpButton) {
+            if let Some(&mode) = VoiceCleanup::ALL.get(sender.indexOfSelectedItem() as usize) {
+                (self.ivars().on_action)(PreferencesAction::SelectVoiceCleanup(mode));
             }
         }
 
@@ -625,7 +635,7 @@ impl SetupViews {
         let shortcut_hint = label(
             view,
             mtm,
-            "In other apps, stop with Right Command + Right Option to paste and press Return. Nemo skips Return if it can’t confirm insertion.",
+            "In other apps, stop with Right Command + Right Option to paste an M4A recording. Review the attachment before sending.",
             frame(GUTTER, 119., CONTENT, 54.),
             12.,
             Font::Body,
@@ -1365,6 +1375,8 @@ pub fn render_preferences_preview_suite<T>(
         engine_label: MODEL_LABEL.into(),
         inputs,
         selected_microphone: None,
+        voice_cleanup: VoiceCleanup::Off,
+        cleanup_available: true,
         paste_enabled: true,
         remove_trailing_period: true,
         show_live_draft: true,
@@ -1431,6 +1443,15 @@ pub fn render_preferences_preview_suite<T>(
     let settings_path = output_dir.join("settings-cohere-2b.png");
     prefs.snapshot_png(&settings_path)?;
     outputs.push(settings_path);
+    let enabled = SettingsSnapshot {
+        voice_cleanup: VoiceCleanup::Both,
+        ..settings_snap.clone()
+    };
+    prefs.apply_settings(&enabled);
+    let cleanup_path = output_dir.join("settings-voice-cleanup.png");
+    prefs.snapshot_png(&cleanup_path)?;
+    outputs.push(cleanup_path);
+    prefs.apply_settings(&settings_snap);
     for (pane, name) in [
         (Pane::TextAndPaste, "text"),
         (Pane::Sounds, "sounds"),
@@ -1496,6 +1517,11 @@ pub fn render_preferences_preview_suite<T>(
         default: None,
     };
     alternate.paste_enabled = false;
+    alternate.cleanup_available = false;
+    alternate.voice_cleanup = VoiceCleanup::Both;
+    prefs.apply_settings(&alternate);
+    prefs.settings.verify_cleanup_recovery()?;
+    alternate.voice_cleanup = VoiceCleanup::Off;
     alternate.sound_pack_index = SoundPack::ALL
         .iter()
         .position(|s| *s == SoundPack::Off)
@@ -1848,6 +1874,8 @@ mod tests {
             engine_label: MODEL_LABEL.into(),
             inputs: Inputs::default(),
             selected_microphone: None,
+            voice_cleanup: VoiceCleanup::Off,
+            cleanup_available: true,
             paste_enabled: true,
             remove_trailing_period: true,
             show_live_draft: true,

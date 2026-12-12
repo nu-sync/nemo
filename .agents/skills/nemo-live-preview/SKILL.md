@@ -20,7 +20,7 @@ Use the [dictation spec](../../../docs/dictation-spec.md) and [preview statechar
 | Finishing | On Stop, including a queued Stop, clear the draft immediately. Disable Stop, keep Escape available and show progress dots for longer waits. Finish as soon as the result is ready. |
 | Exit or recovery | Clear stale words and actions. Make fades and recovery hints click-through. Give an actionable recovery hint when needed. A new Start can interrupt either. Stop animation ticks when hidden. |
 
-- Keep the editor focused. Use a nonactivating panel, accept the first click, and preserve Right Option, Escape and the guarded Return shortcut. Send actions to the coordinator. Keep provisional text out of the editor, clipboard and logs.
+- Keep the editor focused. Use a nonactivating panel, accept the first click, and preserve Right Option, Escape and the Right Command + Right Option audio shortcut. Send actions to the coordinator. Keep provisional text out of the editor, clipboard and logs.
 - Apply edits to color, waveform, shape, position and visibility immediately, including during a pause. Keep the original display, draft, timer, meter history and session. Never restart a fade or revive retired content. Support both top and bottom placement with upright text, readable contrast, labeled controls, status cues beyond color and Reduce Motion.
 - Keep rendering independent of capture, inference and delivery. Never wait for animation before stopping or pasting. Avoid rebuilding text or measuring layout on meter-only ticks.
 

@@ -76,9 +76,15 @@ impl From<DeliveryOutcome> for Outcome {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Output {
+    Text,
+    Audio,
+}
+
 pub struct Stop {
     pub at: Instant,
-    pub submit: bool,
+    pub output: Output,
     pub target: DeliveryTarget,
 }
 
@@ -145,8 +151,8 @@ impl Session {
         }
     }
 
-    /// Only the first Stop can choose a destination or request Return.
-    pub fn stop(&self, at: Instant, submit: bool) -> &Stop {
+    /// Only the first Stop can choose a destination and output.
+    pub fn stop(&self, at: Instant, output: Output) -> &Stop {
         self.start_cue_canceled.store(true, Ordering::Release);
         self.stopped.get_or_init(|| {
             let target = if self.dry_run || !self.paste || self.canceled.load(Ordering::Acquire) {
@@ -158,7 +164,11 @@ impl Session {
             };
             Stop {
                 at,
-                submit: submit && self.test.is_none() && self.paste,
+                output: if self.test.is_some() {
+                    Output::Text
+                } else {
+                    output
+                },
                 target,
             }
         })
@@ -174,24 +184,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn repeated_stop_cannot_upgrade_to_submit_or_move_the_clock() {
+    fn repeated_stop_cannot_change_output_or_move_the_clock() {
         let at = Instant::now();
         let session = Session::new(1, Arc::default(), Origin::Shortcut, at, true, true);
-        session.stop(at, false);
-        let repeat = session.stop(at + std::time::Duration::from_secs(1), true);
+        session.stop(at, Output::Text);
+        let repeat = session.stop(at + std::time::Duration::from_secs(1), Output::Audio);
         assert_eq!(repeat.at, at);
-        assert!(!repeat.submit);
+        assert_eq!(repeat.output, Output::Text);
         assert!(session.start_cue_canceled.load(Ordering::Acquire));
         assert!(!session.canceled.load(Ordering::Acquire));
     }
 
     #[test]
-    fn setup_and_clipboard_only_never_submit() {
+    fn setup_stays_text_and_copy_only_preserves_the_chosen_output() {
         let at = Instant::now();
-        for (source, paste) in [(Origin::Setup, true), (Origin::Shortcut, false)] {
-            let session = Session::new(1, Arc::default(), source, at, true, paste);
-            assert!(!session.stop(at, true).submit);
-        }
+        let setup = Session::new(1, Arc::default(), Origin::Setup, at, true, true);
+        assert_eq!(setup.stop(at, Output::Audio).output, Output::Text);
+        let session = Session::new(2, Arc::default(), Origin::Shortcut, at, true, false);
+        assert_eq!(session.stop(at, Output::Audio).output, Output::Audio);
+        assert_eq!(session.stop(at, Output::Text).output, Output::Audio);
+        assert!(!session.paste_allowed());
         assert_eq!(
             Outcome::from(DeliveryOutcome::CopiedOnly).control(),
             "delivered"

@@ -10,9 +10,19 @@ https://github.com/user-attachments/assets/a1cd95c4-7a84-44b6-8fc1-3d65c1a6a6cd
 
 ## Shortcuts
 
-- **Right Option** starts and stops recording. Keep the destination focused until delivery.
-- **Right Command + Right Option** stops and requests Return after paste. Nemo skips Return if it cannot confirm the insertion.
-- **Escape** cancels pending work. If an editor misses a paste, use **Copy Last Dictation** from the menu.
+Tap **Right Option** to start. Keep the destination focused and choose how to finish while you record.
+
+| Shortcut | Result |
+| --- | --- |
+| **Right Option** | Paste the final text. |
+| **Right Command + Right Option** | Paste the recording as an M4A file. Review it before you send. |
+| **Escape** | Cancel the recording or pending delivery. |
+
+Focus a Codex or ChatGPT composer, start recording and watch the live draft. Stop with **Right Command + Right Option** to attach just the audio. With an [audio-capable model such as Astra](docs/dictation-spec.md#audio-for-a-listening-model), you can ask about tone, pauses or background sounds. Nemo never presses Return. The receiving app may upload the file as soon as you paste it.
+
+For a quieter voice recording, open **Settings → Dictation → Voice cleanup** and select **Audio clips only**. Choose **Transcription only** for the draft and final text, or **Audio clips and transcription** for both. **Off** is the default. Keep it off when the model needs to hear the room. [Include the optional model in a source build](docs/development.md#voice-cleanup).
+
+**Copy only** works for either shortcut. Use **⌘V** to paste manually. **Copy Last Dictation** recovers the last text result. Audio clips use [temporary files](docs/local-only-audit.md#local-data) that expire after an hour or when Nemo quits.
 
 ## Install
 

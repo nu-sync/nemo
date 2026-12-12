@@ -135,6 +135,55 @@ pub fn engine_sha256(repo_root: &Path) -> Result<String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
+// Optional for source builds. Verify the files we actually sign, including
+// both native libraries, against pins compiled into the packager.
+const CLEANUP_MANIFEST: &str = include_str!("../../../models/voice-cleanup.json");
+
+#[derive(Deserialize)]
+struct CleanupManifest {
+    files: BTreeMap<String, CleanupFile>,
+}
+
+#[derive(Deserialize)]
+struct CleanupFile {
+    sha256: String,
+}
+
+fn cleanup_files(repo_root: &Path) -> Result<BTreeMap<String, CleanupFile>> {
+    if !repo_root.join("vendor/voice-cleanup").try_exists()? {
+        return Ok(BTreeMap::new());
+    }
+    Ok(serde_json::from_str::<CleanupManifest>(CLEANUP_MANIFEST)?.files)
+}
+
+fn bundle_cleanup(repo_root: &Path, contents: &Path, identity: &str) -> Result<()> {
+    let files = cleanup_files(repo_root)?;
+    if files.is_empty() {
+        return Ok(());
+    }
+    for (dest, spec) in files {
+        let target = contents.join(dest);
+        let source = repo_root
+            .join("vendor/voice-cleanup")
+            .join(target.file_name().unwrap());
+        fs::create_dir_all(target.parent().unwrap())?;
+        fs::copy(&source, &target).with_context(|| format!("Missing {}", source.display()))?;
+        ensure!(
+            sha256(&target)? == spec.sha256,
+            "Invalid voice cleanup file {}",
+            source.display()
+        );
+        if target.extension().is_some_and(|ext| ext == "dylib") {
+            sign(&target, identity, None)?;
+        }
+    }
+    fs::copy(
+        repo_root.join("models/voice-cleanup-credits.txt"),
+        contents.join("Resources/licenses/voice-cleanup-credits.txt"),
+    )?;
+    Ok(())
+}
+
 /// Compute a deterministic SHA-256 hash covering bundled licenses, manifest, and entitlements.
 pub fn bundle_inputs(repo_root: &Path) -> Result<String> {
     let mut files = BTreeMap::new();
@@ -148,6 +197,12 @@ pub fn bundle_inputs(repo_root: &Path) -> Result<String> {
         files.insert(name, repo_root.join(name));
     }
     let mut digest = Sha256::new();
+    if !cleanup_files(repo_root)?.is_empty() {
+        // Only the files matching these exact digests can be packaged.
+        digest.update(CLEANUP_MANIFEST.as_bytes());
+        let credits = "models/voice-cleanup-credits.txt";
+        files.insert(credits, repo_root.join(credits));
+    }
     for (name, path) in files {
         digest.update(name.as_bytes());
         digest.update([0]);
@@ -333,6 +388,7 @@ pub fn build_bundle(options: &PackageOptions) -> Result<PathBuf> {
     fs::copy(&manifest_source, resources_dir.join("model-manifest.json"))
         .with_context(|| format!("Cannot bundle model manifest {}", manifest_source.display()))?;
 
+    bundle_cleanup(&options.repo_root, &contents, &identity)?;
     let inputs_hash = bundle_inputs(&options.repo_root)?;
 
     // 4. Write Contents/Info.plist.
@@ -530,6 +586,21 @@ mod tests {
             .unwrap()
             .into_dictionary()
             .unwrap()
+    }
+
+    #[test]
+    fn reject_incomplete_or_substituted_cleanup_before_signing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let stage = root.join("vendor/voice-cleanup");
+        fs::create_dir_all(&stage).unwrap();
+        let contents = root.join("Contents");
+        assert!(bundle_cleanup(root, &contents, "-").is_err());
+        for dest in cleanup_files(root).unwrap().keys() {
+            fs::write(stage.join(Path::new(dest).file_name().unwrap()), b"wrong").unwrap();
+        }
+        let err = bundle_cleanup(root, &contents, "-").unwrap_err();
+        assert!(err.to_string().contains("Invalid voice cleanup file"));
     }
 
     #[test]

@@ -15,6 +15,7 @@ use nemo_daemon::{
     engine_launcher::EngineLauncher,
     engine_worker::{EngineCmd, EngineEvent, EngineWorker, EngineWorkerConfig},
     sandbox,
+    session::Output,
     state::{
         Activity, AudioCloseTransition, CancelTarget, DaemonState, RecordingPermit,
         SessionFinishTransition,
@@ -780,6 +781,105 @@ fn queued_stop_while_opening_cannot_accept_a_late_buffer_or_emit_ready() {
     }
     audio.shutdown();
     engine.shutdown();
+}
+
+#[test]
+fn audio_stop_keeps_live_drafts_and_the_next_recording_delivers_only_text() {
+    let (tmp, script, model_dir) = create_mock_fixture();
+    let log = tmp.path().join("events");
+    let telemetry = Telemetry::start(Some(&log), false, None).unwrap();
+    let sink = Arc::new(DryRunDeliverySink::new(true));
+    let last = LastDictation::default();
+    last.set("Earlier note");
+    let (tx, events) = mpsc::channel();
+    let (audio_tx, audio_events) = mpsc::channel();
+    let timeout = Duration::from_secs(5);
+    let mut engine = EngineWorker::spawn(
+        base_cfg(&script, &model_dir, true, vec![], Duration::from_secs(60)),
+        sink.clone(),
+        last.clone(),
+        telemetry.clone(),
+        Arc::new(move |ev| {
+            let _ = tx.send(ev);
+        }),
+    )
+    .unwrap();
+    let frames = 12_123;
+    let mut audio = AudioWorker::spawn(
+        Arc::new(SyntheticCapture {
+            sample_rate: 48_000,
+            channels: 1,
+            amplitude: 0.4,
+            total_frames: frames,
+            chunk_frames: frames,
+            chunk_interval: Duration::ZERO,
+        }),
+        engine.handle(),
+        telemetry.clone(),
+        Arc::new(move |ev| {
+            let _ = audio_tx.send(ev);
+        }),
+    )
+    .unwrap();
+    let mut state = DaemonState::new();
+    for output in [Output::Audio, Output::Text] {
+        let (handle, permit) = state.begin_start().unwrap();
+        let id = handle.session_id;
+        let context = Arc::clone(permit.context());
+        audio.start(permit, None, true, handle.canceled);
+        assert!(matches!(
+            audio_events.recv_timeout(timeout).unwrap(),
+            AudioEvent::Started { .. }
+        ));
+        assert!(matches!(
+            audio_events.recv_timeout(timeout).unwrap(),
+            AudioEvent::Ready { .. }
+        ));
+        assert!(state.on_recording_started(id, Instant::now()));
+        loop {
+            match events.recv_timeout(timeout).unwrap() {
+                EngineEvent::Loaded { .. } => continue,
+                EngineEvent::Draft {
+                    session_id, text, ..
+                } => {
+                    assert_eq!(session_id, id);
+                    assert!(state.on_draft(id, text));
+                    break;
+                }
+                other => panic!("expected draft before stop, got {other:?}"),
+            }
+        }
+        let at = Instant::now();
+        audio.freeze();
+        context.stop(at, output);
+        state.begin_stop(at).unwrap();
+        audio.stop(id, at);
+        let AudioEvent::StreamClosed { receipt } = audio_events.recv_timeout(timeout).unwrap()
+        else {
+            panic!("microphone did not close");
+        };
+        state.on_stream_closed(receipt, Instant::now());
+        assert!(matches!(events.recv_timeout(timeout).unwrap(),
+            EngineEvent::Delivered { session_id, outcome: DeliveryOutcome::Pasted, .. } if session_id == id));
+        state.on_session_finished(id);
+        assert_eq!(state.activity(), Activity::Idle);
+        if output == Output::Audio {
+            assert_eq!(sink.pasted(), ["[audio.m4a]"]);
+            assert_eq!(last.get().as_deref(), Some("Earlier note"));
+        }
+    }
+    audio.shutdown();
+    engine.shutdown();
+    telemetry.shutdown();
+    assert_eq!(*sink.clips.lock().unwrap(), [(48_000, frames)]);
+    assert_eq!(
+        sink.pasted(),
+        ["[audio.m4a]", "Move the review to Thursday at three"]
+    );
+    assert_eq!(sink.copied(), sink.pasted());
+    let log = fs::read_to_string(log).unwrap();
+    assert_eq!(log.matches(r#""audio_clip""#).count(), 1);
+    assert!(!log.contains("Draft rev") && !log.contains(".m4a"));
 }
 
 #[test]

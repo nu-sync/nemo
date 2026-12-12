@@ -26,7 +26,7 @@ fn main() -> anyhow::Result<()> {
         is_accessibility_trusted() && can_post_events(),
         "Existing Accessibility permission required"
     );
-    let sink = MacOsDeliverySink;
+    let sink = MacOsDeliverySink::default();
     let last_dictation = LastDictation::default();
     for line in io::stdin().lock().lines() {
         let line = line?;

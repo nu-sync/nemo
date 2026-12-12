@@ -60,9 +60,42 @@ impl SoundPack {
     }
 }
 
+/// Where to route the enhanced microphone signal for a new recording.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceCleanup {
+    #[default]
+    Off,
+    AudioClips,
+    Transcription,
+    Both,
+}
+
+impl VoiceCleanup {
+    pub const ALL: [Self; 4] = [Self::Off, Self::AudioClips, Self::Transcription, Self::Both];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::AudioClips => "Audio clips only",
+            Self::Transcription => "Transcription only",
+            Self::Both => "Audio clips and transcription",
+        }
+    }
+
+    pub(crate) fn clips(self) -> bool {
+        matches!(self, Self::AudioClips | Self::Both)
+    }
+
+    pub(crate) fn transcription(self) -> bool {
+        matches!(self, Self::Transcription | Self::Both)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub voice_cleanup: VoiceCleanup,
     pub clean_transcript: bool,
     pub microphone: Option<Microphone>,
     pub paste: bool,
@@ -80,6 +113,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             clean_transcript: true,
+            voice_cleanup: VoiceCleanup::Off,
             microphone: None,
             paste: true,
             remove_trailing_period: true,
@@ -115,6 +149,7 @@ struct LegacyConfigToml {
 struct ConfigTomlSummary<'a> {
     model_profile: &'static str,
     clean_transcript: bool,
+    voice_cleanup: VoiceCleanup,
     model_dir: String,
     engine_cmd: String,
     paste: bool,
@@ -251,6 +286,7 @@ impl Settings {
         let summary = ConfigTomlSummary {
             model_profile: crate::model_store::PROFILE_NAME,
             clean_transcript: self.clean_transcript,
+            voice_cleanup: self.voice_cleanup,
             model_dir: model_dir.to_string_lossy().into_owned(),
             engine_cmd: engine_cmd.to_string_lossy().into_owned(),
             paste: self.paste,
@@ -385,6 +421,7 @@ mod tests {
         let legacy: Settings =
             serde_json::from_str(r#"{"speech_model": "nemo_fast", "paste": false}"#).unwrap();
         assert!(legacy.clean_transcript);
+        assert_eq!(legacy.voice_cleanup, VoiceCleanup::Off);
         assert!(!legacy.paste);
 
         let verbatim: Settings = serde_json::from_str(
@@ -443,10 +480,26 @@ mod tests {
     }
 
     #[test]
+    fn voice_cleanup_modes_persist_independently_of_text_formatting() {
+        let dir = tempfile::tempdir().unwrap();
+        for mode in VoiceCleanup::ALL {
+            let settings = Settings {
+                voice_cleanup: mode,
+                ..Settings::default()
+            };
+            settings.save_to_dir(dir.path()).unwrap();
+            let loaded = Settings::load_from_dir(dir.path()).unwrap();
+            assert_eq!(loaded.voice_cleanup, mode);
+            assert!(loaded.clean_transcript);
+        }
+    }
+
+    #[test]
     fn atomic_save_sets_0600_and_roundtrips_json() {
         let dir = tempfile::tempdir().unwrap();
         let settings = Settings {
             clean_transcript: false,
+            voice_cleanup: VoiceCleanup::Both,
             microphone: Some(Microphone {
                 id: "coreaudio:BuiltInMicrophoneDevice".into(),
                 name: "MacBook Pro Microphone".into(),
@@ -511,6 +564,7 @@ opacity_percent = 90
             loaded,
             Settings {
                 clean_transcript: true,
+                voice_cleanup: VoiceCleanup::Off,
                 microphone: Some(Microphone {
                     id: "coreaudio:USB-Mic".into(),
                     name: "Studio USB Mic".into(),
@@ -572,6 +626,7 @@ opacity_percent = 90
             Some("cohere-transcribe-2")
         );
         assert_eq!(parsed["clean_transcript"].as_bool(), Some(true));
+        assert_eq!(parsed["voice_cleanup"].as_str(), Some("off"));
         assert_eq!(
             parsed["model_dir"].as_str(),
             Some("/Users/test/models/48365bd")
