@@ -29,7 +29,7 @@ cargo xtask setup
 
 Open **Setup & Repair** from Nemo’s menu bar icon. Enable **Accessibility** for the shortcut and automatic paste (Nemo relaunches automatically to activate auto-paste when granted while idle), allow **Microphone** access when prompted, and try dictating in the test field. **Clean transcript** is on by default to drop `"uh"`/`"um"` fillers and repeated words. You can change it in **Settings → Text & paste**.
 
-Open **Settings → Customization** to compare [twelve recording themes](docs/live-preview.md#customize-the-panel) and choose where the preview appears. Nemo starts with Classic at the bottom center. Ten themes, including Slate and Tide, keep every line visible as the panel grows upward from the bottom or downward from the top. To hide the words, choose **Settings → Dictation → While speaking → Meter only**.
+Open **Settings → Customization** to try [30 presets](docs/live-preview.md#customize-the-panel) or combine a color, shape and waveform. Changes appear even while you dictate. The full draft grows upward from the bottom center or downward from the top center. Nemo starts with Classic at the bottom. To hide the words, choose **Settings → Dictation → While speaking → Meter only**.
 
 If something goes wrong, open **Setup & Repair** from the menu or run `~/Applications/Nemo.app/Contents/MacOS/nemo readiness`. To recover your last transcript, choose **Copy Last Dictation** from the menu.
 

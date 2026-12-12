@@ -6,7 +6,7 @@ use clap::Parser;
 use comparison::{BINS_PER_SECOND, COUNT, FPS, speech_bins, timeline};
 use nemo_daemon::{
     capture::{VoiceBin, VoiceFrame},
-    preview::{Appearance, Edge, OverlayPhase, Shape},
+    preview::{Appearance, Edge, OverlayPhase, Palette},
     ui::OverlayController,
 };
 use objc2::{MainThreadMarker, rc::autoreleasepool};
@@ -29,6 +29,9 @@ struct Args {
     /// speech in raw mono, 16 kHz, signed little-endian 16-bit PCM.
     #[arg(long)]
     synthetic_pcm: Option<PathBuf>,
+    /// Export just these presets to bound PNG storage. Omit for the full catalog.
+    #[arg(long, value_delimiter = ',')]
+    presets: Vec<String>,
 }
 
 fn render(
@@ -38,7 +41,7 @@ fn render(
     bins: &[VoiceBin],
     mtm: MainThreadMarker,
 ) -> Result<()> {
-    let dir = output.join(format!("{}-{:?}", look.shape.label(), look.edge));
+    let dir = output.join(format!("{}-{:?}", look.color.label(), look.edge));
     fs::create_dir_all(&dir)?;
     let mut overlay = OverlayController::new_offscreen(mtm);
     let mut cues = timeline(true).into_iter().peekable();
@@ -83,6 +86,14 @@ fn render(
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    for name in &args.presets {
+        anyhow::ensure!(
+            Palette::ALL
+                .iter()
+                .any(|p| name.eq_ignore_ascii_case(p.label())),
+            "Unknown preset: {name}"
+        );
+    }
     let bins = speech_bins(args.synthetic_pcm.as_deref())?;
     let mut event_loop = EventLoopBuilder::<()>::with_user_event().build();
     event_loop.set_activation_policy(ActivationPolicy::Accessory);
@@ -90,13 +101,20 @@ fn main() -> Result<()> {
     let mtm = MainThreadMarker::new().context("AppKit requires the main thread")?;
     let frames = args.output.join("frames");
     let mut sizes = BTreeMap::new();
-    for shape in Shape::ALL {
-        if matches!(shape, Shape::Classic | Shape::Split) {
+    let mut designs = Vec::new();
+    for &color in Palette::ALL {
+        if !args.presets.is_empty()
+            && !args
+                .presets
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(color.label()))
+        {
             continue;
         }
-        let size = sizes.entry(shape.label()).or_insert([0.; 2]);
+        designs.push(color.label());
+        let size = sizes.entry(color.label()).or_insert([0.; 2]);
         for edge in Edge::ALL {
-            render(&frames, Appearance { shape, edge }, size, &bins, mtm)?;
+            render(&frames, color.preset(edge), size, &bins, mtm)?;
         }
     }
     let stages: Vec<_> = timeline(true)
@@ -104,8 +122,7 @@ fn main() -> Result<()> {
         .filter(|cue| !cue.2.is_empty())
         .map(|cue| (f64::from(cue.0) / f64::from(FPS), cue.2))
         .collect();
-    let manifest =
-        serde_json::json!({ "fps": FPS, "count": COUNT, "stages": stages, "sizes": sizes });
+    let manifest = serde_json::json!({ "fps": FPS, "count": COUNT, "stages": stages, "sizes": sizes, "designs": designs });
     fs::write(
         frames.join("manifest.js"),
         format!("window.PREVIEW = {manifest};\n"),

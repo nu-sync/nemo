@@ -7,7 +7,8 @@ use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use nemo_daemon::{
     capture::{VoiceBin, VoiceFrame},
-    preview::{Appearance, Edge, OverlayPhase, OverlaySnapshot, Shape},
+    preferences::{PreferencesAction, PreferencesWindow},
+    preview::{Edge, Edit, OverlayPhase, OverlaySnapshot, Palette, Shape, Waveform},
     state::Activity,
     ui::{OverlayController, display_link::LiveOverlay},
 };
@@ -20,8 +21,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tao::{
-    event::{Event, StartCause},
+    event::{Event, StartCause, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
+    keyboard::Key,
     platform::{
         macos::{ActivationPolicy, EventLoopExtMacOS},
         run_return::EventLoopExtRunReturn,
@@ -30,8 +32,18 @@ use tao::{
 
 #[derive(Parser)]
 struct Options {
-    #[arg(long, default_value = "Slate")]
-    shape: String,
+    #[arg(long, default_value = "Aurora")]
+    preset: String,
+    #[arg(long)]
+    shape: Option<String>,
+    #[arg(long)]
+    waveform: Option<String>,
+    /// Show the real picker with no microphone, paste target or settings writes.
+    #[arg(long)]
+    picker: bool,
+    /// Rotate through presets during playback, independently of draft events.
+    #[arg(long)]
+    cycle: bool,
     #[arg(long, default_value = "bottom", value_parser = ["top", "bottom"])]
     edge: String,
     #[arg(long, default_value_t = 120)]
@@ -46,6 +58,11 @@ struct Options {
     /// Play the gallery script using its 22-second synthetic PCM fixture.
     #[arg(long)]
     synthetic_pcm: Option<std::path::PathBuf>,
+}
+
+enum DemoEvent {
+    Edit(Edit),
+    Stop,
 }
 
 struct Usage {
@@ -105,21 +122,51 @@ fn intervals(mut ms: Vec<f64>) -> Value {
 fn main() -> Result<()> {
     let options = Options::parse();
     ensure!(matches!(options.fps, 60 | 120), "Choose --fps 60 or 120");
-    let shape = Shape::ALL
-        .into_iter()
-        .find(|shape| shape.label().eq_ignore_ascii_case(&options.shape))
-        .context("Unknown preview shape")?;
+    let preset = *Palette::ALL
+        .iter()
+        .find(|color| color.label().eq_ignore_ascii_case(&options.preset))
+        .context("Unknown preset")?;
     let edge = if options.edge == "top" {
         Edge::Top
     } else {
         Edge::Bottom
     };
-    let appearance = Appearance { shape, edge };
-    let mut events = EventLoopBuilder::<()>::with_user_event().build();
+    let mut appearance = preset.preset(edge);
+    if let Some(name) = &options.shape {
+        appearance.shape = *Shape::ALL
+            .iter()
+            .find(|shape| shape.label().eq_ignore_ascii_case(name))
+            .context("Unknown shape")?;
+    }
+    if let Some(name) = &options.waveform {
+        appearance.waveform = *Waveform::ALL
+            .iter()
+            .find(|wave| wave.label().eq_ignore_ascii_case(name))
+            .context("Unknown waveform")?;
+    }
+    let mut events = EventLoopBuilder::<DemoEvent>::with_user_event().build();
     events.set_activation_policy(ActivationPolicy::Accessory);
     events.set_activate_ignoring_other_apps(false);
     let mtm = MainThreadMarker::new().context("Run on the main thread")?;
-    let panel = OverlayController::new(|_| {}, mtm);
+    let stop_proxy = events.create_proxy();
+    let panel = OverlayController::new(
+        move |_| {
+            let _ = stop_proxy.send_event(DemoEvent::Stop);
+        },
+        mtm,
+    );
+    let picker = if options.picker {
+        let proxy = events.create_proxy();
+        let window = PreferencesWindow::new(&events, move |action| {
+            if let PreferencesAction::EditPreview(edit) = action {
+                let _ = proxy.send_event(DemoEvent::Edit(edit));
+            }
+        })?;
+        window.show_preview_example(appearance, !options.meter_only);
+        Some(window)
+    } else {
+        None
+    };
     let update =
         |activity, words: &str| OverlaySnapshot::from_state(activity, !options.meter_only, words);
     let idle = update(Activity::Idle, "");
@@ -208,13 +255,35 @@ fn main() -> Result<()> {
     let mut ready = None;
     let duration = Duration::from_secs(options.duration);
     let mut deadline = Instant::now();
+    let mut interrupted = false;
+    let mut current = &idle;
+    let mut switches = 0;
+    let mut switch_ms = Vec::new();
+    let mut next_switch = options.cycle.then_some(Duration::from_millis(500));
     events.run_return(|event, _, control| {
-        if !matches!(
-            event,
+        let mut edit = None;
+        match event {
+            Event::UserEvent(DemoEvent::Edit(change)) => edit = Some(change),
+            Event::UserEvent(DemoEvent::Stop)
+            | Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                interrupted = true;
+                *control = ControlFlow::Exit;
+                return;
+            }
+            Event::WindowEvent {
+                event: WindowEvent::KeyboardInput { event, .. },
+                ..
+            } if event.logical_key == Key::Escape => {
+                interrupted = true;
+                *control = ControlFlow::Exit;
+                return;
+            }
             Event::MainEventsCleared
-                | Event::NewEvents(StartCause::Init | StartCause::ResumeTimeReached { .. })
-        ) {
-            return;
+            | Event::NewEvents(StartCause::Init | StartCause::ResumeTimeReached { .. }) => {}
+            _ => return,
         }
         let start = before.get_or_init(Usage::sample).at;
         let now = Instant::now();
@@ -232,6 +301,7 @@ fn main() -> Result<()> {
                     }
                     _ => {}
                 }
+                current = snapshot;
                 overlay.apply(snapshot, appearance, ready, None);
                 cue += 1;
                 if cue == script.len() {
@@ -240,8 +310,30 @@ fn main() -> Result<()> {
                 }
             }
             deadline = start + duration.min(cycle + Duration::from_millis(script[cue].0));
+            if let Some(at) = &mut next_switch {
+                if now >= start + *at {
+                    edit = Some(Edit::Preset(
+                        Palette::ALL[(switches + 1) % Palette::ALL.len()],
+                    ));
+                    *at += Duration::from_millis(500);
+                }
+                deadline = deadline.min(start + *at);
+            }
+            if let Some(edit) = edit {
+                let begin = Instant::now();
+                switches += 1;
+                appearance = edit.apply(appearance);
+                overlay.apply(current, appearance, ready, None);
+                if let Some(window) = &picker {
+                    window.apply_preview(appearance, !options.meter_only);
+                }
+                switch_ms.push(begin.elapsed().as_secs_f64() * 1000.);
+            }
         } else if active.is_none() {
             active = Some(Usage::sample());
+            if let Some(window) = &picker {
+                window.hide();
+            }
             overlay.apply(&idle, appearance, None, None);
             deadline = Instant::now() + Duration::from_millis(350);
         } else if now >= deadline {
@@ -260,6 +352,9 @@ fn main() -> Result<()> {
                 .map_or(deadline, |d| d.min(deadline)),
         );
     });
+    if interrupted {
+        return Ok(());
+    }
     let end = end.context("Run interrupted")?;
     let active = active.context("Active run interrupted")?;
     let hidden = hidden.context("Hidden run interrupted")?;
@@ -278,6 +373,15 @@ fn main() -> Result<()> {
         .windows(2)
         .map(|s| (s[1].0 - s[0].0).as_secs_f64() * 1000.);
     let targets = samples.windows(2).map(|s| (s[1].1 - s[0].1) * 1000.);
+    let late: Vec<_> = samples
+        .windows(2)
+        .filter_map(|s| {
+            let ms = (s[1].1 - s[0].1) * 1000.;
+            (ms > 1500. / f64::from(options.fps)).then(|| json!({
+            "at_ms": s[0].0.duration_since(before.get().unwrap().at).as_millis(), "gap_ms": ms
+        }))
+        })
+        .collect();
     let missed: usize = targets
         .clone()
         .map(|dt| ((dt * f64::from(options.fps) / 1000.).round() as usize).saturating_sub(1))
@@ -285,12 +389,14 @@ fn main() -> Result<()> {
     println!(
         "{}",
         json!({
-            "shape": shape, "edge": edge, "requested_hz": options.fps, "meter_only": options.meter_only,
+            "appearance": appearance, "switches": switches, "picker": options.picker,
+            "requested_hz": options.fps, "meter_only": options.meter_only,
             "active": active.since(before.get().context("No startup")?, samples.len()),
             "hidden": end.since(&hidden, idle_callbacks),
             "callback_hz": (samples.len() - 1) as f64 / elapsed,
             "callback_ms": intervals(callbacks.collect()), "target_ms": intervals(targets.collect()),
-            "missed_requested_slots": missed,
+            "missed_requested_slots": missed, "late_targets": late,
+            "switch_ms": (!switch_ms.is_empty()).then(|| intervals(switch_ms)),
         })
     );
     ensure!(
