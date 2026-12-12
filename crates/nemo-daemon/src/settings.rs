@@ -273,52 +273,90 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shape_and_placement_survive_upgrade_and_unknown_shape_names() {
-        use crate::preview::{Edge, Shape};
+    fn preview_upgrades_keep_visibility_placement_and_other_settings() {
+        use crate::preview::{Edge, Palette};
         let old: Settings = serde_json::from_str(r#"{"show_live_draft":false}"#).unwrap();
         assert!(!old.show_live_draft);
-        assert_eq!(old.preview.shape, Shape::Classic);
-        assert_eq!(old.preview.edge, Edge::Bottom);
-        let future: Settings =
-            serde_json::from_str(r#"{"preview":{"shape":"future","edge":"top"},"paste":false}"#)
-                .unwrap();
-        assert_eq!(
-            future.preview,
-            Appearance {
-                shape: Shape::Classic,
-                edge: Edge::Top
-            }
-        );
-        assert!(!future.paste);
+        assert_eq!(old.preview, Appearance::default());
+        for (old, color) in [
+            ("classic", Palette::Classic),
+            ("split", Palette::Classic),
+            ("halo", Palette::Aurora),
+            ("aurora", Palette::Aurora),
+            ("quartz", Palette::Quartz),
+            ("tide", Palette::Tide),
+            ("fern", Palette::Fern),
+            ("linen", Palette::Linen),
+            ("iris", Palette::Iris),
+            ("ember", Palette::Ember),
+            ("ink", Palette::Ink),
+            ("slate", Palette::Slate),
+            ("future", Palette::Classic),
+        ] {
+            let settings: Settings = serde_json::from_value(serde_json::json!({
+                "show_live_draft": false, "paste": false,
+                "preview": { "shape": old, "edge": "top" }
+            }))
+            .unwrap();
+            assert_eq!(settings.preview, color.preset(Edge::Top), "{old}");
+            assert!(!settings.show_live_draft && !settings.paste);
+            let toml = format!("[preview]\nshape = '{old}'\nedge = 'top'");
+            assert_eq!(
+                Settings::from_legacy(toml::from_str(&toml).unwrap()).preview,
+                settings.preview
+            );
+        }
     }
 
     #[test]
-    fn every_preview_shape_roundtrips_with_a_stable_name() {
-        use crate::preview::{Edge, Shape};
-        let choices = [
-            (Shape::Classic, "classic"),
-            (Shape::Split, "split"),
-            (Shape::Slate, "slate"),
-            (Shape::Linen, "linen"),
-            (Shape::Tide, "tide"),
-            (Shape::Ember, "ember"),
-            (Shape::Iris, "iris"),
-            (Shape::Fern, "fern"),
-            (Shape::Quartz, "quartz"),
-            (Shape::Ink, "ink"),
-            (Shape::Halo, "halo"),
-            (Shape::Aurora, "aurora"),
-        ];
-        assert_eq!(Shape::ALL, choices.map(|(shape, _)| shape));
-        for (shape, name) in choices {
+    fn unknown_values_only_reset_their_own_axis() {
+        use crate::preview::{Edge, Palette, Shape, Waveform};
+        let look: Appearance = serde_json::from_str(
+            r#"{"color":"iris","shape":"future","waveform":"echo","edge":"top"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            look,
+            Appearance {
+                color: Palette::Iris,
+                shape: Shape::Card,
+                waveform: Waveform::Echo,
+                edge: Edge::Top
+            }
+        );
+        let look: Appearance = serde_json::from_str(
+            r#"{"color":"future","shape":"book","waveform":"future","edge":"top"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            look,
+            Appearance {
+                shape: Shape::Book,
+                edge: Edge::Top,
+                ..Appearance::default()
+            }
+        );
+    }
+
+    #[test]
+    fn independent_preview_settings_roundtrip_in_json_and_toml() {
+        use crate::preview::{Edge, Palette, Shape, Waveform};
+        for &color in Palette::ALL {
             for edge in Edge::ALL {
                 let settings = Settings {
-                    preview: Appearance { shape, edge },
+                    preview: Appearance {
+                        color,
+                        shape: Shape::Leaf,
+                        waveform: Waveform::Flow,
+                        edge,
+                    },
                     show_live_draft: false,
                     ..Settings::default()
                 };
                 let json = serde_json::to_value(&settings).unwrap();
-                assert_eq!(json["preview"]["shape"], name);
+                assert_eq!(json["preview"]["color"], color.label().to_lowercase());
+                assert_eq!(json["preview"]["shape"], "leaf");
+                assert_eq!(json["preview"]["waveform"], "flow");
                 assert_eq!(serde_json::from_value::<Settings>(json).unwrap(), settings);
                 let summary = settings.to_config_toml(Path::new("model"), Path::new("engine"));
                 let legacy = Settings::from_legacy(toml::from_str(&summary).unwrap());

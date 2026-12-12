@@ -4,14 +4,14 @@ const scenes = byId('scenes');
 const seek = byId('seek');
 const play = byId('play');
 const compare = byId('compare');
-const designs = ['Slate','Linen','Tide','Ember','Iris','Fern','Quartz','Ink','Halo','Aurora'];
+const designs = window.PREVIEW?.designs || [];
 const light = document.querySelector('input[value="light"]');
 const dark = document.querySelector('input[value="dark"]');
 const error = byId('error');
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 const theme = matchMedia('(prefers-color-scheme: dark)');
 const options = new URLSearchParams(location.search);
-if (!designs.every(name => window.PREVIEW?.sizes?.[name])) {
+if (!designs.length || !designs.every(name => window.PREVIEW?.sizes?.[name])) {
   error.hidden = false;
   error.textContent = 'The native preview frames are unavailable. Keep the frames folder next to this page.';
 } else {
@@ -43,9 +43,11 @@ function start({fps, count, stages, sizes}) {
   const buttons = designs.map((name,i) => {
     const button = document.createElement('button');
     button.textContent = name;
-    const shortcut = String((i+1) % 10);
-    button.title = name + ' (' + shortcut + ')';
-    button.setAttribute('aria-keyshortcuts', shortcut);
+    if (i < 10) {
+      const shortcut = String((i+1) % 10);
+      button.title = name + ' (' + shortcut + ')';
+      button.setAttribute('aria-keyshortcuts', shortcut);
+    }
     button.onclick = () => select(name);
     byId('designs').appendChild(button);
     return button;
@@ -201,7 +203,7 @@ function start({fps, count, stages, sizes}) {
     const host = document.querySelector(all ? '.toolbar' : '.player');
     if (controls.parentElement !== host) host.appendChild(controls);
     compare.setAttribute('aria-pressed', all);
-    compare.title = all ? 'Return to ' + selected : 'Compare all ten designs';
+    compare.title = all ? 'Return to ' + selected : 'Compare all presets';
     buttons.forEach((button,i) => button.setAttribute('aria-pressed', !all && selected === designs[i]));
     views = (all ? designs : [selected]).map(name => new Scene(name));
     render();
@@ -285,7 +287,10 @@ function start({fps, count, stages, sizes}) {
   seek.addEventListener('input', () => go(seek.valueAsNumber));
   document.addEventListener('keydown', event => {
     if (event.altKey || event.ctrlKey || event.metaKey) return;
-    if (/^[0-9]$/.test(event.key)) select(designs[(Number(event.key)+9)%10]);
+    if (/^[0-9]$/.test(event.key)) {
+      const name = designs[(Number(event.key)+9)%10];
+      if (name) select(name);
+    }
     if (event.code === 'Space' && !event.target.matches('input[type=radio],button:focus-visible')) {
       event.preventDefault();
       if (!event.repeat) setPlaying(!playing);

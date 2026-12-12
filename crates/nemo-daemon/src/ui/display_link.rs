@@ -207,10 +207,24 @@ pub(super) fn verify_display_link(mtm: objc2::MainThreadMarker) -> anyhow::Resul
             notice,
         );
     };
+    let edit = |activity| {
+        overlay.apply(
+            &OverlaySnapshot::from_state(activity, true, ""),
+            crate::preview::Palette::Iris.preset(crate::preview::Edge::Top),
+            None,
+            None,
+        );
+    };
     let paused = || overlay.link.0.isPaused();
+    edit(Activity::Idle);
     ensure!(paused(), "Hidden display link is active");
     apply(Activity::Starting, None);
     overlay.frame(1., &VoiceFrame::default);
+    edit(Activity::Starting);
+    ensure!(
+        overlay.last_target.get() == Some(1.),
+        "An edit restarted the display clock"
+    );
     overlay.frame(1.04, &VoiceFrame::default);
     ensure!(
         !paused() && overlay.dismiss_at.get().is_none(),
@@ -221,6 +235,11 @@ pub(super) fn verify_display_link(mtm: objc2::MainThreadMarker) -> anyhow::Resul
         .dismiss_at
         .get()
         .context("Exit needs a fallback deadline")?;
+    edit(Activity::Idle);
+    ensure!(
+        overlay.dismiss_at.get() == Some(deadline),
+        "An edit delayed exit"
+    );
     apply(Activity::Starting, None);
     ensure!(
         overlay.poll_deadline(deadline).is_none() && !paused(),
@@ -234,6 +253,12 @@ pub(super) fn verify_display_link(mtm: objc2::MainThreadMarker) -> anyhow::Resul
         "Offscreen exit kept ticking"
     );
     apply(Activity::Idle, Some("Press ⌘V to paste."));
+    let recovery = overlay.dismiss_at.get();
+    edit(Activity::Idle);
+    ensure!(
+        overlay.dismiss_at.get() == recovery,
+        "An edit delayed recovery"
+    );
     ensure!(
         paused() && overlay.dismiss_at.get().is_some(),
         "Recovery should arm only a deadline"

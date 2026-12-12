@@ -125,7 +125,8 @@ insertion with automatic paste enabled.
 | Give a name, number or phrase whose interpretation changes late | An earlier mistake can be revised even if the ending already matches. |
 | Stop before the first draft, then repeat with drafts hidden | Both produce a complete result. Hidden mode still performs useful work during speech when time permits. |
 | Pause mid-sentence, resume, then dictate beyond several draft refreshes | No premature paste, missing segment or repeated overlap. |
-| Switch shape and edge while dictating | The current controls stay put. The next recording uses the new appearance. |
+| Change each of color, waveform, shape and edge during a pause, then choose a preset | See each edit immediately on the original display, preserving words, timer and meter history. Presets preserve the edge. The recording row stays pinned as more words arrive. |
+| Change the preview during finishing, exit and recovery | Never restore a draft, re-enable Stop, postpone dismissal or interrupt delivery. |
 | Switch to Meter only or press Stop during a long draft | Clear the visible words and accessibility value immediately. Keep Cancel available until the result is final. |
 | Delay or drop a preview, then Stop | Finalization includes the gap. Record how much work had to be redone. |
 | Cancel with work pending, then dictate different words | Only the second recording reaches the editor. |

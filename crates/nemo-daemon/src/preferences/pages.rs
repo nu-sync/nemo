@@ -1,4 +1,5 @@
 //! AppKit presentation for the settings pages. All frames use points.
+mod picker;
 use super::*;
 use crate::{
     ui::{OverlayController, ThemeSwatch},
@@ -10,6 +11,7 @@ use objc2_app_kit::{
     NSLineBreakMode, NSTextAlignment,
 };
 use objc2_foundation::{NSData, NSRect};
+pub(super) use picker::Picker;
 
 fn panel(view: &NSView, bounds: NSRect, radius: f64, color: &NSColor) -> Retained<NSBox> {
     let bg = NSBox::new(view.mtm());
@@ -209,6 +211,23 @@ impl Navigation {
         }
     }
 
+    pub(super) fn preview_only(&self) {
+        for (i, button) in self.buttons.iter().enumerate() {
+            let active = i == Pane::Customization as usize;
+            button.setEnabled(active);
+            self.labels[i].setAlphaValue(if active { 1. } else { 0.45 });
+        }
+        self.status
+            .setStringValue(&NSString::from_str("Synthetic voice"));
+        self.status_icon.setImage(
+            NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &NSString::from_str("waveform"),
+                None,
+            )
+            .as_deref(),
+        );
+    }
+
     pub(super) fn ready(&self, ok: bool) {
         let (text, symbol, color) = if ok {
             (
@@ -261,11 +280,12 @@ struct Sample {
     image: Retained<NSImageView>,
     last: Cell<Option<(Appearance, bool)>>,
     fallback: Retained<NSTextField>,
+    height: f64,
 }
 impl Sample {
-    fn new(view: &NSView) -> Self {
+    fn new(view: &NSView, height: f64) -> Self {
         let mtm = view.mtm();
-        let bg = frame(GUTTER, 420., CONTENT, SAMPLE_HEIGHT);
+        let bg = frame(GUTTER, 616. - height, CONTENT, height);
         let images = [
             include_bytes!("../../assets/coast.jpg").as_slice(),
             include_bytes!("../../assets/dusk.jpg").as_slice(),
@@ -293,6 +313,7 @@ impl Sample {
             image,
             last: Cell::new(None),
             fallback,
+            height,
         }
     }
     fn update(&self, appearance: Appearance, show: bool, image: Option<&NSImage>) {
@@ -304,7 +325,7 @@ impl Sample {
         };
         self.fallback.setHidden(true);
         let size = image.size();
-        let y = appearance.edge.y(SAMPLE_HEIGHT, 14., size.height);
+        let y = appearance.edge.y(self.height, 14., size.height);
         self.image.setFrame(frame(
             (CONTENT - size.width) * 0.5,
             y,
@@ -450,90 +471,11 @@ fn shortcuts(view: &NSView) -> Retained<NSTextField> {
     hint(view, "", 99.)
 }
 
-define_class!(
-    #[unsafe(super(NSView))]
-    #[thread_kind = MainThreadOnly]
-    #[ivars = ThemeSwatch]
-    struct ThemeArtwork;
-
-    unsafe impl NSObjectProtocol for ThemeArtwork {}
-    impl ThemeArtwork {
-        #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _dirty: NSRect) {
-            self.ivars().draw(self.bounds().size);
-        }
-    }
-);
-
-struct ThemeChoice {
-    button: Retained<NSButton>,
-    outline: Retained<NSBox>,
-    check: Retained<NSImageView>,
-}
-
-impl ThemeChoice {
-    fn grid(view: &NSView, target: &PreferencesTarget) -> [Self; Shape::ALL.len()] {
-        let mtm = view.mtm();
-        heading(view, "Theme", 310.);
-        let note = text(
-            view,
-            "Changes apply to your next dictation.",
-            frame(GUTTER + 135., 310., CONTENT - 135., 20.),
-            12.,
-            Font::Body,
-        );
-        note.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        note.setAlignment(NSTextAlignment::Right);
-        let mut samples = ThemeSwatch::all().into_iter();
-        std::array::from_fn(|i| {
-            let title = Shape::ALL[i].label();
-            let w = (CONTENT - 3. * 12.) / 4.;
-            let x = GUTTER + (i % 4) as f64 * (w + 12.);
-            let y = 218. - (i / 4) as f64 * 88.;
-            let outline = panel(view, frame(x, y + 21., w, 56.), 15., &NSColor::clearColor());
-            outline.setBorderWidth(2.5);
-            outline.setBorderColor(&NSColor::controlAccentColor());
-            let swatch = ThemeArtwork::alloc(mtm).set_ivars(samples.next().unwrap());
-            let bounds = frame(x + 5., y + 26., w - 10., 46.);
-            // SAFETY: the view is allocated on the main thread with its artwork initialized.
-            let swatch: Retained<ThemeArtwork> =
-                unsafe { msg_send![super(swatch), initWithFrame: bounds] };
-            swatch.setAccessibilityElement(false);
-            view.addSubview(&swatch);
-            let label = text(view, title, frame(x, y, w, 19.), 13., Font::Medium);
-            label.setAlignment(NSTextAlignment::Center);
-            label.setAccessibilityElement(false);
-            let check = image(
-                view,
-                mtm,
-                "checkmark.circle.fill",
-                frame(x + w - 22., y + 2., 15., 15.),
-            );
-            check.setContentTintColor(Some(&NSColor::controlAccentColor()));
-            let button = button(view, target, sel!(selectShape:), "", frame(x, y, w, 77.));
-            button.setBordered(false);
-            button.setTag(i as isize);
-            button.setAccessibilityLabel(Some(&NSString::from_str(&format!("{title} theme"))));
-            Self {
-                button,
-                outline,
-                check,
-            }
-        })
-    }
-
-    fn select(&self, selected: bool) {
-        self.outline.setHidden(!selected);
-        self.check.setHidden(!selected);
-        self.button.setAccessibilitySelected(selected);
-    }
-}
-
 pub(super) struct SettingsViews {
     samples: [Sample; 2],
+    example: RefCell<OverlayController>,
     customize: Retained<NSButton>,
     current_theme: Retained<NSTextField>,
-    themes: [ThemeChoice; Shape::ALL.len()],
     edge: Retained<NSSegmentedControl>,
     return_hint: Retained<NSTextField>,
     engine_value: Retained<NSTextField>,
@@ -579,7 +521,7 @@ impl SettingsViews {
         });
         let view = &panes[Pane::Dictation as usize].0;
         let mtm = view.mtm();
-        let dictation_sample = Sample::new(view);
+        let dictation_sample = Sample::new(view, SAMPLE_HEIGHT);
         card(view, mtm, frame(GUTTER, 226., CONTENT, 178.));
         row(view, "While speaking", 381.);
         let show_live_draft = pair(
@@ -617,18 +559,27 @@ impl SettingsViews {
         let return_hint = shortcuts(view);
 
         let view = &panes[Pane::Customization as usize].0;
-        let samples = [dictation_sample, Sample::new(view)];
-        card(view, mtm, frame(GUTTER, 350., CONTENT, 54.));
-        row(view, "Preview position", 377.);
+        let samples = [dictation_sample, Sample::new(view, 174.)];
+        let position = text(
+            view,
+            "Position",
+            frame(WIDTH - GUTTER - 304., 643., 76., 20.),
+            13.,
+            Font::Body,
+        );
+        position.setAlignment(NSTextAlignment::Right);
+        position.setTextColor(Some(&NSColor::secondaryLabelColor()));
         let edge = pair(
             view,
             target,
             "Preview position",
             sel!(selectEdge:),
-            377.,
+            654.,
             Edge::ALL.map(Edge::label),
         );
-        let themes = ThemeChoice::grid(view, target);
+        edge.setFrame(frame(WIDTH - GUTTER - 216., 639., 216., 30.));
+        let choices = Picker::new(view, target);
+        assert!(target.ivars().picker.set(choices).is_ok());
 
         let view = &panes[Pane::TextAndPaste as usize].0;
         heading(view, "Delivery", 594.);
@@ -784,9 +735,9 @@ impl SettingsViews {
         );
         Self {
             samples,
+            example: RefCell::new(OverlayController::new_offscreen(mtm)),
             customize,
             current_theme,
-            themes,
             edge,
             return_hint,
             engine_value,
@@ -809,31 +760,38 @@ impl SettingsViews {
         }
     }
 
-    pub(super) fn render(&self, snapshot: &SettingsSnapshot, target: &PreferencesTarget) {
-        let appearance = snapshot.preview;
-        let show = snapshot.show_live_draft;
+    pub(super) fn render_preview(
+        &self,
+        appearance: Appearance,
+        show: bool,
+        target: &PreferencesTarget,
+    ) {
         if self.samples[0].last.get() != Some((appearance, show)) {
             // One inert native render feeds both panes, even with the window hidden.
-            let sample = OverlayController::example(appearance, show, self.edge.mtm()).ok();
+            let sample = self.example.borrow_mut().example(appearance, show).ok();
             for scene in &self.samples {
                 scene.update(appearance, show, sample.as_deref());
             }
             self.current_theme
                 .setStringValue(&NSString::from_str(&format!(
-                    "{} · {}",
+                    "{} · {} · {} · {}",
+                    appearance.color.label(),
                     appearance.shape.label(),
+                    appearance.waveform.label(),
                     appearance.edge.label()
                 )));
         }
-        for (choice, shape) in self.themes.iter().zip(Shape::ALL) {
-            choice.select(shape == appearance.shape);
-        }
+        target.picker().update(appearance);
         self.edge.setSelectedSegment(
             Edge::ALL
                 .iter()
                 .position(|edge| *edge == appearance.edge)
                 .unwrap_or(0) as isize,
         );
+    }
+
+    pub(super) fn render(&self, snapshot: &SettingsSnapshot, target: &PreferencesTarget) {
+        self.render_preview(snapshot.preview, snapshot.show_live_draft, target);
         self.return_hint
             .setStringValue(&NSString::from_str(if snapshot.paste_enabled {
                 "Only after Nemo confirms insertion."
@@ -957,26 +915,15 @@ impl SettingsViews {
             Edge::ALL.get(self.edge.selectedSegment() as usize) == Some(&preview.edge)
                 && self.show_live_draft.selectedSegment() == isize::from(!show)
                 && self.current_theme.stringValue().to_string()
-                    == format!("{} · {}", preview.shape.label(), preview.edge.label()),
+                    == format!(
+                        "{} · {} · {} · {}",
+                        preview.color.label(),
+                        preview.shape.label(),
+                        preview.waveform.label(),
+                        preview.edge.label()
+                    ),
             "Settings failed to show {preview:?} with draft enabled={show}"
         );
-        for (choice, shape) in self.themes.iter().zip(Shape::ALL) {
-            let selected = shape == preview.shape;
-            let tile = choice.button.frame();
-            anyhow::ensure!(
-                tile.min().x >= GUTTER
-                    && tile.max().x <= WIDTH - GUTTER
-                    && tile.min().y >= 24.
-                    && tile.max().y < 310.,
-                "{shape:?} does not fit in the theme picker"
-            );
-            anyhow::ensure!(
-                choice.check.isHidden() != selected
-                    && choice.outline.isHidden() != selected
-                    && choice.button.isAccessibilitySelected() == selected,
-                "Wrong selection for {shape:?}"
-            );
-        }
         for scene in &self.samples {
             let bounds = scene.image.frame();
             anyhow::ensure!(
@@ -985,7 +932,7 @@ impl SettingsViews {
                     && bounds.min().x >= 0.
                     && bounds.min().y >= 0.
                     && bounds.max().x <= CONTENT
-                    && bounds.max().y <= SAMPLE_HEIGHT,
+                    && bounds.max().y <= scene.height,
                 "{preview:?} example does not fit the Settings scene at {bounds:?}"
             );
         }
@@ -1017,7 +964,11 @@ impl SettingsViews {
         Ok(())
     }
 
-    pub(super) fn verify_controls(&self, actions: &RefCell<Vec<PreferencesAction>>) -> Result<()> {
+    pub(super) fn verify_controls(
+        &self,
+        actions: &RefCell<Vec<PreferencesAction>>,
+        target: &PreferencesTarget,
+    ) -> Result<()> {
         let check =
             |control: &objc2_app_kit::NSControl, expected: PreferencesAction| -> Result<()> {
                 let target = control.target().context("Missing preferences target")?;
@@ -1035,12 +986,10 @@ impl SettingsViews {
             &self.customize,
             PreferencesAction::SelectPane(Pane::Customization),
         )?;
-        for (choice, shape) in self.themes.iter().zip(Shape::ALL) {
-            check(&choice.button, PreferencesAction::SelectShape(shape))?;
-        }
+        target.picker().verify_actions(check)?;
         for (i, edge) in Edge::ALL.into_iter().enumerate() {
             self.edge.setSelectedSegment(i as isize);
-            check(&self.edge, PreferencesAction::SelectEdge(edge))?;
+            check(&self.edge, PreferencesAction::EditPreview(Edit::Edge(edge)))?;
         }
         self.show_live_draft.setSelectedSegment(1);
         check(

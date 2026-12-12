@@ -331,6 +331,12 @@ fn classify_daemon_event_impact(ev: &DaemonEvent) -> EventUiImpact {
             overlay: true,
             prefs: false,
         },
+        DaemonEvent::Preferences(PreferencesAction::EditPreview(_), _) => EventUiImpact {
+            hotkey: false,
+            menu: false,
+            overlay: true,
+            prefs: true,
+        },
         DaemonEvent::DownloadProgress(_) => EventUiImpact {
             hotkey: false,
             menu: false,
@@ -922,7 +928,6 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
     let mut tray = TrayController::new(&initial_menu)?;
 
     let overlay_proxy = proxy.clone();
-    let mut preview_session = nemo_daemon::preview::PreviewSession::default();
     let overlay = OverlayController::new(
         move |act| {
             let _ = overlay_proxy.send_event(DaemonEvent::Overlay(act, Instant::now()));
@@ -1026,6 +1031,8 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                 let mut should_quit = false;
                 let mut should_relaunch = false;
                 let mut impact = classify_daemon_event_impact(&daemon_ev);
+                let preview_only = matches!(&daemon_ev, DaemonEvent::Preferences(PreferencesAction::EditPreview(_), _))
+                    && settings_message.is_empty();
 
                 match daemon_ev {
                     DaemonEvent::Hotkey(HotkeyAction::Toggle, at) => {
@@ -1060,8 +1067,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                     DaemonEvent::Hotkey(HotkeyAction::StopAndSubmit, at) => {
                         coordinator.stop(&workers, at, true, settings.sound_pack);
                     }
-                    DaemonEvent::Hotkey(HotkeyAction::Cancel, _)
-                    | DaemonEvent::Overlay(OverlayAction::Cancel, _) => {
+                    DaemonEvent::Hotkey(HotkeyAction::Cancel, _) => {
                         coordinator.cancel(&workers);
                     }
                     DaemonEvent::Overlay(OverlayAction::Stop, at) => {
@@ -1203,14 +1209,8 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                     settings_message = format!("Save failed: {err:#}");
                                 }
                             }
-                            PreferencesAction::SelectShape(shape) => {
-                                settings.preview.shape = shape;
-                                if let Err(err) = settings.save_to_dir(&data_dir) {
-                                    settings_message = format!("Save failed: {err:#}");
-                                }
-                            }
-                            PreferencesAction::SelectEdge(edge) => {
-                                settings.preview.edge = edge;
+                            PreferencesAction::EditPreview(edit) => {
+                                settings.preview = edit.apply(settings.preview);
                                 if let Err(err) = settings.save_to_dir(&data_dir) {
                                     settings_message = format!("Save failed: {err:#}");
                                 }
@@ -2081,44 +2081,47 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                     let activity = if coordinator.state.is_closing_audio() { Activity::Idle }
                         else if coordinator.state.has_queued_stop() { Activity::Transcribing }
                         else { coordinator.state.activity() };
-                    let (appearance, next_overlay) = preview_session.project(
+                    let next_overlay = nemo_daemon::preview::OverlaySnapshot::from_state(
                         activity,
-                        settings.preview,
                         settings.show_live_draft,
                         coordinator.state.latest_draft(),
                     );
-                    overlay.apply(&next_overlay, appearance, recording_started_at, notice);
+                    overlay.apply(&next_overlay, settings.preview, recording_started_at, notice);
                 }
 
                 if impact.prefs
                     && let Some(p) = prefs.as_ref()
                     && p.visible()
                 {
-                    let mut setup_snap = build_setup_snapshot(
-                        observed_perms,
-                        mic_prompt,
-                        inputs.resolve(settings.microphone.as_ref()).is_some(),
-                        can_relaunch,
-                        adhoc_signed,
-                        model_ready,
-                        model_state,
-                        downloading,
-                        download_progress,
-                        coordinator.state.engine_loaded(),
-                        coordinator.testing() && coordinator.state.activity() == Activity::Recording,
-                        &test_message,
-                        &app_path_display,
-                    );
-                    setup_snap.test_opening = coordinator.testing()
-                        && coordinator.state.activity() == Activity::Starting
-                        && !coordinator.state.has_queued_stop();
-                    setup_snap.paste_enabled = settings.paste;
-                    setup_snap.busy = coordinator.state.is_busy() || pending_test.is_some();
-                    let _ = p.apply_setup(&setup_snap);
-                    if p.selected() != Pane::Setup {
-                        let settings_snap =
-                            build_settings_snapshot(&settings, &inputs, &settings_message);
-                        let _ = p.apply_settings(&settings_snap);
+                    if preview_only && settings_message.is_empty() {
+                        p.apply_preview(settings.preview, settings.show_live_draft);
+                    } else {
+                        let mut setup_snap = build_setup_snapshot(
+                            observed_perms,
+                            mic_prompt,
+                            inputs.resolve(settings.microphone.as_ref()).is_some(),
+                            can_relaunch,
+                            adhoc_signed,
+                            model_ready,
+                            model_state,
+                            downloading,
+                            download_progress,
+                            coordinator.state.engine_loaded(),
+                            coordinator.testing() && coordinator.state.activity() == Activity::Recording,
+                            &test_message,
+                            &app_path_display,
+                        );
+                        setup_snap.test_opening = coordinator.testing()
+                            && coordinator.state.activity() == Activity::Starting
+                            && !coordinator.state.has_queued_stop();
+                        setup_snap.paste_enabled = settings.paste;
+                        setup_snap.busy = coordinator.state.is_busy() || pending_test.is_some();
+                        let _ = p.apply_setup(&setup_snap);
+                        if p.selected() != Pane::Setup {
+                            let settings_snap =
+                                build_settings_snapshot(&settings, &inputs, &settings_message);
+                            let _ = p.apply_settings(&settings_snap);
+                        }
                     }
                 }
             }
@@ -2770,6 +2773,17 @@ mod tests {
             }
         );
 
+        let edit = nemo_daemon::preview::Edit::Waveform(nemo_daemon::preview::Waveform::Flow);
+        let style = DaemonEvent::Preferences(PreferencesAction::EditPreview(edit), Instant::now());
+        assert_eq!(
+            classify_daemon_event_impact(&style),
+            EventUiImpact {
+                hotkey: false,
+                menu: false,
+                overlay: true,
+                prefs: true,
+            }
+        );
         let progress_ev = DaemonEvent::DownloadProgress(42);
         assert_eq!(
             classify_daemon_event_impact(&progress_ev),

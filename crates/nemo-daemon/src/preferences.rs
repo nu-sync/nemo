@@ -1,7 +1,7 @@
 //! Native, lazily built Settings. Pane controls emit typed actions and consume
 //! diffed daemon snapshots. The inert preview never borrows real dictation text.
 mod pages;
-use crate::preview::{Appearance, Edge, Shape};
+use crate::preview::{Appearance, Edge, Edit, Palette, Shape, Waveform};
 use crate::window_style::SIDEBAR;
 use pages::{Navigation, SettingsViews};
 
@@ -271,8 +271,7 @@ pub enum PreferencesAction {
     TogglePaste(bool),
     ToggleRemoveTrailingPeriod(bool),
     ToggleShowLiveDraft(bool),
-    SelectShape(Shape),
-    SelectEdge(Edge),
+    EditPreview(Edit),
     ToggleCleanTranscript(bool),
     SelectSoundPack(usize),
     /// `0` = start cue, `1` = stop cue, `2` = complete cue.
@@ -353,6 +352,7 @@ impl MicrophoneChoice {
 struct TargetIvars {
     on_action: Box<dyn Fn(PreferencesAction)>,
 
+    picker: std::cell::OnceCell<pages::Picker>,
     microphones: RefCell<Vec<MicrophoneChoice>>,
     repair_action: Cell<Option<RepairAction>>,
 }
@@ -373,17 +373,22 @@ define_class!(
             }
         }
 
-        #[unsafe(method(selectShape:))]
-        fn select_shape(&self, sender: &NSButton) {
-            if let Some(&shape) = Shape::ALL.get(sender.tag() as usize) {
-                (self.ivars().on_action)(PreferencesAction::SelectShape(shape));
+        #[unsafe(method(showChoices:))]
+        fn show_choices(&self, sender: &NSSegmentedControl) {
+            self.picker().show(sender.selectedSegment() as usize);
+        }
+
+        #[unsafe(method(choosePreview:))]
+        fn choose_preview(&self, sender: &NSButton) {
+            if let Some(edit) = self.picker().choice(sender.tag() as usize) {
+                (self.ivars().on_action)(PreferencesAction::EditPreview(edit));
             }
         }
 
         #[unsafe(method(selectEdge:))]
         fn select_edge(&self, sender: &NSSegmentedControl) {
             if let Some(&edge) = Edge::ALL.get(sender.selectedSegment() as usize) {
-                (self.ivars().on_action)(PreferencesAction::SelectEdge(edge));
+                (self.ivars().on_action)(PreferencesAction::EditPreview(Edit::Edge(edge)));
             }
         }
 
@@ -1041,6 +1046,15 @@ fn colored_button_fill(
     fill
 }
 
+impl PreferencesTarget {
+    fn picker(&self) -> &pages::Picker {
+        self.ivars()
+            .picker
+            .get()
+            .expect("Picker installed with Settings controls")
+    }
+}
+
 /// Shared native macOS Preferences window hosting **Settings** and **Setup & Repair**.
 pub struct PreferencesWindow {
     pub window: Window,
@@ -1094,16 +1108,23 @@ impl PreferencesWindow {
         let selected = Cell::new(Pane::Dictation);
         let target = PreferencesTarget::alloc(mtm).set_ivars(TargetIvars {
             on_action: Box::new(on_action),
+            picker: std::cell::OnceCell::new(),
             microphones: RefCell::new(Vec::new()),
             repair_action: Cell::new(None),
         });
         let target: Retained<PreferencesTarget> = unsafe { msg_send![super(target), init] };
         let navigation = Navigation::new(view, &target);
+        // Flexible margins split space in proportion to their initial sizes.
+        // Start both at zero inside the detail area, excluding the sidebar.
+        let detail =
+            NSView::initWithFrame(NSView::alloc(mtm), frame(SIDEBAR, 0., WIDTH, PANE_HEIGHT));
+        detail.setAutoresizingMask(Resize::ViewWidthSizable | Resize::ViewHeightSizable);
+        view.addSubview(&detail);
         let panes = Pane::ALL.map(|pane| {
             let page = NSView::initWithFrame(NSView::alloc(mtm), frame(0., 0., WIDTH, PANE_HEIGHT));
             let scroll = NSScrollView::initWithFrame(
                 NSScrollView::alloc(mtm),
-                frame(SIDEBAR, 0., WIDTH, PANE_HEIGHT),
+                frame(0., 0., WIDTH, PANE_HEIGHT),
             );
             scroll.setDrawsBackground(false);
             scroll.setHasVerticalScroller(true);
@@ -1117,7 +1138,7 @@ impl PreferencesWindow {
             doc.addSubview(&page);
             scroll.setDocumentView(Some(&doc));
             scroll.setHidden(pane != Pane::Dictation);
-            view.addSubview(&scroll);
+            detail.addSubview(&scroll);
             (page, scroll)
         });
         let settings = SettingsViews::build(&panes, &target);
@@ -1240,6 +1261,24 @@ impl PreferencesWindow {
         self.setup.render(snapshot, &self.target);
         *self.last_setup.borrow_mut() = Some(snapshot.clone());
         true
+    }
+
+    /// The isolated playback fixture uses the production picker without
+    /// enabling unrelated setup actions, input devices or delivery.
+    pub fn show_preview_example(&self, look: Appearance, show: bool) {
+        self.window.set_title("Nemo — Silent preview");
+        self.navigation.preview_only();
+        self.apply_preview(look, show);
+        self.show(Pane::Customization);
+    }
+
+    /// A live style edit does not invalidate microphone or startup settings.
+    pub fn apply_preview(&self, look: Appearance, show: bool) {
+        self.settings.render_preview(look, show, &self.target);
+        if let Some(last) = self.last_settings.borrow_mut().as_mut() {
+            last.preview = look;
+            last.show_live_draft = show;
+        }
     }
 
     /// Apply a new Settings snapshot, skipping AppKit mutations when unchanged.
@@ -1397,14 +1436,15 @@ pub fn render_preferences_preview_suite<T>(
     }
     prefs.select(Pane::Customization);
     let mut alternate = settings_snap.clone();
-    for shape in Shape::ALL {
+    for &color in Palette::ALL {
         for edge in Edge::ALL {
-            alternate.preview = Appearance { shape, edge };
+            alternate.preview = color.preset(edge);
             for (show, mode) in [(true, "draft"), (false, "meter")] {
                 alternate.show_live_draft = show;
                 prefs.apply_settings(&alternate);
                 prefs.settings.verify_preview(alternate.preview, show)?;
-                let path = output_dir.join(format!("settings-{shape:?}-{edge:?}-{mode}.png"));
+                prefs.target.picker().verify(alternate.preview)?;
+                let path = output_dir.join(format!("settings-{color:?}-{edge:?}-{mode}.png"));
                 prefs.snapshot_png(&path)?;
                 outputs.push(path);
             }
@@ -1465,7 +1505,7 @@ pub fn render_preferences_preview_suite<T>(
     // Send only to the private target above. Never invoke daemon services.
     prefs.apply_setup(&setup_snap);
     prefs.apply_settings(&settings_snap);
-    prefs.settings.verify_controls(&actions)?;
+    prefs.settings.verify_controls(&actions, &prefs.target)?;
     for (i, btn) in prefs.navigation.buttons.iter().enumerate() {
         unsafe {
             btn.sendAction_to(btn.action(), btn.target().as_deref());
@@ -1479,7 +1519,49 @@ pub fn render_preferences_preview_suite<T>(
     // Discard the simulated edits before inspecting the short layout.
     prefs.settings.render(&settings_snap, &prefs.target);
     if let Some(window) = prefs.panes[0].window() {
-        window.setContentSize(objc2_foundation::NSSize::new(SIDEBAR + WIDTH, 500.));
+        let mut mix = settings_snap.clone();
+        mix.preview = Palette::Aurora.preset(Edge::Top);
+        prefs.apply_settings(&mix);
+        prefs.select(Pane::Customization);
+        let picker = prefs.target.picker();
+        for (tab, name) in ["presets", "color", "shape", "waveform"].iter().enumerate() {
+            picker.show(tab);
+            picker.verify(mix.preview)?;
+            let path = output_dir.join(format!("picker-{name}.png"));
+            prefs.snapshot_png(&path)?;
+            outputs.push(path);
+        }
+        mix.preview.shape = Shape::Cut;
+        mix.preview.waveform = Waveform::Silk;
+        prefs.apply_settings(&mix);
+        picker.verify(mix.preview)?;
+        let path = output_dir.join("picker-custom.png");
+        prefs.snapshot_png(&path)?;
+        outputs.push(path);
+        mix.preview = Palette::Aurora.preset(Edge::Top);
+        prefs.apply_settings(&mix);
+        picker.show(0);
+        for (width, height) in [(1312., 822.), (1121., 700.), (SIDEBAR + WIDTH, 500.)] {
+            window.setContentSize(objc2_foundation::NSSize::new(width, height));
+            let root = unsafe { &*prefs.window.ns_view().cast::<NSView>() };
+            root.layoutSubtreeIfNeeded();
+            for pane in &prefs.panes {
+                let detail = unsafe { pane.superview() }.context("Settings detail area")?;
+                let left = detail.frame().origin.x + pane.frame().min().x - SIDEBAR;
+                let right =
+                    root.bounds().size.width - detail.frame().origin.x - pane.frame().max().x;
+                anyhow::ensure!(
+                    left >= -0.5 && (left - right).abs() <= 1.,
+                    "Off-center settings pane at {width} pt: margins {left}, {right}"
+                );
+            }
+            if width == 1312. {
+                let path = output_dir.join("settings-fullscreen.png");
+                prefs.snapshot_png(&path)?;
+                outputs.push(path);
+            }
+        }
+        prefs.select(Pane::Dictation);
         let path = output_dir.join("settings-short.png");
         prefs.snapshot_png(&path)?;
         outputs.push(path);

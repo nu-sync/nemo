@@ -5,11 +5,11 @@ description: Design and review Nemo’s native Settings and Setup & Repair panes
 
 # Design Nemo preferences
 
-Start with **Dictation** for the microphone, **While speaking**, shortcuts and a link to **Customization**. Keep the visual theme picker and preview position in **Customization**. Its example should show the selected theme, placement and draft visibility without starting a recording. Keep delivery and formatting in **Text & paste**, cues in **Sounds**, and startup and model behavior in **General**. **Setup & repair** shows the next required action first. Once ready, it puts the optional test first.
+Start with **Dictation** for the microphone, **While speaking**, shortcuts and a link to **Customization**. Keep presets, independent color, shape and waveform choices, and preview position in **Customization**. Reflect changes in the active panel and a separate synthetic example. Selecting a tab alone never edits the recording. Keep delivery and formatting in **Text & paste**, cues in **Sounds**, and startup and model behavior in **General**. **Setup & repair** shows the next required action first. Once ready, it puts the optional test first.
 
 ## Compose the pane
 
-Use [window_style.rs](../../../crates/nemo-daemon/src/window_style.rs) and [pages.rs](../../../crates/nemo-daemon/src/preferences/pages.rs). AppKit frames use points from the bottom left. A 214 pt sidebar sits beside a centered 648 pt column with 32 pt gutters. Pages scroll from the top in short windows.
+Use [window_style.rs](../../../crates/nemo-daemon/src/window_style.rs) and [pages.rs](../../../crates/nemo-daemon/src/preferences/pages.rs). AppKit frames use points from the bottom left. Center the 648 pt column with 32 pt gutters in the area to the right of the 214 pt sidebar, including at full screen. Pages scroll from the top in short windows.
 
 - Align the title with the left edge of the cards. Use a trailing control column, semantic system fonts, dynamic foreground colors and native focus indicators.
 - Group related controls in a card with inset separators. Use labels that explain consequences. Keep a visible name and an accessibility label for each action.

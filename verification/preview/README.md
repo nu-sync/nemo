@@ -1,22 +1,22 @@
 # Live preview statechart
 
-A person dictating should be able to click Stop without chasing it as text
-wraps. A person sharing a screen should be able to hide words immediately.
-These two needs give appearance and visibility different lifetimes.
+Appearance is editable throughout a recording. Stop stays pinned as words
+wrap. Choosing a different geometry explicitly moves the row. Changing a
+color or waveform leaves the geometry alone.
 
 | Region | Rule | Enforcement |
 | --- | --- | --- |
-| Session | Stop is available during Opening and Listening. Escape cancels during either phase and during Finishing. Exiting, recovery and hidden states accept no preview actions. | `OverlayPhase::controls` and `DaemonState::cancel_hotkey_active` |
-| While speaking | Only Listening with Live draft selected may display provisional text. Hiding it also clears the native field. | `OverlaySnapshot::from_state` and `OverlayController::apply_with_appearance` |
-| Next position | Capture the edge on Start. The centered strip stays pinned as the draft grows down from the top or up from the bottom. | `PreviewSession::project`, `Edge::y` and `screen_anchor` |
-| Next shape | Capture the shape on Start. Settings can preview a different choice mid-session. | `PreviewSession::project`, `Shape::geometry` and `Shape::outline` |
+| Session | Stop is available during Opening and Listening. Escape also works during Finishing. | `OverlayPhase::controls` and `DaemonState::cancel_hotkey_active` |
+| While speaking | Only Listening with Live draft selected may display provisional text. | `OverlaySnapshot::from_state` and `OverlayController::apply_with_appearance` |
+| Position | Keep the original display. Grow away from the chosen edge. | `Edge::y` and `screen_anchor` |
+| Color | Choose a surface with compatible text, trace colors and recording red. | `Palette::colors` |
+| Shape | Fit the whole draft using one outline, typeface and column. | `Shape::geometry` and `fit_draft` |
+| Waveform | Reuse the same audio history across edits. | `CanvasState::draw_waveform` |
 
-The four regions run together. Starting arrows on the preferences include
-saved settings. The default is Live draft, Bottom, Classic. During a session
-a change to either **Next** region affects only the next Start.
-The diagram uses two shapes to illustrate switching. You can switch directly
-between any two of Classic, Split, Slate, Linen, Tide, Ember, Iris, Fern,
-Quartz, Ink, Halo and Aurora.
+These regions run together. Any saved combination can be an initial choice.
+The default is Live draft at the bottom with Classic, Card and Levels.
+One preset can change color, shape and waveform in a single step. The
+diagram shows individual edits for two examples of each choice.
 
 ```mermaid
 ---
@@ -58,7 +58,7 @@ stateDiagram-v2
       s7 --> s6: Change now
     }
     --
-    state "Next position" as r2 {
+    state "Position" as r2 {
       s8: Bottom
       s9: Top
       [*] --> s8
@@ -67,13 +67,31 @@ stateDiagram-v2
       s9 --> s8: Move
     }
     --
-    state "Next shape" as r3 {
-      s10: Classic
-      s11: Other shape
+    state "Color" as r3 {
+      s10: Aurora
+      s11: Iris
       [*] --> s10
       [*] --> s11
-      s10 --> s11: Reshape
-      s11 --> s10: Reshape
+      s10 --> s11: Recolor
+      s11 --> s10: Recolor
+    }
+    --
+    state "Shape" as r4 {
+      s12: Capsule
+      s13: Round
+      [*] --> s12
+      [*] --> s13
+      s12 --> s13: Reshape
+      s13 --> s12: Reshape
+    }
+    --
+    state "Waveform" as r5 {
+      s14: Flow
+      s15: Silk
+      [*] --> s14
+      [*] --> s15
+      s14 --> s15: Switch trace
+      s15 --> s14: Switch trace
     }
   }
 ```
@@ -89,36 +107,30 @@ hint. Both are click-through and a new Start can interrupt either.
 
 The model's `Cancel` means cancellation is available. The
 [hotkey monitor](../../crates/nemo-daemon/src/hotkey.rs) dispatches plain Escape
-while [the session is active](../../crates/nemo-daemon/src/state.rs). Only
-Classic and Split also show a Cancel button. The ten newer designs keep the
-recording indicator, timer, waveform and Stop icon together in one row, with
-the full draft in the same panel. Their status and action names are available
-through accessibility labels.
+while [the session is active](../../crates/nemo-daemon/src/state.rs).
+Every design has one connected panel with a red recording indicator, timer,
+waveform and Stop icon. Status and action names have accessibility labels.
 
-[Settings](../../crates/nemo-daemon/src/preferences/pages.rs) uses a separate
-hidden panel with fixed example words. A change to shape, position or draft
-visibility redraws the example. Recording, authorization, text delivery and
-timers remain outside the shape API.
+[Settings](../../crates/nemo-daemon/src/preferences/pages/picker.rs) sends
+an `Edit`. The daemon applies each edit to the latest selection in order.
+The visible panel updates immediately. A separate offscreen panel renders
+only example words and levels. Recording, authorization, text delivery and
+timers stay independent of style selection.
 
 ## Add a shape
 
-Use the [live preview skill](../../.agents/skills/nemo-live-preview/SKILL.md)
-to design a variant and check the behavior it must preserve.
-
-1. Give the new `Shape` variant a stable serialized name, add it to `ALL`,
-   and define its label, text inset, corner radius and line height. Keep
-   Classic as the fallback for missing or unknown names.
-2. Define its style and outline in [shapes.rs](../../crates/nemo-daemon/src/ui/shapes.rs)
-   and its meter in [waves.rs](../../crates/nemo-daemon/src/ui/waves.rs)
-   using bottom-oriented points. The host mirrors the background for the top
-   edge and keeps text and controls upright. Keep the Stop target at a fixed
-   screen position as the draft wraps. Fit all the words without a preset
-   line cap. Test long drafts and corrections at both edges. Leave room for
-   the waveform, timer and countdown. Keep Escape available during finishing.
-3. Add the name to `Shapes` in [Preview.tla](Preview.tla). Regenerate the
-   diagram and update the checked bounds. Run the [native preview suite](../../docs/live-preview.md#inspect-without-recording)
-   at both edges, with and without Reduce Motion. Check clipping and contrast
-   in both appearances and compare Classic to its baseline.
+1. Register the shape in [the catalog](../../crates/nemo-daemon/src/preview/catalog.rs)
+   with a stable serialized name, description, width, inset, line height and
+   corner radius. Check the picker layout at its maximum tile count.
+2. Define the outline and font in [shapes.rs](../../crates/nemo-daemon/src/ui/shapes.rs).
+   Mirror only the background at the top edge. Keep the timer, countdown,
+   waveform and Stop target clear. Waveforms are independent in
+   [waves.rs](../../crates/nemo-daemon/src/ui/waves.rs).
+3. Include each new choice in a preset. Mirror the preset in
+   [Preview.tla](Preview.tla), regenerate the diagram and update the bounds
+   below. Run the [native checks](../../docs/live-preview.md#inspect-without-recording)
+   including long drafts, corrections, live edits, both edges and Reduce Motion.
+   See the [live preview skill](../../.agents/skills/nemo-live-preview/SKILL.md).
 
 ## Check the model
 
@@ -134,23 +146,24 @@ sh "$checker" "$spec/Preview.tla" --config "$spec/Chart.cfg" \
 cat "$report/full/report.md" "$report/diagram/chart.mmd"
 ```
 
-The finite model covers one current session at a time, all twelve shapes, either
-edge, both visibility choices and presence or absence of words. Repeated
-sessions and preference changes can interleave. It abstracts away time,
-actual text, screen geometry and event delivery. It makes no guarantee that
-a worker eventually finishes.
+The full model covers 30 colors × 10 shapes × 20 waveforms, both edges,
+both visibility choices and the presence or absence of words. Sessions and
+edits can interleave. The model abstracts time, actual text, screen geometry
+and event delivery. It makes no guarantee that a worker eventually finishes.
 
-Everystate 0.4.2 explored **7,488 states and 117,504 transitions**. WellTyped,
-StableAppearance, PrivateDraft and ReachableControls held. No deadlock was
-found. As a negative control, forcing the Draft action to expose words in
-Meter only violated PrivateDraft after Start → First input → Draft.
+Everystate 0.4.2 explored **156,000 states and 14,303,220 transitions**
+after 24,000 initial states. WellTyped, LiveAppearance, NoRevival,
+PrivateDraft and ReachableControls held. No deadlock was found. As a
+negative control, retaining the old panel on an active edit violated
+LiveAppearance after Start → ChoosePreset.
 
 The full check exceeds the chart generator's 500-state limit. The second
-command uses [Chart.cfg](Chart.cfg) to draw the same transitions with two shape
-choices. It groups 208 states into 12 labels and omits 48 transitions within
-a label, including repeated draft updates.
+command uses [Chart.cfg](Chart.cfg) with Aurora and Iris. The chart groups
+208 states into 16 labels. It omits 48 steps within a label and 364 preset
+changes that can affect several regions at once. Both checks include those
+actions.
 
-The model checks the rules. Rust tests cover preference loading and the
-session projection. The offscreen AppKit harness separately exercises
+The model checks the rules. Rust tests cover preference loading,
+independent edits and migration. The offscreen AppKit harness separately exercises
 control targets, text clearing, layout, click-through exit and idle
 scheduling. It does not exercise a live editor or a real microphone.
