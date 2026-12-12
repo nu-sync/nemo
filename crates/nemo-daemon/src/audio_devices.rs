@@ -13,10 +13,14 @@ use objc2_core_audio::{
     AudioObjectGetPropertyDataSize, AudioObjectHasProperty, AudioObjectID,
     AudioObjectPropertyAddress, AudioObjectRemovePropertyListenerBlock,
     kAudioAggregateDevicePropertyTapList, kAudioDevicePropertyDeviceUID,
-    kAudioDevicePropertyStreams, kAudioHardwarePropertyDefaultInputDevice,
-    kAudioHardwarePropertyDevices, kAudioObjectPropertyElementMain, kAudioObjectPropertyName,
-    kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeInput, kAudioObjectSystemObject,
-    kAudioObjectUnknown,
+    kAudioDevicePropertyStreamFormat, kAudioDevicePropertyStreams,
+    kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDevices,
+    kAudioObjectPropertyElementMain, kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal,
+    kAudioObjectPropertyScopeInput, kAudioObjectSystemObject, kAudioObjectUnknown,
+};
+use objc2_core_audio_types::{
+    AudioStreamBasicDescription, kAudioFormatFlagIsNonInterleaved, kAudioFormatFlagIsPacked,
+    kAudioFormatFlagIsSignedInteger, kAudioFormatFlagsNativeFloatPacked, kAudioFormatLinearPCM,
 };
 use objc2_core_foundation::{CFArray, CFRetained, CFString};
 use serde::{Deserialize, Serialize};
@@ -46,6 +50,70 @@ static INPUTS_CACHE: Mutex<Option<Arc<InputSnapshot>>> = Mutex::new(None);
 pub struct Microphone {
     pub id: String,
     pub name: String,
+}
+
+pub(crate) struct CaptureDevice {
+    pub microphone: Microphone,
+    pub device: cpal::Device,
+    pub cached: bool,
+    hal_id: AudioObjectID,
+}
+
+impl CaptureDevice {
+    /// Read the same input property as CPAL 0.17.3's default_input_config.
+    /// CPAL also creates a temporary AudioUnit to query buffer size limits.
+    /// Nemo always requests BufferSize::Default, so it never uses those limits.
+    pub fn current_input_format(&self) -> Option<cpal::SupportedStreamConfig> {
+        let property = address(
+            kAudioDevicePropertyStreamFormat,
+            kAudioObjectPropertyScopeInput,
+        );
+        // SAFETY: All fields of AudioStreamBasicDescription are numeric scalars.
+        let mut format: AudioStreamBasicDescription = unsafe { std::mem::zeroed() };
+        let bytes =
+            read_property(self.hal_id, &property, std::slice::from_mut(&mut format)).ok()?;
+        if bytes as usize != size_of::<AudioStreamBasicDescription>() {
+            return None;
+        }
+        input_format(format)
+    }
+}
+
+/// Only handle unambiguous native PCM here. CPAL chooses an interleaved
+/// callback layout independently of the device's native channel layout.
+fn input_format(format: AudioStreamBasicDescription) -> Option<cpal::SupportedStreamConfig> {
+    let channels = u16::try_from(format.mChannelsPerFrame).ok()?;
+    let rate = format.mSampleRate as u32;
+    if format.mFormatID != kAudioFormatLinearPCM
+        || channels == 0
+        || rate == 0
+        || f64::from(rate) != format.mSampleRate
+    {
+        return None;
+    }
+    let planar = format.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0;
+    let flags = format.mFormatFlags & !kAudioFormatFlagIsNonInterleaved;
+    let sample = match format.mBitsPerChannel {
+        32 if flags == kAudioFormatFlagsNativeFloatPacked => cpal::SampleFormat::F32,
+        16 if flags == (kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked) => {
+            cpal::SampleFormat::I16
+        }
+        _ => return None,
+    };
+    let bytes_per_frame =
+        sample.sample_size() as u32 * if planar { 1 } else { u32::from(channels) };
+    if format.mFramesPerPacket != 1
+        || format.mBytesPerFrame != bytes_per_frame
+        || format.mBytesPerPacket != bytes_per_frame
+    {
+        return None;
+    }
+    Some(cpal::SupportedStreamConfig::new(
+        channels,
+        rate,
+        cpal::SupportedBufferSize::Unknown,
+        sample,
+    ))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -154,7 +222,7 @@ impl Inputs {
     pub(crate) fn capture_device(
         selected: Option<&Microphone>,
         refresh: bool,
-    ) -> Result<(Microphone, cpal::Device, bool)> {
+    ) -> Result<CaptureDevice> {
         let (snapshot, cached) = match InputSnapshot::cached().filter(|_| !refresh) {
             Some(snapshot) => (snapshot, true),
             None => (InputSnapshot::query()?, false),
@@ -173,7 +241,12 @@ impl Inputs {
             device.id()?.to_string() == mic.id && is_microphone(id)?,
             "Microphone changed before recording started"
         );
-        Ok((mic.clone(), device, cached))
+        Ok(CaptureDevice {
+            microphone: mic.clone(),
+            device,
+            cached,
+            hal_id: id,
+        })
     }
 
     /// Invalidate the cached CoreAudio HAL input list so the next lookup queries live HAL state.
@@ -394,6 +467,78 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+
+    const MONO: AudioStreamBasicDescription = AudioStreamBasicDescription {
+        mSampleRate: 48000.0,
+        mFormatID: kAudioFormatLinearPCM,
+        mFormatFlags: kAudioFormatFlagsNativeFloatPacked,
+        mBytesPerPacket: 4,
+        mFramesPerPacket: 1,
+        mBytesPerFrame: 4,
+        mChannelsPerFrame: 1,
+        mBitsPerChannel: 32,
+        mReserved: 0,
+    };
+
+    #[test]
+    fn hal_pcm_preserves_current_channels_rate_type_and_default_buffer() {
+        for (raw, expected) in [
+            (MONO, cpal::SampleFormat::F32),
+            (
+                AudioStreamBasicDescription {
+                    mFormatFlags: MONO.mFormatFlags | kAudioFormatFlagIsNonInterleaved,
+                    mChannelsPerFrame: 2,
+                    ..MONO
+                },
+                cpal::SampleFormat::F32,
+            ),
+            (
+                AudioStreamBasicDescription {
+                    mSampleRate: 44100.0,
+                    mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+                    mChannelsPerFrame: 2,
+                    mBitsPerChannel: 16,
+                    ..MONO
+                },
+                cpal::SampleFormat::I16,
+            ),
+        ] {
+            let supported = input_format(raw).expect("native PCM");
+            assert_eq!(supported.sample_format(), expected);
+            assert_eq!(
+                supported.config(),
+                cpal::StreamConfig {
+                    channels: raw.mChannelsPerFrame as u16,
+                    sample_rate: raw.mSampleRate as u32,
+                    buffer_size: cpal::BufferSize::Default,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn incomplete_or_unfamiliar_input_format_defers_to_cpal() {
+        let edits: &[fn(&mut AudioStreamBasicDescription)] = &[
+            |f| f.mSampleRate = 0.0,
+            |f| f.mSampleRate = 48000.5,
+            |f| f.mSampleRate = f64::NAN,
+            |f| f.mSampleRate = f64::INFINITY,
+            |f| f.mChannelsPerFrame = 0,
+            |f| f.mChannelsPerFrame = 65537,
+            |f| f.mFormatID = 0,
+            |f| f.mFormatFlags &= !kAudioFormatFlagIsPacked,
+            |f| f.mFormatFlags |= kAudioFormatFlagIsSignedInteger,
+            |f| f.mBitsPerChannel = 24,
+            |f| f.mBytesPerFrame = 2,
+            |f| f.mFramesPerPacket = 0,
+            |f| f.mBytesPerPacket = 0,
+        ];
+        for edit in edits {
+            let mut format = MONO;
+            edit(&mut format);
+            assert!(input_format(format).is_none(), "{format:?}");
+        }
+    }
 
     #[test]
     fn cached_hal_id_requires_current_default_or_matching_explicit_microphone() {

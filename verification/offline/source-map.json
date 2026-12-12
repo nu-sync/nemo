@@ -1,6 +1,6 @@
 {
   "crates/nemo-daemon/src/main.rs": {
-    "sha256": "8befd8808b39eb4b94e58b06e7dd14a7488f0dea50e2406653e1633a0d472e2f",
+    "sha256": "45cb1773f476ab6dd5fbed2ef8ad495b1f0ca95287b4c804f30b0cf338b8501c",
     "symbols": "run_daemon; Downloader; sandbox::confine_local_only",
     "mapping": "ChooseStartup, LockSuccess/Failure, BeginDownload, DropDownloadHelper, ReapDownloadHelper. Live recording requires the confined event loop."
   },
