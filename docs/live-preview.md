@@ -49,6 +49,10 @@ verification continue. Choose **Live draft** to show words again. Drafts
 stay out of the clipboard and logs. The panel honors Reduce Motion and pauses
 animation when hidden.
 
+During dictation, Nemo asks macOS to keep the panel visible when you swipe
+between desktops and full-screen apps. The next recording opens on the
+current Space. The panel leaves keyboard focus with your editor.
+
 ### Colors and presets
 
 The Color tab changes the surface, text and waveform colors together.
@@ -109,6 +113,13 @@ Widths are in points before fitting long drafts to the screen.
 Each visualization uses the same voice history. Nemo measures energy and
 both peak magnitudes every 5 ms. AppKit draws from these measurements at
 up to 120 Hz. Changing waveforms does not require capturing another word.
+
+Each recording starts with a fresh estimate of the room sound. A steady
+fan may move the wave briefly before it settles. Speech well above that
+background registers immediately. Sudden sounds can still move the wave,
+and a very soft voice close to the background level may look quieter.
+This adjustment only affects the drawing. Nemo sends the original audio
+to the speech engine.
 
 | Waveform | Movement |
 | --- | --- |
@@ -226,6 +237,13 @@ uv run --no-project verification/preview/comparison/speech.py "$preview/speech.p
 target/release/examples/preview-frames --presets Aurora,Iris,Tide,Glacier,Neon,Orchid --synthetic-pcm "$preview/speech.pcm" --output "$preview/comparison"
 target/release/examples/preview-motion --synthetic-pcm "$preview/speech.pcm" --picker --preset Aurora --edge top --fps 120 --duration 90
 ```
+
+To check Spaces, swipe to another desktop and a full-screen app during
+playback. Watch for a continuous timer, a visible waveform and unchanged
+keyboard focus. Stay on the new Space through the next recording and check
+that the panel reappears there. The [overlay model](../verification/reliability/Overlay.tla)
+checks the order of these events. A physical swipe also tests how macOS
+composites the panel during the transition.
 
 The visible example measures display callbacks, missed target intervals,
 process CPU as a percentage of one core, and wakeups during playback and

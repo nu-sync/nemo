@@ -1,4 +1,4 @@
-export const title = 'Nemo unified 464 pt overlay & Clean Dissolve lifecycle';
+export const title = 'Nemo recording panel across Spaces';
 
 export function state(v) {
     if (v.activity === 'idle') {
@@ -15,7 +15,7 @@ export function state(v) {
         if (!v.panelVisible) return 'Starting (BUG: hidden)';
         if (v.panelStranded) return 'Starting (BUG: stranded)';
         if (v.panelScreen !== v.activeScreen) return 'Starting (BUG: wrong display)';
-        return 'Starting (464 pt shimmer, no red dot)';
+        return v.panelPinned ? 'Starting (pinned, no red dot)' : 'Starting (transient)';
     }
     if (v.activity === 'recording') {
         if (v.panelStranded) return 'Recording (BUG: stranded)';
@@ -29,7 +29,7 @@ export function state(v) {
         if (v.panelScreen !== v.activeScreen) return 'Transcribing (BUG: wrong display)';
         return v.panelSize === 'draft'
             ? 'Transcribing (calm hold <120 ms, red off)'
-            : 'Transcribing (464 pt pill, red off)';
+            : 'Transcribing (pill, red off)';
     }
     return v.activity;
 }
@@ -37,14 +37,14 @@ export function state(v) {
 export function step(action) {
     const labels = {
         MoveCursorScreen: 'move cursor to other display',
-        SwitchSpace: 'switch Desktop / Full-Screen Space',
-        PressStart: 'Right Option (464 pt glide-in / interrupt fade)',
+        SwitchSpace: 'switch Space',
+        PressStart: 'Right Option (order front / interrupt fade)',
         MicOpened: 'CoreAudio live (red dot on, 0 pt jump)',
         MicStartFailed: 'mic start failed',
         QueuedStopFires: 'queued Stop',
         DraftArrives: 'live draft arrives (smooth height ease)',
         PressStop: 'Stop (red off, calm hold)',
-        SlowTranscribing: '>=120 ms slow clip (in-place Transcribing)',
+        SlowTranscribing: '>=120 ms slow clip (progress dots)',
         FinishDelivery: 'paste done (120 ms click-through dissolve)',
         RequestCancel: 'Cancel (click-through dissolve)',
         FinishFade: 'dissolve done (orderOut, 0% CPU)',

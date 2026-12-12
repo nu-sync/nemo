@@ -216,11 +216,34 @@ pub(super) fn verify_display_link(mtm: objc2::MainThreadMarker) -> anyhow::Resul
         );
     };
     let paused = || overlay.link.0.isPaused();
+    // Read the actual NSPanel properties, including on a restart during a fade.
+    let verify_spaces = |pinned: bool| -> anyhow::Result<()> {
+        use objc2_app_kit::NSWindowCollectionBehavior as Behavior;
+        let panel = overlay.panel.borrow();
+        let flags = panel.panel.collectionBehavior();
+        ensure!(
+            flags.contains(
+                Behavior::CanJoinAllSpaces
+                    | Behavior::CanJoinAllApplications
+                    | Behavior::FullScreenAuxiliary
+                    | Behavior::IgnoresCycle
+            ) && flags.contains(Behavior::Stationary) == pinned
+                && !flags.intersects(
+                    Behavior::Transient | Behavior::Managed | Behavior::MoveToActiveSpace
+                )
+                && !panel.panel.hidesOnDeactivate()
+                && !panel.panel.canBecomeKeyWindow(),
+            "Unexpected recording panel behavior {flags:?}, pinned={pinned}"
+        );
+        Ok(())
+    };
     edit(Activity::Idle);
+    verify_spaces(false)?;
     ensure!(paused(), "Hidden display link is active");
     apply(Activity::Starting, None);
     overlay.frame(1., &VoiceFrame::default);
     edit(Activity::Starting);
+    verify_spaces(true)?;
     ensure!(
         overlay.last_target.get() == Some(1.),
         "An edit restarted the display clock"
@@ -230,7 +253,12 @@ pub(super) fn verify_display_link(mtm: objc2::MainThreadMarker) -> anyhow::Resul
         !paused() && overlay.dismiss_at.get().is_none(),
         "Opening must use display frames only"
     );
+    apply(Activity::Recording, None);
+    verify_spaces(true)?;
+    apply(Activity::Transcribing, None);
+    verify_spaces(true)?;
     apply(Activity::Idle, None);
+    verify_spaces(false)?;
     let deadline = overlay
         .dismiss_at
         .get()
@@ -241,6 +269,7 @@ pub(super) fn verify_display_link(mtm: objc2::MainThreadMarker) -> anyhow::Resul
         "An edit delayed exit"
     );
     apply(Activity::Starting, None);
+    verify_spaces(true)?;
     ensure!(
         overlay.poll_deadline(deadline).is_none() && !paused(),
         "An old exit interrupted Start"
@@ -253,6 +282,7 @@ pub(super) fn verify_display_link(mtm: objc2::MainThreadMarker) -> anyhow::Resul
         "Offscreen exit kept ticking"
     );
     apply(Activity::Idle, Some("Press ⌘V to paste."));
+    verify_spaces(false)?;
     let recovery = overlay.dismiss_at.get();
     edit(Activity::Idle);
     ensure!(
