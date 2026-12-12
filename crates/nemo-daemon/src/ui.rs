@@ -15,6 +15,7 @@
 pub mod display_link;
 mod meter;
 mod shapes;
+mod tray;
 mod waves;
 pub(crate) use shapes::ThemeSwatch;
 
@@ -90,9 +91,13 @@ impl MenuSnapshot {
     }
 
     pub fn status_line(&self) -> String {
-        if let Some(note) = &self.status_note {
-            return note.clone();
-        }
+        self.status_note
+            .clone()
+            .unwrap_or_else(|| self.tray_label())
+    }
+
+    // Keep detailed errors inside the menu, even while hovering the icon.
+    fn tray_label(&self) -> String {
         let name = self.effective_app_name();
         match self.activity {
             Activity::Idle if self.needs_relaunch_for_paste => {
@@ -229,35 +234,9 @@ pub enum MenuAction {
     Quit,
 }
 
-/// Bounded cache for the 5 fixed menu-bar status dot colors so state transitions
-/// reuse pre-built `Icon`s instead of allocating and rasterizing 22×22 RGBA buffers.
-struct TrayIconCache {
-    entries: Vec<([u8; 3], Icon)>,
-    builds: usize,
-}
-
-impl TrayIconCache {
-    fn new() -> Self {
-        Self {
-            entries: Vec::with_capacity(5),
-            builds: 0,
-        }
-    }
-
-    fn get_or_build(&mut self, color: [u8; 3]) -> Icon {
-        if let Some((_, icon)) = self.entries.iter().find(|(c, _)| *c == color) {
-            return icon.clone();
-        }
-        let icon = build_dot_icon(color);
-        self.builds += 1;
-        self.entries.push((color, icon.clone()));
-        icon
-    }
-}
-
 pub struct TrayController {
     tray: TrayIcon,
-    icon_cache: TrayIconCache,
+    badge: Retained<tray::StatusBadge>,
     status_item: MenuItem,
     toggle_item: MenuItem,
     cancel_item: MenuItem,
@@ -312,16 +291,16 @@ impl TrayController {
         menu.append(&relaunch_item)?;
         menu.append(&quit_item)?;
 
-        let mut icon_cache = TrayIconCache::new();
         let tray = TrayIconBuilder::new()
-            .with_tooltip(app_name)
-            .with_icon(icon_cache.get_or_build(initial.icon_rgb()))
+            .with_tooltip(initial.tray_label())
+            .with_icon_templated(tray::mark()?)
             .with_menu(Box::new(menu))
             .build()?;
 
+        let badge = tray::StatusBadge::attach(&tray, initial)?;
         Ok(Self {
             tray,
-            icon_cache,
+            badge,
             status_item,
             toggle_item,
             cancel_item,
@@ -371,11 +350,13 @@ impl TrayController {
             return diff;
         }
         if diff.icon {
-            let icon = self.icon_cache.get_or_build(next.icon_rgb());
-            let _ = self.tray.set_icon(Some(icon));
+            self.badge.update(next);
         }
         if diff.status_line {
             self.status_item.set_text(next.status_line());
+        }
+        if diff.icon || diff.status_line {
+            let _ = self.tray.set_tooltip(Some(next.tray_label()));
         }
         if diff.toggle {
             self.toggle_item.set_text(next.toggle_label());
@@ -408,20 +389,6 @@ impl TrayController {
         self.last = Some(next.clone());
         diff
     }
-}
-
-fn build_dot_icon(color: [u8; 3]) -> Icon {
-    let mut rgba = vec![0u8; 22 * 22 * 4];
-    for y in 0_i32..22 {
-        for x in 0_i32..22 {
-            if (x - 11).pow(2) + (y - 11).pow(2) < 64 {
-                let idx = ((y * 22 + x) * 4) as usize;
-                rgba[idx..idx + 3].copy_from_slice(&color);
-                rgba[idx + 3] = 255;
-            }
-        }
-    }
-    Icon::from_rgba(rgba, 22, 22).expect("valid 22x22 icon")
 }
 
 // Recording panel. The row stays fixed as the draft grows away from its edge.
@@ -2908,23 +2875,30 @@ mod tests {
     }
 
     #[test]
-    fn tray_icon_cache_reuses_fixed_status_icons_across_transitions() {
-        let mut cache = TrayIconCache::new();
-        let colors = [
-            [156, 163, 175], // idle
-            [130, 155, 235], // starting
-            [235, 68, 60],   // recording
-            [242, 169, 44],  // transcribing
-            [56, 198, 122],  // warm
-        ];
-        // Simulate 10 full dictation cycles across all 5 status colors.
-        for _ in 0..10 {
-            for color in colors {
-                let _ = cache.get_or_build(color);
+    fn tray_keeps_the_microphone_color_exclusive_to_recording() {
+        let mut menu = base_menu();
+        menu.status_note = Some("Detailed diagnostic".into());
+        let idle = menu.clone();
+        menu.engine_loaded = true;
+        assert_eq!(menu.status_line(), "Detailed diagnostic");
+        assert_eq!(menu.tray_label(), "Nemo — Ready (Warm)");
+        assert!(MenuDiff::compute(Some(&idle), &menu).icon);
+        for activity in [
+            Activity::Idle,
+            Activity::Starting,
+            Activity::Recording,
+            Activity::Transcribing,
+            Activity::Canceling,
+        ] {
+            menu.activity = activity;
+            for warm in [true, false] {
+                menu.engine_loaded = warm;
+                assert_eq!(
+                    menu.icon_rgb() == [235, 68, 60],
+                    activity == Activity::Recording
+                );
             }
         }
-        assert_eq!(cache.builds, 5, "must build each fixed dot icon only once");
-        assert_eq!(cache.entries.len(), 5);
     }
 
     #[test]
