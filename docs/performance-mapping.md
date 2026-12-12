@@ -36,7 +36,7 @@ flowchart TD
 | Interval | Implementation and observable boundary |
 | --- | --- |
 | Input to request | [Hotkey](../crates/nemo-daemon/src/hotkey.rs) and [event loop](../crates/nemo-daemon/src/main.rs) stamp actions before queueing them. The [coordinator](../crates/nemo-daemon/src/coordinator.rs) preserves the first Stop across a slow open. Enqueue timings include handling and submission. |
-| Opening the microphone | [Input discovery](../crates/nemo-daemon/src/audio_devices.rs) uses cached device metadata. [Capture](../crates/nemo-daemon/src/capture.rs) measures discovery, configuration, stream build and play. The worker observes the first samples at drain time. Compare this with the UI's Listening transition and the [sound worker](../crates/nemo-daemon/src/sounds.rs) play call. |
+| Opening the microphone | [Input discovery](../crates/nemo-daemon/src/audio_devices.rs) can reuse device metadata. [Configuration](instant-dictation-results.md#input-configuration-at-start) reads the current format at every Start. [Capture](../crates/nemo-daemon/src/capture.rs) times discovery, configuration, stream build and play separately. Compare the first observed samples at drain time with the UI's Listening transition and the [sound worker](../crates/nemo-daemon/src/sounds.rs) play call. |
 | During speech | [Scheduler](../engine/nemo_engine/cohere_scheduler.py) keeps recording context while [MLX](../engine/nemo_engine/cohere_v2.py) encodes and verifies. [Overlay](../crates/nemo-daemon/src/ui.rs) displays only the current session's optional draft. |
 | Stop to formatted text | [Capture](../crates/nemo-daemon/src/capture.rs) drains the ring, flushes the resampler and forwards the tail. [Engine worker](../crates/nemo-daemon/src/engine_worker.rs) handles queued audio, IPC, retries and the final result. Compare total engine time, pending work, encode and score. Asynchronous GPU work can cross the last two timers. |
 | Formatted text to dispatch | [Delivery](../crates/nemo-daemon/src/delivery.rs) records clipboard and paste times. The [destination guard](../crates/nemo-daemon/src/delivery/destination.rs) checks focus and dispatches to the original process. Confirmation for the optional Return happens after this interval. |
@@ -48,7 +48,9 @@ flowchart TD
 For 5–15 second recordings, target **50 ms or less at p50, p95 and p99**
 from Stop to successful frontmost paste dispatch. Include the count over 50 ms,
 sample size and all other outcomes. Inspect shorter and longer clips separately.
-The [December evaluation](instant-dictation-results.md) includes a measured baseline.
+The [December evaluation](instant-dictation-results.md) includes a measured
+baseline and [next experiments](instant-dictation-results.md#next-latency-experiments)
+for preview scheduling, encoder throughput and microphone startup.
 
 Use [paced replay](benchmarking.md) to hold audio and Stop boundaries constant.
 Compare exact raw and formatted text, word errors, final words, energy and peak
