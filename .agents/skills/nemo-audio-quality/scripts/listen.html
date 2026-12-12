@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>Nemo · Listening comparison</title>
+<style>
+:root{color-scheme:light;--ink:#202627;--muted:#5c6666;--paper:#f6f5f0;--line:#dedfd9;--accent:#b64126;--focus:#235f6a}
+*{box-sizing:border-box}body{background:var(--paper);color:var(--ink);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;margin:0}
+main{max-width:1150px;width:94%;margin:0 auto 40px}header,.row,.line,nav{display:flex;align-items:center;gap:12px}
+header,.line{justify-content:space-between}header{padding:22px 0;border-bottom:1px solid var(--line)}
+header strong{font-size:19px;letter-spacing:-.5px}.mark{background:#ed5938;color:white;height:33px;width:33px;border-radius:10px}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(29px,3.5vw,43px);line-height:1.15;letter-spacing:-1.5px;margin:30px 0 8px}
+h2{font-size:22px;letter-spacing:-.6px}h3,.legend,small,.detail{font-size:13px;color:var(--muted)}
+p{color:var(--muted)}.body{display:grid;grid-template-columns:minmax(234px,27%) minmax(0,1fr);gap:28px;margin:26px 0 16px}
+aside{padding:6px 0}.legend{margin:0 11px 10px;font-weight:550}.num{font-variant-numeric:tabular-nums}
+button,select{font:inherit;color:inherit;background:white;border:1px solid var(--line);border-radius:9px;padding:8px 13px;cursor:pointer;font-weight:550}
+button:hover,select:hover{border-color:#989c98}button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid #37a8bd;outline-offset:3px}
+#takes{display:grid;gap:4px}.take{padding:10px 11px;width:100%;text-align:left;background:transparent;border-color:transparent;font-size:14px}
+.take b{font-weight:560;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.take span{flex-shrink:0;font-size:13px;font-weight:500}
+.take .meter{margin-top:7px;background:#dedfd8;height:4px;border-radius:3px;overflow:hidden}.fill{height:100%;background:#658585;border-radius:3px}
+.take[aria-pressed=true]{background:white;border-color:#d1d4cb;box-shadow:0 2px 6px #13212108}.take[aria-pressed=true] .fill{background:#e75c3b}
+aside p{padding:10px 11px;font-size:13px}
+section{background:white;border:1px solid var(--line);border-radius:18px;padding:23px;min-width:0;align-self:start}
+#player{background:#19292c;border-radius:14px;color:#f8f9f4;margin:17px 0;padding:20px;box-shadow:inset 0 0 0 1px #0001}
+#track{position:relative;height:125px;overflow:hidden}canvas,#seek{position:absolute;top:0;width:100%;height:100%}#seek{margin:0;opacity:0;cursor:pointer}
+#track:focus-within{outline:2px solid #57ccd2;outline-offset:4px}
+#cursor{position:absolute;background:#ff8769;top:0;bottom:0;width:2px;pointer-events:none}
+#transport{margin-top:14px;display:flex;align-items:center;gap:13px;flex-wrap:wrap}
+#play{width:42px;height:42px;font-size:16px;border-radius:50%;background:#f6f8f3;color:#162729;padding:0;display:grid;place-items:center}
+#play:hover{background:#ffd4c7}#timer{font:14px ui-monospace,monospace;color:#ecf4f1}
+#loop{margin-left:auto;font-size:13px;background:transparent;border-color:#6a8080;color:#fff}
+#loop[aria-pressed=true]{background:#d8f6ee;color:#14292c}
+#vol{width:82px;accent-color:#c2ded7}#player .detail{color:#b3cac5}
+#compare{display:grid;gap:5px;background:#eeefea;border-radius:12px;padding:5px;grid-auto-columns:1fr;grid-auto-flow:column}
+#compare button{border:0;background:none;font-size:14px;padding:10px 4px}#compare button[aria-pressed=true]{background:#1c3032;color:white}
+#compare small{font-weight:400}#compare button[aria-pressed=true] small{color:#dae7e2}
+#lift{margin:0 0 14px;font-size:13px}#lift[aria-pressed=true]{background:#f9e7df}#blurb{min-height:2.6em;margin:12px 0 10px}#blind{font-size:13px}#choice{width:100%;padding:9px;font-size:14px}
+#inspect{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);column-gap:14px;row-gap:5px;margin:0 0 20px}#inspect label{grid-row:1;color:var(--muted);font-size:13px}
+@media(max-width:1000px){#inspect{grid-template-columns:minmax(0,1fr)}#inspect label{grid-row:auto}#testLabel{margin-top:5px}}
+#inspect select{font-size:14px;max-width:100%;min-width:0;width:100%}#measurements{padding-top:19px;border-top:1px solid var(--line)}
+#metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:11px}.metric strong{display:block;font-size:23px;font-weight:560;letter-spacing:-.8px}
+#context{font-size:13px;line-height:1.55;color:var(--muted)}#vote{padding:14px 0 4px;color:var(--muted)}
+#vote label{display:flex;justify-content:space-between;gap:10px;align-items:center;margin:8px 0}
+#vote select{min-width:46%;font-size:14px}
+details{margin-top:15px;color:var(--muted);font-size:13px}
+summary{cursor:pointer;font-weight:600;color:#1c4f50;padding:5px 0}
+table{margin:9px 0;border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+td,th{text-align:right;padding:5px 7px;border-bottom:1px solid #eff0eb}
+th:first-child{text-align:left;padding-left:0}td{color:#223636;background-repeat:no-repeat;background-position:left center}
+footer{font-size:13px;color:var(--muted);margin-top:18px}
+#err{color:#a12313;font-weight:550} [hidden]{display:none!important}
+@media(max-width:780px){.body{display:flex;flex-direction:column;gap:12px;margin-top:14px}#takes{display:flex;overflow-x:auto;gap:6px;padding-bottom:5px}
+.take{min-width:145px;width:auto;flex-shrink:0}.take .line{flex-direction:column;align-items:start;gap:0}.legend,aside p{display:none}
+section{padding:16px;width:100%}h1{margin-top:22px}header{padding:15px 0}#player{padding:14px}#track{height:98px}
+#transport{gap:9px}#vol{width:59px}#timer{font-size:12px}.metric strong{font-size:19px}.metric small{font-size:12px}#metrics{gap:6px}}
+@media(max-width:420px){#vol{display:none}#compare button{font-size:13px}#play{width:36px;height:36px}#metrics{grid-template-columns:1fr}
+.metric{display:flex;align-items:center;justify-content:space-between}#compare small{display:none}header small:first-of-type{display:none}}
+</style>
+<main>
+<header><div class="row"><svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><path d="M7 14v5m4-9v12m5-17v22m5-16v10m4-7v4" stroke="white" stroke-width="2" stroke-linecap="round"/></svg><strong>Nemo</strong><small>Audio quality</small></div><span class="detail">Local listening test</span></header>
+<h1>Compare the recordings</h1>
+<p id="summary"></p>
+<div class="body">
+<aside><div class="legend line"><span>Recording</span><span>Voice above pause</span></div><div id="takes"></div>
+<p>Bars show the original level difference between marked speech and pauses. A larger gap can make speech easier to hear. This also depends on who spoke, how loudly and what was happening nearby.</p></aside>
+<section>
+<div class="line"><h2 id="title"></h2><button id="blind">Blind A/B</button></div>
+<div class="detail" id="meta"></div>
+<div id="player">
+<div id="track"><canvas id="wave"></canvas><i id="cursor"></i><input aria-label="Playhead in seconds" type="range" min="0" step=".001" id="seek"></div>
+<div id="transport">
+<button id="play" aria-label="Play" title="Play or pause"><svg viewBox="0 0 20 20" width="21" height="21"><path id="icon" fill="currentColor" d="M5 3L17 10L5 17Z"/></svg></button>
+<span id="timer"></span><button aria-pressed="false" id="loop">Loop</button>
+<input type="range" id="vol" min="0" max="1" value=".65" step=".01" aria-label="Playback volume">
+</div>
+</div>
+<div id="inspect"><label for="jump">Listen from</label><select id="jump"></select>
+<label for="choice" id="testLabel">Processing</label><select id="choice"></select></div>
+<div id="compare" role="group" aria-label="Signal to hear">
+<button id="a" aria-pressed="true" title="Press A" aria-keyshortcuts="A">Original</button>
+<button id="b" aria-pressed="false" title="Press B" aria-keyshortcuts="B">Processed</button>
+<button id="delta" aria-pressed="false">Difference</button>
+</div>
+<p class="detail" id="blurb"></p><button id="lift" hidden aria-pressed="false">Boost difference</button><p id="err" role="alert"></p>
+<div id="measurements"><div id="metrics" class="num"></div><p id="context"></p>
+<details id="bands"><summary>Explore frequencies in the original</summary>
+<table id="energy" aria-label="Energy by frequency in the original recording"></table>
+<p>Each column shows how energy is distributed in the marked intervals. The percentages describe frequency content. Speech and background sounds can share the same frequencies.</p></details></div>
+<div id="vote" hidden><h3>Which version do you prefer?</h3></div>
+</section>
+</div>
+<footer>This file contains private audio. Playback stays on this device. No answers are saved. The difference can include your voice, room sounds and recording artifacts.</footer>
+</main>
+<script type="application/json" id="recordings">/*AUDIO_DATA*/</script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const {clips,media} = JSON.parse($('recordings').textContent);
+const db = n => n == null ? '—' : (n>0?'+':'') + n.toFixed(1) + ' dB';
+const time = t => Math.max(0,t).toFixed(2) + ' s';
+const make = (tag,text) => { const el=document.createElement(tag); el.textContent=text; return el };
+const modeKeys = ['a','b','delta'];
+let which=0,clip,selection,raw,cooked,context,bus,sources=[],offset=0,epoch=0,frame=0;
+let playRequest=0,lift=0,boost=false;
+let mode='a',looping=false,blind=false,swap=false,mapping='',region=[0,0],jumpPoints=[];
+const playing = () => sources.length>0;
+function decode(s) {
+  const bytes=atob(s), view=new Uint8Array(bytes.length);
+  for(let i=0;i<bytes.length;i++) view[i]=bytes.charCodeAt(i);
+  return Float32Array.from(new Int16Array(view.buffer),v=>v/32768);
+}
+function overview(){
+  $('summary').textContent=clips[0].matched_across ?
+    'Speech levels are matched across takes. Choose a recording and switch versions as it plays.' :
+    'Compare each original with a level-matched version and hear what changed.';
+  const top=Math.max(10,...clips.map(c=>c.contrast_db||0));
+  clips.forEach((c,i)=>{
+    const btn=make('button',''), line=make('div',''), bar=make('div',''), fill=make('div','');
+    btn.className='take'; line.className='line';bar.className='meter'; fill.className='fill';
+    line.append(make('b',c.label),make('span',c.contrast_db==null?time(c.seconds):c.contrast_db.toFixed(1)+' dB'));
+    fill.style.width=(100*Math.max(0,c.contrast_db||0)/top)+'%';
+    bar.append(fill); btn.append(line,bar);
+    btn.setAttribute('aria-label',c.label+(c.contrast_db==null?'':', voice above pause '+db(c.contrast_db)));
+    btn.onclick=()=>chooseClip(i);$('takes').append(btn);
+  });
+  for (const q of ['Voice naturalness','Background comfort','Overall preference']){
+    const label=make('label',q), vote=make('select','');
+    for (const opt of ['Undecided','A','B','Tie']) vote.add(new Option(opt));
+    label.append(vote);$('vote').append(label);
+  }
+}
+function chooseClip(i){
+  if(clip)pause(); which=i;clip=clips[i];offset=0;mode='a';swap=false;blind=false;mapping='';
+  [...$('takes').children].forEach((el,j)=>el.setAttribute('aria-pressed',i===j));
+  $('title').textContent=clip.label;
+  $('meta').textContent=(clip.rate/1000)+' kHz mono  ·  '+time(clip.seconds)+'  ·  '+clip.codec.toUpperCase();
+  $('seek').max=clip.seconds;region=[0,clip.seconds];jumpPoints=[region];
+  $('jump').replaceChildren(new Option('Start of clip','0'));
+  const labels={event:'Sound',voice:'Speech',room:'Pause',fit:'Room sample'};
+  for (const key of Object.keys(labels)) for (const [start,end] of clip.regions[key]){
+    $('jump').add(new Option(labels[key]+'  ·  '+time(start),jumpPoints.length));
+    const margin=key==='voice'?0.12:0.35;
+    jumpPoints.push([Math.max(0,start-margin),Math.min(clip.seconds,end+margin)]);
+  }
+  frequencyTable();
+  raw=decode(media[i].Original);
+  const labelsForClip=Object.keys(clip.stats).filter(n=>n!=='Original');
+  $('choice').replaceChildren(...labelsForClip.map(n=>new Option(n,n)));
+  $('choice').value=labelsForClip.find(n=>n.endsWith(' Hz cut'))||
+    labelsForClip.find(n=>n.includes('dB noise'))||
+    labelsForClip.find(n=>n!=='Bass shelf'&&n!=='Clean reference')||'Bass shelf';
+  chooseVersion();
+}
+function frequencyTable(){
+  const tracks=Object.keys(clip.band_share).filter(k=>clip.band_share[k]);
+  $('bands').hidden=!tracks.length;
+  if(!tracks.length)return;
+  const titles={voice:'Speech',room:'Pauses',event:'Events'}, row=make('tr','');
+  row.append(make('th','Hz'),...tracks.map(k=>make('th',titles[k])));
+  $('energy').replaceChildren(row);
+  const bounds=[0,100,300,2000,8000,clip.rate/2].filter(n=>n<clip.rate/2);
+  bounds.push(clip.rate/2);
+  const fmt=n=>n>=1000?(n/1000)+'k':n;
+  for(let j=0;j<bounds.length-1;j++){
+    const line=make('tr','');
+    line.append(make('th',fmt(bounds[j])+'–'+fmt(bounds[j+1])));
+    for(const k of tracks){
+      const share=100*clip.band_share[k][j],cell=make('td',share<.1?'<0.1%':share.toFixed(1)+'%');
+      cell.style.backgroundImage='linear-gradient(#d6ebe5,#d6ebe5)';
+      cell.style.backgroundSize=share+'% 72%';
+      line.append(cell);
+    }
+    $('energy').append(line);
+  }
+}
+function chooseVersion(){
+  const resume=playing();pause();selection=$('choice').value;
+  cooked=decode(media[which][selection]);mapping='';boost=false;
+  let peak=0;
+  for(let j=0;j<raw.length;j++)peak=Math.max(peak,Math.abs(raw[j]-cooked[j]));
+  lift=peak?Math.max(0,Math.min(18,Math.floor(20*Math.log10(.88/peak)))):0;
+  show();
+  if(resume) play();
+}
+function describe(){
+  const stats=clip.stats[selection];
+  const values=[
+    stats.room_change_db==null?['Original peak',clip.peak_dbfs.toFixed(1)+' dBFS']:['Pause level change',db(stats.room_change_db)],
+    ['Speech band change¹',stats.voice_p95_abs_db==null?'—':stats.voice_p95_abs_db.toFixed(2)+' dB'],
+    stats.si_sdr_db!=null?['Reference SI-SDR',db(stats.si_sdr_db)]:
+    stats.event_change_db.length?['First event window',db(stats.event_change_db[0])]:['Level adjustment',db(stats.match_db)]
+  ];
+  $('metrics').replaceChildren();
+  for (const [label,value] of values){
+    const div=make('div','');div.className='metric';
+    div.append(make('small',label),make('strong',value));$('metrics').append(div);
+  }
+  let explain='¹ Absolute change in 20 ms speech-band levels at the 95th percentile, after matching. Smaller changes suggest a closer level match. They cannot establish naturalness.';
+  if(clip.match_source!=='marked voice') explain='¹ Levels use estimated active frames. Mark voice regions for speech comparisons.';
+  if(stats.match_limited) explain='Level adjustment hit its limit. Check gain before judging either sound. '+explain;
+  if(clip.room_dbfs==null) explain+=' No evaluation pause marked.';
+  if(stats.si_sdr_db==null&&stats.event_change_db.length) explain+=' The event measurement includes every sound in that interval.';
+  if(clip.fit_from && clip.fit_from!==which+1 && selection.includes('noise reduction')) explain+=' Room profile from '+clips[clip.fit_from-1].label+'.';
+  if(clip.over_full_scale) explain+=' Decoded samples reached full scale. Playback includes headroom.';
+  $('context').textContent=explain;
+}
+function comparisonName(){return selection==='Clean reference'?'Reference':'Processed'}
+function show(){
+  $('blind').textContent=blind?'Reveal A/B':'Blind A/B';
+  $('a').textContent=blind?'A':'Original';$('b').textContent=blind?'B':comparisonName();
+  for (const id of ['delta','choice','testLabel','measurements']) $(id).hidden=blind;
+  $('vote').hidden=!blind;
+  if(mode!=='delta')boost=false;
+  $('lift').hidden=mode!=='delta'||lift===0;
+  $('lift').textContent='Boost difference by '+lift+' dB';
+  $('lift').setAttribute('aria-pressed',boost);
+  modeKeys.forEach(k=>$(k).setAttribute('aria-pressed',mode===k));
+  $('blurb').textContent=blind?'Press A and B to switch while listening. Rate the two versions, then reveal their identities.':
+    mapping + (mode==='delta'?'Original minus the selected version, aligned and level matched. Listen for lost words, breath or pitch.':'Switch with A and B. Listen for missing consonants, unnatural pauses or a thinner voice. Try Difference to hear what changed.');
+  describe();mix();draw();paint();
+}
+function values(){
+  if(mode==='delta'){const g=boost?10**(lift/20):1;return [g,-g]}
+  return (mode==='a')!==swap ? [1,0]:[0,1];
+}
+function mix(){
+  if(!playing())return;
+  const w=values(),when=context.currentTime;
+  sources.forEach(({gain},i)=>gain.gain.setTargetAtTime(w[i],when,.004));
+}
+function position(){
+  if(!playing())return offset;
+  const t=Math.max(offset,context.currentTime-epoch);
+  if(looping) return t<region[1]?t:region[0]+(t-region[0])%(region[1]-region[0]);
+  return Math.min(t,clip.seconds);
+}
+function pause(){
+  ++playRequest;offset=position();cancelAnimationFrame(frame);
+  sources.forEach(({node,gain})=>{node.stop();node.disconnect();gain.disconnect()});
+  sources=[];if(clip)paint();
+}
+async function play(){
+  try{
+    const request=++playRequest;
+    $('err').textContent='';
+    if(!context){
+      context=new AudioContext();bus=context.createGain();bus.gain.value=Number($('vol').value);bus.connect(context.destination);
+    }
+    await context.resume();
+    if(playing()||request!==playRequest) return;
+    if(offset>=clip.seconds-.001)offset=0;
+    if(looping && (offset<region[0] || offset>=region[1])) offset=region[0];
+    const weights=values();
+    sources=[raw,cooked].map((samples,i)=>{
+      const buffer=context.createBuffer(1,samples.length,clip.rate);
+      buffer.copyToChannel(samples,0);
+      const node=context.createBufferSource(), gain=context.createGain();
+      node.buffer=buffer;node.loop=looping;node.loopStart=region[0];node.loopEnd=region[1];
+      gain.gain.value=weights[i];node.connect(gain).connect(bus);
+      return {node,gain};
+    });
+    const start=context.currentTime+.015;epoch=start-offset;
+    for (const {node} of sources) node.start(start,offset);
+    tick();
+  }catch(e){pause();$('err').textContent='Audio could not start. Open this local file in a browser and press Play.'}
+}
+function tick(){
+  if(!playing())return;
+  if(!looping && position()>=clip.seconds){pause();return}
+  paint();frame=requestAnimationFrame(tick);
+}
+function paint(){
+  const t=position();$('timer').textContent=t.toFixed(2)+' / '+time(clip.seconds);
+  $('seek').value=t;$('cursor').style.left=(100*t/clip.seconds)+'%';
+  $('play').setAttribute('aria-label',playing()?'Pause':'Play');
+  $('icon').setAttribute('d',playing()?'M5 3h3v14H5ZM12 3h3v14h-3Z':'M5 3L17 10L5 17Z');
+}
+function draw(){
+  const canvas=$('wave'),w=canvas.clientWidth,h=canvas.clientHeight,dpr=window.devicePixelRatio||1;
+  canvas.width=Math.max(1,w*dpr);canvas.height=Math.max(1,h*dpr);
+  const ctx=canvas.getContext('2d');ctx.scale(dpr,dpr);
+  const weights=blind?[1,0]:values();
+  if(looping){
+    ctx.fillStyle='#355055';ctx.fillRect(w*region[0]/clip.seconds,0,w*(region[1]-region[0])/clip.seconds,h);
+  }
+  ctx.fillStyle=mode==='delta'?'#ffb092':'#9ce0d0';
+  for(let i=0;i<w;i+=3){
+    const end=Math.min(raw.length,Math.floor((i+3)*raw.length/w));let peak=0;
+    for(let j=Math.floor(i*raw.length/w);j<end;j++)peak=Math.max(peak,Math.abs(raw[j]*weights[0]+cooked[j]*weights[1]));
+    const bar=Math.max(1.5,Math.pow(peak,.43)*h*.99);
+    ctx.fillRect(i,(h-bar)/2,2,bar);
+  }
+}
+function moveTo(t){
+  const resume=playing();pause();offset=t;paint();if(resume)play();
+}
+$('jump').onchange=()=>{region=jumpPoints[+$('jump').value];moveTo(region[0]);draw()};
+$('loop').onclick=()=>{
+  const t=position();looping=!looping;$('loop').setAttribute('aria-pressed',looping);
+  moveTo(looping&&(t<region[0]||t>=region[1])?region[0]:t);draw();
+};
+$('seek').oninput=()=>{
+  const t=+$('seek').value;
+  if(t<region[0]||t>region[1]){region=jumpPoints[0];$('jump').value=0;draw()}
+  moveTo(t);
+};
+$('vol').oninput=()=>{if(bus)bus.gain.setTargetAtTime(+$('vol').value,context.currentTime,.008)};
+$('play').onclick=()=>playing()?pause():play();
+$('choice').onchange=chooseVersion;
+$('lift').onclick=()=>{boost=!boost;show()};
+modeKeys.forEach(k=>$(k).onclick=()=>{mode=k;show()});
+$('blind').onclick=()=>{
+  if(blind){
+    const other=comparisonName().toLowerCase(),A=swap?other:'original', B=swap?'original':other;
+    const vote=[...$('vote').querySelectorAll('select')].map(v=>v.value);
+    const choices=vote.map((v,i)=>v==='Undecided'?'':['Voice','Background','Overall'][i]+' favored '+(v==='A'?A:v==='B'?B:'neither'));
+    mapping='A was '+A+' and B was '+B+'. '+choices.filter(Boolean).map(s=>s+'. ').join('');
+    if(swap)mode=mode==='a'?'b':'a';
+    swap=false;blind=false;
+  }else{
+    swap=Math.random()<.5;blind=true;mode='a';
+    $('vote').querySelectorAll('select').forEach(el=>el.selectedIndex=0);
+  }
+  show();
+};
+document.addEventListener('keydown',e=>{
+  if(e.metaKey||e.altKey||e.ctrlKey||e.repeat||e.target.matches('input,select'))return;
+  const k=e.key.toLowerCase();if(k==='a'||k==='b')$(k).click();
+});
+window.addEventListener('resize',draw);
+window.addEventListener('pagehide',pause);
+overview();chooseClip(0);
+</script>
+</html>

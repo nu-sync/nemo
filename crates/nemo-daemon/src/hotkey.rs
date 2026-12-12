@@ -49,8 +49,8 @@ fn has_other_modifiers_excluding_rcmd(flags: u64) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotkeyAction {
     Toggle,
-    /// Stop an active recording and auto-submit (`Return`) after paste (`Right Cmd + Right Option`).
-    StopAndSubmit,
+    /// Stop an active recording and paste the recording as a file (`Right Cmd + Right Option`).
+    StopWithAudio,
     Cancel,
 }
 
@@ -110,14 +110,14 @@ pub fn needs_aux_monitor_swap(current_mask: Option<NSEventMask>, desired: AuxMon
 enum TapPhase {
     #[default]
     Released,
-    /// Only Right Option is held (candidate for `Toggle`, or upgradeable to `SubmitPair` while active).
+    /// Only Right Option is held (candidate for `Toggle`, or upgradeable to `AudioPair` while active).
     RightOptionAlone,
-    /// Only Right Command is held while active (candidate to upgrade to `SubmitPair` if Right Option joins).
+    /// Only Right Command is held while active (candidate to upgrade to `AudioPair` if Right Option joins).
     RightCommandAlone,
     /// Both Right Command and Right Option are held together while active (no other key/modifier/mouse).
-    SubmitPair,
-    /// `StopAndSubmit` fired on first key release; ignore remaining held modifier until both release.
-    SubmitConsumed,
+    AudioPair,
+    /// `StopWithAudio` fired on first key release; ignore remaining held modifier until both release.
+    AudioConsumed,
     PressedInChord,
 }
 
@@ -136,7 +136,7 @@ impl HotkeyStateMachine {
     pub fn aux_mode(&self) -> AuxMonitorMode {
         let need_chord = matches!(
             self.tap,
-            TapPhase::RightOptionAlone | TapPhase::RightCommandAlone | TapPhase::SubmitPair
+            TapPhase::RightOptionAlone | TapPhase::RightCommandAlone | TapPhase::AudioPair
         );
         match (need_chord, self.cancel_active) {
             (false, false) => AuxMonitorMode::None,
@@ -180,10 +180,7 @@ impl HotkeyStateMachine {
                 if ropt {
                     self.tap = TapPhase::PressedInChord;
                 } else if !rcmd
-                    && matches!(
-                        self.tap,
-                        TapPhase::PressedInChord | TapPhase::SubmitConsumed
-                    )
+                    && matches!(self.tap, TapPhase::PressedInChord | TapPhase::AudioConsumed)
                 {
                     self.tap = TapPhase::Released;
                 }
@@ -192,7 +189,7 @@ impl HotkeyStateMachine {
             // Right Option event while idle.
             if ropt {
                 self.tap = match (self.tap, rcmd) {
-                    (_, true) | (TapPhase::PressedInChord | TapPhase::SubmitConsumed, false) => {
+                    (_, true) | (TapPhase::PressedInChord | TapPhase::AudioConsumed, false) => {
                         TapPhase::PressedInChord
                     }
                     (TapPhase::Released | TapPhase::RightOptionAlone, false) => {
@@ -214,7 +211,7 @@ impl HotkeyStateMachine {
         }
 
         // Active (Recording/Transcribing): plain Right Option -> Toggle;
-        // Right Command + Right Option -> StopAndSubmit on first release.
+        // Right Command + Right Option -> StopWithAudio on first release.
         let action = match (self.tap, ropt, rcmd) {
             (TapPhase::Released, true, false) => {
                 self.tap = TapPhase::RightOptionAlone;
@@ -225,14 +222,14 @@ impl HotkeyStateMachine {
                 None
             }
             (TapPhase::Released, true, true) => {
-                self.tap = TapPhase::SubmitPair;
+                self.tap = TapPhase::AudioPair;
                 None
             }
             (TapPhase::Released, false, false) => None,
 
             (TapPhase::RightOptionAlone, true, false) => None,
             (TapPhase::RightOptionAlone, true, true) => {
-                self.tap = TapPhase::SubmitPair;
+                self.tap = TapPhase::AudioPair;
                 None
             }
             (TapPhase::RightOptionAlone, false, false) => {
@@ -247,7 +244,7 @@ impl HotkeyStateMachine {
 
             (TapPhase::RightCommandAlone, false, true) => None,
             (TapPhase::RightCommandAlone, true, true) => {
-                self.tap = TapPhase::SubmitPair;
+                self.tap = TapPhase::AudioPair;
                 None
             }
             (TapPhase::RightCommandAlone, false, false) => {
@@ -259,21 +256,21 @@ impl HotkeyStateMachine {
                 None
             }
 
-            (TapPhase::SubmitPair, true, true) => None,
-            (TapPhase::SubmitPair, true, false) | (TapPhase::SubmitPair, false, true) => {
-                self.tap = TapPhase::SubmitConsumed;
-                Some(HotkeyAction::StopAndSubmit)
+            (TapPhase::AudioPair, true, true) => None,
+            (TapPhase::AudioPair, true, false) | (TapPhase::AudioPair, false, true) => {
+                self.tap = TapPhase::AudioConsumed;
+                Some(HotkeyAction::StopWithAudio)
             }
-            (TapPhase::SubmitPair, false, false) => {
+            (TapPhase::AudioPair, false, false) => {
                 self.tap = TapPhase::Released;
-                Some(HotkeyAction::StopAndSubmit)
+                Some(HotkeyAction::StopWithAudio)
             }
 
-            (TapPhase::SubmitConsumed, false, false) | (TapPhase::PressedInChord, false, false) => {
+            (TapPhase::AudioConsumed, false, false) | (TapPhase::PressedInChord, false, false) => {
                 self.tap = TapPhase::Released;
                 None
             }
-            (TapPhase::SubmitConsumed, _, _) | (TapPhase::PressedInChord, _, _) => None,
+            (TapPhase::AudioConsumed, _, _) | (TapPhase::PressedInChord, _, _) => None,
         };
         (action, self.aux_mode())
     }
@@ -689,7 +686,7 @@ mod tests {
     }
 
     #[test]
-    fn right_cmd_plus_right_option_submits_on_stop_in_either_press_and_release_order() {
+    fn right_cmd_plus_right_option_chooses_audio_on_stop_in_either_press_and_release_order() {
         const RCMD_DOWN: u64 = RIGHT_COMMAND_FLAG | (1 << 20);
         const BOTH_DOWN: u64 = RIGHT_DOWN | RCMD_DOWN;
 
@@ -704,7 +701,7 @@ mod tests {
         assert_eq!(sm.on_flags_changed(RIGHT_OPTION_KEYCODE, BOTH_DOWN).0, None);
         assert_eq!(
             sm.on_flags_changed(RIGHT_OPTION_KEYCODE, RCMD_DOWN).0,
-            Some(HotkeyAction::StopAndSubmit)
+            Some(HotkeyAction::StopWithAudio)
         );
         // Second key release is consumed (no stray Toggle).
         assert_eq!(sm.on_flags_changed(RIGHT_COMMAND_KEYCODE, 0).0, None);
@@ -720,7 +717,7 @@ mod tests {
         );
         assert_eq!(
             sm.on_flags_changed(RIGHT_COMMAND_KEYCODE, RIGHT_DOWN).0,
-            Some(HotkeyAction::StopAndSubmit)
+            Some(HotkeyAction::StopWithAudio)
         );
         assert_eq!(sm.on_flags_changed(RIGHT_OPTION_KEYCODE, 0).0, None);
     }
@@ -751,7 +748,7 @@ mod tests {
         assert_eq!(sm.on_flags_changed(RIGHT_OPTION_KEYCODE, RCMD_DOWN).0, None);
         assert_eq!(sm.on_flags_changed(RIGHT_COMMAND_KEYCODE, 0).0, None);
 
-        // While active, Left Cmd + Right Option does NOT trigger StopAndSubmit.
+        // While active, Left Cmd + Right Option does NOT trigger StopWithAudio.
         assert_eq!(
             sm.on_flags_changed(RIGHT_OPTION_KEYCODE, LCMD_AND_ROPT).0,
             None

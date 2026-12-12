@@ -2,7 +2,7 @@ mod coordinator;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use coordinator::{Coordinator, Workers, compact_finish};
-use nemo_daemon::session::{Origin, Outcome};
+use nemo_daemon::session::{Origin, Outcome, Output};
 use nemo_daemon::{
     audio_devices::{DeviceChangeListener, Inputs},
     capture::{AudioEvent, AudioWorker, CoreAudioCapture},
@@ -226,6 +226,15 @@ enum Command {
     EngineLauncher {
         #[arg(long)]
         parent_pid: u32,
+    },
+    /// Replay a private mono PCM16 WAV through capture without microphone or paste.
+    #[command(hide = true)]
+    PreviewVoiceCleanup {
+        wav: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, value_enum, default_value = "both")]
+        mode: nemo_daemon::settings::VoiceCleanup,
     },
     /// Render offscreen PNG snapshots of the live overlay states for visual verification.
     #[command(hide = true)]
@@ -597,6 +606,7 @@ fn main() -> Result<()> {
                 sandbox: sandbox_enabled,
                 remove_trailing_period: remove_period,
                 clean_transcript,
+                voice_cleanup: settings.voice_cleanup,
                 extra_env: cli.extra_env(),
             };
             let results = transcribe_wavs(wavs, &cfg)?;
@@ -615,6 +625,10 @@ fn main() -> Result<()> {
         }
         Some(Command::Model { action }) => run_model_command(&cli, action),
         Some(Command::DownloadWorker { .. } | Command::EngineLauncher { .. }) => unreachable!(),
+        Some(Command::PreviewVoiceCleanup { wav, output, mode }) => {
+            sandbox::confine_engine_local_only()?;
+            nemo_daemon::capture::preview_voice_cleanup(wav, output, *mode)
+        }
         Some(Command::PreviewOverlay { output }) => run_preview_overlay(output),
         Some(Command::PreviewPreferences { output }) => run_preview_preferences(output),
     }
@@ -838,7 +852,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
     let delivery_sink: Arc<dyn DeliverySink> = if cli.dry_run_delivery {
         Arc::new(DryRunDeliverySink::new(true))
     } else {
-        Arc::new(MacOsDeliverySink)
+        Arc::new(MacOsDeliverySink::default())
     };
     let last_dictation = LastDictation::default();
     let sound_player = SoundPlayer::new().ok();
@@ -1061,17 +1075,17 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                 }
                             }
                         } else {
-                            coordinator.stop(&workers, at, false, settings.sound_pack);
+                            coordinator.stop(&workers, at, Output::Text, settings.sound_pack);
                         }
                     }
-                    DaemonEvent::Hotkey(HotkeyAction::StopAndSubmit, at) => {
-                        coordinator.stop(&workers, at, true, settings.sound_pack);
+                    DaemonEvent::Hotkey(HotkeyAction::StopWithAudio, at) => {
+                        coordinator.stop(&workers, at, Output::Audio, settings.sound_pack);
                     }
                     DaemonEvent::Hotkey(HotkeyAction::Cancel, _) => {
                         coordinator.cancel(&workers);
                     }
                     DaemonEvent::Overlay(OverlayAction::Stop, at) => {
-                        coordinator.stop(&workers, at, false, settings.sound_pack);
+                        coordinator.stop(&workers, at, Output::Text, settings.sound_pack);
                     }
                     DaemonEvent::Menu(menu_id, at) => {
                         if let Some(action) = tray.classify_menu_id(&menu_id) {
@@ -1088,7 +1102,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                             coordinator.start(&workers, Origin::Menu, at, dry_run, &settings);
                                         }
                                     } else {
-                                        coordinator.stop(&workers, at, false, settings.sound_pack);
+                                        coordinator.stop(&workers, at, Output::Text, settings.sound_pack);
                                     }
                                 }
                                 MenuAction::Cancel => { coordinator.cancel(&workers); }
@@ -1186,6 +1200,14 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                             PreferencesAction::SelectMicrophone(mic) => {
                                 settings.microphone = mic;
                                 if let Err(err) = settings.save_to_dir(&data_dir) {
+                                    settings_message = format!("Save failed: {err:#}");
+                                }
+                            }
+                            PreferencesAction::SelectVoiceCleanup(mode) => {
+                                let previous = settings.voice_cleanup;
+                                settings.voice_cleanup = mode;
+                                if let Err(err) = settings.save_to_dir(&data_dir) {
+                                    settings.voice_cleanup = previous;
                                     settings_message = format!("Save failed: {err:#}");
                                 }
                             }
@@ -1412,7 +1434,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                             }
                             PreferencesAction::StopTest => {
                                 if coordinator.testing() {
-                                    coordinator.stop(&workers, at, false, settings.sound_pack);
+                                    coordinator.stop(&workers, at, Output::Text, settings.sound_pack);
                                 }
                             }
                         }
@@ -1512,7 +1534,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                             Activity::Transcribing | Activity::Canceling => req.respond("ERR:busy"),
                         },
                         ControlCommand::Stop => {
-                            req.respond(if coordinator.stop(&workers, at, false, settings.sound_pack) {
+                            req.respond(if coordinator.stop(&workers, at, Output::Text, settings.sound_pack) {
                                 "stopping"
                             } else { "already-stopped" });
                         }
@@ -1884,7 +1906,6 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                             session_id,
                             outcome,
                             stop_to_dispatch_ms,
-                            submit_skipped,
                             dispatched_at,
                             ..
                         } => {
@@ -1926,9 +1947,6 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                                     settings.sound_pack,
                                                     session_id,
                                                 );
-                                            }
-                                            if submit_skipped {
-                                                notice = Some("Return skipped. Check the field.");
                                             }
                                         }
                                         DeliveryOutcome::CopiedAccessibilityMissing
@@ -1986,6 +2004,9 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                 notice = Some(if coordinator.testing() {
                                     test_message = "Test failed. Try again.".into();
                                     "Test failed. Try again."
+                                } else if coordinator.session().and_then(|s| s.stopped.get())
+                                    .is_some_and(|stop| stop.output == Output::Audio) {
+                                    "Couldn’t deliver the audio clip. Try recording again."
                                 } else if delivery {
                                     "Delivery failed. Try Copy Last Dictation."
                                 } else {
@@ -2026,6 +2047,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                     if let Some(mut ew) = engine_worker.take() {
                         ew.shutdown();
                     }
+                    delivery_sink.clear_clips();
                     coordinator.shutdown(&telemetry);
                     telemetry.emit(
                         None,
@@ -2450,6 +2472,8 @@ fn build_settings_snapshot(
         engine_label: MODEL_LABEL.to_owned(),
         inputs: inputs.clone(),
         selected_microphone: settings.microphone.clone(),
+        voice_cleanup: settings.voice_cleanup,
+        cleanup_available: nemo_daemon::voice_cleanup::available(),
         paste_enabled: settings.paste,
         remove_trailing_period: settings.remove_trailing_period,
         show_live_draft: settings.show_live_draft,

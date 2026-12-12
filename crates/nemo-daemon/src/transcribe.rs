@@ -54,6 +54,7 @@ pub struct TranscribeConfig {
     pub sandbox: bool,
     pub remove_trailing_period: bool,
     pub clean_transcript: bool,
+    pub voice_cleanup: crate::settings::VoiceCleanup,
     pub extra_env: Vec<(String, String)>,
 }
 
@@ -102,7 +103,13 @@ pub fn transcribe_wavs(
     // Validate and resample inputs up front so invalid files fail fast before loading weights.
     let mut prepared = Vec::with_capacity(wav_paths.len());
     for path in wav_paths {
-        prepared.push(read_wav_as_16k_mono(path)?);
+        if cfg.voice_cleanup.transcription() {
+            let (pcm, rate) = read_mono_pcm16(path)?;
+            let seconds = pcm.len() as f64 / f64::from(rate);
+            prepared.push((crate::capture::cleaned_speech(&pcm, rate)?, seconds));
+        } else {
+            prepared.push(read_wav_as_16k_mono(path)?);
+        }
     }
 
     let log_path = cfg.data_dir.join("inference.log");
@@ -745,6 +752,7 @@ srv.close()
             sandbox: true,
             remove_trailing_period: true,
             clean_transcript: false,
+            voice_cleanup: crate::settings::VoiceCleanup::Off,
             extra_env: vec![],
         };
 
@@ -810,6 +818,7 @@ srv.close()
             sandbox: false,
             remove_trailing_period: false,
             clean_transcript: false,
+            voice_cleanup: crate::settings::VoiceCleanup::Off,
             extra_env: vec![],
         };
 
@@ -828,6 +837,7 @@ srv.close()
             sandbox: true,
             remove_trailing_period: true,
             clean_transcript: true,
+            voice_cleanup: crate::settings::VoiceCleanup::Off,
             extra_env: vec![("NEMO_COHERE_DECODER_Q8".into(), "1".into())],
         };
         let cmd = build_transcribe_command(&cfg, Path::new("/tmp/run/engine.sock"));
@@ -885,6 +895,7 @@ srv.close()
                 sandbox: false,
                 remove_trailing_period: false,
                 clean_transcript: true,
+                voice_cleanup: crate::settings::VoiceCleanup::Off,
                 extra_env: vec![("MOCK_ECHO_CLEAN".into(), "1".into())],
             },
         )
@@ -900,6 +911,7 @@ srv.close()
                 sandbox: false,
                 remove_trailing_period: false,
                 clean_transcript: true,
+                voice_cleanup: crate::settings::VoiceCleanup::Off,
                 extra_env: vec![("MOCK_ECHO_CLEAN".into(), "1".into())],
             },
         )

@@ -13,17 +13,23 @@
 mod destination;
 pub use destination::DeliveryTarget;
 
-use crate::format::format_transcript;
+use crate::{
+    audio_clip::AudioClip,
+    format::format_transcript,
+    session::{Output, Session},
+};
 use anyhow::{Context, Result, bail, ensure};
-use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
-use objc2_foundation::{NSArray, NSString};
+use dispatch2::{DispatchQoS, DispatchQueue, DispatchTime, GlobalQueueIdentifier};
+use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeString};
+use objc2_foundation::{NSArray, NSString, NSURL};
 use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
+use tempfile::TempDir;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
@@ -44,7 +50,6 @@ unsafe extern "C" {
 }
 
 const KEYCODE_ANSI_V: u16 = 9;
-const KEYCODE_RETURN: u16 = 36;
 const CG_EVENT_FLAG_COMMAND: u64 = 1 << 20;
 /// Process-wide cached `CGPreflightPostEventAccess()` trust state so the Stop-to-paste
 /// critical path avoids synchronous `tccd` Mach IPC round-trips (0.3–80 ms) while still
@@ -167,20 +172,75 @@ pub trait DeliverySink: Send + Sync {
     /// Post `Cmd+V` only if `!canceled.load(Ordering::Acquire)` right before commit.
     /// Returns `Ok(true)` if dispatched, `Ok(false)` if vetoed by `canceled`.
     fn post_paste(&self, canceled: &AtomicBool) -> Result<bool>;
-    /// Simulated submission only. The real sink has no unguarded Return path.
-    fn post_submit(&self, _canceled: &AtomicBool) -> Result<bool> {
-        Ok(false)
+    fn write_clip(
+        &self,
+        _clip: &AudioClip,
+        _canceled: &AtomicBool,
+    ) -> Result<Option<ClipboardWrite>> {
+        bail!("This destination cannot copy audio")
+    }
+    fn clear_clips(&self) {}
+}
+
+/// Real macOS delivery sink writing NSPasteboard and posting Cmd+V.
+#[derive(Default)]
+pub struct MacOsDeliverySink {
+    clip_dir: Mutex<Option<TempDir>>,
+}
+
+impl MacOsDeliverySink {
+    fn copy_clip(
+        &self,
+        clip: &AudioClip,
+        canceled: &AtomicBool,
+        board: &NSPasteboard,
+    ) -> Result<Option<ClipboardWrite>> {
+        let mut dir = self
+            .clip_dir
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Clip storage unavailable"))?;
+        if dir.is_none() {
+            *dir = Some(
+                tempfile::Builder::new()
+                    .prefix("Nemo-Clips-")
+                    .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                    .tempdir()?,
+            );
+        }
+        let Some(file) = clip.encode(dir.as_ref().unwrap().path(), canceled)? else {
+            return Ok(None);
+        };
+        let url = NSURL::from_file_path(&file).context("Invalid clip path")?;
+        let string = url.absoluteString().context("Invalid clip URL")?;
+        if canceled.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        // Offer only a file URL, so the receiving app sees an attachment.
+        let receipt = write_type(board, &string, unsafe { NSPasteboardTypeFileURL })?;
+        // Receivers can read the file asynchronously or refer to its path for
+        // a later send. Keep each URL independent, including across rapid pastes.
+        let expires = DispatchTime::try_from(Duration::from_secs(3600)).unwrap();
+        DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
+            DispatchQoS::Utility,
+        ))
+        .after(expires, move || drop(file))
+        .map_err(|_| anyhow::anyhow!("Could not schedule clip cleanup"))?;
+        Ok(Some(receipt))
     }
 }
 
-/// Real macOS delivery sink writing `NSPasteboard` and posting `CGEventPostToPid(Cmd+V)`.
-pub struct MacOsDeliverySink;
-
 fn write_string(pasteboard: &NSPasteboard, text: &NSString) -> Result<ClipboardWrite> {
+    write_type(pasteboard, text, unsafe { NSPasteboardTypeString })
+}
+
+fn write_type(
+    pasteboard: &NSPasteboard,
+    text: &NSString,
+    kind: &NSString,
+) -> Result<ClipboardWrite> {
     // Claim this type explicitly so the returned generation belongs to this
     // write even if another process replaces the clipboard before we can query
     // changeCount. Never read the user's clipboard.
-    let kind = unsafe { NSPasteboardTypeString };
     let types = NSArray::from_slice(&[kind]);
     // SAFETY: nil owner is valid when we provide the data immediately.
     let generation = unsafe { pasteboard.declareTypes_owner(&types, None) };
@@ -248,6 +308,22 @@ impl DeliverySink for MacOsDeliverySink {
         })
     }
 
+    fn write_clip(
+        &self,
+        clip: &AudioClip,
+        canceled: &AtomicBool,
+    ) -> Result<Option<ClipboardWrite>> {
+        objc2::rc::autoreleasepool(|_| {
+            self.copy_clip(clip, canceled, &NSPasteboard::generalPasteboard())
+        })
+    }
+
+    fn clear_clips(&self) {
+        if let Ok(mut dir) = self.clip_dir.lock() {
+            *dir = None;
+        }
+    }
+
     fn can_paste(&self) -> bool {
         // `AXIsProcessTrusted()` is cached in-process by macOS (~0.5 µs).
         if !is_accessibility_trusted() {
@@ -273,24 +349,20 @@ impl DeliverySink for MacOsDeliverySink {
         let Some(pid) = destination::frontmost_pid() else {
             return Ok(false);
         };
-        post_key_pair(pid, KEYCODE_ANSI_V, CG_EVENT_FLAG_COMMAND, canceled, || {
-            destination::frontmost_pid() == Some(pid)
-        })
+        post_command_v(pid, canceled, || destination::frontmost_pid() == Some(pid))
     }
 }
 
-fn post_key_pair(
+fn post_command_v(
     pid: i32,
-    key: u16,
-    flags: u64,
     canceled: &AtomicBool,
     still_valid: impl FnOnce() -> bool,
 ) -> Result<bool> {
     // SAFETY: the two +1 CGEvent objects are released on every path. Targeting
     // the PID also prevents the key-up leaking to another app during a switch.
     unsafe {
-        let down = CGEventCreateKeyboardEvent(std::ptr::null(), key, true);
-        let up = CGEventCreateKeyboardEvent(std::ptr::null(), key, false);
+        let down = CGEventCreateKeyboardEvent(std::ptr::null(), KEYCODE_ANSI_V, true);
+        let up = CGEventCreateKeyboardEvent(std::ptr::null(), KEYCODE_ANSI_V, false);
         if down.is_null() || up.is_null() {
             if !down.is_null() {
                 CFRelease(down);
@@ -300,8 +372,8 @@ fn post_key_pair(
             }
             bail!("macOS could not create a keyboard event");
         }
-        CGEventSetFlags(down, flags);
-        CGEventSetFlags(up, flags);
+        CGEventSetFlags(down, CG_EVENT_FLAG_COMMAND);
+        CGEventSetFlags(up, CG_EVENT_FLAG_COMMAND);
         let commit = still_valid() && !canceled.load(Ordering::Acquire);
         if commit {
             CGEventPostToPid(pid, down);
@@ -320,7 +392,7 @@ pub struct DryRunDeliverySink {
     pub accessibility_trusted: AtomicBool,
     pub clipboard_history: Mutex<Vec<String>>,
     pub pasted_history: Mutex<Vec<String>>,
-    pub submitted_history: Mutex<Vec<String>>,
+    pub clips: Mutex<Vec<(u32, usize)>>,
 }
 
 impl DryRunDeliverySink {
@@ -329,7 +401,7 @@ impl DryRunDeliverySink {
             accessibility_trusted: AtomicBool::new(accessibility_trusted),
             clipboard_history: Mutex::new(Vec::new()),
             pasted_history: Mutex::new(Vec::new()),
-            submitted_history: Mutex::new(Vec::new()),
+            clips: Mutex::new(Vec::new()),
         }
     }
 
@@ -339,10 +411,6 @@ impl DryRunDeliverySink {
 
     pub fn pasted(&self) -> Vec<String> {
         self.pasted_history.lock().unwrap().clone()
-    }
-
-    pub fn submitted(&self) -> Vec<String> {
-        self.submitted_history.lock().unwrap().clone()
     }
 }
 
@@ -371,59 +439,29 @@ impl DeliverySink for DryRunDeliverySink {
         Ok(true)
     }
 
-    fn post_submit(&self, canceled: &AtomicBool) -> Result<bool> {
+    fn write_clip(
+        &self,
+        clip: &AudioClip,
+        canceled: &AtomicBool,
+    ) -> Result<Option<ClipboardWrite>> {
         if canceled.load(Ordering::Acquire) {
-            return Ok(false);
+            return Ok(None);
         }
-        let latest = self
-            .pasted_history
+        self.clips
             .lock()
             .unwrap()
-            .last()
-            .cloned()
-            .unwrap_or_default();
-        self.submitted_history.lock().unwrap().push(latest);
-        Ok(true)
+            .push((clip.sample_rate(), clip.frames()));
+        self.copy_to_clipboard("[audio.m4a]")?;
+        Ok(Some(ClipboardWrite(None)))
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SubmitOutcome {
-    Submitted,
-    Canceled,
-    Changed,
-    Unconfirmed,
-    TimedOut,
-    Failed,
-}
-
-impl SubmitOutcome {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Submitted => "submitted",
-            Self::Canceled => "canceled",
-            Self::Changed => "changed",
-            Self::Unconfirmed => "unconfirmed",
-            Self::TimedOut => "timed_out",
-            Self::Failed => "failed",
-        }
-    }
-}
-
-enum PendingSubmit {
-    Simulated,
-    Real(destination::Confirmation, Instant),
-}
-
-/// Per-stage timings end at paste dispatch. A pending submission is single-use
-/// and may hold private text, so never include it in debug output or telemetry.
 pub struct DeliveryReport {
     pub outcome: DeliveryOutcome,
     pub clipboard_ms: f64,
     pub paste_ms: f64,
     pub(crate) formatted_at: Instant,
     pub(crate) completed_at: Instant,
-    pending: Option<PendingSubmit>,
 }
 
 impl std::fmt::Debug for DeliveryReport {
@@ -444,27 +482,6 @@ impl DeliveryReport {
             paste_ms: 0.0,
             formatted_at: Instant::now(),
             completed_at: Instant::now(),
-            pending: None,
-        }
-    }
-
-    /// Call on the worker only, after capturing the Stop-to-dispatch clock.
-    pub fn submit_if_confirmed(
-        &mut self,
-        sink: &dyn DeliverySink,
-        canceled: &AtomicBool,
-    ) -> SubmitOutcome {
-        match self.pending.take() {
-            Some(PendingSubmit::Real(confirmation, posted_at)) => {
-                confirmation.submit(canceled, posted_at)
-            }
-            Some(PendingSubmit::Simulated) => match sink.post_submit(canceled) {
-                Ok(true) => SubmitOutcome::Submitted,
-                Ok(false) if canceled.load(Ordering::Acquire) => SubmitOutcome::Canceled,
-                Ok(false) => SubmitOutcome::Unconfirmed,
-                Err(_) => SubmitOutcome::Failed,
-            },
-            None => SubmitOutcome::Unconfirmed,
         }
     }
 }
@@ -490,7 +507,6 @@ pub fn deliver_transcript_timed(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn deliver_transcript_to(
     raw_text: &str,
     remove_trailing_period: bool,
@@ -499,7 +515,6 @@ pub fn deliver_transcript_to(
     sink: &dyn DeliverySink,
     last_dictation: &LastDictation,
     target: &DeliveryTarget,
-    auto_submit: bool,
 ) -> Result<DeliveryReport> {
     deliver(
         raw_text,
@@ -508,7 +523,7 @@ pub fn deliver_transcript_to(
         canceled,
         sink,
         last_dictation,
-        Some((target, auto_submit)),
+        Some(target),
     )
 }
 
@@ -519,13 +534,13 @@ fn deliver(
     canceled: &AtomicBool,
     sink: &dyn DeliverySink,
     last_dictation: &LastDictation,
-    intent: Option<(&DeliveryTarget, bool)>,
+    intent: Option<&DeliveryTarget>,
 ) -> Result<DeliveryReport> {
     let formatted = format_transcript(raw_text.trim(), remove_trailing_period);
     if formatted.trim().is_empty() {
         return Ok(DeliveryReport::new(DeliveryOutcome::Empty));
     }
-    if canceled.load(Ordering::Acquire) || intent.is_some_and(|(target, _)| !target.valid()) {
+    if canceled.load(Ordering::Acquire) || intent.is_some_and(|target| !target.valid()) {
         return Ok(DeliveryReport::new(DeliveryOutcome::CanceledBeforeCopy));
     }
 
@@ -541,6 +556,50 @@ fn deliver(
     report.clipboard_ms = copy_started.elapsed().as_secs_f64() * 1000.0;
     // Store recovery after dispatch so its allocation and lock stay off the
     // hot path. Do this even if the OS refuses to construct the event.
+    let result = dispatch(&mut report, receipt, paste, canceled, sink, intent);
+    last_dictation.set(formatted);
+    result?;
+    Ok(report)
+}
+
+pub(crate) fn deliver_audio(
+    clip: &AudioClip,
+    session: &Session,
+    paste_enabled: bool,
+    sink: &dyn DeliverySink,
+) -> Result<DeliveryReport> {
+    let stop = session.stopped.get().context("No audio Stop requested")?;
+    ensure!(
+        stop.output == Output::Audio && session.test.is_none(),
+        "Unexpected audio delivery"
+    );
+    if session.canceled.load(Ordering::Acquire) {
+        return Ok(DeliveryReport::new(DeliveryOutcome::CanceledBeforeCopy));
+    }
+    let mut report = DeliveryReport::new(DeliveryOutcome::CopiedOnly);
+    let Some(receipt) = sink.write_clip(clip, &session.canceled)? else {
+        return Ok(DeliveryReport::new(DeliveryOutcome::CanceledBeforeCopy));
+    };
+    report.clipboard_ms = report.formatted_at.elapsed().as_secs_f64() * 1000.0;
+    dispatch(
+        &mut report,
+        receipt,
+        paste_enabled && session.paste_allowed(),
+        &session.canceled,
+        sink,
+        Some(&stop.target),
+    )?;
+    Ok(report)
+}
+
+fn dispatch(
+    report: &mut DeliveryReport,
+    receipt: ClipboardWrite,
+    paste: bool,
+    canceled: &AtomicBool,
+    sink: &dyn DeliverySink,
+    intent: Option<&DeliveryTarget>,
+) -> Result<()> {
     let result = if !paste {
         Ok(DeliveryOutcome::CopiedOnly)
     } else if canceled.load(Ordering::Acquire) {
@@ -549,30 +608,21 @@ fn deliver(
         let paste_started = Instant::now();
         let result = if !sink.can_paste() {
             Ok(DeliveryOutcome::CopiedAccessibilityMissing)
-        } else if intent.is_some_and(|(target, _)| !target.valid()) {
+        } else if intent.is_some_and(|target| !target.valid()) {
             Ok(DeliveryOutcome::CopiedTargetChanged)
         } else if let ClipboardWrite(Some(generation)) = receipt {
             let immediate;
-            let (target, submit) = match intent {
-                Some(intent) => intent,
+            let target = match intent {
+                Some(target) => target,
                 None => {
                     immediate = DeliveryTarget::capture();
-                    (&immediate, false)
+                    &immediate
                 }
             };
-            target
-                .paste(canceled, formatted, submit, generation)
-                .map(|(outcome, confirmation)| {
-                    report.pending =
-                        confirmation.map(|guard| PendingSubmit::Real(guard, Instant::now()));
-                    outcome
-                })
+            target.paste(canceled, generation)
         } else {
             sink.post_paste(canceled).map(|posted| {
                 if posted {
-                    if intent.is_some_and(|(target, submit)| submit && !target.is_setup()) {
-                        report.pending = Some(PendingSubmit::Simulated);
-                    }
                     DeliveryOutcome::Pasted
                 } else {
                     DeliveryOutcome::CanceledBeforePaste
@@ -583,9 +633,8 @@ fn deliver(
         result
     };
     report.completed_at = Instant::now();
-    last_dictation.set(formatted);
     report.outcome = result?;
-    Ok(report)
+    Ok(())
 }
 
 /// Format and deliver a finalized transcript directly from the worker thread.
@@ -843,7 +892,7 @@ mod tests {
     }
 
     #[test]
-    fn setup_uses_its_own_recovery_and_can_never_submit_or_paste_after_focus_loss() {
+    fn setup_uses_its_own_recovery_and_cannot_paste_after_focus_loss() {
         let sink = DryRunDeliverySink::new(true);
         let canceled = AtomicBool::new(false);
         let focused = Arc::new(AtomicBool::new(true));
@@ -854,71 +903,97 @@ mod tests {
             (false, DeliveryOutcome::CanceledBeforeCopy),
         ] {
             focused.store(focus, Ordering::Release);
-            let mut report = deliver_transcript_to(
-                "Test.", true, true, &canceled, &sink, &expected, &target, true,
-            )
-            .unwrap();
+            let report =
+                deliver_transcript_to("Test.", true, true, &canceled, &sink, &expected, &target)
+                    .unwrap();
             assert_eq!(report.outcome, outcome);
-            assert_eq!(
-                report.submit_if_confirmed(&sink, &canceled),
-                SubmitOutcome::Unconfirmed
-            );
         }
         assert_eq!(expected.get().as_deref(), Some("Test"));
         assert_eq!(sink.copied(), ["Test"]);
         assert_eq!(sink.pasted(), ["Test"]);
-        assert!(sink.submitted().is_empty());
     }
 
     #[test]
-    fn submit_is_opt_in_and_single_use_after_paste_only() {
-        let sink = DryRunDeliverySink::new(true);
-        let last = LastDictation::default();
-        let target = DeliveryTarget::default();
-        for (paste, submit, cancel, outcome) in [
-            (false, true, false, SubmitOutcome::Unconfirmed),
-            (true, false, false, SubmitOutcome::Unconfirmed),
-            (true, true, true, SubmitOutcome::Canceled),
-            (true, true, false, SubmitOutcome::Submitted),
+    fn clip_delivery_obeys_cancellation_copy_only_and_missing_accessibility() {
+        for (paste, enabled, trusted, canceled, expected) in [
+            (true, true, true, true, DeliveryOutcome::CanceledBeforeCopy),
+            (false, true, true, false, DeliveryOutcome::CopiedOnly),
+            (true, false, true, false, DeliveryOutcome::CopiedOnly),
+            (
+                true,
+                true,
+                false,
+                false,
+                DeliveryOutcome::CopiedAccessibilityMissing,
+            ),
+            (true, true, true, false, DeliveryOutcome::Pasted),
         ] {
-            let canceled = AtomicBool::new(false);
-            let mut report = deliver_transcript_to(
-                "Send this.",
+            let sink = DryRunDeliverySink::new(trusted);
+            let now = Instant::now();
+            let session = Session::new(
+                1,
+                Arc::default(),
+                crate::session::Origin::Shortcut,
+                now,
                 true,
                 paste,
-                &canceled,
-                &sink,
-                &last,
-                &target,
-                submit,
-            )
-            .unwrap();
-            canceled.store(cancel, Ordering::Release);
-            assert_eq!(report.submit_if_confirmed(&sink, &canceled), outcome);
-            assert_eq!(
-                report.submit_if_confirmed(&sink, &canceled),
-                SubmitOutcome::Unconfirmed
             );
-            assert!(!format!("{report:?}").contains("Send this"));
+            session.stop(now, Output::Audio);
+            session.canceled.store(canceled, Ordering::Release);
+            let mut clip = AudioClip::new(48_000);
+            clip.append(&[0.5; 100]);
+            let report = deliver_audio(&clip, &session, enabled, &sink).unwrap();
+            assert_eq!(report.outcome, expected);
+            assert_eq!(sink.copied().len(), usize::from(!canceled));
+            assert_eq!(
+                sink.pasted().len(),
+                usize::from(expected == DeliveryOutcome::Pasted)
+            );
         }
-        assert_eq!(sink.submitted(), ["Send this"]);
     }
 
     #[test]
-    fn dry_run_sink_records_auto_submit_and_respects_cancel() {
-        let sink = DryRunDeliverySink::new(true);
-        let last = LastDictation::default();
-        let canceled = AtomicBool::new(false);
-
-        let report =
-            deliver_transcript_timed("Send this.", true, true, &canceled, &sink, &last).unwrap();
-        assert_eq!(report.outcome, DeliveryOutcome::Pasted);
-        assert!(sink.post_submit(&canceled).unwrap());
-        assert_eq!(sink.submitted(), vec!["Send this"]);
-
-        // Canceled before submit -> suppressed cleanly.
-        let canceled_late = AtomicBool::new(true);
-        assert!(!sink.post_submit(&canceled_late).unwrap());
-        assert_eq!(sink.submitted(), vec!["Send this"]);
+    fn isolated_pasteboard_has_only_a_file_url_and_files_live_until_cleanup() {
+        objc2::rc::autoreleasepool(|_| {
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            let sink = MacOsDeliverySink::default();
+            let mut clip = AudioClip::new(48_000);
+            clip.append(&[0.25; 4096]);
+            let publish = || {
+                let receipt = sink
+                    .copy_clip(&clip, &AtomicBool::new(false), &board)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(receipt.0, Some(board.changeCount()));
+                assert!(
+                    board
+                        .stringForType(unsafe { NSPasteboardTypeString })
+                        .is_none()
+                );
+                let url = board
+                    .stringForType(unsafe { NSPasteboardTypeFileURL })
+                    .unwrap();
+                let path = NSURL::URLWithString(&url).unwrap().to_file_path().unwrap();
+                assert_eq!(path.extension().unwrap(), "m4a");
+                assert!(path.is_file());
+                path
+            };
+            let first = publish();
+            let generation = board.changeCount();
+            assert!(
+                sink.copy_clip(&clip, &AtomicBool::new(true), &board)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(board.changeCount(), generation);
+            let second = publish();
+            assert_ne!(first, second);
+            assert!(first.exists(), "previous attachment may still be uploading");
+            sink.clear_clips();
+            assert!(!first.exists() && !second.exists());
+            unsafe {
+                let _: () = objc2::msg_send![&*board, releaseGlobally];
+            }
+        });
     }
 }

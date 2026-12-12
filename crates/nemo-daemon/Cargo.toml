@@ -23,7 +23,9 @@ clap = { version = "4", features = ["derive"] }
 cpal = "0.17"
 ctrlc = { version = "3.5.2", features = ["termination"] }
 dispatch2 = "0.3"
+hound = "3.5"
 libc = "0.2"
+libloading = "0.7.4"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSAccessibility",
@@ -71,6 +73,13 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "objc2-core-foundation",
     "objc2-quartz-core",
 ] }
+objc2-audio-toolbox = { version = "0.3", default-features = false, features = [
+    "AudioConverter",
+    "AudioFile",
+    "ExtendedAudioFile",
+    "objc2-core-audio-types",
+    "objc2-core-foundation",
+] }
 objc2-av-foundation = { version = "0.3", default-features = false, features = [
     "AVCaptureDevice",
     "AVMediaFormat",
@@ -90,6 +99,7 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
     "CFDictionary",
     "CFNumber",
     "CFString",
+    "CFURL",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSArray",

@@ -27,6 +27,40 @@ codesign --verify --deep --strict "$nemo_check/Nemo.app"
 
 Run the same isolated `install --no-launch` command again to verify payload reuse. Keep both overrides when testing launch or Setup & Repair against the isolated app.
 
+## Voice cleanup
+
+**Settings → Dictation → Voice cleanup** takes effect at the next Start. The setting also applies to the next `nemo transcribe` invocation. **Clean transcript** independently controls text cleanup.
+
+| Choice | `voice_cleanup` | Audio clip | Live draft, final dictation and WAV transcription |
+| --- | --- | --- | --- |
+| Off (default) | `off` | Original | Original |
+| Audio clips only | `audio_clips` | Enhanced | Original |
+| Transcription only | `transcription` | Original | Enhanced |
+| Audio clips and transcription | `both` | Enhanced | Enhanced |
+
+For Apple Silicon, prepare the optional files once in this checkout before packaging or installing. Allow about 45 MiB of extra space in the app.
+
+```sh
+uv run --no-project --python '>=3.11' scripts/prepare-voice-cleanup.py
+cargo xtask package
+```
+
+The preparation script verifies the [pinned files](../models/voice-cleanup.json) before staging them under `vendor/voice-cleanup`. Use `--from-dir DIR` with the six unpacked files for offline setup. The packager checks the staged bytes, signs both libraries and bundles the model and licenses. A checkout without the directory still builds. Its picker is unavailable unless you need to turn off a previously saved choice. A failed cleanup stops that recording. Select Off to retry with the original sound.
+
+### Compare a take locally
+
+Run the signed app on an explicitly selected mono PCM16 WAV (16 or 48 kHz, up to 120 seconds). Choose a new directory on each invocation.
+
+```sh
+private=$(mktemp -d /tmp/nemo-listen.XXXXXX)
+for mode in off audio-clips transcription both; do
+  dist/Nemo.app/Contents/MacOS/nemo preview-voice-cleanup "$TAKE" \
+    --mode "$mode" --output "$private/$mode"
+done
+```
+
+Each private directory contains the full-rate `clip.wav` before AAC, the actual `clip.m4a` export, and a PCM16 copy of the recognition input, `speech.wav`. Keep these files private and remove them after review. Playback and clipboard delivery stay off. The command reports processing and final drain time separately from encoding, recognition and paste. Use a fresh `NEMO_DATA_DIR` with cleanup off when transcribing `speech.wav` to avoid filtering it twice.
+
 ## Configure
 
 Choose **Settings…** from Nemo’s menu bar icon (or run `~/Applications/Nemo.app/Contents/MacOS/nemo settings`). Changes save immediately to `~/Library/Application Support/Nemo/settings.json` with `0600` permissions. When upgrading from an earlier release that used `config.toml`, Nemo imports compatible preferences automatically.
@@ -54,6 +88,7 @@ Settings stored in `~/Library/Application Support/Nemo/settings.json`:
   "show_live_draft": true,
   "preview": { "color": "classic", "shape": "card", "waveform": "levels", "edge": "bottom" },
   "clean_transcript": true,
+  "voice_cleanup": "off",
   "idle_unload_secs": 300,
   "preload_model": false,
   "sound_pack": "handy_marimba",
@@ -92,7 +127,9 @@ NEMO="$HOME/Applications/Nemo.app/Contents/MacOS/nemo"
 "$NEMO" transcribe --json recording.wav
 ```
 
-`transcribe` runs an isolated, Seatbelt-confined engine subprocess and shuts it down on completion. Use the running daemon for repeated dictation so recordings reuse the loaded model. By default the daemon discards captured audio after delivery, and the clipboard retains the latest transcript.
+`transcribe` runs an isolated, Seatbelt-confined engine subprocess and shuts it down on completion. Use the running daemon for repeated dictation so recordings reuse the loaded model. Right Option delivers text. Right Command + Right Option ends the same live preview and delivers a [temporary audio file](local-only-audit.md#local-data). Both honor `paste`. Transcript cleanup and punctuation only affect text.
+
+The audio worker packs mono samples into signed 16-bit PCM before resampling for the speech model. The delivery worker uses AudioToolbox to encode AAC in M4A only on request. Common 44.1 and 48 kHz inputs retain their rate at a target of 96 kb/s. Lower input rates use up to 48 kb/s through 24 kHz. The encoder caps output at 48 kHz. No external codec executable is required.
 
 The older `keep_recent_recordings` key is retained for compatibility. The daemon has no active recording-history writer. Use only explicitly selected private files with the replay harness. Setup test text stays out of Copy Last Dictation, though the macOS clipboard may retain a copy.
 
@@ -167,7 +204,7 @@ Logs: `~/Library/Application Support/Nemo/daemon.log` and `inference.log`. Trans
 
 ### Trace a slow or canceled dictation
 
-Use `uv run --no-project scripts/telemetry-report.py --comparison --by build`. Correlate `session_id` or `dictation` within the same build and process. The [timing events](delivery-latency.md#timing-events) distinguish Start, audio readiness, Stop, dispatch, confirmation, closure and idle. Use the automatic paste group for the dispatch goal.
+Use `uv run --no-project scripts/telemetry-report.py --comparison --by build`. Correlate `session_id` or `dictation` within the same build and process. The [timing events](delivery-latency.md#timing-events) distinguish Start, audio readiness, Stop, dispatch, closure and idle. Audio attachments emit their own `audio_clip` event to keep encoding time out of text latency statistics. Use the automatic paste group for the dispatch goal.
 
 Standalone transcription uses the `cli/` log directory when using the default data directory or sharing a directory with a running daemon. This keeps CLI loads from rotating the daemon’s active log. Isolated replays with an explicit data directory keep their usual paths.
 

@@ -13,8 +13,9 @@
 //!   (ZERO AppKit runloop bounce, ZERO ephemeral thread spawns).
 
 use crate::{
+    audio_clip::AudioClip,
     delivery::{
-        DeliveryOutcome, DeliverySink, DeliveryTarget, LastDictation, SubmitOutcome,
+        DeliveryOutcome, DeliverySink, DeliveryTarget, LastDictation, deliver_audio,
         deliver_transcript_to,
     },
     engine_launcher::{EngineLauncher, LauncherEvent},
@@ -407,7 +408,13 @@ pub enum EngineCmd {
         audio_finalize_ms: f64,
         audio_seconds: f64,
         dropped_frames: u64,
-        auto_submit: bool,
+    },
+    /// Retire the preview without asking the model for a final transcript.
+    DeliverClip {
+        context: Arc<Session>,
+        clip: AudioClip,
+        audio_finalize_ms: f64,
+        dropped_frames: u64,
     },
     /// Cancel a session cleanly (`Op::Cancel` + `Op::Ack` when idle, or reap if wedged).
     CancelSession { session_id: u32 },
@@ -446,7 +453,6 @@ pub enum EngineEvent {
         session_id: u32,
         outcome: DeliveryOutcome,
         dispatched_at: Instant,
-        submit_skipped: bool,
         stop_to_dispatch_ms: f64,
         audio_finalize_ms: f64,
         ipc_and_engine_ms: f64,
@@ -1674,6 +1680,7 @@ fn wait_next_cmd(
                             Some(
                                 EngineCmd::StopTail { .. }
                                     | EngineCmd::StopTailSliced { .. }
+                                    | EngineCmd::DeliverClip { .. }
                                     | EngineCmd::CancelSession { .. }
                                     | EngineCmd::DiscardSession { .. }
                                     | EngineCmd::Shutdown
@@ -1949,7 +1956,10 @@ fn run_engine_worker(
                             | EngineCmd::DiscardSession { session_id: sid }
                     ) if *sid == session_id
                 );
-                if cancel_or_discard_behind {
+                if cancel_or_discard_behind
+                    || matches!(after_contiguous,
+                    Some(EngineCmd::DeliverClip {context, ..}) if context.id == session_id)
+                {
                     for _ in 0..contiguous_chunks {
                         let _ = pending_cmds.pop_front();
                     }
@@ -2063,7 +2073,6 @@ fn run_engine_worker(
                                 audio_seconds,
                                 dropped_frames,
                                 None,
-                                false,
                             );
                         }
                         Some(EngineCmd::StopTailSliced {
@@ -2079,7 +2088,6 @@ fn run_engine_worker(
                             audio_finalize_ms,
                             audio_seconds,
                             dropped_frames,
-                            auto_submit,
                         }) => {
                             let tail = &full_16k[tail_offset.min(full_16k.len())..];
                             handle_stop_tail(
@@ -2111,7 +2119,6 @@ fn run_engine_worker(
                                 audio_seconds,
                                 dropped_frames,
                                 Some(&context),
-                                auto_submit,
                             );
                             recycle_full_16k(full_16k, recycle_pool, &mut last_recycle_pool);
                         }
@@ -2192,7 +2199,6 @@ fn run_engine_worker(
                     audio_seconds,
                     dropped_frames,
                     None,
-                    false,
                 );
             }
             EngineCmd::StopTailSliced {
@@ -2208,7 +2214,6 @@ fn run_engine_worker(
                 audio_finalize_ms,
                 audio_seconds,
                 dropped_frames,
-                auto_submit,
             } => {
                 let tail = &full_16k[tail_offset.min(full_16k.len())..];
                 handle_stop_tail(
@@ -2240,9 +2245,90 @@ fn run_engine_worker(
                     audio_seconds,
                     dropped_frames,
                     Some(&context),
-                    auto_submit,
                 );
                 recycle_full_16k(full_16k, recycle_pool, &mut last_recycle_pool);
+            }
+            EngineCmd::DeliverClip {
+                context,
+                clip,
+                audio_finalize_ms,
+                dropped_frames,
+            } => {
+                active_session = None;
+                let session_id = context.id;
+                // Escape and the final capture drain can enqueue in either order.
+                // Whichever retires the preview first owns the acknowledgment.
+                if canceled_sessions.remove(&session_id) {
+                    continue;
+                }
+                let started = Instant::now();
+                let result = deliver_audio(&clip, &context, paste_enabled, delivery_sink.as_ref());
+                last_dictation_end_at = Some(Instant::now());
+                match result {
+                    Ok(report)
+                        if matches!(
+                            report.outcome,
+                            DeliveryOutcome::CanceledBeforeCopy
+                                | DeliveryOutcome::CanceledBeforePaste
+                        ) =>
+                    {
+                        canceled_sessions.insert(session_id);
+                        prune_canceled_sessions(&mut canceled_sessions, session_id);
+                        on_event(EngineEvent::SessionCanceled {
+                            session_id,
+                            engine_reaped: sup.cancel_warm_session(session_id),
+                        });
+                        continue;
+                    }
+                    Ok(report) => {
+                        let stop = context.stopped.get().expect("audio Stop");
+                        let stop_to_dispatch_ms = report
+                            .completed_at
+                            .saturating_duration_since(stop.at)
+                            .as_secs_f64()
+                            * 1000.;
+                        let delivery_ms = report
+                            .completed_at
+                            .saturating_duration_since(started)
+                            .as_secs_f64()
+                            * 1000.;
+                        on_event(EngineEvent::Delivered {
+                            session_id,
+                            outcome: report.outcome,
+                            dispatched_at: report.completed_at,
+                            stop_to_dispatch_ms,
+                            audio_finalize_ms,
+                            ipc_and_engine_ms: 0.,
+                            delivery_ms,
+                            metrics: FinalMetrics::default(),
+                        });
+                        // Keep clip timings separate from Stop-to-text percentiles.
+                        telemetry.emit(Some(session_id), "audio_clip", serde_json::json!({
+                            "session_kind": context.kind(),
+                            "outcome": report.outcome.as_str(),
+                            "delivery_target": report.outcome.target_str(),
+                            "audio_seconds": clip.frames() as f64 / f64::from(clip.sample_rate()),
+                            "dropped_frames": dropped_frames,
+                            "stop_to_dispatch_ms": stop_to_dispatch_ms,
+                            "audio_finalize_ms": audio_finalize_ms,
+                            "delivery_ms": delivery_ms,
+                            "clipboard_ms": report.clipboard_ms,
+                            "paste_ms": report.paste_ms,
+                        }));
+                    }
+                    Err(err) => on_event(EngineEvent::SessionFailed {
+                        delivery: true,
+                        session_id,
+                        error: format!("{err:#}"),
+                    }),
+                }
+                // A clip needs no FINAL_TEXT. Drain the preview session before
+                // serving another recording, off the dispatch path.
+                if sup.cancel_warm_session(session_id) {
+                    on_event(EngineEvent::Unloaded {
+                        reason: "preview_cleanup",
+                    });
+                }
             }
             EngineCmd::CancelSession { session_id } => {
                 active_session = None;
@@ -2372,7 +2458,6 @@ fn handle_stop_tail(
     audio_seconds: f64,
     dropped_frames: u64,
     context: Option<&Session>,
-    auto_submit: bool,
 ) {
     *active_session = None;
     if canceled_sessions.remove(&session_id) || canceled.load(Ordering::Acquire) {
@@ -2467,7 +2552,6 @@ fn handle_stop_tail(
             let stop = context.and_then(|s| s.stopped.get());
             let fallback = DeliveryTarget::default();
             let target = stop.map(|s| &s.target).unwrap_or(&fallback);
-            let auto_submit = auto_submit && stop.is_some_and(|s| s.submit);
             let recovery = context
                 .and_then(|s| s.test.as_ref())
                 .map_or(last_dictation, |t| &t.expected);
@@ -2479,13 +2563,12 @@ fn handle_stop_tail(
                 delivery_sink.as_ref(),
                 recovery,
                 target,
-                auto_submit,
             );
             *last_dictation_end_at = Some(Instant::now());
 
-            // ---- ONLY AFTER DISPATCH: NOTIFY UI + OPTIONAL AUTO-SUBMIT + TELEMETRY ----
+            // ---- ONLY AFTER DISPATCH: NOTIFY UI + TELEMETRY ----
             match delivery_res {
-                Ok(mut report) => {
+                Ok(report) => {
                     let outcome = report.outcome;
                     let delivery_ms = report
                         .completed_at
@@ -2502,18 +2585,10 @@ fn handle_stop_tail(
                         .saturating_duration_since(stopped_at)
                         .as_secs_f64()
                         * 1000.;
-                    let confirm_start = Instant::now();
-                    let submit = (auto_submit && outcome == DeliveryOutcome::Pasted)
-                        .then(|| report.submit_if_confirmed(delivery_sink.as_ref(), &canceled));
-                    let auto_submitted = submit == Some(SubmitOutcome::Submitted);
-                    let confirmation_ms = submit
-                        .as_ref()
-                        .map(|_| confirm_start.elapsed().as_secs_f64() * 1000.0);
                     on_event(EngineEvent::Delivered {
                         session_id,
                         outcome,
                         dispatched_at: report.completed_at,
-                        submit_skipped: submit.is_some() && !auto_submitted,
                         stop_to_dispatch_ms,
                         audio_finalize_ms,
                         ipc_and_engine_ms,
@@ -2567,10 +2642,6 @@ fn handle_stop_tail(
                         "tail_samples_16k": tail_samples_16k,
                         "need_full_fallback": need_full_fallback,
                         "coalesced_audio_chunks": coalesced_audio_chunks,
-                        "auto_submit": auto_submit,
-                        "auto_submitted": auto_submitted,
-                        "submit_outcome": submit.map(|s| s.as_str()),
-                        "confirmation_ms": confirmation_ms,
                         "session_kind": context.map_or("dry_run", Session::kind),
                     });
                     if let Some(obj) = fields.as_object_mut() {
@@ -2760,6 +2831,83 @@ fn execute_stop_tail(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_stop_racing_cancel_completes_once_then_a_short_clip_needs_no_draft() {
+        use crate::{
+            delivery::DryRunDeliverySink,
+            session::{Origin, Output},
+        };
+
+        let cfg = EngineWorkerConfig {
+            engine_cmd: "/unused".into(),
+            model_dir: "/unused".into(),
+            sandbox: true,
+            extra_env: vec![],
+            idle_unload: Duration::from_secs(60),
+            remove_trailing_period: true,
+            paste_enabled: true,
+            clean_transcript: true,
+        };
+        let telemetry = Telemetry::start(None, false, None).unwrap();
+        let sink = Arc::new(DryRunDeliverySink::new(true));
+        let (tx, events) = std::sync::mpsc::channel();
+        let mut worker = EngineWorker::spawn(
+            cfg,
+            sink.clone(),
+            LastDictation::default(),
+            telemetry.clone(),
+            Arc::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+        )
+        .unwrap();
+        let engine = worker.handle();
+        for id in 1..=3 {
+            let now = Instant::now();
+            let context = Arc::new(Session::new(
+                id,
+                Arc::default(),
+                Origin::Shortcut,
+                now,
+                true,
+                true,
+            ));
+            context.stop(now, Output::Audio);
+            context.canceled.store(id != 3, Ordering::Release);
+            let mut clip = AudioClip::new(48_000);
+            clip.append(&[0.5; 512]);
+            if id == 1 {
+                engine.send(EngineCmd::CancelSession { session_id: id });
+            }
+            engine.send(EngineCmd::DeliverClip {
+                context,
+                clip,
+                audio_finalize_ms: 0.,
+                dropped_frames: 0,
+            });
+            if id == 2 {
+                engine.send(EngineCmd::CancelSession { session_id: id });
+            }
+        }
+        let next = || events.recv_timeout(Duration::from_secs(3)).unwrap();
+        for id in [1, 2] {
+            assert!(
+                matches!(next(), EngineEvent::SessionCanceled { session_id, .. } if session_id == id)
+            );
+        }
+        assert!(matches!(
+            next(),
+            EngineEvent::Delivered {
+                session_id: 3,
+                outcome: DeliveryOutcome::Pasted,
+                ..
+            }
+        ));
+        worker.shutdown();
+        telemetry.shutdown();
+        assert_eq!(sink.pasted(), ["[audio.m4a]"]);
+    }
 
     #[test]
     fn engine_command_clears_parent_env_and_applies_minimal_allowlist() {

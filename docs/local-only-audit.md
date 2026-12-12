@@ -62,6 +62,10 @@ Cargo, Homebrew, GitHub/submodules and signing timestamps may contact their serv
 An unbundled bare `nemo` can bootstrap installation. These development/install
 operations are not covered by the model-only runtime allowance.
 
+The optional [voice cleanup preparation](development.md#voice-cleanup) fetches
+a pinned model, libraries and licenses at build time. The running app loads
+these from its own bundle. It never fetches cleanup assets during capture.
+
 ## Local data
 
 The streaming Rust daemon buffers PCM in memory and sends chunks to its
@@ -72,10 +76,29 @@ Setup has an independent, temporary test field. CLI transcription prints its
 output. The clipboard, clipboard synchronization and receiving applications
 have their own retention policies.
 
-Automatic paste takes a short-lived snapshot of the frontmost process and
-available window and field identities. A requested Return can read selection
-metadata and the newly inserted range to verify delivery. These checks do
-not log text, target identity, selection or clipboard contents.
+Ordinary recording also keeps a session-local mono PCM16 buffer at the input
+rate, before speech resampling. At 48 kHz this uses 96 KB of samples per second.
+The existing two-minute recording limit applies. Text Stop, silence and
+cancellation discard the buffer without exporting a recording.
+
+With **Voice cleanup** enabled, a local CPU model processes samples on the
+capture worker. Nemo holds one clip and a short window for aligning the
+correction. It discards the per-take model state at Stop or Cancel.
+The explicit developer command `preview-voice-cleanup` reads a supplied WAV
+under the microphone-denied profile and writes three comparison files to a
+new private directory. Those files stay there until their owner removes them.
+
+**Right Command + Right Option** requests a file. Nemo encodes AAC directly
+into a unique M4A in an owner-only temporary directory. The file has mode 0600.
+The clipboard receives its file URL. Receivers can read it asynchronously and
+may upload it on paste, even before you send a message. Nemo schedules removal
+after one hour and removes remaining clips on normal quit. A crash can leave
+files in the macOS temporary directory. Save a separate copy if you need to
+keep the audio. The shortcut leaves the last text result unchanged.
+
+Automatic paste checks the frontmost process and available window and field
+identities. It never presses Return. Telemetry excludes file URLs, audio,
+text, target identity and clipboard contents.
 
 Daemon and inference logs have mode 0600. Timing events omit audio/transcript; a failed
 step records the same error text the menu shows, which can name a microphone or a

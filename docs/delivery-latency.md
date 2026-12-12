@@ -13,19 +13,17 @@ map](performance-mapping.md) links each step to its implementation.
 | `capture_first_input` | Audio worker first observed accepted input. This includes time to the drain tick. |
 | `capture_ready`, `ready_cue` | UI readiness, optional Start sound request and the worker call to the player. Neither a pixel presentation timestamp nor audible speaker onset is available. |
 | `stop_requested` | Original Stop clock and enqueue cost, including Stops while opening. |
-| `delivery` | Finalization, queue, IPC and engine, format, clipboard and dispatch. Check success, target and outcome. Confirmation and optional Return are recorded separately from dispatch. |
+| `delivery` | Finalization, queue, IPC and engine, format, clipboard and dispatch. Check success, target and outcome. |
+| `audio_clip` | Audio Stop through file creation, clipboard and paste dispatch. Recorded separately from text delivery. |
 | `stream_closed` | Controller received the close receipt for a finalized stream. This can follow dispatch. |
 | `dictation` | One terminal record per accepted Start on normal shutdown or completion. Empty, failed and canceled sessions remain distinct. The result field distinguishes copies and paste dispatches. Both retain the control API's delivered status. |
 | `setup_insertion` | Bounded test field observation. Time to first observed match is distinct from the end of the duplicate check. |
 
-An ordinary paste requires the original process to remain frontmost and no
-detected field or window change. An editor can hide field identity. Return
-additionally requires a matching field, an unambiguous selection change,
-the expected character count and caret, and an exact readback of the inserted
-UTF-16 range within 250 ms. Focus, intervening input, clipboard generation
-and cancellation are checked again. Editors that transform text or do not
-expose this evidence receive no automatic Return. macOS cannot make a focus
-check and subsequent event delivery atomic.
+Text and audio paste require the original process to remain frontmost and no
+detected field or window change. An editor can hide field identity. Nemo checks
+the clipboard generation and cancellation immediately before posting ⌘V.
+macOS cannot make a focus check and subsequent event delivery atomic.
+The receiving app controls attachment handling. Nemo never sends Return.
 
 ```sh
 uv run --no-project scripts/telemetry-report.py --comparison --by build

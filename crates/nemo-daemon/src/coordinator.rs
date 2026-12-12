@@ -5,7 +5,7 @@
 use nemo_daemon::{
     capture::AudioWorker,
     engine_worker::{EngineCmd, EngineWorkerHandle},
-    session::{Origin, Outcome, QUICK_FINISH_MS, Session},
+    session::{Origin, Outcome, Output, QUICK_FINISH_MS, Session},
     settings::{Settings, SoundPack},
     sounds::SoundPlayer,
     state::{Activity, CancelTarget, DaemonState, SessionFinishTransition},
@@ -70,10 +70,11 @@ impl Coordinator {
             session_id: Some(handle.session_id),
             canceled: Arc::clone(&handle.canceled),
         });
-        workers.audio.start(
+        workers.audio.start_with_cleanup(
             permit,
             settings.microphone.clone(),
             settings.show_live_draft,
+            settings.voice_cleanup,
             handle.canceled,
         );
         workers.telemetry.emit(
@@ -119,7 +120,7 @@ impl Coordinator {
         &mut self,
         workers: &Workers<'_>,
         at: Instant,
-        submit: bool,
+        output: Output,
         pack: SoundPack,
     ) -> bool {
         let Some(s) = self.active.clone() else {
@@ -131,7 +132,7 @@ impl Coordinator {
             _ => return false,
         }
         workers.audio.freeze();
-        let stop = s.stop(at, submit);
+        let stop = s.stop(at, output);
         if self.opened {
             self.send_stop(workers);
         }
@@ -140,7 +141,7 @@ impl Coordinator {
         }
         workers.telemetry.emit(Some(s.id), "stop_requested", serde_json::json!({
             "stop_enqueue_ms": ms(Instant::now(),stop.at), "stop_monotonic_ms": workers.telemetry.offset_ms(stop.at), "queued_during_open": s.ready.get().is_none(),
-            "auto_submit": stop.submit,
+            "audio_clip": stop.output == Output::Audio,
         }));
         true
     }
@@ -152,9 +153,7 @@ impl Coordinator {
             self.state.on_recording_started(s.id, stop.at);
         }
         if let Some(handle) = self.state.begin_stop(stop.at) {
-            workers
-                .audio
-                .stop_with_submit(handle.session_id, stop.at, stop.submit);
+            workers.audio.stop(handle.session_id, stop.at);
         }
     }
 
