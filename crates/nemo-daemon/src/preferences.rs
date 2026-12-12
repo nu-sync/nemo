@@ -1,5 +1,5 @@
 //! Native, lazily built Settings. Pane controls emit typed actions and consume
-//! diffed daemon snapshots. The inert preview never borrows real dictation text.
+//! diffed daemon snapshots. The synthetic preview never borrows real dictation text.
 mod pages;
 use crate::preview::{Appearance, Edge, Edit, Palette, Shape, Waveform};
 use crate::window_style::SIDEBAR;
@@ -1189,6 +1189,7 @@ impl PreferencesWindow {
             previous_view.setHidden(true);
             self.panes[pane as usize].setHidden(false);
             self.navigation.select(pane);
+            self.refresh_preview_motion();
         }
     }
 
@@ -1200,6 +1201,7 @@ impl PreferencesWindow {
         }
         self.window.set_visible(true);
         self.window.set_focus();
+        self.refresh_preview_motion();
     }
 
     pub fn toggle_details(&self) {
@@ -1248,7 +1250,13 @@ impl PreferencesWindow {
 
     /// Hide the Preferences window while keeping it alive for instant reopening.
     pub fn hide(&self) {
+        self.settings.set_preview_active(false);
         self.window.set_visible(false);
+    }
+
+    pub fn refresh_preview_motion(&self) {
+        self.settings
+            .set_preview_active(self.is_visible(Pane::Customization));
     }
 
     /// Apply a new Setup & Repair snapshot, skipping AppKit mutations when unchanged.

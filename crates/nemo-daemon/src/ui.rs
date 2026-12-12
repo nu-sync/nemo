@@ -1031,7 +1031,7 @@ fn build_rgba_bitmap_rep(
     Some(rep)
 }
 
-fn should_reduce_motion() -> bool {
+pub(crate) fn should_reduce_motion() -> bool {
     let ws = NSWorkspace::sharedWorkspace();
     // SAFETY: `accessibilityDisplayShouldReduceMotion` is a standard `NSWorkspace` BOOL getter on macOS 10.12+.
     unsafe { msg_send![&ws, accessibilityDisplayShouldReduceMotion] }
@@ -1176,6 +1176,7 @@ struct CanvasState {
     appearance: Appearance,
     footer_mode: FooterVisualMode,
     meter: meter::Meter,
+    separate_meter: bool,
     dot_phase: f64,
     show_countdown: bool,
     reduce_motion: bool,
@@ -1189,6 +1190,7 @@ impl CanvasState {
             style: appearance.style(),
             footer_mode: FooterVisualMode::Hidden,
             meter: meter::Meter::default(),
+            separate_meter: false,
             dot_phase: 0.,
             show_countdown: false,
             reduce_motion,
@@ -1628,7 +1630,7 @@ impl OverlayController {
         true
     }
 
-    /// Scalar levels are only used by the static Settings example and native snapshots.
+    /// Scalar levels are only used by native snapshots.
     fn tick_with_dt(&mut self, dt_secs: f64, elapsed: Duration, rms: f32) -> bool {
         let mut voice = VoiceFrame::default();
         voice.count = ((dt_secs / 0.005).round() as usize).min(voice.bins.len());
@@ -2015,13 +2017,13 @@ impl OverlayController {
         Ok(bitmap)
     }
 
-    /// Render an inert example through the real renderer. No live text, audio
-    /// input, timers, display presentation, or focus changes.
+    /// Cache the Settings panel without the wave. A separate view can then
+    /// animate just the meter without remeasuring text or allocating bitmaps.
     pub(crate) fn example(
         &mut self,
         appearance: Appearance,
         show: bool,
-    ) -> Result<Retained<objc2_app_kit::NSImage>> {
+    ) -> Result<(Retained<objc2_app_kit::NSImage>, NSRect)> {
         assert!(!self.present_on_screen);
         self.cached_reduce_motion = true;
         let snapshot = OverlaySnapshot::from_state(
@@ -2029,25 +2031,22 @@ impl OverlayController {
             show,
             "Let’s take the 8:30 ferry on Thursday and walk up to the lighthouse before lunch",
         );
-        let first = self.last.is_none();
         self.apply_with_appearance(&snapshot, appearance);
-        if first {
-            // The same fixed sample is shared across all settings edits.
-            for i in 0..21 {
-                self.tick_with_dt(
-                    0.04,
-                    Duration::from_secs(8),
-                    0.003 + 0.065 * (i as f32 * 0.47).sin().powi(4),
-                );
-            }
-        }
+        self.canvas.ivars().borrow_mut().separate_meter = true;
+        self.tick_with_dt(0.04, Duration::from_secs(8), 0.);
+        let state = self.canvas.ivars().borrow();
+        let mut bounds = state.meter_bounds(self.current_width);
+        bounds.origin.y =
+            appearance
+                .edge
+                .y(self.current_height, bounds.origin.y, bounds.size.height);
         let bitmap = self.bitmap()?;
         let image = objc2_app_kit::NSImage::initWithSize(
             objc2_app_kit::NSImage::alloc(),
             self.canvas.bounds().size,
         );
         image.addRepresentation(&bitmap);
-        Ok(image)
+        Ok((image, bounds))
     }
 
     /// Capture the opacity normally applied by WindowServer as well as the canvas.

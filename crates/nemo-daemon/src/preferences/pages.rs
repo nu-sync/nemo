@@ -2,7 +2,7 @@
 mod picker;
 use super::*;
 use crate::{
-    ui::{OverlayController, ThemeSwatch},
+    ui::{OverlayController, ThemeSwatch, display_link::DisplayLink},
     window_style::system_font,
 };
 use objc2::{AnyThread, runtime::Sel};
@@ -275,8 +275,31 @@ define_class!(
     }
 );
 
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = RefCell<ThemeSwatch>]
+    struct ExampleMeter;
+
+    unsafe impl NSObjectProtocol for ExampleMeter {}
+    impl ExampleMeter {
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            self.ivars().borrow().draw_meter(self.bounds());
+        }
+    }
+);
+
+impl ExampleMeter {
+    fn advance(&self, dt: f64) {
+        self.ivars().borrow_mut().advance(dt);
+        self.setNeedsDisplay(true);
+    }
+}
+
 const SAMPLE_HEIGHT: f64 = 196.;
 struct Sample {
+    meter: Retained<ExampleMeter>,
     image: Retained<NSImageView>,
     last: Cell<Option<(Appearance, bool)>>,
     fallback: Retained<NSTextField>,
@@ -300,6 +323,12 @@ impl Sample {
         let image = NSImageView::new(mtm);
         image.setAccessibilityLabel(Some(&NSString::from_str("Example dictation preview")));
         scene.addSubview(&image);
+        let meter = ExampleMeter::alloc(mtm).set_ivars(RefCell::new(ThemeSwatch::new()));
+        let meter: Retained<ExampleMeter> =
+            unsafe { msg_send![super(meter), initWithFrame: NSRect::default()] };
+        meter.setAccessibilityElement(false);
+        meter.setWantsLayer(true);
+        scene.addSubview(&meter);
         let fallback = text(
             &scene,
             "Preview unavailable",
@@ -310,14 +339,21 @@ impl Sample {
         fallback.setAlignment(NSTextAlignment::Center);
         fallback.setHidden(true);
         Self {
+            meter,
             image,
             last: Cell::new(None),
             fallback,
             height,
         }
     }
-    fn update(&self, appearance: Appearance, show: bool, image: Option<&NSImage>) {
-        let Some(image) = image else {
+    fn update(
+        &self,
+        appearance: Appearance,
+        show: bool,
+        sample: Option<&(Retained<NSImage>, NSRect)>,
+    ) {
+        self.meter.setHidden(sample.is_none());
+        let Some((image, bounds)) = sample else {
             self.image.setImage(None);
             self.fallback.setHidden(false);
             self.last.set(None);
@@ -333,6 +369,12 @@ impl Sample {
             size.height,
         ));
         self.image.setImage(Some(image));
+        let mut lane = *bounds;
+        lane.origin.x += self.image.frame().origin.x;
+        lane.origin.y += y;
+        self.meter.setFrame(lane);
+        self.meter.ivars().borrow_mut().update(appearance, false);
+        self.meter.setNeedsDisplay(true);
         self.last.set(Some((appearance, show)));
     }
 }
@@ -473,6 +515,7 @@ fn shortcuts(view: &NSView) -> Retained<NSTextField> {
 
 pub(super) struct SettingsViews {
     samples: [Sample; 2],
+    preview_link: DisplayLink,
     example: RefCell<OverlayController>,
     customize: Retained<NSButton>,
     current_theme: Retained<NSTextField>,
@@ -578,7 +621,8 @@ impl SettingsViews {
             Edge::ALL.map(Edge::label),
         );
         edge.setFrame(frame(WIDTH - GUTTER - 216., 639., 216., 30.));
-        let choices = Picker::new(view, target);
+        let choices = Picker::new(view, target, &samples[1].meter);
+        let preview_link = choices.display_link();
         assert!(target.ivars().picker.set(choices).is_ok());
 
         let view = &panes[Pane::TextAndPaste as usize].0;
@@ -734,6 +778,7 @@ impl SettingsViews {
             Font::Body,
         );
         Self {
+            preview_link,
             samples,
             example: RefCell::new(OverlayController::new_offscreen(mtm)),
             customize,
@@ -760,6 +805,11 @@ impl SettingsViews {
         }
     }
 
+    pub(super) fn set_preview_active(&self, active: bool) {
+        self.preview_link
+            .set_paused(!active || crate::ui::should_reduce_motion());
+    }
+
     pub(super) fn render_preview(
         &self,
         appearance: Appearance,
@@ -767,10 +817,10 @@ impl SettingsViews {
         target: &PreferencesTarget,
     ) {
         if self.samples[0].last.get() != Some((appearance, show)) {
-            // One inert native render feeds both panes, even with the window hidden.
+            // Render the fixed words, timer and controls only when the look changes.
             let sample = self.example.borrow_mut().example(appearance, show).ok();
             for scene in &self.samples {
-                scene.update(appearance, show, sample.as_deref());
+                scene.update(appearance, show, sample.as_ref());
             }
             self.current_theme
                 .setStringValue(&NSString::from_str(&format!(
@@ -926,8 +976,15 @@ impl SettingsViews {
         );
         for scene in &self.samples {
             let bounds = scene.image.frame();
+            let lane = scene.meter.frame();
             anyhow::ensure!(
                 scene.last.get() == Some((preview, show))
+                    && !scene.meter.isHidden()
+                    && !lane.is_empty()
+                    && lane.min().x >= bounds.min().x
+                    && lane.max().x <= bounds.max().x
+                    && lane.min().y >= bounds.min().y
+                    && lane.max().y <= bounds.max().y
                     && !bounds.is_empty()
                     && bounds.min().x >= 0.
                     && bounds.min().y >= 0.

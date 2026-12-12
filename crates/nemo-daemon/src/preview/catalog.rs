@@ -224,6 +224,16 @@ waveforms! {
     Facets, "Angular peaks meet along a sharp, faceted edge.";
     Cascade, "Three staggered ridges fade behind the front trace.";
     Brush, "A fluid brushstroke bends and thickens with each syllable.";
+    Veil, "Overlapping translucent waves follow the rise and fall of speech.";
+    Braid, "Two thick strands weave around a fine center line.";
+    Canyon, "Facing ridges open a winding gap as your voice grows.";
+    Swell, "A smooth, mirrored wave rolls outward from the center.";
+    Delta, "A staircase traces the strongest peak of each short interval.";
+    Prism, "Two-tone diamonds stretch with the peaks of your voice.";
+    Harp, "Fine vertical strings follow a bending voice contour.";
+    Radar, "Paired bars fan out from the center above and below a narrow gap.";
+    Rails, "Short horizontal strokes follow the upper and lower contours.";
+    Bloom, "Tapered petals spread out on either side of the newest sound.";
 }
 
 impl Palette {

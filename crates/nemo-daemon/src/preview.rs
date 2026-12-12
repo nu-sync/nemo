@@ -234,11 +234,11 @@ mod tests {
                 }
             }
         }
-        assert_eq!(n, 2 * 30 * 10 * 20);
+        assert_eq!(n, 2 * 30 * 10 * 30);
     }
 
     #[test]
-    fn each_preset_is_distinct_and_the_whole_catalog_has_an_example() {
+    fn each_preset_is_distinct_and_the_model_covers_custom_waveforms() {
         let presets: Vec<_> = Palette::ALL.iter().map(|p| p.preset(Edge::Top)).collect();
         let model = include_str!("../../../verification/preview/Preview.tla");
         assert_eq!(model.matches("<<\"").count(), presets.len());
@@ -260,7 +260,10 @@ mod tests {
             assert!(presets.iter().any(|p| p.shape == shape));
         }
         for &wave in Waveform::ALL {
-            assert!(presets.iter().any(|p| p.waveform == wave));
+            assert!(
+                model.contains(&format!(r#""{}""#, wave.label())),
+                "Missing {wave:?}"
+            );
         }
     }
 

@@ -224,41 +224,42 @@ impl CanvasState {
                 ))
                 .fill();
             }
-        } else {
+        } else if !self.separate_meter {
             self.draw_waveform(self.meter_bounds(width));
         }
     }
 }
 
-/// Settings shares the real paths and a stationary, synthetic voice sample.
+/// Settings shares the real paths and a simulated voice sample.
 /// No window, display link or input device is created for any picker tile.
 pub(crate) struct ThemeSwatch {
     state: CanvasState,
     typography: bool,
+    speech: SampleSpeech,
 }
 
 impl ThemeSwatch {
     pub(crate) fn new() -> Self {
         let mut state = CanvasState::new(true);
         state.footer_mode = FooterVisualMode::RecordingLive;
-        let mut voice = VoiceFrame {
-            count: 1,
-            ..Default::default()
-        };
-        for i in 0..180 {
-            let t = i as f32 * 0.005;
-            let rms = 0.003 + 0.086 * (t * 13.).sin().powi(4) * (t * 4. - 0.6).cos().abs();
-            voice.bins[0] = VoiceBin {
-                rms,
-                high: rms * (1.8 + 0.5 * (t * 73.).sin()),
-                low: rms * (1.8 + 0.6 * (t * 61.).cos()),
-            };
-            state.meter.advance(0.005, &voice);
+        let mut speech = SampleSpeech::default();
+        // Prime a full history, including for static tiles and Reduce Motion.
+        for _ in 0..9 {
+            speech.advance(0.1, &mut state.meter);
         }
         Self {
             state,
             typography: false,
+            speech,
         }
+    }
+
+    pub(crate) fn advance(&mut self, dt: f64) {
+        self.speech.advance(dt, &mut self.state.meter);
+    }
+
+    pub(crate) fn draw_meter(&self, bounds: NSRect) {
+        self.state.draw_waveform(bounds);
     }
 
     pub(crate) fn update(&mut self, look: Appearance, typography: bool) -> bool {
@@ -298,5 +299,90 @@ impl ThemeSwatch {
             upright.concat();
         }
         state.draw_waveform(rect(8., 0., w - 16., h));
+    }
+}
+
+/// Syllables with varied stress, consonants and a short pause. The cursor
+/// measures 5 ms bins, so style edits and frame rate never set speech speed.
+#[derive(Default)]
+struct SampleSpeech {
+    cursor: usize,
+    remainder: f64,
+}
+
+impl SampleSpeech {
+    fn next(&mut self) -> VoiceBin {
+        // (center, half-width, strength) in a repeating 2.4 second phrase.
+        const BEATS: [(f32, f32, f32); 10] = [
+            (21., 18., 0.58),
+            (55., 21., 1.),
+            (86., 13., 0.38),
+            (124., 22., 0.72),
+            (166., 19., 0.94),
+            (219., 17., 0.49),
+            (258., 28., 0.88),
+            (305., 20., 0.63),
+            (338., 12., 0.44),
+            (384., 29., 1.),
+        ];
+        let t = self.cursor as f32;
+        self.cursor = (self.cursor + 1) % 480;
+        let mut envelope = 0_f32;
+        for (center, spread, strength) in BEATS {
+            let x = (t - center) / spread;
+            envelope += strength * (1. - x * x).max(0.).powi(3);
+        }
+        let rms = 0.0004 + envelope * (0.085 + 0.012 * (t * 0.57).sin() + 0.007 * (t * 1.73).cos());
+        VoiceBin {
+            rms,
+            high: rms * (1.8 + 0.5 * (t * 0.37).sin()),
+            low: rms * (1.8 + 0.6 * (t * 0.31).cos()),
+        }
+    }
+
+    fn advance(&mut self, dt: f64, meter: &mut meter::Meter) {
+        // Resume after an occlusion without replaying a backlog.
+        let dt = dt.clamp(0., 0.1);
+        self.remainder += dt * 200.;
+        let count = (self.remainder + 1e-9).floor() as usize;
+        self.remainder -= count as f64;
+        let mut frame = VoiceFrame {
+            count,
+            ..VoiceFrame::default()
+        };
+        for bin in &mut frame.bins[..count] {
+            *bin = self.next();
+        }
+        meter.advance(dt, &frame);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picker_voice_tracks_elapsed_time_and_limits_catch_up() {
+        let run = |fps| {
+            let mut speech = SampleSpeech::default();
+            let mut meter = meter::Meter::default();
+            let mut levels = Vec::new();
+            for frame in 1..=fps * 2 {
+                speech.advance(1. / f64::from(fps), &mut meter);
+                if frame % (fps / 60) == 0 {
+                    levels.push(meter.at(0.));
+                }
+            }
+            assert_eq!(speech.cursor, 400);
+            speech.advance(60., &mut meter);
+            assert_eq!(speech.cursor, 420, "replayed hidden time");
+            levels
+        };
+        let levels = run(60);
+        assert!(levels.iter().copied().fold(0., f64::max) > 0.6);
+        assert!(levels.iter().any(|&v| v < 0.1));
+        for (a, b) in levels.into_iter().zip(run(120)) {
+            assert!((a - b).abs() < 0.035, "{a} vs {b}");
+        }
     }
 }

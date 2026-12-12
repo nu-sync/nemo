@@ -17,6 +17,29 @@ fn traces(meter: &meter::Meter, wave: Waveform) -> (Trace, Trace) {
         let taper = ((t.min(1. - t) * 7.).min(1.) * PI * 0.5).sin();
         let age = (1. - t) * 0.72;
         let (a, b) = match wave {
+            Waveform::Veil => (
+                meter.trace(age, 0.075),
+                meter.trace(age + 0.083, 0.068) * 0.8,
+            ),
+            Waveform::Braid => {
+                let center = meter.trace(age, 0.065) * 0.42;
+                let twist = meter.trace(age, 0.023) * 0.65;
+                (center + twist, center - twist)
+            }
+            Waveform::Canyon => {
+                let center = meter.trace(age, 0.045) * 0.32;
+                let gap = 0.55 * meter.at(age);
+                (center + gap, center - gap)
+            }
+            Waveform::Swell => {
+                let v = meter.trace((t - 0.5).abs() * 1.2, 0.07);
+                (v, -v * 0.55)
+            }
+            Waveform::Delta => {
+                let age = (age / 0.045).floor() * 0.045;
+                let (hi, lo) = meter.peaks(age);
+                (hi.max(lo) * 1.4, 0.)
+            }
             Waveform::Echo => (
                 meter.trace(age, 0.030),
                 meter.trace(age + 0.026, 0.048) * 0.72,
@@ -69,7 +92,7 @@ fn traces(meter: &meter::Meter, wave: Waveform) -> (Trace, Trace) {
     }
     // Screen-space filtering softens peaks without slowing temporal attacks.
     let smoothing = match wave {
-        Waveform::Scope | Waveform::Facets => 0,
+        Waveform::Scope | Waveform::Facets | Waveform::Delta => 0,
         Waveform::Silk | Waveform::Fold => 2,
         Waveform::Echo | Waveform::Ridge => 4,
         _ => 9,
@@ -87,6 +110,24 @@ fn traces(meter: &meter::Meter, wave: Waveform) -> (Trace, Trace) {
     (front, back)
 }
 
+fn columns(wave: Waveform) -> Option<(f64, f64)> {
+    match wave {
+        Waveform::Prism => Some((10., 1.)),
+        Waveform::Harp => Some((3.4, 1.3)),
+        Waveform::Radar => Some((6., 2.7)),
+        Waveform::Rails => Some((7.5, 2.3)),
+        Waveform::Bloom => Some((14., 1.)),
+        Waveform::Bars => Some((8.5, 3.8)),
+        Waveform::Flare => Some((6.2, 3.8)),
+        Waveform::Fine => Some((4.2, 1.8)),
+        Waveform::Levels => Some((6.2, 2.8)),
+        Waveform::Steps => Some((6.4, 4.2)),
+        Waveform::Peaks => Some((3.2, 1.8)),
+        Waveform::Fins => Some((8.3, 3.2)),
+        _ => None,
+    }
+}
+
 impl CanvasState {
     pub(super) fn draw_waveform(&self, bounds: NSRect) {
         let mid = bounds.origin.y + bounds.size.height * 0.5;
@@ -98,17 +139,7 @@ impl CanvasState {
         let wave = self.appearance.waveform;
         // Pitch and stroke weight in points. One path per color, independent
         // of the number of columns and of the display refresh rate.
-        let columns = match wave {
-            Waveform::Bars => Some((8.5, 3.8)),
-            Waveform::Flare => Some((6.2, 3.8)),
-            Waveform::Fine => Some((4.2, 1.8)),
-            Waveform::Levels => Some((6.2, 2.8)),
-            Waveform::Steps => Some((6.4, 4.2)),
-            Waveform::Peaks => Some((3.2, 1.8)),
-            Waveform::Fins => Some((8.3, 3.2)),
-            _ => None,
-        };
-        if let Some((pitch, weight)) = columns {
+        if let Some((pitch, weight)) = columns(wave) {
             self.draw_columns(left, width, mid, pitch, weight);
         } else {
             self.draw_traces(left, width, mid);
@@ -126,7 +157,10 @@ impl CanvasState {
         };
         for i in 0..=steps {
             let t = i as f64 / steps as f64;
-            let age = if waveform == Waveform::Flare {
+            let age = if matches!(
+                waveform,
+                Waveform::Flare | Waveform::Radar | Waveform::Bloom
+            ) {
                 (t - 0.5).abs() * 1.1
             } else {
                 (1. - t) * 0.78
@@ -137,6 +171,58 @@ impl CanvasState {
             let taper = 0.53 + 0.47 * (PI * t).sin();
             let h = 0.9 + 10.6 * level * taper;
             match waveform {
+                Waveform::Prism => {
+                    let (hi, lo) = self.meter.peaks(age);
+                    for (path, peak, sign) in [(&main, hi, 1.), (&accent, lo, -1.)] {
+                        path.moveToPoint(NSPoint::new(x - 3.5, mid));
+                        path.lineToPoint(at(sign * (1.1 + 12. * peak * taper)));
+                        path.lineToPoint(NSPoint::new(x + 3.5, mid));
+                        path.closePath();
+                    }
+                }
+                Waveform::Bloom => {
+                    // Pairs of curved leaves share a spine. The previous
+                    // syllable opens the lower half slightly later.
+                    if i == steps {
+                        continue;
+                    }
+                    let dx = width / steps as f64;
+                    let tip = NSPoint::new(x + dx, mid);
+                    let lower = 1. + 12. * taper * self.meter.at(age + 0.045);
+                    for (path, y) in [(&main, mid + h * 1.3), (&accent, mid - lower)] {
+                        path.moveToPoint(at(0.));
+                        let bend = if t < 0.5 { 0.12 } else { 0.88 };
+                        path.curveToPoint_controlPoint1_controlPoint2(
+                            tip,
+                            NSPoint::new(x + dx * bend, y),
+                            NSPoint::new(x + dx * 0.5, y),
+                        );
+                        path.closePath();
+                    }
+                }
+                Waveform::Harp => {
+                    let y = 6. * self.meter.trace(age, 0.05);
+                    let span = 0.8 + 6. * level;
+                    segment(&main, at(y), at(y + span));
+                    segment(&accent, at(y - span), at(y));
+                }
+                Waveform::Radar => {
+                    segment(&main, at(1.7), at(1.7 + h));
+                    segment(
+                        &accent,
+                        at(-1.7),
+                        at(-1.7 - 11. * taper * self.meter.at(age + 0.05)),
+                    );
+                }
+                Waveform::Rails => {
+                    for (path, y) in [(&main, h), (&accent, -h)] {
+                        segment(
+                            path,
+                            NSPoint::new(x - 2., mid + y),
+                            NSPoint::new(x + 2., mid + y),
+                        );
+                    }
+                }
                 Waveform::Steps => {
                     let extent = 1.3 + 12. * level;
                     for step in -3i32..=3 {
@@ -183,7 +269,19 @@ impl CanvasState {
             if path.isEmpty() {
                 continue;
             }
-            if matches!(waveform, Waveform::Bars | Waveform::Flare | Waveform::Fine) {
+            if matches!(waveform, Waveform::Prism | Waveform::Bloom) {
+                color.setFill();
+                path.fill();
+                continue;
+            }
+            if matches!(
+                waveform,
+                Waveform::Bars
+                    | Waveform::Flare
+                    | Waveform::Fine
+                    | Waveform::Radar
+                    | Waveform::Rails
+            ) {
                 path.setLineCapStyle(NSLineCapStyle::Round);
             }
             color.setStroke();
@@ -199,7 +297,7 @@ impl CanvasState {
         let path = NSBezierPath::bezierPath();
         path.setLineCapStyle(NSLineCapStyle::Round);
         path.setLineJoinStyle(NSLineJoinStyle::Round);
-        let baseline = if wave == Waveform::Ridge {
+        let baseline = if matches!(wave, Waveform::Ridge | Waveform::Delta) {
             mid - 7.
         } else {
             mid
@@ -232,6 +330,34 @@ impl CanvasState {
         };
         let axis = [0.; N];
         match wave {
+            Waveform::Veil => {
+                for (values, ink) in [(&back, &style.echo), (&front, &style.wave)] {
+                    fill(values, &axis, &ink.colorWithAlphaComponent(0.32));
+                    line(values, ink, 1.4);
+                }
+            }
+            Waveform::Braid => {
+                let center = std::array::from_fn(|i| (front[i] + back[i]) * 0.5);
+                line(&center, &style.ink, 0.8);
+                line(&back, &style.echo, 2.6);
+                line(&front, &style.wave, 2.6);
+            }
+            Waveform::Canyon => {
+                let rim = std::array::from_fn(|i| (PI * i as f64 / (N - 1) as f64).sin());
+                fill(&rim, &front, &style.tint);
+                fill(&back, &rim.map(|v| -v), &style.tint);
+                line(&front, &style.wave, 1.5);
+                line(&back, &style.echo, 1.5);
+            }
+            Waveform::Swell => {
+                fill(&front, &back, &style.tint);
+                line(&back, &style.echo, 1.);
+                line(&front, &style.wave, 2.4);
+            }
+            Waveform::Delta => {
+                fill(&front, &axis, &style.tint);
+                line(&front, &style.wave, 1.9);
+            }
             Waveform::Echo => {
                 line(&back, &style.echo, 1.3);
                 line(&front, &style.wave, 1.95);
@@ -329,15 +455,8 @@ mod tests {
             meter.advance(0.01, &quiet);
         }
         for &wave in Waveform::ALL {
-            match wave {
-                Waveform::Bars
-                | Waveform::Flare
-                | Waveform::Fine
-                | Waveform::Levels
-                | Waveform::Steps
-                | Waveform::Peaks
-                | Waveform::Fins => continue,
-                _ => {}
+            if columns(wave).is_some() {
+                continue;
             }
             let baseline = traces(&meter::Meter::default(), wave);
             let (front, back) = traces(&meter, wave);
@@ -351,7 +470,20 @@ mod tests {
         for _ in 0..300 {
             meter.advance(0.01, &quiet);
         }
-        let (front, back) = traces(&meter, Waveform::Flow);
-        assert!(front.iter().chain(&back).all(|y| y.abs() < 0.001));
+        for &wave in Waveform::ALL {
+            if columns(wave).is_some() {
+                continue;
+            }
+            let (front, back) = traces(&meter, wave);
+            let (a, b) = traces(&meter::Meter::default(), wave);
+            assert!(
+                front
+                    .iter()
+                    .chain(&back)
+                    .zip(a.iter().chain(&b))
+                    .all(|(v, base)| (v - base).abs() < 0.001),
+                "{wave:?} did not settle"
+            );
+        }
     }
 }

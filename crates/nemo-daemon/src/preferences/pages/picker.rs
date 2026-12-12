@@ -1,6 +1,8 @@
 //! The section is local UI state. Only a tile click changes saved settings.
 //! Reuse one set of buttons, with the current look applied to every thumbnail.
 use super::*;
+use objc2::Message;
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Section {
@@ -40,17 +42,28 @@ impl Section {
     }
 }
 
+struct Artwork {
+    still: RefCell<ThemeSwatch>,
+    live: RefCell<Option<Retained<ExampleMeter>>>,
+}
+
 define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = RefCell<ThemeSwatch>]
+    #[ivars = Artwork]
     struct ThemeArtwork;
 
     unsafe impl NSObjectProtocol for ThemeArtwork {}
     impl ThemeArtwork {
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
-            self.ivars().borrow().draw(self.bounds().size);
+            let size = self.bounds().size;
+            let art = self.ivars();
+            if let Some(meter) = art.live.borrow().as_ref() {
+                meter.ivars().borrow().draw(size);
+            } else {
+                art.still.borrow().draw(size);
+            }
         }
     }
 );
@@ -74,10 +87,14 @@ impl Tile {
         let outline = panel(&group, NSRect::default(), 13., &NSColor::clearColor());
         outline.setBorderWidth(2.);
         outline.setBorderColor(&NSColor::controlAccentColor());
-        let art = ThemeArtwork::alloc(mtm).set_ivars(RefCell::new(ThemeSwatch::new()));
+        let art = ThemeArtwork::alloc(mtm).set_ivars(Artwork {
+            still: RefCell::new(ThemeSwatch::new()),
+            live: RefCell::new(None),
+        });
         // SAFETY: Init runs on the main thread, with the drawing state installed.
         let artwork: Retained<ThemeArtwork> =
             unsafe { msg_send![super(art), initWithFrame: NSRect::default()] };
+        artwork.setWantsLayer(true);
         artwork.setAccessibilityElement(false);
         group.addSubview(&artwork);
         let label = text(&group, "", NSRect::default(), 12., Font::Medium);
@@ -109,9 +126,8 @@ impl Tile {
 
     fn configure(&self, section: Section, i: usize, look: Appearance) {
         let (columns, pitch, art_height) = match section {
-            Section::Presets | Section::Color => (6, 62., 34.),
+            Section::Presets | Section::Color | Section::Waveform => (6, 62., 34.),
             Section::Shape => (5, 143., 78.),
-            Section::Waveform => (5, 77., 43.),
         };
         let step = (CONTENT + 6.) / columns as f64;
         let x = GUTTER + (i % columns) as f64 * step;
@@ -175,7 +191,13 @@ impl Tile {
     }
 
     fn update(&self, look: Appearance, selected: bool, typography: bool) {
-        if self.artwork.ivars().borrow_mut().update(look, typography) {
+        if self
+            .artwork
+            .ivars()
+            .still
+            .borrow_mut()
+            .update(look, typography)
+        {
             if typography {
                 let bounds = self.artwork.bounds();
                 let y = look.edge.y(bounds.size.height, 38., 34.);
@@ -183,6 +205,7 @@ impl Tile {
                     .setFrame(frame(0., y, bounds.size.width, 34.));
                 self.artwork
                     .ivars()
+                    .still
                     .borrow()
                     .style_type_sample(&self.type_sample);
             }
@@ -207,10 +230,12 @@ pub(crate) struct Picker {
     section: Cell<Section>,
     last: Cell<Option<Appearance>>,
     tiles: [Tile; Palette::ALL.len()],
+    animated: Rc<RefCell<Option<Retained<ThemeArtwork>>>>,
+    meter: Retained<ExampleMeter>,
 }
 
 impl Picker {
-    pub(crate) fn new(view: &NSView, target: &PreferencesTarget) -> Self {
+    pub(super) fn new(view: &NSView, target: &PreferencesTarget, meter: &ExampleMeter) -> Self {
         let labels = Section::ALL.map(|s| NSString::from_str(s.label()));
         let tabs = unsafe {
             NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
@@ -245,8 +270,26 @@ impl Picker {
             description,
             section: Cell::new(Section::Presets),
             last: Cell::new(None),
+            animated: Rc::default(),
+            meter: meter.retain(),
             tiles: std::array::from_fn(|i| Tile::new(view, target, i)),
         }
+    }
+
+    // Only the selected waveform moves with the large example. Keep the
+    // remaining tiles still so the grid stays easy to scan.
+    pub(super) fn display_link(&self) -> DisplayLink {
+        let meter = self.meter.clone();
+        let animated = self.animated.clone();
+        let last = Cell::new(None);
+        DisplayLink::new(&self.meter, 120, move |target| {
+            if let Some(previous) = last.replace(Some(target)) {
+                meter.advance(target - previous);
+                if let Some(tile) = animated.borrow().as_ref() {
+                    tile.setNeedsDisplay(true);
+                }
+            }
+        })
     }
 
     pub(crate) fn show(&self, index: usize) {
@@ -286,6 +329,10 @@ impl Picker {
         };
         self.description
             .setStringValue(&NSString::from_str(description));
+        if let Some(old) = self.animated.borrow_mut().take() {
+            old.ivars().live.take();
+            old.setNeedsDisplay(true);
+        }
         for (i, tile) in self.tiles.iter().enumerate() {
             let Some(edit) = self.choice(i) else {
                 tile.group.setHidden(true);
@@ -297,6 +344,11 @@ impl Picker {
                 tile.configure(section, i, candidate);
             }
             tile.update(candidate, candidate == look, section == Section::Shape);
+            if section == Section::Waveform && candidate == look {
+                tile.artwork.ivars().live.replace(Some(self.meter.clone()));
+                self.animated.replace(Some(tile.artwork.clone()));
+                tile.artwork.setNeedsDisplay(true);
+            }
         }
     }
 
@@ -308,6 +360,11 @@ impl Picker {
                 continue;
             };
             let selected = edit.apply(look) == look;
+            anyhow::ensure!(
+                tile.artwork.ivars().live.borrow().is_some()
+                    == (selected && self.section.get() == Section::Waveform),
+                "Incorrect active waveform tile for {edit:?}"
+            );
             let rect = tile.group.frame();
             anyhow::ensure!(
                 !tile.group.isHidden()
