@@ -245,25 +245,27 @@ impl CoreAudioCapture {
             let started = Instant::now();
             let resolved = Inputs::capture_device(selected, refresh);
             discovery_ms += started.elapsed().as_secs_f64() * 1000.0;
-            let (mic, device, cached) = resolved?;
+            let input = resolved?;
             let started = Instant::now();
             // Avoid CPAL's output-only loopback fallback. Read the current
             // format so opening the mic cannot restore an obsolete sample rate.
-            let supported = if device.supports_input() {
-                device.default_input_config().context(
+            let supported = if !input.device.supports_input() {
+                Err(anyhow::anyhow!("Selected audio device has no input stream"))
+            } else if let Some(config) = input.current_input_format() {
+                Ok(config)
+            } else {
+                input.device.default_input_config().context(
                     "Cannot open microphone. Check System Settings -> Privacy & Security -> Microphone",
                 )
-            } else {
-                Err(anyhow::anyhow!("Selected audio device has no input stream"))
             };
             config_ms += started.elapsed().as_secs_f64() * 1000.0;
-            Ok((mic, device, supported?, cached, refresh))
+            Ok((input, supported?, refresh))
         };
-        let (mic, device, supported, cached, refreshed) =
-            prepare_input(&active, &canceled, prepare)?;
+        let (input, supported, refreshed) = prepare_input(&active, &canceled, prepare)?;
+        let device = input.device;
         let sample_rate = supported.sample_rate();
         let channels = usize::from(supported.channels()).max(1);
-        let config: cpal::StreamConfig = supported.clone().into();
+        let config = supported.config();
 
         let build_started = Instant::now();
         let stream = match (supported.sample_format(), channels) {
@@ -315,10 +317,10 @@ impl CoreAudioCapture {
             config_ms,
             build_ms: play_started.duration_since(build_started).as_secs_f64() * 1000.0,
             play_ms: play_started.elapsed().as_secs_f64() * 1000.0,
-            cached,
+            cached: input.cached,
             refreshed,
         };
-        Ok((mic, sample_rate, stream, timings))
+        Ok((input.microphone, sample_rate, stream, timings))
     }
 }
 

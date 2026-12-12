@@ -3,15 +3,18 @@
 Pass the usual frontier_budget.py arguments, e.g. screen -- COMMAND ...
 Pass --pause-live (or --preempt-live to cancel an in-flight dictation with a warning cue)
 to acquire a crash-safe PID+TTL pause lease on the live daemon and release it on exit.
+Use --require-stopped for a closed app. Opening it invalidates the visit.
 Exit 75 means discard this visit. Polling limits contention but cannot prevent it.
 Use a foreground workload whose helpers follow the supervisor's cleanup rules.
 """
 import argparse
+import fcntl
 import json
 import os
 from pathlib import Path
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -94,13 +97,41 @@ def idle_marker(path):
         raise YieldVisit("live status unavailable") from exc
 
 
-def run(path, args, interrupted, *, pause_live=False, preempt_live=False):
+def stopped_marker(path):
+    """Passively check a previously initialized daemon on macOS."""
+    if sys.platform != "darwin":
+        raise YieldVisit("stopped-daemon checks require macOS")
+    try:
+        directory = path.parent.stat()
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise YieldVisit("live socket present")
+        # ControlServer holds an exclusive flock even before binding. Darwin's
+        # F_GETLK can see it. Taking a shared lock could block a concurrent
+        # launch, which uses LOCK_NB. Layout from <sys/fcntl.h>, struct flock.
+        query = struct.Struct("qqihh")
+        with path.with_name("daemon.lock").open("rb") as lock:
+            probe = query.pack(0, 0, 0, fcntl.F_RDLCK, os.SEEK_SET)
+            result = fcntl.fcntl(lock, fcntl.F_GETLK, probe)
+            if query.unpack(result)[3] != fcntl.F_UNLCK:
+                raise YieldVisit("live daemon holds its lock")
+        # Also catch a start + stop between polls, even if the socket is gone.
+        return directory.st_ino, directory.st_mtime_ns
+    except OSError as exc:
+        raise YieldVisit("cannot confirm live app is stopped") from exc
+
+
+def run(path, args, interrupted, *, pause_live=False, preempt_live=False, require_stopped=False):
+    marker = stopped_marker if require_stopped else idle_marker
     lease_held = False
     if pause_live or preempt_live:
         acquire_pause_lease(path, args, preempt=preempt_live)
         lease_held = True
     try:
-        initial = idle_marker(path)
+        initial = marker(path)
         if interrupted():
             return 130
         # Let the normal supervisor own deadlines, signals and descendant cleanup.
@@ -113,7 +144,7 @@ def run(path, args, interrupted, *, pause_live=False, preempt_live=False):
                         code = job.wait(timeout=0.25)
                     except subprocess.TimeoutExpired:
                         code = None
-                    if idle_marker(path) != initial:
+                    if marker(path) != initial:
                         raise YieldVisit("live app changed during visit")
                     if code is not None:
                         return code
@@ -129,6 +160,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live-data-dir", type=Path, default=LIVE_DATA)
     parser.add_argument(
+        "--require-stopped",
+        action="store_true",
+        help="Only run while the installed daemon remains closed on macOS",
+    )
+    parser.add_argument(
         "--pause-live",
         action="store_true",
         help="Acquire a crash-safe pause lease on the live Nemo daemon during this visit",
@@ -140,6 +176,8 @@ def main():
     )
     parser.add_argument("budget", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if args.require_stopped and (args.preempt_live or args.pause_live):
+        parser.error("--require-stopped cannot pause a running daemon")
     if not args.budget:
         parser.error("supply screen or checkpoint followed by budget arguments")
     interrupted = False
@@ -157,6 +195,7 @@ def main():
             lambda: interrupted,
             pause_live=args.pause_live,
             preempt_live=args.preempt_live,
+            require_stopped=args.require_stopped,
         )
     except YieldVisit as exc:
         print(json.dumps({"outcome": "inconclusive", "reason": str(exc), "exit_code": 75}),

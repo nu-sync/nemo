@@ -59,6 +59,41 @@ uv run --no-project scripts/telemetry-report.py --comparison --by build \\
   timing remain unmeasured. The UI and telemetry distinguish stream opening,
   observation of accepted input and the sound worker's call to the player.
 
+### Input configuration at Start
+
+CPAL 0.17.3 creates a temporary AudioUnit to query buffer limits when reading
+the default input format. Nemo requests the system default buffer size, so it
+can skip that query. After checking the device UID and input capability, the
+capture worker reads the same CoreAudio input property that CPAL uses. It
+accepts native packed F32 and I16 with consistent frame and packet sizes.
+Failed reads and unfamiliar layouts use CPAL's original lookup. Recheck
+this equivalence when upgrading CPAL.
+
+The release build reduced **discovery and configuration** from 24.73 to
+12.43 ms at p50, 27.80 to 14.40 ms at p95 and 28.53 to 15.90 ms at p99.
+The test used the preparation code from `fd0803e` and the new version in
+alternating order during paced speech replay. Each scenario ran 100 pairs
+on the same 48 kHz mono F32 input. The scenarios covered a fresh default
+lookup, a cached default, a matching explicit selection and an unavailable
+selection that needed a refresh. All 400 pairs selected the same device and
+stream settings, with the new path faster in every pair. Median paired
+savings were 12.25 ms (95% bootstrap interval 12.18–12.30).
+
+A separate test isolated the **input capability check and format lookup**
+after discovery. Both paths returned identical stream settings in all 160
+pairs. The order alternated between pairs. Timings are in milliseconds.
+
+| Configuration | Pairs | CPAL p50 / p95 / p99 | Direct lookup p50 / p95 / p99 | Faster pairs |
+| --- | ---: | --- | --- | ---: |
+| Repeated in one process | 120 | 26.90 / 34.02 / 62.91 | 13.51 / 16.54 / 23.71 | 119 |
+| First in a new process | 40 | 66.03 / 82.02 / 187.74 | 50.81 / 63.31 / 74.50 | 39 |
+
+The median paired saving was 13.27 ms (95% bootstrap interval 12.93–13.48)
+for repeated calls and 14.85 ms (14.13–16.20) for first calls. Percentiles
+use nearest rank, so p99 for 40 pairs is the maximum. Both tests ran in a
+sandbox that denied microphone and network access. Neither opened a stream.
+Measuring Start to first input and cue onset requires a live check.
+
 ### CPU scheduling only
 
 The [microbenchmark](../scripts/benchmark-preview-schedule.py) simulates a 12 s
@@ -177,6 +212,77 @@ In the spacing comparison, uncovered audio increased by 1,706 samples
 (106.6 ms each). One finish took 2.4 ms longer and the other 13.1 ms less.
 The default remains eight layers and 200 ms. A stronger test needs more
 long clips with previews actually running as Stop arrives.
+
+## Next latency experiments
+
+Prioritize the slowest Stops during ordinary desktop use. Keep other apps
+running and include slow observations. In a separate historical sample of
+81 live 5–15 s pastes, 48 took over 50 ms from Stop to dispatch. The engine
+alone exceeded 50 ms in 46 of those. Median delivery took 1.79 ms.
+
+### 1. Bound preview work still running at Stop
+
+Paced LibriSpeech replay used the unchanged engine, visible drafts, 512-frame
+callbacks and 2 ms jitter. The last-word panel trimmed the same recordings
+to end 0–50 ms after the last sample with absolute PCM16 amplitude ≥260.
+Twelve fell below 5 s and were excluded before replay. These timings end at
+formatted text, before delivery. The [Start change](#input-configuration-at-start)
+is outside this path.
+
+| Ending | Clips | Needed final scoring | p50 / p95 / p99 (ms) | Over 50 ms | Correct final word |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original pauses | 150 | 44 | 0.68 / 33.59 / 36.66 | 0 | 147/150 |
+| Last word | 138 | 134 | 21.72 / 35.09 / 57.94 | 2 | 135/138 |
+
+On the matched 138 clips, trimming changed one word inside a transcript.
+Reference errors rose from 64 to 65 in 3,362 words. Final-word outcomes
+were identical. The two slowest Stops both produced correct text.
+
+- One spent 29.97 ms waiting and 27.58 ms encoding and verifying.
+- The other waited 5.05 ms and spent 60.37 ms encoding and verifying.
+
+Subtracting each request's `pending_ms` from `stop_to_text_ms` and recomputing
+nearest ranks gives a hypothetical p99 of 48.48 ms and maximum of 60.72 ms.
+This assumes all other work stays constant. With 138 clips, p99 is the
+second slowest observation.
+
+Trace preview submission and GPU completion across Stop. Separate queued
+work that can be canceled from work already submitted to Metal. Test
+limiting outstanding preview work based on its recent execution time.
+Compare against the current scheduler on the same audio, including cases
+with an active preview at Stop. Check draft freshness and preserve the
+complete final audio, including partial frames.
+
+### 2. Reduce encoder time per pass
+
+An isolated 10 s, 125-frame encoder pass took 13.71 ms with cold weights.
+The [M5 Max hardware estimates](../.agents/skills/optimize-metal-kernels/references/cohere-roofline-and-kernels.md)
+give 3.70 ms to stream 1.966 GB at 531 GB/s and 4.10 ms for 492 billion
+operations at an estimated 120 TOPS. With perfect overlap, the larger time
+sets the ideal minimum. It rises to 5.26 ms if all 829 MB of estimated
+intermediate traffic reaches DRAM. Cache behavior and actual compute
+throughput remain uncertain.
+
+Profile feed-forward projections first. Separate 48-layer probes took
+4.60 ms for gate and up projections, 2.91 ms for down projections and
+0.87 ms for flash attention. Check memory traffic and register pressure
+before changing tiling or fusion. Verify numerical parity and repeat paced
+replay with tracing off. An earlier kernel saved 0.79 ms in isolation but
+lost on short replay.
+
+### 3. Measure the remaining microphone setup cost
+
+Across 188 historical Starts, median stream construction took 62.86 ms and
+median Start to first input took 115.40 ms. Compare the installed build's
+first-input timings by input route and cache hit. Trace repeated capability
+checks and temporary AudioUnits during stream construction. Keep the
+microphone closed until Start, validate the selected input and test a route
+change, cancellation and Stop during opening.
+
+Use 40 ms at p99 to formatted text as a working replay target. Then verify
+the product goal on ordinary 5–15 s dictations, **50 ms or less from Stop
+to paste dispatch at p50, p95 and p99**. Report sample sizes, misses,
+failures, transcript differences, word errors, peak memory and energy.
 
 See [benchmarking](benchmarking.md) for the procedure, [timing
 events](delivery-latency.md) for boundaries and the [dictation

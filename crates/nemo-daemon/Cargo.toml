@@ -78,8 +78,12 @@ objc2-av-foundation = { version = "0.3", default-features = false, features = [
 ] }
 objc2-core-audio = { version = "0.3", default-features = false, features = [
     "AudioHardware",
+    "AudioHardwareDeprecated",
     "block2",
     "dispatch2",
+] }
+objc2-core-audio-types = { version = "0.3", default-features = false, features = [
+    "CoreAudioBaseTypes",
 ] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = [
     "CFArray",

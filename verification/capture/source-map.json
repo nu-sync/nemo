@@ -5,14 +5,14 @@
     "sha256": "ae7633637c74dac90894ff6bc98d403ed479552507b13bf50e40a5093ac62425"
   },
   "crates/nemo-daemon/src/capture.rs": {
-    "symbols": "rt_push_f32_mono; rt_push_interleaved; LiveStream::new/close; CoreAudioCapture::open; AudioWorker::start/freeze/stop_with_submit/cancel/shutdown; run_audio_worker; stopped_before_open; finalize_session",
-    "mapping": "AudioStartCanceledBeforeOpen, AudioStoppedBeforeOpen and AudioOpenStream check cancellation and freeze before opening. Stop and auto-finalization close the gate before draining. Stream closure returns the permit receipt on all exit paths.",
-    "sha256": "0c2408c6494568b643e128ee9077583beb76c0daa71c9a6b91efbabe8a8d56cd"
+    "symbols": "rt_push_f32_mono; rt_push_interleaved; LiveStream::new/close; CoreAudioCapture::open/open_device_stream; prepare_input; AudioWorker::start/freeze/stop_with_submit/cancel/shutdown; run_audio_worker; stopped_before_open; finalize_session",
+    "mapping": "AudioStartCanceledBeforeOpen, AudioStoppedBeforeOpen and AudioOpenStream check cancellation and freeze before opening. Only the permitted worker probes CPAL input capability and selects the current format. Stop and auto-finalization close the gate before draining. Stream closure returns the permit receipt on all exit paths.",
+    "sha256": "265c96339fa42ab23e136b6798b32951f5873772565e60a61260c51b1458c80c"
   },
   "crates/nemo-daemon/src/main.rs": {
     "symbols": "HotkeyAction::Toggle; MenuAction::Toggle; PreferencesAction::StartTest; ControlCommand::Start; DaemonEvent::Audio/Engine; should_quit",
     "mapping": "Only explicit user actions invoke Coordinator::start. Route worker events and quit to the owner.",
-    "sha256": "8befd8808b39eb4b94e58b06e7dd14a7488f0dea50e2406653e1633a0d472e2f"
+    "sha256": "45cb1773f476ab6dd5fbed2ef8ad495b1f0ca95287b4c804f30b0cf338b8501c"
   },
   "crates/nemo-daemon/src/sandbox.rs": {
     "symbols": "ENGINE_LOCAL_ONLY_PROFILE; confine_engine_local_only; confine_download_only",
@@ -35,9 +35,9 @@
     "sha256": "27929c529d28f76e750caaed1f5eee5ad0a9c790ba796e99d351104795d32890"
   },
   "crates/nemo-daemon/src/audio_devices.rs": {
-    "symbols": "Inputs::current; Inputs::cached_or_current; DeviceChangeListener::register",
-    "mapping": "Enumerates CoreAudio HAL metadata without instantiating an AudioUnit or opening an input stream",
-    "sha256": "74454dcab3128d5883237eec0d1d63c6353c55d29018493b7755ee39c983e693"
+    "symbols": "Inputs::current/cached_or_current/capture_device; CaptureDevice::current_input_format; DeviceChangeListener::register",
+    "mapping": "Enumerates CoreAudio HAL metadata, validates device identity and reads the live input format without instantiating an AudioUnit or opening an input stream.",
+    "sha256": "5142409e5141368d7ba60687e5a405c0afbbe542edc65432f2b52c9df78e55e2"
   },
   "crates/nemo-daemon/src/engine_launcher.rs": {
     "symbols": "EngineLauncher::spawn/start/send_spawn/send_spawn_with_args/reap_child_sync/wait_graceful_sync; wait_for_parent_exit_kqueue; run_worker",

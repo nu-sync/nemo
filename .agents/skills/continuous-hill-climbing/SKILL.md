@@ -25,6 +25,7 @@ and [repository approval rules](../../../AGENTS.md).
 The agent owns the code, skill, benchmark harness, and end-to-end performance outcomes for Nemo:
 - **Act autonomously without waiting for approval:** commit cleanly, open PRs (`pr-body.sh`), squash-merge wins to `main`, fast-forward `main`, and install via `.agents/skills/use-mbx/scripts/xtask install --verify-or-rollback`.
 - **Pause the live app safely during GPU benchmarks:** use `while_idle.py --preempt-live` (acquires a crash-safe PID+TTL pause lease on `~/Applications/Nemo.app` and resumes automatically on exit).
+  If Nemo is already closed on macOS, use `while_idle.py --require-stopped`. It checks the existing daemon lock and socket without launching the app. Discard the visit on exit 75 if Nemo opens during the run.
 - **Guardrails that still hold:**
   - Always pass `.agents/skills/use-mbx/scripts/xtask check --require-mlx` before merging.
   - Never regress WER or tail latency; report Joules and any transcript diffs transparently in PR bodies and `experiments.md`.
