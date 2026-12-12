@@ -25,9 +25,11 @@ choices. A checkmark identifies the current choice and **Custom** marks a mix.
 
 Every selection updates both the example and a running dictation, even during
 silence. The words, elapsed time and audio history carry over. The example
-always uses a sample sentence and simulated levels. Opening it never starts
-the microphone or displays a previous recording. To experiment without
-sending anything, cancel the recording with Escape.
+animates silently with simulated speech. Under **Waveform**, the selected
+tile moves in sync with the example. The other tiles stay still so you can
+scan all 30 choices. Reduce Motion keeps the example still. Opening
+Customization never starts the microphone or displays a previous recording.
+To experiment without sending anything, cancel the recording with Escape.
 
 Choose **Bottom center** to grow upward or **Top center** to grow downward.
 Switching presets keeps the position. Nemo starts with Classic at the bottom.
@@ -142,6 +144,16 @@ to the speech engine.
 | Facets | Angular peaks meet along a sharp, faceted edge. |
 | Cascade | Three staggered ridges fade behind the front trace. |
 | Brush | A fluid brushstroke bends and thickens with each syllable. |
+| Veil | Overlapping translucent waves follow the rise and fall of speech. |
+| Braid | Two thick strands weave around a fine center line. |
+| Canyon | Facing ridges open a winding gap as your voice grows. |
+| Swell | A smooth, mirrored wave rolls outward from the center. |
+| Delta | A staircase traces the strongest peak of each short interval. |
+| Prism | Two-tone diamonds stretch with the peaks of your voice. |
+| Harp | Fine vertical strings follow a bending voice contour. |
+| Radar | Paired bars fan out from the center above and below a narrow gap. |
+| Rails | Short horizontal strokes follow the upper and lower contours. |
+| Bloom | Tapered petals spread out on either side of the newest sound. |
 | Levels | Equalizer bars with brighter loud passages. |
 
 ### Design checks

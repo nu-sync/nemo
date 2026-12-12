@@ -1680,6 +1680,9 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                     }
                     DaemonEvent::AccessibilityChanged => {
                         overlay.refresh_reduce_motion();
+                        if let Some(window) = &prefs {
+                            window.refresh_preview_motion();
+                        }
                         permission_recheck.arm(Instant::now());
                         let granted_edge = sync_permissions_and_hotkey(
                             &mut observed_perms,
@@ -1722,6 +1725,9 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                     }
                     DaemonEvent::PermissionsRefresh => {
                         overlay.refresh_reduce_motion();
+                        if let Some(window) = &prefs {
+                            window.refresh_preview_motion();
+                        }
                         let granted_edge = sync_permissions_and_hotkey(
                             &mut observed_perms,
                             &mut hotkey_monitor,

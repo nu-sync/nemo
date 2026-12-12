@@ -42,7 +42,8 @@ Presets == IF Compact THEN Examples ELSE Examples \cup {
 }
 Colors == {p[1] : p \in Presets}
 Shapes == {p[2] : p \in Presets}
-Waves == {p[3] : p \in Presets}
+ExtraWaves == IF Compact THEN {} ELSE {"Veil", "Braid", "Canyon", "Swell", "Delta", "Prism", "Harp", "Radar", "Rails", "Bloom"}
+Waves == {p[3] : p \in Presets} \cup ExtraWaves
 Edges == {"Top", "Bottom"}
 Looks == [color: Colors, shape: Shapes, wave: Waves, edge: Edges]
 \* Exit pixels and recovery hints are not interactive recording panels.

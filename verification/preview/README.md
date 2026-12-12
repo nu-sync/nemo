@@ -114,7 +114,8 @@ waveform and Stop icon. Status and action names have accessibility labels.
 [Settings](../../crates/nemo-daemon/src/preferences/pages/picker.rs) sends
 an `Edit`. The daemon applies each edit to the latest selection in order.
 The visible panel updates immediately. A separate offscreen panel renders
-only example words and levels. Recording, authorization, text delivery and
+only example words and controls. A display link animates a separate meter
+with simulated levels while Customization is visible. Recording, authorization, text delivery and
 timers stay independent of style selection.
 
 ## Add a shape
@@ -126,7 +127,8 @@ timers stay independent of style selection.
    Mirror only the background at the top edge. Keep the timer, countdown,
    waveform and Stop target clear. Waveforms are independent in
    [waves.rs](../../crates/nemo-daemon/src/ui/waves.rs).
-3. Include each new choice in a preset. Mirror the preset in
+3. Include each new shape in a preset. Add independent waveforms to
+   `ExtraWaves` and mirror any preset changes in
    [Preview.tla](Preview.tla), regenerate the diagram and update the bounds
    below. Run the [native checks](../../docs/live-preview.md#inspect-without-recording)
    including long drafts, corrections, live edits, both edges and Reduce Motion.
@@ -146,13 +148,13 @@ sh "$checker" "$spec/Preview.tla" --config "$spec/Chart.cfg" \
 cat "$report/full/report.md" "$report/diagram/chart.mmd"
 ```
 
-The full model covers 30 colors × 10 shapes × 20 waveforms, both edges,
+The full model covers 30 colors × 10 shapes × 30 waveforms, both edges,
 both visibility choices and the presence or absence of words. Sessions and
 edits can interleave. The model abstracts time, actual text, screen geometry
 and event delivery. It makes no guarantee that a worker eventually finishes.
 
-Everystate 0.4.2 explored **156,000 states and 14,303,220 transitions**
-after 24,000 initial states. WellTyped, LiveAppearance, NoRevival,
+Everystate 0.4.2 explored **234,000 states and 23,831,220 transitions**
+after 36,000 initial states. WellTyped, LiveAppearance, NoRevival,
 PrivateDraft and ReachableControls held. No deadlock was found. As a
 negative control, retaining the old panel on an active edit violated
 LiveAppearance after Start → ChoosePreset.
