@@ -1,31 +1,33 @@
 ---- MODULE Overlay ----
-\* Models Nemo's unified 464 pt floating non-activating dictation overlay across
+\* Models Nemo's floating non-activating dictation overlay across
 \* display changes, macOS Spaces / full-screen apps, Clean Dissolve exit fades,
 \* mid-fade Start interrupts, and the daemon session lifecycle.
 \*
-\* Toggle any of the four bug-injection constants to TRUE as negative controls
+\* Toggle any of the five bug-injection constants to TRUE as negative controls
 \* to reproduce the concrete failure modes observed in crates/nemo-daemon/src/ui.rs.
 
 CONSTANTS
     SkipRepositionOnSameSize,   \* Bug 1: skip setFrame when width/height unchanged
     UseMainScreenOnly,          \* Bug 2: anchor to primary screen instead of cursor screen
-    UseStationaryBehavior,      \* Bug 3a: Stationary collection behavior across Spaces/FS
+    PinBeforeOrdering,          \* Keep Stationary while hidden and re-ordering
+    SkipActivePin,              \* Leave the recorder transient during Mission Control
     HideDuringStarting          \* Bug 3b: leave overlay hidden during Activity::Starting
 
 VARIABLES
     activity,           \* Daemon Activity: idle, starting, recording, transcribing, canceling
     panelVisible,       \* NSPanel currently ordered front (active or Clean Dissolve fade)
     panelPhase,         \* Visual phase: hidden, starting, recording, transcribing, fading
-    panelSize,          \* Unified 464 pt frame class: pill (464x46) or draft (464xN)
+    panelSize,          \* Connected recording row, with or without a draft
     panelClickThrough,  \* NSPanel ignoresMouseEvents = TRUE during Clean Dissolve
     activeScreen,       \* Display containing cursor / focused editor: primary, secondary
     panelScreen,        \* Display where NSPanel's NSWindow frame origin actually sits
     activeSpace,        \* Current macOS Space type: desktop, fullscreen
-    panelSpace,         \* Space where Stationary panel was last ordered front
+    panelPinned,        \* Stationary after ordering front, cleared before a fade
+    panelSpace,         \* Space associated with the panel
     panelStranded,      \* Panel ordered behind fullscreen window or stuck on prior Space
     redMicVisible       \* Red live-microphone indicator visible (dictation-spec invariant)
 
-vars == <<activity, panelVisible, panelPhase, panelSize, panelClickThrough, activeScreen, panelScreen, activeSpace, panelSpace, panelStranded, redMicVisible>>
+vars == <<panelPinned, activity, panelVisible, panelPhase, panelSize, panelClickThrough, activeScreen, panelScreen, activeSpace, panelSpace, panelStranded, redMicVisible>>
 
 Screens == {"primary", "secondary"}
 Spaces == {"desktop", "fullscreen"}
@@ -39,11 +41,10 @@ ResolvedScreen(nextSize, wasActivelyVisible) ==
     THEN panelScreen
     ELSE TargetScreen
 
-\* Stationary panels ordered out and back across Space/Full-Screen transitions can strand.
-ResolvedStranded(wasActivelyVisible) ==
-    IF UseStationaryBehavior /\ (activeSpace = "fullscreen" \/ (~wasActivelyVisible /\ panelSpace # activeSpace))
-    THEN TRUE
-    ELSE FALSE
+\* Model the AppKit policy, not a guarantee about WindowServer rendering.
+\* Ordering a panel with Stationary already set can reuse its old Space.
+\* A high-level panel left transient can disappear during Mission Control.
+Active == activity \in {"starting", "recording", "transcribing"}
 
 Init ==
     /\ activity = "idle"
@@ -54,6 +55,7 @@ Init ==
     /\ activeScreen = "primary"
     /\ panelScreen = "primary"
     /\ activeSpace = "desktop"
+    /\ panelPinned = PinBeforeOrdering
     /\ panelSpace = "desktop"
     /\ panelStranded = FALSE
     /\ redMicVisible = FALSE
@@ -62,18 +64,20 @@ Init ==
 MoveCursorScreen ==
     /\ activity = "idle"
     /\ activeScreen' = IF activeScreen = "primary" THEN "secondary" ELSE "primary"
-    /\ UNCHANGED <<activity, panelVisible, panelPhase, panelSize, panelClickThrough, panelScreen, activeSpace, panelSpace, panelStranded, redMicVisible>>
+    /\ UNCHANGED <<panelPinned, activity, panelVisible, panelPhase, panelSize, panelClickThrough, panelScreen, activeSpace, panelSpace, panelStranded, redMicVisible>>
 
-\* Environment: user switches between Desktop and a Full-Screen Space while idle (including mid-fade).
+\* A swipe can interleave with any phase, including a click-through fade.
 SwitchSpace ==
-    /\ activity = "idle"
     /\ activeSpace' = IF activeSpace = "desktop" THEN "fullscreen" ELSE "desktop"
-    /\ UNCHANGED <<activity, panelVisible, panelPhase, panelSize, panelClickThrough, activeScreen, panelScreen, panelSpace, panelStranded, redMicVisible>>
+    /\ panelSpace' = IF Active /\ panelPinned THEN activeSpace' ELSE panelSpace
+    /\ panelStranded' = IF Active THEN ~panelPinned ELSE panelStranded
+    /\ UNCHANGED <<panelPinned, activity, panelVisible, panelPhase, panelSize, panelClickThrough, activeScreen, panelScreen, redMicVisible>>
 
-\* User presses Right Option -> Activity::Starting (opens unified 464 pt dock; interrupts any exit fade on frame 0).
+\* User presses Right Option -> Activity::Starting (opens unified dock; interrupts any exit fade on frame 0).
 PressStart ==
     /\ activity = "idle"
     /\ activity' = "starting"
+    /\ panelPinned' = ~SkipActivePin
     /\ IF HideDuringStarting THEN
            /\ panelVisible' = FALSE
            /\ panelPhase' = "hidden"
@@ -86,8 +90,8 @@ PressStart ==
            /\ panelSize' = "pill"
            /\ panelClickThrough' = FALSE
            /\ panelScreen' = ResolvedScreen("pill", FALSE)
-           /\ panelSpace' = IF UseStationaryBehavior THEN panelSpace ELSE activeSpace
-           /\ panelStranded' = ResolvedStranded(FALSE)
+           /\ panelSpace' = IF panelPinned THEN panelSpace ELSE activeSpace
+           /\ panelStranded' = (panelPinned /\ panelSpace # activeSpace)
            /\ redMicVisible' = FALSE
     /\ UNCHANGED <<activeScreen, activeSpace>>
 
@@ -100,14 +104,14 @@ MicOpened ==
     /\ panelSize' = "pill"
     /\ panelClickThrough' = FALSE
     /\ panelScreen' = ResolvedScreen("pill", panelVisible)
-    /\ panelSpace' = IF UseStationaryBehavior THEN panelSpace ELSE activeSpace
-    /\ panelStranded' = ResolvedStranded(panelVisible)
+    /\ UNCHANGED <<panelPinned, panelSpace, panelStranded>>
     /\ redMicVisible' = TRUE
     /\ UNCHANGED <<activeScreen, activeSpace>>
 
 \* CoreAudio failed to open mic -> return to idle and dissolve cleanly if visible.
 MicStartFailed ==
     /\ activity = "starting"
+    /\ panelPinned' = PinBeforeOrdering
     /\ activity' = "idle"
     /\ IF panelVisible THEN
            /\ panelVisible' = TRUE
@@ -125,7 +129,7 @@ MicStartFailed ==
            /\ UNCHANGED <<panelScreen, panelSpace>>
     /\ UNCHANGED <<activeScreen, activeSpace>>
 
-\* Queued Stop during slow mic startup -> immediately finalize in unified 464 pt dock.
+\* Queued Stop during slow mic startup -> immediately finalize in unified dock.
 QueuedStopFires ==
     /\ activity = "starting"
     /\ activity' = "transcribing"
@@ -134,17 +138,16 @@ QueuedStopFires ==
     /\ panelSize' = "pill"
     /\ panelClickThrough' = FALSE
     /\ panelScreen' = ResolvedScreen("pill", panelVisible)
-    /\ panelSpace' = IF UseStationaryBehavior THEN panelSpace ELSE activeSpace
-    /\ panelStranded' = ResolvedStranded(panelVisible)
+    /\ UNCHANGED <<panelPinned, panelSpace, panelStranded>>
     /\ redMicVisible' = FALSE
     /\ UNCHANGED <<activeScreen, activeSpace>>
 
-\* Live draft text arrives -> panel grows smoothly upwards into 464xN draft card on same screen.
+\* Live draft text arrives -> panel grows away from its pinned edge on same screen.
 DraftArrives ==
     /\ activity = "recording"
     /\ panelSize = "pill"
     /\ panelSize' = "draft"
-    /\ UNCHANGED <<activity, panelVisible, panelPhase, panelClickThrough, activeScreen, panelScreen, activeSpace, panelSpace, panelStranded, redMicVisible>>
+    /\ UNCHANGED <<panelPinned, activity, panelVisible, panelPhase, panelClickThrough, activeScreen, panelScreen, activeSpace, panelSpace, panelStranded, redMicVisible>>
 
 \* User presses Stop -> red indicator turns off immediately; card holds calm (<120 ms).
 PressStop ==
@@ -155,21 +158,21 @@ PressStop ==
     /\ panelSize' = panelSize
     /\ panelClickThrough' = FALSE
     /\ panelScreen' = panelScreen
-    /\ panelSpace' = IF UseStationaryBehavior THEN panelSpace ELSE activeSpace
-    /\ panelStranded' = ResolvedStranded(panelVisible)
+    /\ UNCHANGED <<panelPinned, panelSpace, panelStranded>>
     /\ redMicVisible' = FALSE
     /\ UNCHANGED <<activeScreen, activeSpace>>
 
-\* Slow transcription (>=120 ms) collapses draft back to 464 pt pill and shows "Transcribing…".
+\* Slow transcription (>=120 ms) collapses draft back to a pill with progress dots.
 SlowTranscribing ==
     /\ activity = "transcribing"
     /\ panelSize = "draft"
     /\ panelSize' = "pill"
-    /\ UNCHANGED <<activity, panelVisible, panelPhase, panelClickThrough, activeScreen, panelScreen, activeSpace, panelSpace, panelStranded, redMicVisible>>
+    /\ UNCHANGED <<panelPinned, activity, panelVisible, panelPhase, panelClickThrough, activeScreen, panelScreen, activeSpace, panelSpace, panelStranded, redMicVisible>>
 
 \* Final delivery or silence completes -> begin non-blocking click-through Clean Dissolve.
 FinishDelivery ==
     /\ activity = "transcribing"
+    /\ panelPinned' = PinBeforeOrdering
     /\ activity' = "idle"
     /\ panelVisible' = TRUE
     /\ panelPhase' = "fading"
@@ -180,6 +183,7 @@ FinishDelivery ==
 \* User cancels during Starting, Recording, or Transcribing -> begin click-through dissolve, wait for drain.
 RequestCancel ==
     /\ activity \in {"starting", "recording", "transcribing"}
+    /\ panelPinned' = PinBeforeOrdering
     /\ activity' = "canceling"
     /\ IF panelVisible THEN
            /\ panelVisible' = TRUE
@@ -206,13 +210,13 @@ FinishFade ==
     /\ panelClickThrough' = FALSE
     /\ panelStranded' = FALSE
     /\ redMicVisible' = FALSE
-    /\ UNCHANGED <<activity, activeScreen, panelScreen, activeSpace, panelSpace>>
+    /\ UNCHANGED <<panelPinned, activity, activeScreen, panelScreen, activeSpace, panelSpace>>
 
 \* Workers confirmed cancel drain/reap -> return to idle.
 CancelDrained ==
     /\ activity = "canceling"
     /\ activity' = "idle"
-    /\ UNCHANGED <<panelVisible, panelPhase, panelSize, panelClickThrough, activeScreen, panelScreen, activeSpace, panelSpace, panelStranded, redMicVisible>>
+    /\ UNCHANGED <<panelPinned, panelVisible, panelPhase, panelSize, panelClickThrough, activeScreen, panelScreen, activeSpace, panelSpace, panelStranded, redMicVisible>>
 
 Next ==
     \/ MoveCursorScreen
@@ -233,7 +237,7 @@ Next ==
 
 \* Every active dictation phase (including Starting) must show an interactive, unstranded overlay.
 ActiveDictationVisible ==
-    activity \in {"starting", "recording", "transcribing"} => (panelVisible /\ ~panelStranded /\ ~panelClickThrough)
+    Active => (panelVisible /\ ~panelStranded /\ ~panelClickThrough /\ panelSpace = activeSpace)
 
 \* Whenever actively dictating, the panel frame must sit on the active display containing the cursor.
 VisibleOnActiveScreen ==
@@ -249,7 +253,7 @@ IdleHidden ==
 RedIndicatorHonesty ==
     redMicVisible <=> (activity = "recording" /\ panelVisible /\ panelPhase = "recording")
 
-\* Unified 464 pt dock: Starting starts in pill; Recording/Transcribing/Fading hold pill or draft without compact snap.
+\* Unified dock: Starting starts in pill; Recording/Transcribing/Fading hold pill or draft without compact snap.
 SizeMatchesPhase ==
     /\ (panelPhase = "starting" => panelSize = "pill")
     /\ (panelPhase \in {"recording", "transcribing", "fading"} => panelSize \in {"pill", "draft"})

@@ -1311,11 +1311,12 @@ impl OverlayController {
         panel.setHidesOnDeactivate(false);
         panel.setIgnoresMouseEvents(false);
         panel.setBecomesKeyOnlyIfNeeded(true);
-        // PopUpMenu level (101) floats reliably above full-screen apps and Spaces.
-        // Omit `Stationary` so ordering out and back across Space switches never strands the panel.
+        // Join the current Space before pinning. Keeping Stationary on a
+        // hidden panel can strand the next recording on the previous Space.
         panel.setLevel(NSPopUpMenuWindowLevel);
         panel.setCollectionBehavior(
             NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::CanJoinAllApplications
                 | NSWindowCollectionBehavior::FullScreenAuxiliary
                 | NSWindowCollectionBehavior::IgnoresCycle,
         );
@@ -1460,6 +1461,17 @@ impl OverlayController {
         self.canvas.ivars().borrow_mut().appearance = appearance;
     }
 
+    // Elevated panels are transient by default, so Mission Control hides
+    // them during a swipe. Pin only the active recorder, after ordering it
+    // front. Neither a desktop switch nor a fade should steal keyboard focus.
+    fn set_stationary(&self, active: bool) {
+        let mut behavior = self.panel.collectionBehavior();
+        if behavior.contains(NSWindowCollectionBehavior::Stationary) != active {
+            behavior.set(NSWindowCollectionBehavior::Stationary, active);
+            self.panel.setCollectionBehavior(behavior);
+        }
+    }
+
     /// A bounded, click-through recovery hint. No timer runs after it expires.
     pub fn notice(&mut self, message: &'static str) {
         self.finish_exit();
@@ -1519,6 +1531,7 @@ impl OverlayController {
         if !visible {
             // Ignore style edits during a fade. Never re-arm a stale exit or
             // make the panel clickable again until a new recording starts.
+            self.set_stationary(false);
             self.panel.setIgnoresMouseEvents(true);
             self.stop_button.setEnabled(false);
             if self.motion.begin_exit(reduce_motion) {
@@ -1601,9 +1614,12 @@ impl OverlayController {
             self.apply_panel_frame_and_alpha(entered || geometry);
             self.canvas.setNeedsDisplay(true);
 
-            if entered && self.present_on_screen {
-                self.panel.setLevel(NSPopUpMenuWindowLevel);
-                self.panel.orderFrontRegardless();
+            if entered {
+                if self.present_on_screen {
+                    self.panel.setLevel(NSPopUpMenuWindowLevel);
+                    self.panel.orderFrontRegardless();
+                }
+                self.set_stationary(true);
             }
         }
         if diff.content_changed {
@@ -1730,6 +1746,7 @@ impl OverlayController {
     }
 
     fn finish_exit(&mut self) {
+        self.set_stationary(false);
         self.notice_until = None;
         self.countdown = None;
         self.motion.reset_hidden();
