@@ -22,6 +22,9 @@ use std::{
 };
 use tempfile::TempPath;
 
+// The restart sweep recognizes this exact file name format.
+pub(crate) const CLIP_ID_LEN: usize = 6;
+
 #[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct AudioClip {
     rate: u32,
@@ -71,6 +74,7 @@ impl AudioClip {
         }
         let path = tempfile::Builder::new()
             .prefix("Nemo-")
+            .rand_bytes(CLIP_ID_LEN)
             .suffix(".m4a")
             .tempfile_in(dir)?
             .into_temp_path();

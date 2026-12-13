@@ -22,7 +22,7 @@ Focus a Codex or ChatGPT composer, start recording and watch the live draft. Sto
 
 For a quieter voice recording, open **Settings → Dictation → Voice cleanup** and select **Audio clips only**. Choose **Transcription only** for the draft and final text, or **Audio clips and transcription** for both. **Off** is the default. Keep it off when the model needs to hear the room. [Include the optional model in a source build](docs/development.md#voice-cleanup).
 
-**Copy only** works for either shortcut. Use **⌘V** to paste manually. **Copy Last Dictation** recovers the last text result. Audio clips use [temporary files](docs/local-only-audit.md#local-data) that expire after an hour or when Nemo quits.
+**Copy only** works for either shortcut. Use **⌘V** to paste manually. **Copy Last Dictation** recovers the last text result. Pasted [audio clips](docs/local-only-audit.md#local-data) survive a Nemo restart. Each clip expires after one hour. Save a separate copy for later use.
 
 ## Install
 

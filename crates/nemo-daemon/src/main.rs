@@ -852,7 +852,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
     let delivery_sink: Arc<dyn DeliverySink> = if cli.dry_run_delivery {
         Arc::new(DryRunDeliverySink::new(true))
     } else {
-        Arc::new(MacOsDeliverySink::default())
+        Arc::new(MacOsDeliverySink::new(relaunch_data_dir.as_deref()))
     };
     let last_dictation = LastDictation::default();
     let sound_player = SoundPlayer::new().ok();
@@ -2047,7 +2047,6 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                     if let Some(mut ew) = engine_worker.take() {
                         ew.shutdown();
                     }
-                    delivery_sink.clear_clips();
                     coordinator.shutdown(&telemetry);
                     telemetry.emit(
                         None,

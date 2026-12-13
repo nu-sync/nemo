@@ -10,6 +10,7 @@
 //! - Unchecked drafts are never passed to this module.
 //! - Completed non-empty transcripts are retained in memory for `Copy Last Dictation`.
 
+mod clips;
 mod destination;
 pub use destination::DeliveryTarget;
 
@@ -19,17 +20,16 @@ use crate::{
     session::{Output, Session},
 };
 use anyhow::{Context, Result, bail, ensure};
-use dispatch2::{DispatchQoS, DispatchQueue, DispatchTime, GlobalQueueIdentifier};
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeString};
 use objc2_foundation::{NSArray, NSString, NSURL};
 use std::{
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
-use tempfile::TempDir;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
@@ -179,52 +179,43 @@ pub trait DeliverySink: Send + Sync {
     ) -> Result<Option<ClipboardWrite>> {
         bail!("This destination cannot copy audio")
     }
-    fn clear_clips(&self) {}
 }
 
 /// Real macOS delivery sink writing NSPasteboard and posting Cmd+V.
 #[derive(Default)]
 pub struct MacOsDeliverySink {
-    clip_dir: Mutex<Option<TempDir>>,
+    data_override: Option<PathBuf>,
 }
 
 impl MacOsDeliverySink {
+    pub fn new(data_override: Option<&Path>) -> Self {
+        Self {
+            data_override: data_override.map(Path::to_owned),
+        }
+    }
+
     fn copy_clip(
         &self,
         clip: &AudioClip,
         canceled: &AtomicBool,
         board: &NSPasteboard,
     ) -> Result<Option<ClipboardWrite>> {
-        let mut dir = self
-            .clip_dir
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Clip storage unavailable"))?;
-        if dir.is_none() {
-            *dir = Some(
-                tempfile::Builder::new()
-                    .prefix("Nemo-Clips-")
-                    .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
-                    .tempdir()?,
-            );
-        }
-        let Some(file) = clip.encode(dir.as_ref().unwrap().path(), canceled)? else {
+        let dir = clips::prepare(self.data_override.as_deref())?;
+        let Some(mut file) = clip.encode(&dir, canceled)? else {
             return Ok(None);
         };
         let url = NSURL::from_file_path(&file).context("Invalid clip path")?;
         let string = url.absoluteString().context("Invalid clip URL")?;
+        // Arrange expiry before publication. Until the write succeeds,
+        // TempPath still rolls back any failure or cancellation.
+        clips::schedule(&file)?;
         if canceled.load(Ordering::Acquire) {
             return Ok(None);
         }
         // Offer only a file URL, so the receiving app sees an attachment.
         let receipt = write_type(board, &string, unsafe { NSPasteboardTypeFileURL })?;
-        // Receivers can read the file asynchronously or refer to its path for
-        // a later send. Keep each URL independent, including across rapid pastes.
-        let expires = DispatchTime::try_from(Duration::from_secs(3600)).unwrap();
-        DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
-            DispatchQoS::Utility,
-        ))
-        .after(expires, move || drop(file))
-        .map_err(|_| anyhow::anyhow!("Could not schedule clip cleanup"))?;
+        // A pasted URL may be opened after this process has exited.
+        file.disable_cleanup(true);
         Ok(Some(receipt))
     }
 }
@@ -253,6 +244,7 @@ fn write_type(
 
 impl DeliverySink for MacOsDeliverySink {
     fn warm(&self) {
+        clips::resume(self.data_override.as_deref());
         objc2::rc::autoreleasepool(|_| {
             // 1. Touch `generalPasteboard().changeCount()` read-only to establish the `pboard`
             //    XPC connection without ever reading or mutating clipboard contents.
@@ -316,12 +308,6 @@ impl DeliverySink for MacOsDeliverySink {
         objc2::rc::autoreleasepool(|_| {
             self.copy_clip(clip, canceled, &NSPasteboard::generalPasteboard())
         })
-    }
-
-    fn clear_clips(&self) {
-        if let Ok(mut dir) = self.clip_dir.lock() {
-            *dir = None;
-        }
     }
 
     fn can_paste(&self) -> bool {
@@ -953,10 +939,11 @@ mod tests {
     }
 
     #[test]
-    fn isolated_pasteboard_has_only_a_file_url_and_files_live_until_cleanup() {
+    fn isolated_pasteboard_urls_survive_delivery_worker_shutdown() {
         objc2::rc::autoreleasepool(|_| {
             let board = NSPasteboard::pasteboardWithUniqueName();
-            let sink = MacOsDeliverySink::default();
+            let data = tempfile::tempdir().unwrap();
+            let sink = MacOsDeliverySink::new(Some(data.path()));
             let mut clip = AudioClip::new(48_000);
             clip.append(&[0.25; 4096]);
             let publish = || {
@@ -989,11 +976,70 @@ mod tests {
             let second = publish();
             assert_ne!(first, second);
             assert!(first.exists(), "previous attachment may still be uploading");
-            sink.clear_clips();
-            assert!(!first.exists() && !second.exists());
+            drop(sink);
+            clips::resume(Some(data.path()));
+            assert!(
+                first.exists() && second.exists(),
+                "quit broke a published attachment"
+            );
+            assert_eq!(first.parent().unwrap().read_dir().unwrap().count(), 2);
             unsafe {
                 let _: () = objc2::msg_send![&*board, releaseGlobally];
             }
         });
+    }
+
+    #[test]
+    fn delayed_reader_can_open_the_pasted_url_after_process_exit() {
+        use std::{env, process::Command};
+
+        const CHILD: &str = "NEMO_TEST_CLIP_PUBLISHER";
+        if let Some(data) = env::var_os(CHILD) {
+            objc2::rc::autoreleasepool(|_| {
+                let board = NSPasteboard::pasteboardWithUniqueName();
+                let sink = MacOsDeliverySink::new(Some(Path::new(&data)));
+                let mut clip = AudioClip::new(48_000);
+                clip.append(&[0.25; 4096]);
+                sink.copy_clip(&clip, &AtomicBool::new(false), &board)
+                    .unwrap()
+                    .unwrap();
+                println!("\nboard={}", board.name());
+            });
+            return;
+        }
+        let data = tempfile::tempdir().unwrap();
+        let output = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "delivery::tests::delayed_reader_can_open_the_pasted_url_after_process_exit",
+                "--nocapture",
+            ])
+            .env(CHILD, data.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let name = stdout
+            .lines()
+            .find_map(|s| s.strip_prefix("board="))
+            .unwrap();
+        clips::resume(Some(data.path()));
+        let path = objc2::rc::autoreleasepool(|_| {
+            let board = NSPasteboard::pasteboardWithName(&NSString::from_str(name));
+            let url = board.stringForType(unsafe { NSPasteboardTypeFileURL });
+            unsafe {
+                let _: () = objc2::msg_send![&*board, releaseGlobally];
+            }
+            NSURL::URLWithString(&url.unwrap())
+                .unwrap()
+                .to_file_path()
+                .unwrap()
+        });
+        let info = Command::new("/usr/bin/afinfo").arg(path).output().unwrap();
+        assert!(
+            info.status.success()
+                && String::from_utf8_lossy(&info.stdout).contains("4096 valid frames"),
+            "{info:?}"
+        );
     }
 }

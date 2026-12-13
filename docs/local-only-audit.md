@@ -89,12 +89,17 @@ under the microphone-denied profile and writes three comparison files to a
 new private directory. Those files stay there until their owner removes them.
 
 **Right Command + Right Option** requests a file. Nemo encodes AAC directly
-into a unique M4A in an owner-only temporary directory. The file has mode 0600.
+into a unique M4A in `~/Library/Caches/Nemo/AudioClips`. An explicit data
+directory uses its own `AudioClips` subdirectory. The directory has mode
+0700 and the file has mode 0600.
 The clipboard receives its file URL. Receivers can read it asynchronously and
-may upload it on paste, even before you send a message. Nemo schedules removal
-after one hour and removes remaining clips on normal quit. A crash can leave
-files in the macOS temporary directory. Save a separate copy if you need to
-keep the audio. The shortcut leaves the last text result unchanged.
+may upload it on paste, even before you send a message. Quitting or updating
+Nemo leaves published files available to those readers. Each clip expires
+one hour after encoding. If Nemo is closed at expiry, the file can remain
+on disk until the next launch. On launch Nemo removes expired clips and
+resumes the remaining time for newer ones. macOS can purge caches, so save
+a separate copy for long-term use. The shortcut leaves the last text result
+unchanged.
 
 Automatic paste checks the frontmost process and available window and field
 identities. It never presses Return. Telemetry excludes file URLs, audio,
