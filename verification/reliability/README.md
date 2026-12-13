@@ -1,5 +1,48 @@
 # Upgrade and dictation recovery
 
+## Recording panel visibility
+
+The [panel](../../crates/nemo-daemon/src/ui.rs) starts at full opacity. Only its
+position animates on entry. The microphone can become ready before AppKit
+delivers a single frame, even on a restart during the exit fade.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Hidden
+    Hidden --> Active: Start
+    state Active {
+        [*] --> Visible
+        Visible --> Missing: Window goes out of view
+        Missing --> Visible: Frame deadline restores the panel
+    }
+    Active --> Fading: Finish or cancel
+    Fading --> Active: Start again
+    Fading --> Hidden: Fade ends
+```
+
+The [display driver](../../crates/nemo-daemon/src/ui/display_link.rs) gives
+each active frame a 100 ms deadline. If callbacks stop, the event loop checks
+the window and updates the draft, meter and timer until callbacks resume.
+Draft edits cannot defer that check. Leaving the active phase replaces the
+deadline with dismissal, and a hidden panel has no timer.
+
+The diagram groups opening, recording and transcription. [Overlay.tla](Overlay.tla)
+also covers two displays and two Space types. Its checks assume the event loop
+services deadlines and AppKit honors window ordering. They cannot verify actual
+frame timing or screen output. Run the [native checks](../../docs/live-preview.md#inspect-without-recording)
+to exercise the real panel without a microphone.
+
+```sh
+spec=verification/reliability
+sh "$HOME/.agents/skills/statechart/scripts/statechart" "$spec/Overlay.tla" \
+  --view "$spec/overlay-view.mjs" --out "$(mktemp -d)"
+```
+
+For negative controls, set `WaitForFirstFrame` or `SkipWindowRecovery` in a
+copy of [Overlay.cfg](Overlay.cfg) and pass it with `--config`. The former
+allows a transparent Start. The latter leaves a missing window hidden
+after the first deadline.
+
 ## Upgrade permissions
 
 ```mermaid

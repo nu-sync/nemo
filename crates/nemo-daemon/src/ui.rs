@@ -441,7 +441,6 @@ pub struct OverlayMotion {
     exit_start_y: f64,
     exit_footer_mode: FooterVisualMode,
     enter_progress: f64,
-    enter_start_alpha: f64,
     enter_start_y: f64,
     transcribing_elapsed: f64,
     pub current_height: f64,
@@ -462,7 +461,6 @@ impl OverlayMotion {
             exit_start_y: 0.0,
             exit_footer_mode: FooterVisualMode::Hidden,
             enter_progress: 1.0,
-            enter_start_alpha: 1.0,
             enter_start_y: 0.0,
             transcribing_elapsed: 0.0,
             current_height: FOOTER_HEIGHT,
@@ -516,8 +514,9 @@ impl OverlayMotion {
         } else if self.phase == OverlayPhase::Hidden {
             0.0
         } else {
-            let p = ease_out_cubic(self.enter_progress);
-            (self.enter_start_alpha + (1.0 - self.enter_start_alpha) * p).clamp(0.0, 1.0)
+            // A view-backed display link can stop while the window is hidden.
+            // The recording indicator must be readable before its first tick.
+            1.0
         }
     }
 
@@ -554,7 +553,6 @@ impl OverlayMotion {
         reduce_motion: bool,
     ) {
         let was_exiting = self.exiting;
-        let cur_alpha = self.panel_alpha();
         let cur_y = self.panel_y_offset();
 
         self.reduce_motion = reduce_motion;
@@ -572,18 +570,13 @@ impl OverlayMotion {
             STOP_ALPHA_STARTING
         };
 
-        if was_exiting && !switched_display {
-            // Smoothly interrupt mid-dissolve right back up to 1.0 with zero flash or cooldown.
-            self.enter_start_alpha = cur_alpha;
-            self.enter_start_y = if reduce_motion { 0.0 } else { cur_y };
+        self.enter_start_y = if reduce_motion {
+            0.0
+        } else if was_exiting && !switched_display {
+            cur_y
         } else {
-            self.enter_start_alpha = 0.0;
-            self.enter_start_y = if reduce_motion {
-                0.0
-            } else {
-                ENTER_SLIDE_OFFSET
-            };
-        }
+            ENTER_SLIDE_OFFSET
+        };
         self.enter_progress = 0.0;
     }
 
@@ -692,7 +685,6 @@ impl OverlayMotion {
         self.exit_start_y = 0.0;
         self.exit_footer_mode = FooterVisualMode::Hidden;
         self.enter_progress = 1.0;
-        self.enter_start_alpha = 1.0;
         self.enter_start_y = 0.0;
         self.transcribing_elapsed = 0.0;
         self.current_height = FOOTER_HEIGHT;
@@ -1231,7 +1223,6 @@ pub struct OverlayController {
     motion: OverlayMotion,
     draft_layout: OverlayLayout,
     cached_reduce_motion: bool,
-    last_panel_alpha: f64,
     last_stop_alpha: f64,
     last_footer_mode: FooterVisualMode,
     notice_until: Option<Instant>,
@@ -1278,6 +1269,7 @@ impl OverlayController {
         panel.setHasShadow(true);
         panel.setFloatingPanel(true);
         panel.setHidesOnDeactivate(false);
+        panel.setCanHide(false);
         panel.setIgnoresMouseEvents(false);
         panel.setBecomesKeyOnlyIfNeeded(true);
         // Join the current Space before pinning. Keeping Stationary on a
@@ -1395,7 +1387,6 @@ impl OverlayController {
             motion: OverlayMotion::new(reduce_motion),
             draft_layout: OverlayLayout::default(),
             cached_reduce_motion: reduce_motion,
-            last_panel_alpha: 1.0,
             last_stop_alpha: STOP_ALPHA_STARTING,
             last_footer_mode: FooterVisualMode::Hidden,
             notice_until: None,
@@ -1438,6 +1429,37 @@ impl OverlayController {
         if behavior.contains(NSWindowCollectionBehavior::Stationary) != active {
             behavior.set(NSWindowCollectionBehavior::Stationary, active);
             self.panel.setCollectionBehavior(behavior);
+        }
+    }
+
+    fn present_active_panel(&self) {
+        if self.present_on_screen {
+            self.set_stationary(false);
+            self.panel.setLevel(NSPopUpMenuWindowLevel);
+            self.panel.orderFrontRegardless();
+        }
+        self.set_stationary(true);
+    }
+
+    /// A lost window also stops its view's display link. Repair the window
+    /// without restarting the recording, replacing the draft or taking focus.
+    fn recover_presentation(&mut self) {
+        if !self.present_on_screen {
+            return;
+        }
+        let offscreen = self.panel.screen().is_none();
+        if offscreen {
+            (self.anchor, self.available) = screen_anchor(self.panel.mtm(), self.appearance.edge);
+            self.draft_width = self.appearance.shape.dock_width().min(self.available.width);
+            if let Some(snapshot) = self.last.take() {
+                self.update_recording_draft_content(&snapshot.draft_text);
+                self.last = Some(snapshot);
+            }
+            self.apply_panel_frame_and_alpha(true);
+        }
+        if offscreen || !self.panel.isVisible() || !self.panel.isOnActiveSpace() {
+            self.present_active_panel();
+            self.canvas.setNeedsDisplay(true);
         }
     }
 
@@ -1584,11 +1606,7 @@ impl OverlayController {
             self.canvas.setNeedsDisplay(true);
 
             if entered {
-                if self.present_on_screen {
-                    self.panel.setLevel(NSPopUpMenuWindowLevel);
-                    self.panel.orderFrontRegardless();
-                }
-                self.set_stationary(true);
+                self.present_active_panel();
             }
         }
         if diff.content_changed {
@@ -1616,7 +1634,6 @@ impl OverlayController {
         }
 
         let prev_height = self.motion.current_height;
-        let prev_alpha = self.motion.panel_alpha();
         let prev_y = self.motion.panel_y_offset();
         let prev_reveal = self.motion.draft_reveal_alpha;
         let prev_mode = self.motion.footer_mode();
@@ -1630,7 +1647,9 @@ impl OverlayController {
         let mode = self.motion.footer_mode();
         let mode_changed = mode != prev_mode;
         let height_changed = (self.motion.current_height - prev_height).abs() > 0.05;
-        let alpha_changed = (self.motion.panel_alpha() - prev_alpha).abs() > 0.002;
+        // The native window can be transparent even while callbacks continue.
+        // Compare with AppKit, not just the previous animation sample.
+        let alpha_changed = (self.motion.panel_alpha() - self.panel.alphaValue()).abs() > 0.002;
         let y_changed = (self.motion.panel_y_offset() - prev_y).abs() > 0.05;
         let reveal_changed = (self.motion.draft_reveal_alpha - prev_reveal).abs() > 0.005;
 
@@ -1741,10 +1760,9 @@ impl OverlayController {
         }
     }
 
-    fn set_panel_alpha_if_changed(&mut self, alpha: f64) {
-        if (alpha - self.last_panel_alpha).abs() > 0.002 {
+    fn set_panel_alpha_if_changed(&self, alpha: f64) {
+        if (alpha - self.panel.alphaValue()).abs() > 0.002 {
             self.panel.setAlphaValue(alpha);
-            self.last_panel_alpha = alpha;
         }
     }
 
@@ -2674,17 +2692,39 @@ mod tests {
     }
 
     #[test]
+    fn active_panel_is_readable_even_without_a_first_display_frame() {
+        for reduce_motion in [false, true] {
+            let mut motion = OverlayMotion::new(reduce_motion);
+            for switched_display in [false, false, true] {
+                motion.begin_visible(OverlayPhase::Starting, switched_display, reduce_motion);
+                assert_eq!(motion.panel_alpha(), 1.);
+                assert!(!motion.red_mic_visible());
+                motion.transition_visible_phase(
+                    OverlayPhase::Starting,
+                    OverlayPhase::Recording,
+                    reduce_motion,
+                );
+                assert!(motion.red_mic_visible());
+                assert_eq!(motion.panel_alpha(), 1.);
+                assert!(motion.begin_exit(reduce_motion));
+                motion.advance(EXIT_DURATION_SECS * 0.8);
+                assert!(motion.panel_alpha() < 0.01);
+            }
+        }
+    }
+
+    #[test]
     fn overlay_motion_clean_dissolve_fast_dictation_lifecycle() {
         let mut m = OverlayMotion::new(false);
         assert!(!m.is_panel_visible());
         assert!(!m.red_mic_visible());
 
-        // Start: opens at 464 pt, glides up from -6 pt with alpha 0 -> 1 over 110 ms, red dot OFF.
+        // Start: visible immediately, glides up from -6 pt over 110 ms, red dot OFF.
         m.begin_visible(OverlayPhase::Starting, false, false);
         assert!(m.is_panel_visible());
         assert_eq!(m.footer_mode(), FooterVisualMode::Opening);
         assert!(!m.red_mic_visible());
-        assert_eq!(m.panel_alpha(), 0.0);
+        assert_eq!(m.panel_alpha(), 1.0);
         assert_eq!(m.panel_y_offset(), ENTER_SLIDE_OFFSET);
 
         // Advance 120 ms (typical mic open time): entrance complete, still opening.
@@ -2798,13 +2838,13 @@ mod tests {
         assert_eq!(m.phase, OverlayPhase::Starting);
         assert_eq!(m.current_height, FOOTER_HEIGHT);
         assert!(!m.has_draft_well);
-        assert!((m.panel_alpha() - mid_alpha).abs() < 1e-6);
+        assert_eq!(m.panel_alpha(), 1.0);
 
         // Reduce Motion: zero vertical glide, snapped height, clean opacity fade only.
         let mut rm = OverlayMotion::new(true);
         rm.begin_visible(OverlayPhase::Starting, false, true);
         assert_eq!(rm.panel_y_offset(), 0.0);
-        assert_eq!(rm.panel_alpha(), 0.0);
+        assert_eq!(rm.panel_alpha(), 1.0);
         rm.advance(0.055);
         assert_eq!(rm.panel_y_offset(), 0.0);
         assert!(rm.panel_alpha() > 0.5);

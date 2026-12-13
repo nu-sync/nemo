@@ -65,14 +65,18 @@ impl Drop for DisplayLink {
     }
 }
 
+// Longer than a normal frame gap and shorter than the audio level history.
+const FRAME_TIMEOUT: Duration = Duration::from_millis(100);
+
 /// The coordinator applies content and control state immediately. The
 /// display link only advances animation and collects new audio measurements.
 pub struct LiveOverlay {
     link: DisplayLink,
     panel: RefCell<OverlayController>,
+    level: Box<dyn Fn() -> VoiceFrame>,
     started_at: Cell<Option<Instant>>,
     last_target: Cell<Option<f64>>,
-    dismiss_at: Cell<Option<Instant>>,
+    deadline: Cell<Option<Instant>>,
 }
 
 impl LiveOverlay {
@@ -93,15 +97,16 @@ impl LiveOverlay {
             let link = DisplayLink::new(panel.display_view(), max_fps, move |target| {
                 observer(target);
                 if let Some(overlay) = weak.upgrade() {
-                    overlay.frame(target, &level);
+                    overlay.frame(target);
                 }
             });
             Self {
                 link,
                 panel: RefCell::new(panel),
+                level: Box::new(level),
                 started_at: Cell::new(None),
                 last_target: Cell::new(None),
-                dismiss_at: Cell::new(None),
+                deadline: Cell::new(None),
             }
         })
     }
@@ -119,6 +124,7 @@ impl LiveOverlay {
     ) {
         self.started_at.set(started_at);
         let mut panel = self.panel.borrow_mut();
+        let was_hidden = panel.motion.phase == OverlayPhase::Hidden;
         if !panel.apply_with_appearance(snapshot, appearance) && notice.is_none() {
             return;
         }
@@ -130,14 +136,20 @@ impl LiveOverlay {
             self.last_target.set(None);
         }
         self.link.set_paused(!active);
-        self.dismiss_at.set(dismiss_deadline(
-            Instant::now(),
-            panel.motion.exiting,
-            panel.notice_until,
-        ));
+        if panel.motion.phase == OverlayPhase::Hidden {
+            self.deadline.set(dismiss_deadline(
+                Instant::now(),
+                panel.motion.exiting,
+                panel.notice_until,
+            ));
+        } else if was_hidden {
+            // A restart replaces any old dismissal. Drafts and edits must
+            // never postpone recovery when no display frames arrive.
+            self.deadline.set(Some(Instant::now() + FRAME_TIMEOUT));
+        }
     }
 
-    fn frame(&self, target: f64, level: &impl Fn() -> VoiceFrame) {
+    fn frame(&self, target: f64) {
         // A nested AppKit event loop can reenter during an update. Skip
         // this frame instead of borrowing twice or queueing stale work.
         let Ok(mut panel) = self.panel.try_borrow_mut() else {
@@ -147,13 +159,17 @@ impl LiveOverlay {
             return;
         }
         let dt = frame_delta(self.last_target.replace(Some(target)), target);
+        self.tick(&mut panel, Instant::now(), dt);
+    }
+
+    fn tick(&self, panel: &mut OverlayController, now: Instant, dt: f64) {
         let elapsed = self
             .started_at
             .get()
-            .map(|t| t.elapsed())
+            .map(|t| now.saturating_duration_since(t))
             .unwrap_or_default();
         let voice = if panel.motion.phase == OverlayPhase::Recording {
-            level()
+            (self.level)()
         } else {
             VoiceFrame::default()
         };
@@ -161,24 +177,32 @@ impl LiveOverlay {
         if !panel.motion.is_panel_visible() {
             self.link.set_paused(true);
             self.last_target.set(None);
-            self.dismiss_at.set(None);
+            self.deadline.set(None);
+        } else if !panel.motion.exiting {
+            self.deadline.set(Some(now + FRAME_TIMEOUT));
         }
     }
 
-    /// Only static recovery and a bounded fallback for an interrupted fade
-    /// require a timer. A hidden/off-display view can stop getting frames.
+    /// AppKit can stop delivering frames while a panel is out of view.
+    /// Keep active UI moving at 10 Hz until display callbacks resume.
+    /// A fade or static notice only needs its final dismissal.
     pub fn poll_deadline(&self, now: Instant) -> Option<Instant> {
-        let deadline = self.dismiss_at.get()?;
+        let deadline = self.deadline.get()?;
         if now < deadline {
             return Some(deadline);
         }
-        self.dismiss_at.set(None);
+        let Ok(mut panel) = self.panel.try_borrow_mut() else {
+            return Some(now + FRAME_TIMEOUT);
+        };
         self.last_target.set(None);
-        self.link.set_paused(true);
-        let mut panel = self.panel.borrow_mut();
-        if panel.notice_until.is_some() || panel.motion.exiting {
-            panel.finish_exit();
+        if panel.motion.phase != OverlayPhase::Hidden {
+            panel.recover_presentation();
+            self.tick(&mut panel, now, FRAME_TIMEOUT.as_secs_f64());
+            return self.deadline.get();
         }
+        self.deadline.set(None);
+        self.link.set_paused(true);
+        panel.finish_exit();
         None
     }
 }
@@ -232,6 +256,7 @@ pub(super) fn verify_display_link(mtm: objc2::MainThreadMarker) -> anyhow::Resul
                     Behavior::Transient | Behavior::Managed | Behavior::MoveToActiveSpace
                 )
                 && !panel.panel.hidesOnDeactivate()
+                && !panel.panel.canHide()
                 && !panel.panel.canBecomeKeyWindow(),
             "Unexpected recording panel behavior {flags:?}, pinned={pinned}"
         );
@@ -239,19 +264,64 @@ pub(super) fn verify_display_link(mtm: objc2::MainThreadMarker) -> anyhow::Resul
     };
     edit(Activity::Idle);
     verify_spaces(false)?;
-    ensure!(paused(), "Hidden display link is active");
+    ensure!(
+        paused() && overlay.deadline.get().is_none(),
+        "Hidden display link is active"
+    );
     apply(Activity::Starting, None);
-    overlay.frame(1., &VoiceFrame::default);
+    let first = overlay
+        .deadline
+        .get()
+        .context("Start needs a frame deadline")?;
+    // Never deliver a frame between the coordinator's Start and first input.
+    apply(Activity::Recording, None);
+    {
+        let panel = overlay.panel.borrow();
+        ensure!(
+            panel.panel.alphaValue() == 1. && panel.motion.red_mic_visible(),
+            "Recording without a display callback has panel alpha {}",
+            panel.panel.alphaValue()
+        );
+    }
+    overlay.apply(
+        &OverlaySnapshot::from_state(Activity::Recording, true, "Synthetic draft"),
+        Appearance::default(),
+        Some(first - Duration::from_secs(3)),
+        None,
+    );
+    ensure!(
+        overlay.deadline.get() == Some(first),
+        "Draft delayed frame recovery"
+    );
+    ensure!(
+        overlay.poll_deadline(first) == Some(first + FRAME_TIMEOUT),
+        "Missing frame did not schedule the next fallback"
+    );
+    {
+        let panel = overlay.panel.borrow();
+        ensure!(
+            !panel.draft_scroll.isHidden()
+                && panel.timer_label.stringValue().to_string() == "00:03",
+            "The draft or timer stalled without a display link"
+        );
+    }
+    apply(Activity::Idle, None);
+    apply(Activity::Starting, None);
+    overlay.frame(1.);
     edit(Activity::Starting);
     verify_spaces(true)?;
+    overlay.panel.borrow().panel.setAlphaValue(0.);
     ensure!(
         overlay.last_target.get() == Some(1.),
         "An edit restarted the display clock"
     );
-    overlay.frame(1.04, &VoiceFrame::default);
+    overlay.frame(1.04);
     ensure!(
-        !paused() && overlay.dismiss_at.get().is_none(),
-        "Opening must use display frames only"
+        !paused()
+            && overlay.deadline.get().is_some()
+            && overlay.last_target.get() == Some(1.04)
+            && overlay.panel.borrow().panel.alphaValue() == 1.,
+        "A display frame did not restore the panel"
     );
     apply(Activity::Recording, None);
     verify_spaces(true)?;
@@ -260,42 +330,46 @@ pub(super) fn verify_display_link(mtm: objc2::MainThreadMarker) -> anyhow::Resul
     apply(Activity::Idle, None);
     verify_spaces(false)?;
     let deadline = overlay
-        .dismiss_at
+        .deadline
         .get()
         .context("Exit needs a fallback deadline")?;
     edit(Activity::Idle);
     ensure!(
-        overlay.dismiss_at.get() == Some(deadline),
+        overlay.deadline.get() == Some(deadline),
         "An edit delayed exit"
     );
     apply(Activity::Starting, None);
     verify_spaces(true)?;
     ensure!(
-        overlay.poll_deadline(deadline).is_none() && !paused(),
+        overlay.poll_deadline(deadline).is_some()
+            && !paused()
+            && overlay.panel.borrow().motion.phase == OverlayPhase::Starting,
         "An old exit interrupted Start"
     );
-    overlay.frame(1.08, &VoiceFrame::default);
+    overlay.frame(1.08);
     apply(Activity::Idle, None);
     overlay.poll_deadline(deadline + Duration::from_secs(1));
     ensure!(
-        paused() && !overlay.panel.borrow().motion.is_panel_visible(),
+        paused()
+            && !overlay.panel.borrow().motion.is_panel_visible()
+            && overlay.deadline.get().is_none(),
         "Offscreen exit kept ticking"
     );
     apply(Activity::Idle, Some("Press ⌘V to paste."));
     verify_spaces(false)?;
-    let recovery = overlay.dismiss_at.get();
+    let recovery = overlay.deadline.get();
     edit(Activity::Idle);
     ensure!(
-        overlay.dismiss_at.get() == recovery,
+        overlay.deadline.get() == recovery,
         "An edit delayed recovery"
     );
     ensure!(
-        paused() && overlay.dismiss_at.get().is_some(),
+        paused() && overlay.deadline.get().is_some(),
         "Recovery should arm only a deadline"
     );
     apply(Activity::Starting, None);
     ensure!(
-        !paused() && overlay.dismiss_at.get().is_none(),
+        !paused() && overlay.deadline.get().is_some() && overlay.deadline.get() != recovery,
         "Recovery blocked restart"
     );
     Ok(())
@@ -306,7 +380,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_dismissals_arm_a_timer_and_restart_clears_it() {
+    fn hidden_phase_arms_a_deadline_only_for_dismissal() {
         let now = Instant::now();
         let until = now + Duration::from_secs(3);
         assert_eq!(dismiss_deadline(now, false, Some(until)), Some(until));

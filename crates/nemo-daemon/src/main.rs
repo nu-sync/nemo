@@ -364,7 +364,7 @@ fn classify_daemon_event_impact(ev: &DaemonEvent) -> EventUiImpact {
     }
 }
 
-/// Only run dismissal and permission-recheck deadlines on timer wakes
+/// Only run overlay and permission-recheck deadlines on timer wakes
 /// (`ResumeTimeReached`) or once per event-loop turn (`MainEventsCleared`), avoiding
 /// redundant `Instant::now()` / tick evaluations on every low-level `TaoEvent`.
 fn should_run_loop_timers<T>(event: &TaoEvent<'_, T>) -> bool {
@@ -2190,10 +2190,10 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
             let _ = proxy.send_event(DaemonEvent::PermissionsRefresh);
         }
 
-        // AppKit drives frames directly. Only dismissal deadlines wake the daemon.
-        let dismiss = overlay.poll_deadline(now);
+        // AppKit drives frames directly. The event loop covers stalls and dismissal.
+        let overlay_deadline = overlay.poll_deadline(now);
         let test_tick = pending_test.as_ref().map(|_| now + Duration::from_millis(20));
-        let tick = dismiss.into_iter().chain(test_tick).min();
+        let tick = overlay_deadline.into_iter().chain(test_tick).min();
         let next_deadline = match (tick, permission_recheck.next_deadline()) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) | (None, Some(a)) => Some(a),

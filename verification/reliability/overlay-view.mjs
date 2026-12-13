@@ -1,6 +1,9 @@
-export const title = 'Nemo recording panel across Spaces';
+export const title = 'Nemo recording panel visibility';
 
 export function state(v) {
+    if (v.presentation === 'transparent') return v.activity + ' (BUG: transparent)';
+    if (v.presentation === 'missing') return v.activity + ' (waiting for frame deadline)';
+    if (v.presentation === 'unrecovered') return v.activity + ' (BUG: still missing)';
     if (v.activity === 'idle') {
         return v.panelPhase === 'fading'
             ? 'Idle (click-through Clean Dissolve)'
@@ -39,6 +42,9 @@ export function step(action) {
         MoveCursorScreen: 'move cursor to other display',
         SwitchSpace: 'switch Space',
         PressStart: 'Right Option (order front / interrupt fade)',
+        FirstFrame: 'display callback',
+        LoseWindow: 'panel disappears',
+        FrameDeadline: '100 ms without frames',
         MicOpened: 'CoreAudio live (red dot on, 0 pt jump)',
         MicStartFailed: 'mic start failed',
         QueuedStopFires: 'queued Stop',

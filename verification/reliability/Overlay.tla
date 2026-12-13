@@ -3,19 +3,21 @@
 \* display changes, macOS Spaces / full-screen apps, Clean Dissolve exit fades,
 \* mid-fade Start interrupts, and the daemon session lifecycle.
 \*
-\* Toggle any of the five bug-injection constants to TRUE as negative controls
-\* to reproduce the concrete failure modes observed in crates/nemo-daemon/src/ui.rs.
+\* Toggle individual constants to TRUE as negative controls.
 
 CONSTANTS
     SkipRepositionOnSameSize,   \* Bug 1: skip setFrame when width/height unchanged
     UseMainScreenOnly,          \* Bug 2: anchor to primary screen instead of cursor screen
     PinBeforeOrdering,          \* Keep Stationary while hidden and re-ordering
     SkipActivePin,              \* Leave the recorder transient during Mission Control
-    HideDuringStarting          \* Bug 3b: leave overlay hidden during Activity::Starting
+    HideDuringStarting,         \* Leave overlay hidden during Activity::Starting
+    WaitForFirstFrame,          \* Start at alpha zero until the view gets a callback
+    SkipWindowRecovery          \* Leave a lost panel out of view at the frame deadline
 
 VARIABLES
     activity,           \* Daemon Activity: idle, starting, recording, transcribing, canceling
-    panelVisible,       \* NSPanel currently ordered front (active or Clean Dissolve fade)
+    panelVisible,       \* Coordinator requests an active panel or Clean Dissolve fade
+    presentation,       \* Physical window during active phases, independent of ordering intent
     panelPhase,         \* Visual phase: hidden, starting, recording, transcribing, fading
     panelSize,          \* Connected recording row, with or without a draft
     panelClickThrough,  \* NSPanel ignoresMouseEvents = TRUE during Clean Dissolve
@@ -27,7 +29,8 @@ VARIABLES
     panelStranded,      \* Panel ordered behind fullscreen window or stuck on prior Space
     redMicVisible       \* Red live-microphone indicator visible (dictation-spec invariant)
 
-vars == <<panelPinned, activity, panelVisible, panelPhase, panelSize, panelClickThrough, activeScreen, panelScreen, activeSpace, panelSpace, panelStranded, redMicVisible>>
+session == <<panelPinned, activity, panelVisible, panelPhase, panelSize, panelClickThrough, activeScreen, panelScreen, activeSpace, panelSpace, panelStranded, redMicVisible>>
+vars == <<session, presentation>>
 
 Screens == {"primary", "secondary"}
 Spaces == {"desktop", "fullscreen"}
@@ -48,6 +51,7 @@ Active == activity \in {"starting", "recording", "transcribing"}
 
 Init ==
     /\ activity = "idle"
+    /\ presentation = "inactive"
     /\ panelVisible = FALSE
     /\ panelPhase = "hidden"
     /\ panelSize = "pill"
@@ -63,11 +67,13 @@ Init ==
 \* Environment: user moves cursor/focus to the other display while idle (including mid-fade).
 MoveCursorScreen ==
     /\ activity = "idle"
+    /\ UNCHANGED presentation
     /\ activeScreen' = IF activeScreen = "primary" THEN "secondary" ELSE "primary"
     /\ UNCHANGED <<panelPinned, activity, panelVisible, panelPhase, panelSize, panelClickThrough, panelScreen, activeSpace, panelSpace, panelStranded, redMicVisible>>
 
 \* A swipe can interleave with any phase, including a click-through fade.
 SwitchSpace ==
+    /\ UNCHANGED presentation
     /\ activeSpace' = IF activeSpace = "desktop" THEN "fullscreen" ELSE "desktop"
     /\ panelSpace' = IF Active /\ panelPinned THEN activeSpace' ELSE panelSpace
     /\ panelStranded' = IF Active THEN ~panelPinned ELSE panelStranded
@@ -77,6 +83,7 @@ SwitchSpace ==
 PressStart ==
     /\ activity = "idle"
     /\ activity' = "starting"
+    /\ presentation' = IF WaitForFirstFrame THEN "transparent" ELSE "opaque"
     /\ panelPinned' = ~SkipActivePin
     /\ IF HideDuringStarting THEN
            /\ panelVisible' = FALSE
@@ -95,9 +102,29 @@ PressStart ==
            /\ redMicVisible' = FALSE
     /\ UNCHANGED <<activeScreen, activeSpace>>
 
+\* A first display callback is optional. Microphone readiness, drafts and
+\* even Stop can all arrive without a callback from the view.
+FirstFrame ==
+    /\ Active /\ presentation = "transparent"
+    /\ presentation' = "opaque"
+    /\ UNCHANGED session
+
+\* WindowServer can take an ordered panel out of view. Assume the event
+\* loop services the 100 ms deadline and AppKit honors a new order request.
+LoseWindow ==
+    /\ Active /\ presentation = "opaque"
+    /\ presentation' = "missing"
+    /\ UNCHANGED session
+
+FrameDeadline ==
+    /\ Active /\ presentation = "missing"
+    /\ presentation' = IF SkipWindowRecovery THEN "unrecovered" ELSE "opaque"
+    /\ UNCHANGED session
+
 \* CoreAudio capture opened -> Activity::Recording (red mic indicator turns on, 0 pt width jump).
 MicOpened ==
     /\ activity = "starting"
+    /\ UNCHANGED presentation
     /\ activity' = "recording"
     /\ panelVisible' = TRUE
     /\ panelPhase' = "recording"
@@ -111,6 +138,7 @@ MicOpened ==
 \* CoreAudio failed to open mic -> return to idle and dissolve cleanly if visible.
 MicStartFailed ==
     /\ activity = "starting"
+    /\ presentation' = "inactive"
     /\ panelPinned' = PinBeforeOrdering
     /\ activity' = "idle"
     /\ IF panelVisible THEN
@@ -132,6 +160,7 @@ MicStartFailed ==
 \* Queued Stop during slow mic startup -> immediately finalize in unified dock.
 QueuedStopFires ==
     /\ activity = "starting"
+    /\ UNCHANGED presentation
     /\ activity' = "transcribing"
     /\ panelVisible' = TRUE
     /\ panelPhase' = "transcribing"
@@ -145,6 +174,7 @@ QueuedStopFires ==
 \* Live draft text arrives -> panel grows away from its pinned edge on same screen.
 DraftArrives ==
     /\ activity = "recording"
+    /\ UNCHANGED presentation
     /\ panelSize = "pill"
     /\ panelSize' = "draft"
     /\ UNCHANGED <<panelPinned, activity, panelVisible, panelPhase, panelClickThrough, activeScreen, panelScreen, activeSpace, panelSpace, panelStranded, redMicVisible>>
@@ -152,6 +182,7 @@ DraftArrives ==
 \* User presses Stop -> red indicator turns off immediately; card holds calm (<120 ms).
 PressStop ==
     /\ activity = "recording"
+    /\ UNCHANGED presentation
     /\ activity' = "transcribing"
     /\ panelVisible' = TRUE
     /\ panelPhase' = "transcribing"
@@ -165,6 +196,7 @@ PressStop ==
 \* Slow transcription (>=120 ms) collapses draft back to a pill with progress dots.
 SlowTranscribing ==
     /\ activity = "transcribing"
+    /\ UNCHANGED presentation
     /\ panelSize = "draft"
     /\ panelSize' = "pill"
     /\ UNCHANGED <<panelPinned, activity, panelVisible, panelPhase, panelClickThrough, activeScreen, panelScreen, activeSpace, panelSpace, panelStranded, redMicVisible>>
@@ -172,6 +204,7 @@ SlowTranscribing ==
 \* Final delivery or silence completes -> begin non-blocking click-through Clean Dissolve.
 FinishDelivery ==
     /\ activity = "transcribing"
+    /\ presentation' = "inactive"
     /\ panelPinned' = PinBeforeOrdering
     /\ activity' = "idle"
     /\ panelVisible' = TRUE
@@ -183,6 +216,7 @@ FinishDelivery ==
 \* User cancels during Starting, Recording, or Transcribing -> begin click-through dissolve, wait for drain.
 RequestCancel ==
     /\ activity \in {"starting", "recording", "transcribing"}
+    /\ presentation' = "inactive"
     /\ panelPinned' = PinBeforeOrdering
     /\ activity' = "canceling"
     /\ IF panelVisible THEN
@@ -204,6 +238,7 @@ RequestCancel ==
 \* Clean Dissolve reaches alpha == 0 -> orderOut panel and return event loop to ControlFlow::Wait.
 FinishFade ==
     /\ panelPhase = "fading"
+    /\ UNCHANGED presentation
     /\ panelVisible' = FALSE
     /\ panelPhase' = "hidden"
     /\ panelSize' = "pill"
@@ -215,6 +250,7 @@ FinishFade ==
 \* Workers confirmed cancel drain/reap -> return to idle.
 CancelDrained ==
     /\ activity = "canceling"
+    /\ UNCHANGED presentation
     /\ activity' = "idle"
     /\ UNCHANGED <<panelPinned, panelVisible, panelPhase, panelSize, panelClickThrough, activeScreen, panelScreen, activeSpace, panelSpace, panelStranded, redMicVisible>>
 
@@ -222,6 +258,9 @@ Next ==
     \/ MoveCursorScreen
     \/ SwitchSpace
     \/ PressStart
+    \/ FirstFrame
+    \/ LoseWindow
+    \/ FrameDeadline
     \/ MicOpened
     \/ MicStartFailed
     \/ QueuedStopFires
@@ -238,6 +277,11 @@ Next ==
 \* Every active dictation phase (including Starting) must show an interactive, unstranded overlay.
 ActiveDictationVisible ==
     Active => (panelVisible /\ ~panelStranded /\ ~panelClickThrough /\ panelSpace = activeSpace)
+
+\* A lost window may await its deadline. No active phase depends on a first frame.
+ActiveOpacity == Active => presentation # "transparent"
+WindowRecovery == IF Active THEN presentation \in {"opaque", "transparent", "missing"}
+                  ELSE presentation = "inactive"
 
 \* Whenever actively dictating, the panel frame must sit on the active display containing the cursor.
 VisibleOnActiveScreen ==
