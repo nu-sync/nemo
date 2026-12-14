@@ -158,6 +158,8 @@ impl LiveOverlay {
         if !panel.motion.is_panel_visible() {
             return;
         }
+        // Only a real display callback ends a stall, never a fallback tick.
+        panel.replaced_since_frame = false;
         let dt = frame_delta(self.last_target.replace(Some(target)), target);
         self.tick(&mut panel, Instant::now(), dt);
     }
@@ -222,7 +224,10 @@ pub(super) fn verify_display_link(mtm: objc2::MainThreadMarker) -> anyhow::Resul
     use crate::state::Activity;
     use anyhow::{Context, ensure};
 
-    let overlay = LiveOverlay::new(OverlayController::new_offscreen(mtm), VoiceFrame::default);
+    // Exercise the live root (glass and canvas) without ordering it onscreen.
+    let mut controller = OverlayController::new(|_| {}, mtm);
+    controller.present_on_screen = false;
+    let overlay = LiveOverlay::new(controller, VoiceFrame::default);
     let apply = |activity, notice| {
         overlay.apply(
             &OverlaySnapshot::from_state(activity, true, ""),
@@ -305,6 +310,38 @@ pub(super) fn verify_display_link(mtm: objc2::MainThreadMarker) -> anyhow::Resul
             "The draft or timer stalled without a display link"
         );
     }
+    {
+        let mut panel = overlay.panel.borrow_mut();
+        panel.tick_with_dt(0.05, Duration::from_secs(3), 0.08);
+        let old = panel.panel.clone();
+        let root = old.contentView().context("Missing overlay root")?;
+        let frame = old.frame();
+        let level = panel.canvas.ivars().borrow().meter.at(0.);
+        panel.replace_detached_panel();
+        ensure!(
+            panel.replaced_since_frame
+                && !old.isVisible()
+                && old.contentView().is_none()
+                && panel.panel.frame() == frame
+                && panel.panel.contentView().as_deref() == Some(&*root)
+                && panel.canvas.window().as_deref() == Some(&**panel.panel)
+                && !panel.panel.ignoresMouseEvents()
+                && panel.stop_button.isEnabled(),
+            "Replacement lost the recording view or controls"
+        );
+        ensure!(
+            panel.draft_text.stringValue().to_string() == "Synthetic draft"
+                && panel.timer_label.stringValue().to_string() == "00:03"
+                && level > 0.
+                && panel.canvas.ivars().borrow().meter.at(0.) == level,
+            "Replacement reset the draft, timer or meter"
+        );
+    }
+    verify_spaces(true)?;
+    overlay.poll_deadline(first + FRAME_TIMEOUT);
+    ensure!(overlay.panel.borrow().replaced_since_frame);
+    overlay.frame(0.9);
+    ensure!(!overlay.panel.borrow().replaced_since_frame);
     apply(Activity::Idle, None);
     apply(Activity::Starting, None);
     overlay.frame(1.);

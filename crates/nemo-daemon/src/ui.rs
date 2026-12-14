@@ -1130,6 +1130,41 @@ define_class!(
     }
 );
 
+impl OverlayNSPanel {
+    fn for_frame(bounds: NSRect, mtm: MainThreadMarker) -> Retained<Self> {
+        let panel = OverlayNSPanel::alloc(mtm).set_ivars(());
+        let panel: Retained<OverlayNSPanel> = unsafe {
+            msg_send![
+                super(panel),
+                initWithContentRect: bounds,
+                styleMask: NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
+                backing: NSBackingStoreType::Buffered,
+                defer: false
+            ]
+        };
+        // SAFETY: Rust owns the panel through Retained, including across close().
+        unsafe { panel.setReleasedWhenClosed(false) };
+        panel.setOpaque(false);
+        panel.setBackgroundColor(Some(&NSColor::clearColor()));
+        panel.setHasShadow(true);
+        panel.setFloatingPanel(true);
+        panel.setHidesOnDeactivate(false);
+        panel.setCanHide(false);
+        panel.setIgnoresMouseEvents(false);
+        panel.setBecomesKeyOnlyIfNeeded(true);
+        // Join the current Space before pinning. Keeping Stationary on a
+        // hidden panel can strand the next recording on the previous Space.
+        panel.setLevel(NSPopUpMenuWindowLevel);
+        panel.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::CanJoinAllApplications
+                | NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::IgnoresCycle,
+        );
+        panel
+    }
+}
+
 struct CanvasState {
     style: shapes::ShapeStyle,
     appearance: Appearance,
@@ -1202,10 +1237,17 @@ define_class!(
     }
 );
 
+// A Space transition can stall several deadlines. Keep retrying the
+// reorder, but allocate at most one window per stall.
+fn should_replace_panel(visible: bool, on_active_space: bool, replaced_since_frame: bool) -> bool {
+    !visible && !on_active_space && !replaced_since_frame
+}
+
 /// Minimal diffed floating status/draft overlay panel (AppKit main thread only).
 pub struct OverlayController {
     appearance: Appearance,
     panel: Retained<OverlayNSPanel>,
+    replaced_since_frame: bool,
     canvas: Retained<OverlayCanvasView>,
     glass: Option<Retained<NSVisualEffectView>>,
     draft_scroll: Retained<NSScrollView>,
@@ -1254,33 +1296,7 @@ impl OverlayController {
     ) -> Self {
         let (anchor, available) = screen_anchor(mtm, Edge::Bottom);
         let bounds = NSRect::new(anchor, NSSize::new(OVERLAY_WIDTH, FOOTER_HEIGHT));
-        let panel = OverlayNSPanel::alloc(mtm).set_ivars(());
-        let panel: Retained<OverlayNSPanel> = unsafe {
-            msg_send![
-                super(panel),
-                initWithContentRect: bounds,
-                styleMask: NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
-                backing: NSBackingStoreType::Buffered,
-                defer: false
-            ]
-        };
-        panel.setOpaque(false);
-        panel.setBackgroundColor(Some(&NSColor::clearColor()));
-        panel.setHasShadow(true);
-        panel.setFloatingPanel(true);
-        panel.setHidesOnDeactivate(false);
-        panel.setCanHide(false);
-        panel.setIgnoresMouseEvents(false);
-        panel.setBecomesKeyOnlyIfNeeded(true);
-        // Join the current Space before pinning. Keeping Stationary on a
-        // hidden panel can strand the next recording on the previous Space.
-        panel.setLevel(NSPopUpMenuWindowLevel);
-        panel.setCollectionBehavior(
-            NSWindowCollectionBehavior::CanJoinAllSpaces
-                | NSWindowCollectionBehavior::CanJoinAllApplications
-                | NSWindowCollectionBehavior::FullScreenAuxiliary
-                | NSWindowCollectionBehavior::IgnoresCycle,
-        );
+        let panel = OverlayNSPanel::for_frame(bounds, mtm);
 
         let content_rect = NSRect::new(
             NSPoint::new(0.0, 0.0),
@@ -1370,6 +1386,7 @@ impl OverlayController {
         Self {
             appearance: Appearance::default(),
             panel,
+            replaced_since_frame: false,
             canvas,
             glass,
             draft_scroll,
@@ -1459,8 +1476,33 @@ impl OverlayController {
         }
         if offscreen || !self.panel.isVisible() || !self.panel.isOnActiveSpace() {
             self.present_active_panel();
+            // WindowServer can detach a window from every Space. Check again
+            // after the normal reorder before retiring its window identity.
+            if should_replace_panel(
+                self.panel.isVisible(),
+                self.panel.isOnActiveSpace(),
+                self.replaced_since_frame,
+            ) {
+                self.replace_detached_panel();
+            }
             self.canvas.setNeedsDisplay(true);
         }
+    }
+
+    fn replace_detached_panel(&mut self) {
+        // Move the whole root, including the blur and the canvas that owns
+        // the meter and drives the existing view-backed display link.
+        let Some(root) = self.panel.contentView() else {
+            return;
+        };
+        let fresh = OverlayNSPanel::for_frame(self.panel.frame(), self.panel.mtm());
+        self.panel.orderOut(None);
+        self.panel.setContentView(None);
+        self.panel.close();
+        fresh.setContentView(Some(&root));
+        self.panel = fresh;
+        self.replaced_since_frame = true;
+        self.present_active_panel();
     }
 
     /// A bounded, click-through recovery hint. No timer runs after it expires.
@@ -1540,6 +1582,7 @@ impl OverlayController {
                 self.set_appearance(appearance);
             }
             if entered {
+                self.replaced_since_frame = false;
                 self.notice_until = None;
                 let (next_anchor, available) = screen_anchor(self.panel.mtm(), appearance.edge);
                 self.available = available;
@@ -2496,6 +2539,15 @@ fn screen_anchor(mtm: MainThreadMarker, edge: Edge) -> (NSPoint, NSSize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_failed_reorder_on_a_detached_panel_needs_a_fresh_window() {
+        assert!(should_replace_panel(false, false, false));
+        assert!(!should_replace_panel(true, true, false));
+        assert!(!should_replace_panel(false, true, false));
+        assert!(!should_replace_panel(true, false, false));
+        assert!(!should_replace_panel(false, false, true));
+    }
 
     fn base_menu() -> MenuSnapshot {
         MenuSnapshot {

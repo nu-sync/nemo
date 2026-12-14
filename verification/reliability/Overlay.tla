@@ -12,7 +12,8 @@ CONSTANTS
     SkipActivePin,              \* Leave the recorder transient during Mission Control
     HideDuringStarting,         \* Leave overlay hidden during Activity::Starting
     WaitForFirstFrame,          \* Start at alpha zero until the view gets a callback
-    SkipWindowRecovery          \* Leave a lost panel out of view at the frame deadline
+    SkipWindowRecovery,         \* Leave a lost panel out of view at the frame deadline
+    SkipPanelReplacement        \* Retry only the original window when detached
 
 VARIABLES
     activity,           \* Daemon Activity: idle, starting, recording, transcribing, canceling
@@ -25,7 +26,7 @@ VARIABLES
     panelScreen,        \* Display where NSPanel's NSWindow frame origin actually sits
     activeSpace,        \* Current macOS Space type: desktop, fullscreen
     panelPinned,        \* Stationary after ordering front, cleared before a fade
-    panelSpace,         \* Space associated with the panel
+    panelSpace,         \* Space targeted by ordering and pinning (actual visibility is presentation)
     panelStranded,      \* Panel ordered behind fullscreen window or stuck on prior Space
     redMicVisible       \* Red live-microphone indicator visible (dictation-spec invariant)
 
@@ -83,7 +84,8 @@ SwitchSpace ==
 PressStart ==
     /\ activity = "idle"
     /\ activity' = "starting"
-    /\ presentation' = IF WaitForFirstFrame THEN "transparent" ELSE "opaque"
+    \* An idle panel can already be detached when Start orders it front.
+    /\ presentation' \in IF WaitForFirstFrame THEN {"transparent"} ELSE {"opaque", "detached"}
     /\ panelPinned' = ~SkipActivePin
     /\ IF HideDuringStarting THEN
            /\ panelVisible' = FALSE
@@ -109,16 +111,28 @@ FirstFrame ==
     /\ presentation' = "opaque"
     /\ UNCHANGED session
 
-\* WindowServer can take an ordered panel out of view. Assume the event
-\* loop services the 100 ms deadline and AppKit honors a new order request.
+\* A missing panel responds to ordering. A detached panel stays invisible
+\* and off the active Space even after ordering the same window again.
 LoseWindow ==
     /\ Active /\ presentation = "opaque"
     /\ presentation' = "missing"
     /\ UNCHANGED session
 
+DetachWindow ==
+    /\ Active /\ presentation = "opaque"
+    /\ presentation' = "detached"
+    /\ UNCHANGED session
+
 FrameDeadline ==
     /\ Active /\ presentation = "missing"
     /\ presentation' = IF SkipWindowRecovery THEN "unrecovered" ELSE "opaque"
+    /\ UNCHANGED session
+
+\* Reorder, inspect and replace run in one main-thread deadline callback.
+\* Assume a fresh window joins the active Space and resumes display frames.
+DetachedDeadline ==
+    /\ Active /\ presentation = "detached"
+    /\ presentation' = IF SkipWindowRecovery \/ SkipPanelReplacement THEN "unrecovered" ELSE "opaque"
     /\ UNCHANGED session
 
 \* CoreAudio capture opened -> Activity::Recording (red mic indicator turns on, 0 pt width jump).
@@ -260,7 +274,9 @@ Next ==
     \/ PressStart
     \/ FirstFrame
     \/ LoseWindow
+    \/ DetachWindow
     \/ FrameDeadline
+    \/ DetachedDeadline
     \/ MicOpened
     \/ MicStartFailed
     \/ QueuedStopFires
@@ -274,13 +290,13 @@ Next ==
 
 \* ---- Safety Invariants ----
 
-\* Every active dictation phase (including Starting) must show an interactive, unstranded overlay.
+\* Check the requested Space and interactivity. WindowRecovery covers physical loss.
 ActiveDictationVisible ==
     Active => (panelVisible /\ ~panelStranded /\ ~panelClickThrough /\ panelSpace = activeSpace)
 
 \* A lost window may await its deadline. No active phase depends on a first frame.
 ActiveOpacity == Active => presentation # "transparent"
-WindowRecovery == IF Active THEN presentation \in {"opaque", "transparent", "missing"}
+WindowRecovery == IF Active THEN presentation \in {"opaque", "transparent", "missing", "detached"}
                   ELSE presentation = "inactive"
 
 \* Whenever actively dictating, the panel frame must sit on the active display containing the cursor.

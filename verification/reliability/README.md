@@ -11,9 +11,14 @@ stateDiagram-v2
     [*] --> Hidden
     Hidden --> Active: Start
     state Active {
-        [*] --> Visible
+        [*] --> Ordered
+        Ordered --> Visible: Panel appears
+        Ordered --> Missing: Already detached
         Visible --> Missing: Window goes out of view
-        Missing --> Visible: Frame deadline restores the panel
+        Missing --> Retry: 100 ms without a frame
+        Retry --> Visible: Same window recovers
+        Retry --> Replace: Still invisible and off the active Space
+        Replace --> Visible: Move content and order front
     }
     Active --> Fading: Finish or cancel
     Fading --> Active: Start again
@@ -26,11 +31,18 @@ the window and updates the draft, meter and timer until callbacks resume.
 Draft edits cannot defer that check. Leaving the active phase replaces the
 deadline with dismissal, and a hidden panel has no timer.
 
+A panel can lose its Space while idle or during dictation. If ordering it
+again leaves it both invisible and off the active Space, the same deadline
+moves the root view to a new nonactivating panel. The draft, timer, meter
+and display link stay with the view. Further deadlines retry ordering
+without creating more windows until a display callback or a new Start.
+
 The diagram groups opening, recording and transcription. [Overlay.tla](Overlay.tla)
-also covers two displays and two Space types. Its checks assume the event loop
-services deadlines and AppKit honors window ordering. They cannot verify actual
-frame timing or screen output. Run the [native checks](../../docs/live-preview.md#inspect-without-recording)
-to exercise the real panel without a microphone.
+covers two displays and two Space types. It assumes the event loop services
+deadlines and a fresh panel joins the active Space and resumes display frames.
+The [native checks](../../docs/live-preview.md#inspect-without-recording)
+exercise the view transfer offscreen. Neither check reproduces a WindowServer
+failure or measures how macOS composites a Space transition.
 
 ```sh
 spec=verification/reliability
@@ -38,10 +50,11 @@ sh "$HOME/.agents/skills/statechart/scripts/statechart" "$spec/Overlay.tla" \
   --view "$spec/overlay-view.mjs" --out "$(mktemp -d)"
 ```
 
-For negative controls, set `WaitForFirstFrame` or `SkipWindowRecovery` in a
-copy of [Overlay.cfg](Overlay.cfg) and pass it with `--config`. The former
-allows a transparent Start. The latter leaves a missing window hidden
-after the first deadline.
+To reproduce the old policy, set `SkipPanelReplacement = TRUE` in a copy
+of [Overlay.cfg](Overlay.cfg) and pass it with `--config`. Start with a
+detached panel and the first deadline violates `WindowRecovery`. Other
+negative controls allow a transparent Start (`WaitForFirstFrame`) or skip
+all window recovery (`SkipWindowRecovery`).
 
 ## Upgrade permissions
 
