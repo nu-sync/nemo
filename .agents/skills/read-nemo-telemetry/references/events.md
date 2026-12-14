@@ -27,6 +27,7 @@ One JSON object per line. Source: `src/telemetry.rs` and its call sites.
 | `transcription` | The engine answered or failed | `engine`, `runtime_profile`, `audio_seconds`, `request_ms`, `model_load_ms`, `total_ms`, `reused_model`, `real_time_factor`, `preview_tokens` |
 | `delivery` | The clipboard write and any paste dispatch finished | `delivery_target`, `delivery_ms`, `stop_to_dispatch_ms`, [Stop timing boundaries](../../../../docs/delivery-latency.md#timing-events) |
 | `dictation` | A dictation ended, once per dictation | `outcome`, `phase`, `duration_ms`, `error` |
+| `overlay_presence` | WindowServer was not showing the recording panel, or shows it again | `repair` (`reorder`, `replace` or `restored`), `misses` (consecutive 50 to 100 ms checks off screen), `appkit_visible`, `appkit_on_active_space` (what AppKit claimed). Repeated reorders in one outage are not logged |
 | `backend_demoted` | The selected runtime failed and a fallback took over | `engine`, `fallback`, `failed_profile`, `fallback_profile`, `reason`, `log` |
 
 `speech_profile` remains the configured choice throughout the process, including

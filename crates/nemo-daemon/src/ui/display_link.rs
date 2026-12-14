@@ -1,6 +1,9 @@
 //! Drive visible previews on their display's clock. Audio capture, delivery
 //! and coordinator events never run on or wait for this callback.
-use super::{Appearance, EXIT_DURATION_SECS, OverlayController, OverlayPhase, OverlaySnapshot};
+use super::{
+    Appearance, EXIT_DURATION_SECS, OverlayController, OverlayPhase, OverlaySnapshot,
+    PRESENCE_INTERVAL, PresenceReport,
+};
 use crate::capture::VoiceFrame;
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, rc::Retained, sel};
 use objc2_app_kit::NSView;
@@ -68,12 +71,15 @@ impl Drop for DisplayLink {
 // Longer than a normal frame gap and shorter than the audio level history.
 const FRAME_TIMEOUT: Duration = Duration::from_millis(100);
 
+type PresenceObserver = Box<dyn Fn(PresenceReport)>;
+
 /// The coordinator applies content and control state immediately. The
 /// display link only advances animation and collects new audio measurements.
 pub struct LiveOverlay {
     link: DisplayLink,
     panel: RefCell<OverlayController>,
     level: Box<dyn Fn() -> VoiceFrame>,
+    presence: RefCell<Option<PresenceObserver>>,
     started_at: Cell<Option<Instant>>,
     last_target: Cell<Option<f64>>,
     deadline: Cell<Option<Instant>>,
@@ -104,11 +110,36 @@ impl LiveOverlay {
                 link,
                 panel: RefCell::new(panel),
                 level: Box::new(level),
+                presence: RefCell::new(None),
                 started_at: Cell::new(None),
                 last_target: Cell::new(None),
                 deadline: Cell::new(None),
             }
         })
+    }
+
+    /// Report each repair of a panel WindowServer was not showing. The
+    /// callback runs on the main thread and must not call back into the overlay.
+    pub fn observe_presence(&self, observer: impl Fn(PresenceReport) + 'static) {
+        *self.presence.borrow_mut() = Some(Box::new(observer));
+    }
+
+    /// Hide the window behind AppKit's back and ignore the next reorders,
+    /// so the motion example can watch a repair on a real screen.
+    #[doc(hidden)]
+    pub fn lose_window_for_test(&self, ignored_reorders: u8) {
+        let mut panel = self.panel.borrow_mut();
+        panel.ignored_presents = ignored_reorders;
+        panel.panel.orderOut(None);
+    }
+
+    fn check_presentation(&self, panel: &mut OverlayController, now: Instant) {
+        if let Some(report) = panel.check_presentation(now)
+            && report.notable()
+            && let Some(observer) = self.presence.borrow().as_ref()
+        {
+            observer(report);
+        }
     }
 
     pub fn refresh_reduce_motion(&self) {
@@ -137,11 +168,12 @@ impl LiveOverlay {
         }
         self.link.set_paused(!active);
         if panel.motion.phase == OverlayPhase::Hidden {
-            self.deadline.set(dismiss_deadline(
-                Instant::now(),
-                panel.motion.exiting,
-                panel.notice_until,
-            ));
+            let now = Instant::now();
+            // Confirm a new hint is on screen before sleeping until it expires.
+            self.deadline.set(match notice {
+                Some(_) => Some(now + PRESENCE_INTERVAL),
+                None => dismiss_deadline(now, panel.motion.exiting, panel.notice_until),
+            });
         } else if was_hidden {
             // A restart replaces any old dismissal. Drafts and edits must
             // never postpone recovery when no display frames arrive.
@@ -158,10 +190,11 @@ impl LiveOverlay {
         if !panel.motion.is_panel_visible() {
             return;
         }
-        // Only a real display callback ends a stall, never a fallback tick.
-        panel.replaced_since_frame = false;
+        let now = Instant::now();
+        // Frames keep arriving for a panel that WindowServer shows on no Space.
+        self.check_presentation(&mut panel, now);
         let dt = frame_delta(self.last_target.replace(Some(target)), target);
-        self.tick(&mut panel, Instant::now(), dt);
+        self.tick(&mut panel, now, dt);
     }
 
     fn tick(&self, panel: &mut OverlayController, now: Instant, dt: f64) {
@@ -198,9 +231,20 @@ impl LiveOverlay {
         };
         self.last_target.set(None);
         if panel.motion.phase != OverlayPhase::Hidden {
-            panel.recover_presentation();
+            self.check_presentation(&mut panel, now);
             self.tick(&mut panel, now, FRAME_TIMEOUT.as_secs_f64());
             return self.deadline.get();
+        }
+        if let Some(until) = panel.notice_until.filter(|&until| now < until) {
+            // A hint has no display link. Check until WindowServer shows it.
+            self.check_presentation(&mut panel, now);
+            let next = if panel.presence_misses > 0 {
+                until.min(now + PRESENCE_INTERVAL)
+            } else {
+                until
+            };
+            self.deadline.set(Some(next));
+            return Some(next);
         }
         self.deadline.set(None);
         self.link.set_paused(true);
@@ -221,6 +265,7 @@ pub fn frame_delta(previous: Option<f64>, target: f64) -> f64 {
 /// Exercise the main-thread driver without presenting a window. A real
 /// display link never delivers frames to an offscreen view.
 pub(super) fn verify_display_link(mtm: objc2::MainThreadMarker) -> anyhow::Result<()> {
+    use super::PanelRepair;
     use crate::state::Activity;
     use anyhow::{Context, ensure};
 
@@ -310,16 +355,45 @@ pub(super) fn verify_display_link(mtm: objc2::MainThreadMarker) -> anyhow::Resul
             "The draft or timer stalled without a display link"
         );
     }
+    // WindowServer stops showing a panel that AppKit still reports and
+    // animates. The first check reorders it and the second moves the live
+    // view to a new window, whether the check came from a frame or a deadline.
+    let reports = Rc::new(RefCell::new(Vec::new()));
+    overlay.observe_presence({
+        let reports = reports.clone();
+        move |report| reports.borrow_mut().push((report.repair, report.misses))
+    });
+    let window = || Retained::as_ptr(&overlay.panel.borrow().panel);
+    let old = overlay.panel.borrow().panel.clone();
     {
         let mut panel = overlay.panel.borrow_mut();
         panel.tick_with_dt(0.05, Duration::from_secs(3), 0.08);
-        let old = panel.panel.clone();
+        panel.presence_override = Some(false);
+        panel.next_presence_check = None;
+    }
+    overlay.frame(0.5);
+    ensure!(
+        *reports.borrow() == [(PanelRepair::Reorder, 1)] && window() == Retained::as_ptr(&old),
+        "The first miss should reorder the same window: {:?}",
+        reports.borrow()
+    );
+    overlay.frame(0.51);
+    ensure!(
+        reports.borrow().len() == 1,
+        "A frame inside the check interval repeated the repair"
+    );
+    {
+        let mut panel = overlay.panel.borrow_mut();
         let root = old.contentView().context("Missing overlay root")?;
+        panel.tick_with_dt(0.05, Duration::from_secs(3), 0.08);
         let frame = old.frame();
         let level = panel.canvas.ivars().borrow().meter.at(0.);
-        panel.replace_detached_panel();
+        let report = panel
+            .check_presentation(Instant::now() + PRESENCE_INTERVAL)
+            .context("The second miss was not checked")?;
         ensure!(
-            panel.replaced_since_frame
+            (report.repair, report.misses) == (PanelRepair::Replace, 2)
+                && Retained::as_ptr(&panel.panel) != Retained::as_ptr(&old)
                 && !old.isVisible()
                 && old.contentView().is_none()
                 && panel.panel.frame() == frame
@@ -327,7 +401,7 @@ pub(super) fn verify_display_link(mtm: objc2::MainThreadMarker) -> anyhow::Resul
                 && panel.canvas.window().as_deref() == Some(&**panel.panel)
                 && !panel.panel.ignoresMouseEvents()
                 && panel.stop_button.isEnabled(),
-            "Replacement lost the recording view or controls"
+            "Replacement lost the recording view or controls: {report:?}"
         );
         ensure!(
             panel.draft_text.stringValue().to_string() == "Synthetic draft"
@@ -338,10 +412,34 @@ pub(super) fn verify_display_link(mtm: objc2::MainThreadMarker) -> anyhow::Resul
         );
     }
     verify_spaces(true)?;
-    overlay.poll_deadline(first + FRAME_TIMEOUT);
-    ensure!(overlay.panel.borrow().replaced_since_frame);
-    overlay.frame(0.9);
-    ensure!(!overlay.panel.borrow().replaced_since_frame);
+    // A long outage keeps the replacement and reorders it without a report.
+    let replacement = window();
+    let mut at = Instant::now() + Duration::from_secs(1);
+    for _ in 3..20 {
+        overlay.poll_deadline(at);
+        at += FRAME_TIMEOUT;
+    }
+    ensure!(
+        reports.borrow().len() == 1 && window() == replacement,
+        "An outage allocated more than one window a second: {:?}",
+        reports.borrow()
+    );
+    overlay.poll_deadline(at);
+    ensure!(
+        reports.borrow().last() == Some(&(PanelRepair::Replace, 20)) && window() != replacement,
+        "A lost replacement was never replaced: {:?}",
+        reports.borrow()
+    );
+    at += FRAME_TIMEOUT;
+    overlay.panel.borrow_mut().presence_override = Some(true);
+    overlay.poll_deadline(at);
+    ensure!(
+        reports.borrow().last() == Some(&(PanelRepair::Restored, 20))
+            && overlay.panel.borrow().presence_misses == 0,
+        "A visible panel did not end the repair: {:?}",
+        reports.borrow()
+    );
+    overlay.panel.borrow_mut().presence_override = None;
     apply(Activity::Idle, None);
     apply(Activity::Starting, None);
     overlay.frame(1.);

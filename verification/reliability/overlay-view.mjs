@@ -2,9 +2,11 @@ export const title = 'Nemo recording panel visibility';
 
 export function state(v) {
     if (v.presentation === 'transparent') return v.activity + ' (BUG: transparent)';
-    if (v.presentation === 'detached') return v.activity + ' (detached from Spaces)';
-    if (v.presentation === 'missing') return v.activity + ' (waiting for frame deadline)';
-    if (v.presentation === 'unrecovered') return v.activity + ' (BUG: still missing)';
+    if (v.presentation === 'unrecovered') return v.activity + ' (BUG: never shown)';
+    if (v.misses === 1) return v.activity + ' (reorder failed, new window next)';
+    if (v.presentation === 'ghost') return v.activity + ' (AppKit visible, on no Space)';
+    if (v.presentation === 'detached') return v.activity + ' (AppKit hidden, on no Space)';
+    if (v.presentation === 'missing') return v.activity + ' (ordered out)';
     if (v.activity === 'idle') {
         return v.panelPhase === 'fading'
             ? 'Idle (click-through Clean Dissolve)'
@@ -39,17 +41,28 @@ export function state(v) {
 }
 
 export function step(action, from, to) {
-    if (action === 'PressStart' && to.presentation === 'detached') return 'Start with detached panel';
-    if (action === 'DetachedDeadline' && to.presentation === 'unrecovered') return '100 ms / still detached';
+    if (action === 'PressStart' && to.presentation === 'detached') return 'Start, AppKit cannot order the panel in';
+    if (action === 'PressStart' && to.presentation === 'ghost') return 'Start, panel joins no Space';
+    if (action === 'PresenceCheck') {
+        if (to.presentation === 'unrecovered') {
+            return from.presentation === 'ghost' && from.misses === 0
+                ? 'AppKit reports visible, no check runs'
+                : 'check / window never replaced';
+        }
+        if (from.presentation === 'missing') return '100 ms without a frame / reorder';
+        if (to.misses === 1) return '50 ms check / reorder fails';
+        return from.misses === 1
+            ? 'next check / move view to a new window'
+            : '100 ms without a frame / reorder fails, move view to a new window';
+    }
     const labels = {
         MoveCursorScreen: 'move cursor to other display',
         SwitchSpace: 'switch Space',
         PressStart: 'Right Option (order front / interrupt fade)',
         FirstFrame: 'display callback',
-        LoseWindow: 'panel disappears',
-        DetachWindow: 'window loses Space membership',
-        FrameDeadline: '100 ms / reorder',
-        DetachedDeadline: '100 ms / reorder fails, replace panel',
+        LoseWindow: 'panel is ordered out',
+        DetachWindow: 'panel leaves every Space, frames stop',
+        GhostWindow: 'panel leaves every Space, frames continue',
         MicOpened: 'CoreAudio live (red dot on, 0 pt jump)',
         MicStartFailed: 'mic start failed',
         QueuedStopFires: 'queued Stop',

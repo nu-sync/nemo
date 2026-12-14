@@ -58,6 +58,12 @@ struct Options {
     /// Play the gallery script using its 22-second synthetic PCM fixture.
     #[arg(long)]
     synthetic_pcm: Option<std::path::PathBuf>,
+    /// Order the panel out behind AppKit's back this long after the start.
+    #[arg(long)]
+    lose_window_ms: Option<u64>,
+    /// Make this many reorders fail after the loss, to force a new window.
+    #[arg(long, default_value_t = 0)]
+    ignore_reorders: u8,
 }
 
 enum DemoEvent {
@@ -247,6 +253,22 @@ fn main() -> Result<()> {
         let samples = samples.clone();
         move |target| samples.borrow_mut().push((Instant::now(), target))
     });
+    // Time each repair from the simulated loss.
+    let lost = Rc::new(Cell::new(None::<Instant>));
+    let repairs = Rc::new(RefCell::new(Vec::new()));
+    overlay.observe_presence({
+        let (lost, repairs) = (lost.clone(), repairs.clone());
+        move |report| {
+            let after_ms = lost.get().map(|at| at.elapsed().as_secs_f64() * 1000.);
+            repairs.borrow_mut().push(json!({
+                "repair": report.repair.as_str(), "misses": report.misses,
+                "appkit_visible": report.appkit_visible,
+                "appkit_on_active_space": report.appkit_on_active_space,
+                "after_loss_ms": after_ms,
+            }));
+        }
+    });
+    let mut lose_at = options.lose_window_ms.map(Duration::from_millis);
     let mut active = None;
     let mut hidden = None;
     let mut end = None;
@@ -310,6 +332,15 @@ fn main() -> Result<()> {
                 }
             }
             deadline = start + duration.min(cycle + Duration::from_millis(script[cue].0));
+            if let Some(at) = lose_at {
+                if now >= start + at {
+                    lose_at = None;
+                    lost.set(Some(Instant::now()));
+                    overlay.lose_window_for_test(options.ignore_reorders);
+                } else {
+                    deadline = deadline.min(start + at);
+                }
+            }
             if let Some(at) = &mut next_switch {
                 if now >= start + *at {
                     edit = Some(Edit::Preset(
@@ -397,6 +428,7 @@ fn main() -> Result<()> {
             "callback_ms": intervals(callbacks.collect()), "target_ms": intervals(targets.collect()),
             "missed_requested_slots": missed, "late_targets": late,
             "switch_ms": (!switch_ms.is_empty()).then(|| intervals(switch_ms)),
+            "repairs": *repairs.borrow(),
         })
     );
     ensure!(

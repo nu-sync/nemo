@@ -41,6 +41,7 @@ use objc2_app_kit::{
     NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindowCollectionBehavior,
     NSWindowStyleMask, NSWorkspace,
 };
+use objc2_core_foundation::{CFArray, CFBoolean, CFDictionary, CFRetained, CFString, CFType};
 use objc2_foundation::{
     NSDictionary, NSMutableAttributedString, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize,
     NSString,
@@ -48,6 +49,7 @@ use objc2_foundation::{
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
+    ptr::NonNull,
     time::{Duration, Instant},
 };
 use tray_icon::{
@@ -1237,17 +1239,108 @@ define_class!(
     }
 );
 
-// A Space transition can stall several deadlines. Keep retrying the
-// reorder, but allocate at most one window per stall.
-fn should_replace_panel(visible: bool, on_active_space: bool, replaced_since_frame: bool) -> bool {
-    !visible && !on_active_space && !replaced_since_frame
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    static kCGWindowIsOnscreen: &'static CFString;
+    fn CGWindowListCopyWindowInfo(
+        option: u32,
+        relative_to_window: u32,
+    ) -> *mut CFArray<CFDictionary<CFString, CFType>>;
+}
+
+const WINDOW_LIST_INCLUDING_WINDOW: u32 = 1 << 3;
+
+/// Whether WindowServer is displaying this window on the active Space.
+///
+/// AppKit's `isVisible` and `isOnActiveSpace` describe what the app asked
+/// for. A panel can be ordered in, keep its display link running and still
+/// belong to no Space. The answer trails an ordering change by one run loop
+/// turn. It needs no Screen Recording access for the caller's own window.
+fn window_on_screen(window_number: isize) -> bool {
+    // Zero is the null window, which would select an unrelated list.
+    let Ok(id @ 1..) = u32::try_from(window_number) else {
+        return false;
+    };
+    // SAFETY: Copy returns an owned array of dictionaries, or null.
+    let Some(windows) =
+        NonNull::new(unsafe { CGWindowListCopyWindowInfo(WINDOW_LIST_INCLUDING_WINDOW, id) })
+    else {
+        return false;
+    };
+    // SAFETY: The +1 array is released when `windows` drops.
+    let windows = unsafe { CFRetained::from_raw(windows) };
+    // SAFETY: The key is an immortal CoreGraphics constant.
+    let key = unsafe { kCGWindowIsOnscreen };
+    windows
+        .get(0)
+        .and_then(|window| window.get(key))
+        .and_then(|value| value.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool))
+        .unwrap_or(false)
+}
+
+/// Check often enough to repair a lost panel within a few display frames.
+pub(super) const PRESENCE_INTERVAL: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelRepair {
+    /// Order the same window front again.
+    Reorder,
+    /// Move the live view to a new window.
+    Replace,
+    /// WindowServer shows the panel again.
+    Restored,
+}
+
+impl PanelRepair {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reorder => "reorder",
+            Self::Replace => "replace",
+            Self::Restored => "restored",
+        }
+    }
+}
+
+/// One step of presentation repair, for telemetry. It has no user content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PresenceReport {
+    pub repair: PanelRepair,
+    /// Consecutive checks without the panel on screen.
+    pub misses: u32,
+    /// What AppKit claimed when WindowServer disagreed.
+    pub appkit_visible: bool,
+    pub appkit_on_active_space: bool,
+}
+
+impl PresenceReport {
+    /// A long outage, such as a locked screen, repeats the same reorder.
+    pub fn notable(&self) -> bool {
+        self.repair != PanelRepair::Reorder || self.misses == 1
+    }
+}
+
+// The first miss can be a window that only needs ordering. A second means
+// this window cannot be shown, whatever AppKit reports, so a fresh one takes
+// over. The replacement can be lost as well. Through a long outage, such as
+// a locked screen, keep reordering and try another window after one second,
+// then four times later each time.
+const FIRST_REPLACEMENT: u32 = 2;
+
+fn next_replacement(misses: u32) -> u32 {
+    misses.saturating_mul(4).max(20)
 }
 
 /// Minimal diffed floating status/draft overlay panel (AppKit main thread only).
 pub struct OverlayController {
     appearance: Appearance,
     panel: Retained<OverlayNSPanel>,
-    replaced_since_frame: bool,
+    presence_misses: u32,
+    replace_at_miss: u32,
+    next_presence_check: Option<Instant>,
+    /// Native checks answer for WindowServer without showing a window.
+    presence_override: Option<bool>,
+    /// The motion example ignores this many reorders to force a replacement.
+    ignored_presents: u8,
     canvas: Retained<OverlayCanvasView>,
     glass: Option<Retained<NSVisualEffectView>>,
     draft_scroll: Retained<NSScrollView>,
@@ -1386,7 +1479,11 @@ impl OverlayController {
         Self {
             appearance: Appearance::default(),
             panel,
-            replaced_since_frame: false,
+            presence_misses: 0,
+            replace_at_miss: FIRST_REPLACEMENT,
+            next_presence_check: None,
+            presence_override: None,
+            ignored_presents: 0,
             canvas,
             glass,
             draft_scroll,
@@ -1449,8 +1546,10 @@ impl OverlayController {
         }
     }
 
-    fn present_active_panel(&self) {
-        if self.present_on_screen {
+    fn present_active_panel(&mut self) {
+        if self.ignored_presents > 0 {
+            self.ignored_presents -= 1;
+        } else if self.present_on_screen {
             self.set_stationary(false);
             self.panel.setLevel(NSPopUpMenuWindowLevel);
             self.panel.orderFrontRegardless();
@@ -1458,13 +1557,59 @@ impl OverlayController {
         self.set_stationary(true);
     }
 
-    /// A lost window also stops its view's display link. Repair the window
-    /// without restarting the recording, replacing the draft or taking focus.
-    fn recover_presentation(&mut self) {
-        if !self.present_on_screen {
+    // A stuck panel has been seen in only the Spaces created after it was
+    // lost, so ordering it front elsewhere shows nothing. Without
+    // CanJoinAllSpaces, WindowServer assigns a window to the active Space.
+    // Restoring the behavior then adds the others.
+    fn rejoin_active_space(&self) {
+        if !self.present_on_screen || self.ignored_presents > 0 {
             return;
         }
-        let offscreen = self.panel.screen().is_none();
+        let mut joined = self.panel.collectionBehavior();
+        joined.remove(NSWindowCollectionBehavior::Stationary);
+        self.panel.setCollectionBehavior(
+            NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::IgnoresCycle,
+        );
+        self.panel.orderFrontRegardless();
+        self.panel.setCollectionBehavior(joined);
+    }
+
+    fn restart_presence_checks(&mut self) {
+        self.presence_misses = 0;
+        self.replace_at_miss = FIRST_REPLACEMENT;
+        self.next_presence_check = Some(Instant::now() + PRESENCE_INTERVAL);
+    }
+
+    /// Confirm with WindowServer that the panel is displayed and repair it
+    /// if not. Display callbacks and the frame deadline both arrive here,
+    /// because a panel missing from every Space can still receive frames.
+    /// Repairs never restart the recording, replace the draft or take focus.
+    fn check_presentation(&mut self, now: Instant) -> Option<PresenceReport> {
+        if self.motion.exiting || self.next_presence_check.is_some_and(|at| now < at) {
+            return None;
+        }
+        let offscreen = self.present_on_screen && self.panel.screen().is_none();
+        let on_screen = match self.presence_override {
+            Some(answer) => answer,
+            None if !self.present_on_screen => return None,
+            None => !offscreen && window_on_screen(self.panel.windowNumber()),
+        };
+        self.next_presence_check = Some(now + PRESENCE_INTERVAL);
+        let appkit_visible = self.panel.isVisible();
+        let appkit_on_active_space = self.panel.isOnActiveSpace();
+        let report = |repair, misses| PresenceReport {
+            repair,
+            misses,
+            appkit_visible,
+            appkit_on_active_space,
+        };
+        if on_screen {
+            let misses = std::mem::take(&mut self.presence_misses);
+            self.replace_at_miss = FIRST_REPLACEMENT;
+            return (misses > 0).then(|| report(PanelRepair::Restored, misses));
+        }
+        self.presence_misses += 1;
         if offscreen {
             (self.anchor, self.available) = screen_anchor(self.panel.mtm(), self.appearance.edge);
             self.draft_width = self.appearance.shape.dock_width().min(self.available.width);
@@ -1474,34 +1619,44 @@ impl OverlayController {
             }
             self.apply_panel_frame_and_alpha(true);
         }
-        if offscreen || !self.panel.isVisible() || !self.panel.isOnActiveSpace() {
+        let mut replace = self.presence_misses >= self.replace_at_miss;
+        if !replace {
+            self.rejoin_active_space();
             self.present_active_panel();
-            // WindowServer can detach a window from every Space. Check again
-            // after the normal reorder before retiring its window identity.
-            if should_replace_panel(
-                self.panel.isVisible(),
-                self.panel.isOnActiveSpace(),
-                self.replaced_since_frame,
-            ) {
-                self.replace_detached_panel();
-            }
-            self.canvas.setNeedsDisplay(true);
+            // AppKit can already tell that ordering a detached window failed.
+            // Replace it now instead of waiting for the next check.
+            replace = self.present_on_screen
+                && self.presence_misses == 1
+                && !self.panel.isVisible()
+                && !self.panel.isOnActiveSpace();
         }
+        if replace {
+            self.replace_panel();
+            self.replace_at_miss = next_replacement(self.presence_misses);
+        }
+        self.canvas.setNeedsDisplay(true);
+        let repair = if replace {
+            PanelRepair::Replace
+        } else {
+            PanelRepair::Reorder
+        };
+        Some(report(repair, self.presence_misses))
     }
 
-    fn replace_detached_panel(&mut self) {
+    fn replace_panel(&mut self) {
         // Move the whole root, including the blur and the canvas that owns
         // the meter and drives the existing view-backed display link.
         let Some(root) = self.panel.contentView() else {
             return;
         };
         let fresh = OverlayNSPanel::for_frame(self.panel.frame(), self.panel.mtm());
+        fresh.setIgnoresMouseEvents(self.panel.ignoresMouseEvents());
+        fresh.setAlphaValue(self.panel.alphaValue());
         self.panel.orderOut(None);
         self.panel.setContentView(None);
         self.panel.close();
         fresh.setContentView(Some(&root));
         self.panel = fresh;
-        self.replaced_since_frame = true;
         self.present_active_panel();
     }
 
@@ -1510,6 +1665,7 @@ impl OverlayController {
         self.finish_exit();
         self.set_appearance(Palette::Classic.preset(self.appearance.edge));
         self.notice_until = Some(Instant::now() + Duration::from_secs(3));
+        self.restart_presence_checks();
         self.panel.setIgnoresMouseEvents(true);
         self.notice_label
             .setStringValue(&NSString::from_str(message));
@@ -1582,7 +1738,7 @@ impl OverlayController {
                 self.set_appearance(appearance);
             }
             if entered {
-                self.replaced_since_frame = false;
+                self.restart_presence_checks();
                 self.notice_until = None;
                 let (next_anchor, available) = screen_anchor(self.panel.mtm(), appearance.edge);
                 self.available = available;
@@ -2541,12 +2697,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_failed_reorder_on_a_detached_panel_needs_a_fresh_window() {
-        assert!(should_replace_panel(false, false, false));
-        assert!(!should_replace_panel(true, true, false));
-        assert!(!should_replace_panel(false, true, false));
-        assert!(!should_replace_panel(true, false, false));
-        assert!(!should_replace_panel(false, false, true));
+    fn a_long_outage_allocates_few_replacement_windows() {
+        // Two minutes of checks, the longest recording, at either cadence.
+        let mut replace_at = FIRST_REPLACEMENT;
+        let mut replaced = Vec::new();
+        for misses in 1..=2400 {
+            if misses >= replace_at {
+                replaced.push(misses);
+                replace_at = next_replacement(misses);
+            }
+        }
+        assert_eq!(replaced, [2, 20, 80, 320, 1280]);
+        assert_eq!(PRESENCE_INTERVAL * 20, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn telemetry_skips_repeated_reorders() {
+        let report = |repair, misses| PresenceReport {
+            repair,
+            misses,
+            appkit_visible: true,
+            appkit_on_active_space: true,
+        };
+        assert!(report(PanelRepair::Reorder, 1).notable());
+        assert!(report(PanelRepair::Replace, 2).notable());
+        assert!(!report(PanelRepair::Reorder, 3).notable());
+        assert!(report(PanelRepair::Replace, 20).notable());
+        assert!(report(PanelRepair::Restored, 7).notable());
+    }
+
+    #[test]
+    fn a_window_that_was_never_ordered_in_is_not_on_screen() {
+        assert!(!window_on_screen(-1));
+        assert!(!window_on_screen(0));
     }
 
     fn base_menu() -> MenuSnapshot {

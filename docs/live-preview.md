@@ -53,7 +53,10 @@ animation when hidden.
 
 During dictation, Nemo asks macOS to keep the panel visible when you swipe
 between desktops and full-screen apps. The next recording opens on the
-current Space. The panel leaves keyboard focus with your editor.
+current Space. The panel leaves keyboard focus with your editor. While the
+panel is up, Nemo confirms with macOS that it is being displayed and
+[repairs it](../verification/reliability/README.md#recording-panel-visibility)
+within about a fifth of a second if not.
 
 ### Colors and presets
 
