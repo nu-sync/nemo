@@ -12,49 +12,90 @@ stateDiagram-v2
     Hidden --> Active: Start
     state Active {
         [*] --> Ordered
-        Ordered --> Visible: Panel appears
-        Ordered --> Missing: Already detached
-        Visible --> Missing: Window goes out of view
-        Missing --> Retry: 100 ms without a frame
-        Retry --> Visible: Same window recovers
-        Retry --> Replace: Still invisible and off the active Space
-        Replace --> Visible: Move content and order front
+        Ordered --> Shown: WindowServer displays it
+        Ordered --> Detached: On no Space, AppKit says hidden
+        Ordered --> Ghost: On no Space, AppKit says visible
+        Shown --> Missing: Ordered out
+        Shown --> Detached: Leaves every Space, frames stop
+        Shown --> Ghost: Leaves every Space, frames continue
+        Missing --> Shown: Reorder
+        Detached --> Shown: Reorder fails, new window
+        Ghost --> Retry: Reorder fails
+        Retry --> Shown: New window at the next check
     }
     Active --> Fading: Finish or cancel
     Fading --> Active: Start again
     Fading --> Hidden: Fade ends
 ```
 
-The [display driver](../../crates/nemo-daemon/src/ui/display_link.rs) gives
-each active frame a 100 ms deadline. If callbacks stop, the event loop checks
-the window and updates the draft, meter and timer until callbacks resume.
-Draft edits cannot defer that check. Leaving the active phase replaces the
-deadline with dismissal, and a hidden panel has no timer.
+AppKit's `isVisible` and `isOnActiveSpace` describe what the app asked for.
+The [display driver](../../crates/nemo-daemon/src/ui/display_link.rs) asks
+WindowServer instead, through `CGWindowListCopyWindowInfo` for its own window.
+The check runs every 50 ms from display callbacks, and from a 100 ms deadline
+when callbacks stop. The same deadline keeps the draft, meter and timer
+moving. Draft edits cannot defer it. A recovery hint is checked the same way
+until it is on screen. A hidden panel has no timer.
 
-A panel can lose its Space while idle or during dictation. If ordering it
-again leaves it both invisible and off the active Space, the same deadline
-moves the root view to a new nonactivating panel. The draft, timer, meter
-and display link stay with the view. Further deadlines retry ordering
-without creating more windows until a display callback or a new Start.
+A miss puts the same window back on the active Space. Nemo briefly drops
+`CanJoinAllSpaces`, which makes WindowServer assign the window to the active
+Space, orders it front and restores the behavior. If AppKit then reports the
+window hidden and off the active Space, or the next check still misses, the
+root view moves to a new nonactivating panel. The draft, timer, meter and display
+link stay with the view. A replacement can be lost too. During a long outage,
+such as a locked screen, Nemo keeps reordering and tries a new window after
+one second, then four times later each time. That is at most five windows in
+a two-minute recording. Each repair writes an `overlay_presence`
+[telemetry event](../../.agents/skills/read-nemo-telemetry/references/events.md)
+with AppKit's claims at that moment.
+
+On December 14, 2026 an outside probe watched the installed build for six
+dictations in full-screen Chrome, Antigravity and Claude. WindowServer had the panel
+ordered in at level 101 with its usual tags, and in none of the eight Spaces.
+It was never drawn. Its frame kept animating at display rate, so AppKit was
+still delivering callbacks and the earlier deadline-only check never ran.
+When a ninth Space was created, WindowServer added the panel to that Space
+alone. The next dictation there was visible and the ones elsewhere were not.
+Invisible test panels with the same settings joined every Space through about
+fifteen Space changes. Thirteen sequences of ordering, pinning, closing and
+changing collection behavior on one Space did not reproduce the loss. Its
+trigger is unknown. Neither repair step has met a naturally stuck panel yet.
+The telemetry shows which step restores one, or that neither does.
 
 The diagram groups opening, recording and transcription. [Overlay.tla](Overlay.tla)
 covers two displays and two Space types. It assumes the event loop services
-deadlines and a fresh panel joins the active Space and resumes display frames.
+checks and a fresh panel joins the active Space, and it lets that panel be
+lost again. It treats every reorder of a panel on no Space as failing, and
+leaves out the recovery hint and the retry schedule.
 The [native checks](../../docs/live-preview.md#inspect-without-recording)
-exercise the view transfer offscreen. Neither check reproduces a WindowServer
-failure or measures how macOS composites a Space transition.
+exercise the repair steps and the view transfer offscreen with a scripted
+WindowServer answer. Neither reproduces a WindowServer failure or measures
+how macOS composites a Space transition.
 
 ```sh
 spec=verification/reliability
-sh "$HOME/.agents/skills/statechart/scripts/statechart" "$spec/Overlay.tla" \
-  --view "$spec/overlay-view.mjs" --out "$(mktemp -d)"
+for view in overlay-view overlay-window-view; do
+  sh "$HOME/.agents/skills/statechart/scripts/statechart" "$spec/Overlay.tla" \
+    --view "$spec/$view.mjs" --out "$(mktemp -d)"
+done
 ```
 
-To reproduce the old policy, set `SkipPanelReplacement = TRUE` in a copy
-of [Overlay.cfg](Overlay.cfg) and pass it with `--config`. Start with a
-detached panel and the first deadline violates `WindowRecovery`. Other
-negative controls allow a transparent Start (`WaitForFirstFrame`) or skip
-all window recovery (`SkipWindowRecovery`).
+The second view shows only what WindowServer displays. To reproduce the
+policy that left the panel invisible, set `TrustAppKitVisibility = TRUE` in a
+copy of [Overlay.cfg](Overlay.cfg) and pass it with `--config`. Start with a
+ghost panel and the first check violates `WindowRecovery`. Other negative
+controls retry only the original window (`SkipPanelReplacement`), allow a
+transparent Start (`WaitForFirstFrame`) or skip all window recovery
+(`SkipWindowRecovery`).
+
+To watch a repair on a real screen without a microphone, order the example
+panel out behind AppKit's back and make one reorder fail. The `repairs` in
+its report should end with `restored`.
+
+```sh
+mbx build --locked -p nemo-daemon --examples
+target/debug/examples/preview-motion --duration 4 --idle-seconds 1 \
+  --lose-window-ms 2000 --ignore-reorders 1
+```
 
 ## Upgrade permissions
 

@@ -46,9 +46,11 @@ use nemo_daemon::{
 use objc2::MainThreadMarker;
 use sha2::{Digest, Sha256};
 use std::{
+    cell::Cell,
     env, fs,
     io::Read,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -949,6 +951,24 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
         mtm,
     );
     let overlay = LiveOverlay::new(overlay, audio_worker.as_ref().unwrap().level_reader());
+    // Record every time WindowServer was not showing the panel and what fixed it.
+    let overlay_session = Rc::new(Cell::new(None));
+    overlay.observe_presence({
+        let telemetry = telemetry.clone();
+        let session = overlay_session.clone();
+        move |report| {
+            telemetry.emit(
+                session.get(),
+                "overlay_presence",
+                serde_json::json!({
+                    "repair": report.repair.as_str(),
+                    "misses": report.misses,
+                    "appkit_visible": report.appkit_visible,
+                    "appkit_on_active_space": report.appkit_on_active_space,
+                }),
+            );
+        }
+    });
 
     // Construct PreferencesWindow lazily on first Settings / Setup open so the background
     // menu-bar daemon saves ~15–20 MB of idle AppKit/CoreAnimation memory.
@@ -2113,6 +2133,9 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                         settings.show_live_draft,
                         coordinator.state.latest_draft(),
                     );
+                    if let Some(id) = coordinator.state.active_session_id() {
+                        overlay_session.set(Some(id));
+                    }
                     overlay.apply(&next_overlay, settings.preview, recording_started_at, notice);
                 }
 
