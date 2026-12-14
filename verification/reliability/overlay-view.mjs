@@ -2,6 +2,7 @@ export const title = 'Nemo recording panel visibility';
 
 export function state(v) {
     if (v.presentation === 'transparent') return v.activity + ' (BUG: transparent)';
+    if (v.presentation === 'detached') return v.activity + ' (detached from Spaces)';
     if (v.presentation === 'missing') return v.activity + ' (waiting for frame deadline)';
     if (v.presentation === 'unrecovered') return v.activity + ' (BUG: still missing)';
     if (v.activity === 'idle') {
@@ -37,14 +38,18 @@ export function state(v) {
     return v.activity;
 }
 
-export function step(action) {
+export function step(action, from, to) {
+    if (action === 'PressStart' && to.presentation === 'detached') return 'Start with detached panel';
+    if (action === 'DetachedDeadline' && to.presentation === 'unrecovered') return '100 ms / still detached';
     const labels = {
         MoveCursorScreen: 'move cursor to other display',
         SwitchSpace: 'switch Space',
         PressStart: 'Right Option (order front / interrupt fade)',
         FirstFrame: 'display callback',
         LoseWindow: 'panel disappears',
-        FrameDeadline: '100 ms without frames',
+        DetachWindow: 'window loses Space membership',
+        FrameDeadline: '100 ms / reorder',
+        DetachedDeadline: '100 ms / reorder fails, replace panel',
         MicOpened: 'CoreAudio live (red dot on, 0 pt jump)',
         MicStartFailed: 'mic start failed',
         QueuedStopFires: 'queued Stop',
