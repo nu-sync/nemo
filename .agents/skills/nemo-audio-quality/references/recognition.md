@@ -91,7 +91,7 @@ The scorer calls `finish_full` with default Clean transcript mode and a new sess
 
 ## Replay the signed app
 
-Nemo’s **Voice cleanup** implements DPDFNet2 HR with the original highs retained. In **Settings → Dictation**, choose **Audio clips only** if the listener wants quieter speech and recognition already works. Use **Transcription only** to leave a model’s access to the room intact. Use **Audio clips and transcription** to send both paths through the same cleanup. Default to **Off**. **Clean transcript** is an independent text setting.
+Nemo’s **Voice cleanup** uses Balanced (B). A 2.5 kHz crossover combines DPDFNet2 HR with the original highs, then a streaming spectral filter reduces hiss and blends back speech detail. In **Settings → Dictation**, choose **Audio clips only** if the listener wants quieter speech and recognition already works. Use **Transcription only** to leave a model’s access to the room intact. Use **Audio clips and transcription** to send both paths through the same cleanup. The default is **Audio clips only** with assets installed and **Off** otherwise. Choose **Off** when background sounds matter. **Clean transcript** is an independent text setting.
 
 Follow [the source build instructions](../../../../docs/development.md#voice-cleanup). For an explicitly supplied mono PCM16 WAV, use a new private output directory per mode. The app’s replay command operates under microphone and network denial. Wrap comparisons with the repository benchmark supervisor.
 
@@ -107,7 +107,7 @@ cmp "$PRIVATE/both/speech.wav" "$PRIVATE/transcription/speech.wav"
 cmp "$PRIVATE/both/clip.wav" "$PRIVATE/audio-clips/clip.wav"
 ```
 
-Compare `clip.wav` before compression with the decoded `clip.m4a`. Verify the sample count, lag, consonants and noise events. Score `speech.wav` with the same recognizer settings in an isolated data directory with cleanup off to avoid double processing. For sample-level comparisons at 48 kHz, use identical PCM input, scale by 0.8 before neural inference, apply `preserve_high_band`, undo the gain and quantize to signed 16-bit. Keep any speech-level matching in the listening test. A close waveform match verifies implementation fidelity. It cannot establish a quality preference or better recognition. Treat the four original “Sam” takes as tuning data.
+Compare `clip.wav` before compression with the decoded `clip.m4a`. Verify the sample count, lag, consonants and noise events. Score `speech.wav` with the same recognizer settings in an isolated data directory with cleanup off to avoid double processing. For the earlier crossover baseline, scale the same 48 kHz PCM input by 0.8 before neural inference, apply `preserve_high_band`, undo the gain and quantize to signed 16-bit. For B use the signed app replay. Its rolling two-second noise estimate differs from the listening prototype’s whole-clip percentile. Check the opening pause independently from later pauses and check high consonants against the reference. Keep any speech-level matching in the listening test. A close waveform match verifies implementation fidelity. It cannot establish a quality preference or better recognition. Treat the four original “Sam” takes as tuning data.
 
 ## Integration gate
 

@@ -20,7 +20,7 @@ Tap **Right Option** to start. Keep the destination focused and choose how to fi
 
 Focus a Codex or ChatGPT composer, start recording and watch the live draft. Stop with **Right Command + Right Option** to attach just the audio. With an [audio-capable model such as Astra](docs/dictation-spec.md#audio-for-a-listening-model), you can ask about tone, pauses or background sounds. Nemo never presses Return. The receiving app may upload the file as soon as you paste it.
 
-For a quieter voice recording, open **Settings → Dictation → Voice cleanup** and select **Audio clips only**. Choose **Transcription only** for the draft and final text, or **Audio clips and transcription** for both. **Off** is the default. Keep it off when the model needs to hear the room. [Include the optional model in a source build](docs/development.md#voice-cleanup).
+With the cleanup model installed, **Settings → Dictation → Voice cleanup** defaults to **Audio clips only**. Balanced (B) reduces noise in audio attachments while the live draft and final text use the original sound. Choose **Off** to preserve room sounds, **Transcription only** to clean the recognition input, or **Audio clips and transcription** for both. [Include the optional model in a source build](docs/development.md#voice-cleanup).
 
 **Copy only** works for either shortcut. Use **⌘V** to paste manually. **Copy Last Dictation** recovers the last text result. Pasted [audio clips](docs/local-only-audit.md#local-data) survive a Nemo restart. Each clip expires after one hour. Save a separate copy for later use.
 

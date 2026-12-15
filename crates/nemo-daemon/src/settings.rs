@@ -61,17 +61,30 @@ impl SoundPack {
 }
 
 /// Where to route the enhanced microphone signal for a new recording.
-#[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VoiceCleanup {
-    #[default]
     Off,
     AudioClips,
     Transcription,
     Both,
 }
 
+impl Default for VoiceCleanup {
+    fn default() -> Self {
+        Self::for_build(crate::voice_cleanup::available())
+    }
+}
+
 impl VoiceCleanup {
+    fn for_build(available: bool) -> Self {
+        if available {
+            Self::AudioClips
+        } else {
+            Self::Off
+        }
+    }
+
     pub const ALL: [Self; 4] = [Self::Off, Self::AudioClips, Self::Transcription, Self::Both];
 
     pub fn label(self) -> &'static str {
@@ -113,7 +126,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             clean_transcript: true,
-            voice_cleanup: VoiceCleanup::Off,
+            voice_cleanup: VoiceCleanup::default(),
             microphone: None,
             paste: true,
             remove_trailing_period: true,
@@ -477,6 +490,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let loaded = Settings::load_from_dir(dir.path()).unwrap();
         assert_eq!(loaded, Settings::default());
+    }
+
+    #[test]
+    fn cleanup_default_depends_on_bundled_assets() {
+        assert_eq!(VoiceCleanup::for_build(true), VoiceCleanup::AudioClips);
+        assert_eq!(VoiceCleanup::for_build(false), VoiceCleanup::Off);
+        let off: Settings = serde_json::from_str(r#"{"voice_cleanup":"off"}"#).unwrap();
+        assert_eq!(off.voice_cleanup, VoiceCleanup::Off);
     }
 
     #[test]

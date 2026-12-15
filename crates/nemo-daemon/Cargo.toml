@@ -26,6 +26,7 @@ dispatch2 = "0.3"
 hound = "3.5"
 libc = "0.2"
 libloading = "0.7.4"
+realfft = "3.5"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSAccessibility",

@@ -1,6 +1,7 @@
 //! One pass per take. DPDFNet2 HR proposes a correction. Apply only its
-//! low frequencies, keeping the microphone's own consonants and timing.
+//! low frequencies, then use Balanced (B) to reduce hiss and restore voice detail.
 //! All buffers here scale with a drain block and fixed context, not duration.
+mod balanced;
 mod runtime;
 pub use runtime::available;
 
@@ -85,6 +86,8 @@ impl Filter {
 
 pub(crate) struct Processor {
     denoiser: Denoiser,
+    balanced: balanced::Balanced,
+    rendered: Vec<f32>,
     to_model: Option<Filter>,
     correction: Filter,
     // Keep only samples awaiting the aligned, low-passed correction.
@@ -108,6 +111,8 @@ impl Processor {
         );
         Ok(Self {
             denoiser,
+            balanced: balanced::Balanced::new(rate),
+            rendered: Vec::new(),
             to_model: (rate != RATE)
                 .then(|| Filter::new(rate, RATE, 0.46 * f64::from(rate.min(RATE)))),
             correction: Filter::new(RATE, rate, 2500.),
@@ -197,14 +202,21 @@ impl Processor {
             "Excess voice cleanup output"
         );
         let produced = self.output.len();
-        for (delta, raw) in self.output.iter_mut().zip(self.original.drain(..produced)) {
+        for (delta, raw) in self.output.iter_mut().zip(&self.original) {
             *delta += raw;
         }
+        self.balanced.push(
+            &self.original[..produced],
+            &self.output,
+            end,
+            &mut self.rendered,
+        )?;
+        self.original.drain(..produced);
         ensure!(
-            self.output.iter().all(|s| s.is_finite()),
+            self.rendered.iter().all(|s| s.is_finite()),
             "Invalid voice cleanup sample"
         );
-        Ok(&self.output)
+        Ok(&self.rendered)
     }
 }
 

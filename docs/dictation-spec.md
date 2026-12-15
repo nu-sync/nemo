@@ -75,7 +75,7 @@ alone cannot establish that the model heard it.
 
 ### Optional voice cleanup
 
-Start with the original recording. When the speaker chooses **Voice cleanup** in
+Default to **Audio clips only** when the model is bundled and **Off** otherwise. Honor any saved choice. For **Voice cleanup** in
 **Settings → Dictation**, use the [selected signal](development.md#voice-cleanup)
 from the next Start through Stop. Preserve the timeline and all pauses. Keep
 one enhancement pass on the capture worker, outside the microphone callback.
@@ -83,7 +83,7 @@ Route it independently to the clip and to the audio used for recognition.
 The live draft, final result and any retry must share the same waveform.
 **Clean transcript** only changes how the recognizer handles spoken words.
 
-Reduce low-frequency noise while retaining the original high frequencies.
+Balanced (B) reduces low-frequency noise and attenuates steady hiss while protecting voice detail.
 This can keep sibilants and sharp background sounds alike. For questions about
 a chime, music or other sounds, keep the original in the audio clip. Voice
 cleanup cannot reliably remove another person’s speech. If the requested

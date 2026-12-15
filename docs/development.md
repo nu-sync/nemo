@@ -33,10 +33,12 @@ Run the same isolated `install --no-launch` command again to verify payload reus
 
 | Choice | `voice_cleanup` | Audio clip | Live draft, final dictation and WAV transcription |
 | --- | --- | --- | --- |
-| Off (default) | `off` | Original | Original |
-| Audio clips only | `audio_clips` | Enhanced | Original |
+| Off | `off` | Original | Original |
+| Audio clips only (default with model) | `audio_clips` | Enhanced | Original |
 | Transcription only | `transcription` | Original | Enhanced |
 | Audio clips and transcription | `both` | Enhanced | Enhanced |
+
+Balanced (B) runs on the capture worker. After the neural correction, it uses overlapping 64 ms windows, a rolling noise estimate and seven broad bands to reduce hiss while keeping speech detail. It preserves the native sample count and adds up to about 64 ms of buffering to the selected path. Saved choices, including Off, take precedence. Without bundled assets the default is Off.
 
 For Apple Silicon, prepare the optional files once in this checkout before packaging or installing. Allow about 45 MiB of extra space in the app.
 
@@ -88,7 +90,7 @@ Settings stored in `~/Library/Application Support/Nemo/settings.json`:
   "show_live_draft": true,
   "preview": { "color": "classic", "shape": "card", "waveform": "levels", "edge": "bottom" },
   "clean_transcript": true,
-  "voice_cleanup": "off",
+  "voice_cleanup": "audio_clips",
   "idle_unload_secs": 300,
   "preload_model": false,
   "sound_pack": "handy_marimba",

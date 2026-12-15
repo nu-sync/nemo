@@ -1,6 +1,6 @@
 //! Small, worker-confined binding to the pinned sherpa-onnx 2.0.4 C API.
 //! Only load the signed application's own framework. The audio callback,
-//! preferences window and default capture path never initialize ONNX Runtime.
+//! preferences window and cleanup-off path never initialize ONNX Runtime.
 use super::{HOP, RATE};
 use anyhow::{Context, Result, ensure};
 use libloading::Library;

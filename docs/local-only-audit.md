@@ -83,7 +83,7 @@ cancellation discard the buffer without exporting a recording.
 
 With **Voice cleanup** enabled, a local CPU model processes samples on the
 capture worker. Nemo holds one clip and a short window for aligning the
-correction. It discards the per-take model state at Stop or Cancel.
+correction, plus about two seconds of spectral power history. It discards that history and the per-take model state at Stop or Cancel.
 The explicit developer command `preview-voice-cleanup` reads a supplied WAV
 under the microphone-denied profile and writes three comparison files to a
 new private directory. Those files stay there until their owner removes them.

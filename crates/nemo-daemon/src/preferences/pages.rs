@@ -615,7 +615,7 @@ impl SettingsViews {
             &VoiceCleanup::ALL.map(VoiceCleanup::label),
         );
         voice_cleanup.setToolTip(Some(&NSString::from_str(
-            "Reduce background noise on the next recording. Transcription includes the live draft and final text. Choose Off to keep sounds in the room.",
+            "Balanced (B) reduces background noise on the next recording. Transcription includes the live draft and final text. Choose Off to keep sounds in the room.",
         )));
         let audio_hint = shortcuts(view);
 
@@ -930,9 +930,9 @@ impl SettingsViews {
                 (false, VoiceCleanup::Off) => "Unavailable in this build.",
                 (false, _) => "Unavailable. Choose Off to record.",
                 (true, VoiceCleanup::Off) => "Reduce background noise on this Mac.",
-                (true, VoiceCleanup::AudioClips) => "Keep the original for transcription.",
+                (true, VoiceCleanup::AudioClips) => "Balanced (B) · Original for text.",
                 (true, VoiceCleanup::Transcription) => "Keep the original sound in clips.",
-                (true, VoiceCleanup::Both) => "Reduce noise in clips and dictation.",
+                (true, VoiceCleanup::Both) => "Balanced (B) for clips and text.",
             },
         ));
 
