@@ -346,9 +346,9 @@ mod tests {
 
     #[test]
     fn unknown_values_only_reset_their_own_axis() {
-        use crate::preview::{Edge, Palette, Shape, Waveform};
+        use crate::preview::{Edge, Palette, Sensitivity, Shape, Waveform};
         let look: Appearance = serde_json::from_str(
-            r#"{"color":"iris","shape":"future","waveform":"echo","edge":"top"}"#,
+            r#"{"color":"iris","shape":"future","waveform":"echo","edge":"top","sensitivity":"low"}"#,
         )
         .unwrap();
         assert_eq!(
@@ -357,11 +357,12 @@ mod tests {
                 color: Palette::Iris,
                 shape: Shape::Card,
                 waveform: Waveform::Echo,
-                edge: Edge::Top
+                edge: Edge::Top,
+                sensitivity: Sensitivity::Low,
             }
         );
         let look: Appearance = serde_json::from_str(
-            r#"{"color":"future","shape":"book","waveform":"future","edge":"top"}"#,
+            r#"{"color":"future","shape":"book","waveform":"future","edge":"top","sensitivity":"future"}"#,
         )
         .unwrap();
         assert_eq!(
@@ -376,7 +377,7 @@ mod tests {
 
     #[test]
     fn independent_preview_settings_roundtrip_in_json_and_toml() {
-        use crate::preview::{Edge, Edit, Palette, Shape, Waveform};
+        use crate::preview::{Edge, Edit, Palette, Sensitivity, Shape, Waveform};
         let colors = Palette::ALL
             .iter()
             .map(|&c| (Edit::Color(c), "color", c.label()));
@@ -394,12 +395,14 @@ mod tests {
                         shape: Shape::Leaf,
                         waveform: Waveform::Flow,
                         edge,
+                        sensitivity: Sensitivity::High,
                     }),
                     show_live_draft: false,
                     ..Settings::default()
                 };
                 let mut saved = serde_json::json!({
-                    "color": "iris", "shape": "leaf", "waveform": "flow", "edge": position
+                    "color": "iris", "shape": "leaf", "waveform": "flow", "edge": position,
+                    "sensitivity": "high"
                 });
                 saved[key] = name.to_lowercase().into();
                 let json = serde_json::to_value(&settings).unwrap();

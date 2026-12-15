@@ -19,7 +19,7 @@ mod tray;
 mod waves;
 pub(crate) use shapes::ThemeSwatch;
 
-use crate::preview::{Appearance, Edge, Palette, Shape, Waveform};
+use crate::preview::{Appearance, Edge, Palette, Sensitivity, Shape, Waveform};
 pub use crate::preview::{OverlayPhase, OverlaySnapshot};
 use objc2_app_kit::NSAffineTransformNSAppKitAdditions;
 use objc2_foundation::NSAffineTransform;
@@ -1195,7 +1195,7 @@ impl CanvasState {
 
     fn reset_meter(&mut self) {
         self.show_countdown = false;
-        self.meter = meter::Meter::default();
+        self.meter = meter::Meter::new(self.appearance.sensitivity);
         self.dot_phase = 0.;
     }
 }
@@ -1532,7 +1532,9 @@ impl OverlayController {
             self.canvas.ivars().borrow_mut().style = style;
         }
         self.appearance = appearance;
-        self.canvas.ivars().borrow_mut().appearance = appearance;
+        let mut state = self.canvas.ivars().borrow_mut();
+        state.appearance = appearance;
+        state.meter.sensitivity = appearance.sensitivity;
     }
 
     // Elevated panels are transient by default, so Mission Control hides
@@ -2586,8 +2588,10 @@ fn verify_restyling(panel: &mut OverlayController) -> Result<()> {
     let draft = OverlaySnapshot::from_state(Activity::Recording, true, text);
     let mut look = Palette::Aurora.preset(Edge::Bottom);
     panel.apply_with_appearance(&draft, look);
-    for _ in 0..30 {
-        panel.tick_with_dt(0.025, Duration::from_secs(115), 0.08);
+    for tick in 0..30 {
+        // Syllables with gaps. One unbroken level would be taken for a fan.
+        let rms = if tick % 10 < 6 { 0.08 } else { 0.004 };
+        panel.tick_with_dt(0.025, Duration::from_secs(115), rms);
     }
     let anchor = panel.anchor;
     let level = panel.canvas.ivars().borrow().meter.at(0.2);
@@ -2599,7 +2603,8 @@ fn verify_restyling(panel: &mut OverlayController) -> Result<()> {
         .chain(Shape::ALL.iter().copied().map(Edit::Shape))
         .chain(Palette::ALL.iter().copied().map(Edit::Color))
         .chain(Waveform::ALL.iter().copied().map(Edit::Waveform))
-        .chain([Edit::Edge(Edge::Top), Edit::Edge(Edge::Bottom)]);
+        .chain([Edit::Edge(Edge::Top), Edit::Edge(Edge::Bottom)])
+        .chain(Sensitivity::ALL.map(Edit::Sensitivity));
     for edit in edits {
         let next = edit.apply(look);
         ensure!(panel.apply_with_appearance(&draft, next) == (next != look));
@@ -2607,6 +2612,7 @@ fn verify_restyling(panel: &mut OverlayController) -> Result<()> {
         let state = panel.canvas.ivars().borrow();
         ensure!(
             state.appearance == look
+                && state.meter.sensitivity == look.sensitivity
                 && panel.appearance == look
                 && state.meter.at(0.2) == level
                 && state.show_countdown

@@ -103,10 +103,21 @@ up to 120 Hz. Changing waveforms does not require capturing another word.
 
 Each recording starts with a fresh estimate of the room sound. A steady
 fan may move the wave briefly before it settles. Speech well above that
-background registers immediately. Sudden sounds can still move the wave,
-and a very soft voice close to the background level may look quieter.
-This adjustment only affects the drawing. Nemo sends the original audio
-to the speech engine.
+background registers immediately. Sudden sounds, such as a click or a
+breath, can still move the wave.
+
+**Sensitivity**, beside the example, sets how far a sound must rise above the
+room before the wave moves. It applies to all 150 waveforms, and presets
+leave it alone.
+
+| Sensitivity | Choose it when |
+| --- | --- |
+| Low | People talk or a TV plays nearby. Soft words may look small. |
+| Medium (recommended) | You want a calm wave in pauses and a full one when you speak. |
+| High | You speak softly. More of the room shows. |
+
+This only affects the drawing. Nemo sends the original audio to the speech
+engine. See [how it works and what we measured](waveform-sensitivity.md).
 
 ![All 150 waveforms in five families, drawn in Aurora’s colors](images/preview-waveforms.png)
 

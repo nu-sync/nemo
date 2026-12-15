@@ -1,6 +1,6 @@
 //! The catalog is shared by the picker, the live panel and the comparison
 //! fixtures. A preset is just a starting combination, never a fourth setting.
-use super::{Appearance, Edge};
+use super::{Appearance, Edge, Sensitivity};
 use serde::{Deserialize, Serialize};
 
 /// Separating surface, text and both traces makes every waveform usable
@@ -68,7 +68,13 @@ macro_rules! palettes {
                 let (shape, waveform) = match self {
                     $($(Self::$name => (Shape::$shape, Waveform::$meter),)+)+
                 };
-                Appearance { color: self, shape, waveform, edge }
+                Appearance {
+                    color: self,
+                    shape,
+                    waveform,
+                    edge,
+                    sensitivity: Sensitivity::Medium,
+                }
             }
 
             pub fn family(self) -> usize {

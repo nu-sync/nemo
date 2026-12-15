@@ -304,6 +304,7 @@ pub(crate) struct Picker {
     families: Retained<NSSegmentedControl>,
     summary: Retained<NSTextField>,
     description: Retained<NSTextField>,
+    sensitivity: Retained<NSPopUpButton>,
     section: Cell<Section>,
     family: Cell<usize>,
     last: Cell<Option<Appearance>>,
@@ -329,16 +330,31 @@ impl Picker {
             &Section::Presets.families(),
             frame(GUTTER, 370., CONTENT, 24.),
         );
-        let summary = text(view, "", frame(GUTTER, 444., 388., 21.), 14., Font::Heading);
-        let note = text(
+        let summary = text(view, "", frame(GUTTER, 444., 324., 21.), 14., Font::Heading);
+        let name = text(
             view,
-            "Changes apply immediately.",
-            frame(GUTTER + 384., 444., 200., 20.),
+            "Sensitivity",
+            frame(WIDTH - GUTTER - 258., 445., 70., 18.),
             12.,
             Font::Body,
         );
-        note.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        note.setAlignment(NSTextAlignment::Right);
+        name.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        name.setAlignment(NSTextAlignment::Right);
+        let sensitivity = super::picker(
+            view,
+            target,
+            "Waveform sensitivity",
+            sel!(selectSensitivity:),
+            455.,
+            184.,
+            &Sensitivity::ALL.map(Sensitivity::label),
+        );
+        sensitivity.setFrame(frame(WIDTH - GUTTER - 184., 440., 184., 30.));
+        let help = NSString::from_str(
+            "How much sound it takes to move the waveform. Low ignores most of the room. High shows softer speech and more background sound. Your recording and transcript stay the same.",
+        );
+        sensitivity.setToolTip(Some(&help));
+        name.setToolTip(Some(&help));
         let description = text(view, "", NSRect::default(), 13., Font::Body);
         description.setTextColor(Some(&NSColor::secondaryLabelColor()));
         Self {
@@ -346,6 +362,7 @@ impl Picker {
             families,
             summary,
             description,
+            sensitivity,
             section: Cell::new(Section::Presets),
             family: Cell::new(0),
             last: Cell::new(None),
@@ -448,10 +465,13 @@ impl Picker {
     fn render(&self, look: Appearance) {
         let section = self.section.get();
         let home = section.family(look);
-        let custom = look != look.color.preset(look.edge);
-        let prefix = if custom { "Custom  ·  " } else { "" };
+        let custom = look.is_custom();
+        if let Some(i) = Sensitivity::ALL.iter().position(|&s| s == look.sensitivity) {
+            self.sensitivity.selectItemAtIndex(i as isize);
+        }
+        let prefix = if custom { "Custom · " } else { "" };
         self.summary.setStringValue(&NSString::from_str(&format!(
-            "{prefix}{}  ·  {}  ·  {}",
+            "{prefix}{} · {} · {}",
             look.color.label(),
             look.shape.label(),
             look.waveform.label()
@@ -497,8 +517,10 @@ impl Picker {
         for field in [&self.summary, &self.description] {
             anyhow::ensure!(
                 text_width(field) <= field.frame().size.width,
-                "No room for {:?}",
-                field.stringValue()
+                "No room for {:?}: {} of {} pt",
+                field.stringValue(),
+                text_width(field),
+                field.frame().size.width
             );
         }
         let mut selections = 0;
@@ -534,7 +556,12 @@ impl Picker {
             );
             selections += usize::from(selected);
         }
-        let custom = section == Section::Presets && look != look.color.preset(look.edge);
+        anyhow::ensure!(
+            Sensitivity::ALL.get(self.sensitivity.indexOfSelectedItem() as usize)
+                == Some(&look.sensitivity),
+            "Wrong sensitivity marked"
+        );
+        let custom = section == Section::Presets && look.is_custom();
         let here = self.family.get() == section.family(look);
         anyhow::ensure!(
             selections == usize::from(here && !custom),
@@ -553,6 +580,14 @@ impl Picker {
             unsafe { control.sendAction_to(control.action(), control.target().as_deref()) };
         };
         let look = self.last.get().context("Missing example")?;
+        for (i, sensitivity) in Sensitivity::ALL.into_iter().enumerate() {
+            self.sensitivity.selectItemAtIndex(i as isize);
+            check(
+                &self.sensitivity,
+                PreferencesAction::EditPreview(Edit::Sensitivity(sensitivity)),
+            )?;
+        }
+        self.render(look);
         for (index, section) in Section::ALL.into_iter().enumerate() {
             click(&self.tabs, index);
             anyhow::ensure!(self.section.get() == section, "Category failed to switch");

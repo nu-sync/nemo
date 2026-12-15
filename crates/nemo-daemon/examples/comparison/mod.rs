@@ -1,6 +1,10 @@
 //! A single clock, script and synthetic speech input for both preview examples.
 use anyhow::{Context, Result, ensure};
-use nemo_daemon::{capture::VoiceBin, preview::OverlaySnapshot, state::Activity};
+use nemo_daemon::{
+    capture::{VoiceBin, voice_bins},
+    preview::OverlaySnapshot,
+    state::Activity,
+};
 use std::{fs, path::Path};
 
 pub const FPS: u32 = 60;
@@ -88,15 +92,11 @@ pub fn speech_bins(path: Option<&Path>) -> Result<Vec<VoiceBin>> {
         pcm.len() == count as usize * SAMPLES * 2,
         "Expected 22 seconds of 16 kHz mono signed 16-bit PCM"
     );
-    Ok(pcm
-        .chunks_exact(SAMPLES * 2)
-        .map(|chunk| {
-            let samples: [f32; SAMPLES] = std::array::from_fn(|i| {
-                f32::from(i16::from_le_bytes([chunk[2 * i], chunk[2 * i + 1]])) / 32768.
-            });
-            VoiceBin::from_samples(&samples)
-        })
-        .collect())
+    let samples: Vec<f32> = pcm
+        .chunks_exact(2)
+        .map(|pair| f32::from(i16::from_le_bytes([pair[0], pair[1]])) / 32768.)
+        .collect();
+    Ok(voice_bins(&samples, 0).collect())
 }
 
 pub fn timeline(drafts: bool) -> Vec<(u32, OverlaySnapshot, &'static str)> {

@@ -23,7 +23,7 @@ mod levels;
 mod paths;
 mod replay;
 use levels::MeterLevel;
-pub use levels::{VoiceBin, VoiceFrame};
+pub use levels::{VoiceBin, VoiceFrame, voice_bins};
 use paths::AudioPaths;
 pub(crate) use replay::cleaned_speech;
 pub use replay::preview_voice_cleanup;
