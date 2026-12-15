@@ -28,7 +28,7 @@ Use the [dictation spec](../../../docs/dictation-spec.md) and [preview statechar
 
 Use the [catalog](../../../crates/nemo-daemon/src/preview/catalog.rs) for independent palettes, shapes and waveforms. A preset applies a recommended combination and retains the edge. Preserve older saved choices in [preview.rs](../../../crates/nemo-daemon/src/preview.rs). Keep Classic as the fallback for missing configurations.
 
-Use [ui.rs](../../../crates/nemo-daemon/src/ui.rs) for the shared AppKit layout and hit targets, and [picker.rs](../../../crates/nemo-daemon/src/preferences/pages/picker.rs) for the Settings grid. Follow the [extension steps](../../../verification/preview/README.md#add-a-shape). Keep the 46 pt control row stable as text changes. Draw the example with synthetic words and levels, isolated from the live draft. Check both edges, the selected state, accessible names and the effect of **Dictation → While speaking**.
+Use [ui.rs](../../../crates/nemo-daemon/src/ui.rs) for the shared AppKit layout and hit targets, and [picker.rs](../../../crates/nemo-daemon/src/preferences/pages/picker.rs) for the Settings grid. Follow the steps to [add a shape](../../../verification/preview/README.md#add-a-shape) or [add a color or waveform](../../../verification/preview/README.md#add-a-color-or-waveform). Keep the 46 pt control row stable as text changes. Draw the example with synthetic words and levels, isolated from the live draft. Check both edges, the selected state, accessible names and the effect of **Dictation → While speaking**.
 
 ## Verify the experience
 

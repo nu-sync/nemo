@@ -303,12 +303,11 @@ struct Sample {
     image: Retained<NSImageView>,
     last: Cell<Option<(Appearance, bool)>>,
     fallback: Retained<NSTextField>,
-    height: f64,
 }
 impl Sample {
-    fn new(view: &NSView, height: f64) -> Self {
+    fn new(view: &NSView) -> Self {
         let mtm = view.mtm();
-        let bg = frame(GUTTER, 616. - height, CONTENT, height);
+        let bg = frame(GUTTER, 616. - SAMPLE_HEIGHT, CONTENT, SAMPLE_HEIGHT);
         let images = [
             include_bytes!("../../assets/coast.jpg").as_slice(),
             include_bytes!("../../assets/dusk.jpg").as_slice(),
@@ -343,7 +342,6 @@ impl Sample {
             image,
             last: Cell::new(None),
             fallback,
-            height,
         }
     }
     fn update(
@@ -361,7 +359,7 @@ impl Sample {
         };
         self.fallback.setHidden(true);
         let size = image.size();
-        let y = appearance.edge.y(self.height, 14., size.height);
+        let y = appearance.edge.y(SAMPLE_HEIGHT, 14., size.height);
         self.image.setFrame(frame(
             (CONTENT - size.width) * 0.5,
             y,
@@ -566,7 +564,7 @@ impl SettingsViews {
         });
         let view = &panes[Pane::Dictation as usize].0;
         let mtm = view.mtm();
-        let dictation_sample = Sample::new(view, SAMPLE_HEIGHT);
+        let dictation_sample = Sample::new(view);
         card(view, mtm, frame(GUTTER, 226., CONTENT, 234.));
         row(view, "While speaking", 437.);
         let show_live_draft = pair(
@@ -620,7 +618,7 @@ impl SettingsViews {
         let audio_hint = shortcuts(view);
 
         let view = &panes[Pane::Customization as usize].0;
-        let samples = [dictation_sample, Sample::new(view, 174.)];
+        let samples = [dictation_sample, Sample::new(view)];
         let position = text(
             view,
             "Position",
@@ -1026,7 +1024,7 @@ impl SettingsViews {
                     && bounds.min().x >= 0.
                     && bounds.min().y >= 0.
                     && bounds.max().x <= CONTENT
-                    && bounds.max().y <= scene.height,
+                    && bounds.max().y <= SAMPLE_HEIGHT,
                 "{preview:?} example does not fit the Settings scene at {bounds:?}"
             );
         }

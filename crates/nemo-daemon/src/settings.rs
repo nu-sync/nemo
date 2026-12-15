@@ -376,23 +376,34 @@ mod tests {
 
     #[test]
     fn independent_preview_settings_roundtrip_in_json_and_toml() {
-        use crate::preview::{Edge, Palette, Shape, Waveform};
-        for &color in Palette::ALL {
-            for edge in Edge::ALL {
+        use crate::preview::{Edge, Edit, Palette, Shape, Waveform};
+        let colors = Palette::ALL
+            .iter()
+            .map(|&c| (Edit::Color(c), "color", c.label()));
+        let shapes = Shape::ALL
+            .iter()
+            .map(|&s| (Edit::Shape(s), "shape", s.label()));
+        let waves = Waveform::ALL
+            .iter()
+            .map(|&w| (Edit::Waveform(w), "waveform", w.label()));
+        for (edit, key, name) in colors.chain(shapes).chain(waves) {
+            for (edge, position) in [(Edge::Top, "top"), (Edge::Bottom, "bottom")] {
                 let settings = Settings {
-                    preview: Appearance {
-                        color,
+                    preview: edit.apply(Appearance {
+                        color: Palette::Iris,
                         shape: Shape::Leaf,
                         waveform: Waveform::Flow,
                         edge,
-                    },
+                    }),
                     show_live_draft: false,
                     ..Settings::default()
                 };
+                let mut saved = serde_json::json!({
+                    "color": "iris", "shape": "leaf", "waveform": "flow", "edge": position
+                });
+                saved[key] = name.to_lowercase().into();
                 let json = serde_json::to_value(&settings).unwrap();
-                assert_eq!(json["preview"]["color"], color.label().to_lowercase());
-                assert_eq!(json["preview"]["shape"], "leaf");
-                assert_eq!(json["preview"]["waveform"], "flow");
+                assert_eq!(json["preview"], saved);
                 assert_eq!(serde_json::from_value::<Settings>(json).unwrap(), settings);
                 let summary = settings.to_config_toml(Path::new("model"), Path::new("engine"));
                 let legacy = Settings::from_legacy(toml::from_str(&summary).unwrap());
