@@ -381,6 +381,11 @@ define_class!(
             self.picker().show(sender.selectedSegment() as usize);
         }
 
+        #[unsafe(method(showFamily:))]
+        fn show_family(&self, sender: &NSSegmentedControl) {
+            self.picker().browse(sender.selectedSegment() as usize);
+        }
+
         #[unsafe(method(choosePreview:))]
         fn choose_preview(&self, sender: &NSButton) {
             if let Some(edit) = self.picker().choice(sender.tag() as usize) {
@@ -1465,7 +1470,11 @@ pub fn render_preferences_preview_suite<T>(
     }
     prefs.select(Pane::Customization);
     let mut alternate = settings_snap.clone();
+    // Check every combination. Save each color once and each shape in every layout.
+    let mut shapes = Vec::new();
     for &color in Palette::ALL {
+        let new_shape = !shapes.contains(&color.preset(Edge::Top).shape);
+        shapes.push(color.preset(Edge::Top).shape);
         for edge in Edge::ALL {
             alternate.preview = color.preset(edge);
             for (show, mode) in [(true, "draft"), (false, "meter")] {
@@ -1473,9 +1482,11 @@ pub fn render_preferences_preview_suite<T>(
                 prefs.apply_settings(&alternate);
                 prefs.settings.verify_preview(alternate.preview, show)?;
                 prefs.target.picker().verify(alternate.preview)?;
-                let path = output_dir.join(format!("settings-{color:?}-{edge:?}-{mode}.png"));
-                prefs.snapshot_png(&path)?;
-                outputs.push(path);
+                if new_shape || (edge == Edge::Top && show) {
+                    let path = output_dir.join(format!("settings-{color:?}-{edge:?}-{mode}.png"));
+                    prefs.snapshot_png(&path)?;
+                    outputs.push(path);
+                }
             }
         }
     }
@@ -1564,6 +1575,14 @@ pub fn render_preferences_preview_suite<T>(
             let path = output_dir.join(format!("picker-{name}.png"));
             prefs.snapshot_png(&path)?;
             outputs.push(path);
+            for (i, family) in picker.family_names().into_iter().enumerate() {
+                picker.browse(i);
+                picker.verify(mix.preview)?;
+                let family = family.to_lowercase().replace(" & ", "-");
+                let path = output_dir.join(format!("picker-{name}-{family}.png"));
+                prefs.snapshot_png(&path)?;
+                outputs.push(path);
+            }
         }
         mix.preview.shape = Shape::Cut;
         mix.preview.waveform = Waveform::Silk;
@@ -1572,6 +1591,12 @@ pub fn render_preferences_preview_suite<T>(
         let path = output_dir.join("picker-custom.png");
         prefs.snapshot_png(&path)?;
         outputs.push(path);
+        // The longest names still fit on one line.
+        mix.preview.color = Palette::Hydrangea;
+        mix.preview.shape = Shape::Panorama;
+        mix.preview.waveform = Waveform::Honeycomb;
+        prefs.apply_settings(&mix);
+        picker.verify(mix.preview)?;
         mix.preview = Palette::Aurora.preset(Edge::Top);
         prefs.apply_settings(&mix);
         picker.show(0);

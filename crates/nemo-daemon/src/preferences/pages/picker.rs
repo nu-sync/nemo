@@ -1,8 +1,14 @@
-//! The section is local UI state. Only a tile click changes saved settings.
-//! Reuse one set of buttons, with the current look applied to every thumbnail.
+//! The tab and family are local UI state. Only a tile click changes saved
+//! settings. Reuse one set of buttons, with the current look applied to every
+//! thumbnail.
 use super::*;
 use objc2::Message;
 use std::rc::Rc;
+
+/// The most choices that fit on one page. Larger sets are split into families.
+const TILES: usize = 30;
+/// Height of the family row. Shapes fit on one page and reclaim it.
+const FAMILY_ROW: f64 = 34.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Section {
@@ -24,12 +30,48 @@ impl Section {
         }
     }
 
-    fn choice(self, i: usize) -> Option<Edit> {
+    /// What VoiceOver calls one choice.
+    fn role(self) -> &'static str {
         match self {
-            Self::Presets => Palette::ALL.get(i).copied().map(Edit::Preset),
-            Self::Color => Palette::ALL.get(i).copied().map(Edit::Color),
+            Self::Presets => "preset",
+            _ => self.label(),
+        }
+    }
+
+    fn families(self) -> Vec<&'static str> {
+        match self {
+            Self::Presets | Self::Color => Palette::FAMILIES.iter().map(|f| f.label).collect(),
+            Self::Shape => vec![],
+            Self::Waveform => Waveform::FAMILIES.iter().map(|f| f.label).collect(),
+        }
+    }
+
+    /// Where to find the current choice.
+    fn family(self, look: Appearance) -> usize {
+        match self {
+            Self::Presets | Self::Color => look.color.family(),
+            Self::Shape => 0,
+            Self::Waveform => look.waveform.family(),
+        }
+    }
+
+    fn choice(self, family: usize, i: usize) -> Option<Edit> {
+        let color = || Palette::FAMILIES.get(family)?.members.get(i).copied();
+        let wave = || Waveform::FAMILIES.get(family)?.members.get(i).copied();
+        match self {
+            Self::Presets => color().map(Edit::Preset),
+            Self::Color => color().map(Edit::Color),
             Self::Shape => Shape::ALL.get(i).copied().map(Edit::Shape),
-            Self::Waveform => Waveform::ALL.get(i).copied().map(Edit::Waveform),
+            Self::Waveform => wave().map(Edit::Waveform),
+        }
+    }
+
+    /// The top of the tiles. The description sits just above.
+    fn top(self) -> f64 {
+        if self.families().is_empty() {
+            331. + FAMILY_ROW
+        } else {
+            331.
         }
     }
 
@@ -134,11 +176,11 @@ impl Tile {
         let w = step - 6.;
         let caption = if section == Section::Shape { 17. } else { 0. };
         let h = art_height + 24. + caption;
-        let y = 331. - (i / columns) as f64 * pitch - h;
+        let y = section.top() - (i / columns) as f64 * pitch - h;
         self.group.setFrame(frame(x, y, w, h));
         self.button.setFrame(self.group.bounds());
         self.label.setFrame(frame(0., caption, w, 17.));
-        self.check.setFrame(frame(w - 15., caption + 2., 13., 13.));
+        self.check.setFrame(frame(w - 13., caption + 2., 13., 13.));
         let art_width = if section == Section::Shape {
             (w - 8.) * look.shape.geometry().width / Shape::Panorama.geometry().width
         } else {
@@ -166,11 +208,7 @@ impl Tile {
             )));
         }
         let (title, description) = section.details(look);
-        let role = if section == Section::Presets {
-            "preset"
-        } else {
-            section.label()
-        };
+        let role = section.role();
         self.label.setStringValue(&NSString::from_str(title));
         self.button
             .setAccessibilityLabel(Some(&NSString::from_str(&format!("{title} {role}"))));
@@ -213,6 +251,15 @@ impl Tile {
         }
         self.outline.setHidden(!selected);
         self.check.setHidden(!selected);
+        // The name stays centered until it needs to make room for the checkmark.
+        let mut name = self.label.frame();
+        let end = (name.size.width + text_width(&self.label)) * 0.5;
+        name.origin.x = if selected {
+            (self.check.frame().min().x - end).min(0.)
+        } else {
+            0.
+        };
+        self.label.setFrame(name);
         self.button.setAccessibilitySelected(selected);
         let ink = if selected {
             NSColor::controlAccentColor()
@@ -223,52 +270,84 @@ impl Tile {
     }
 }
 
+fn segments(
+    view: &NSView,
+    target: &PreferencesTarget,
+    action: Sel,
+    labels: &[&str],
+    bounds: NSRect,
+) -> Retained<NSSegmentedControl> {
+    let labels: Vec<_> = labels.iter().map(|s| NSString::from_str(s)).collect();
+    let control = unsafe {
+        NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
+            &NSArray::from_retained_slice(&labels),
+            NSSegmentSwitchTracking::SelectOne,
+            Some(target),
+            Some(action),
+            view.mtm(),
+        )
+    };
+    control.setSegmentStyle(NSSegmentStyle::Rounded);
+    control.setSegmentDistribution(NSSegmentDistribution::FillEqually);
+    control.setSelectedSegment(0);
+    control.setFrame(bounds);
+    view.addSubview(&control);
+    control
+}
+
+fn text_width(field: &NSTextField) -> f64 {
+    field.cell().map_or(0., |cell| cell.cellSize().width)
+}
+
 pub(crate) struct Picker {
     tabs: Retained<NSSegmentedControl>,
+    families: Retained<NSSegmentedControl>,
     summary: Retained<NSTextField>,
     description: Retained<NSTextField>,
     section: Cell<Section>,
+    family: Cell<usize>,
     last: Cell<Option<Appearance>>,
-    tiles: [Tile; Palette::ALL.len()],
+    tiles: [Tile; TILES],
     animated: Rc<RefCell<Option<Retained<ThemeArtwork>>>>,
     meter: Retained<ExampleMeter>,
 }
 
 impl Picker {
     pub(super) fn new(view: &NSView, target: &PreferencesTarget, meter: &ExampleMeter) -> Self {
-        let labels = Section::ALL.map(|s| NSString::from_str(s.label()));
-        let tabs = unsafe {
-            NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
-                &NSArray::from_slice(&labels.each_ref().map(|t| &**t)),
-                NSSegmentSwitchTracking::SelectOne,
-                Some(target),
-                Some(sel!(showChoices:)),
-                view.mtm(),
-            )
-        };
-        tabs.setSegmentStyle(NSSegmentStyle::Rounded);
-        tabs.setSegmentDistribution(NSSegmentDistribution::FillEqually);
-        tabs.setSelectedSegment(0);
-        tabs.setFrame(frame(GUTTER, 370., CONTENT, 30.));
+        let tabs = segments(
+            view,
+            target,
+            sel!(showChoices:),
+            &Section::ALL.map(Section::label),
+            frame(GUTTER, 404., CONTENT, 30.),
+        );
         tabs.setAccessibilityLabel(Some(&NSString::from_str("Customize recording preview")));
-        view.addSubview(&tabs);
-        let summary = text(view, "", frame(GUTTER, 410., 388., 21.), 14., Font::Heading);
+        let families = segments(
+            view,
+            target,
+            sel!(showFamily:),
+            &Section::Presets.families(),
+            frame(GUTTER, 370., CONTENT, 24.),
+        );
+        let summary = text(view, "", frame(GUTTER, 444., 388., 21.), 14., Font::Heading);
         let note = text(
             view,
             "Changes apply immediately.",
-            frame(GUTTER + 384., 410., 200., 20.),
+            frame(GUTTER + 384., 444., 200., 20.),
             12.,
             Font::Body,
         );
         note.setTextColor(Some(&NSColor::secondaryLabelColor()));
         note.setAlignment(NSTextAlignment::Right);
-        let description = text(view, "", frame(GUTTER, 343., CONTENT, 19.), 13., Font::Body);
+        let description = text(view, "", NSRect::default(), 13., Font::Body);
         description.setTextColor(Some(&NSColor::secondaryLabelColor()));
         Self {
             tabs,
+            families,
             summary,
             description,
             section: Cell::new(Section::Presets),
+            family: Cell::new(0),
             last: Cell::new(None),
             animated: Rc::default(),
             meter: meter.retain(),
@@ -292,20 +371,33 @@ impl Picker {
         })
     }
 
+    /// Open a tab at the current choice. Clicking it again returns there.
     pub(crate) fn show(&self, index: usize) {
         let Some(&section) = Section::ALL.get(index) else {
             return;
         };
-        if self.section.replace(section) != section {
-            self.tabs.setSelectedSegment(index as isize);
-            if let Some(look) = self.last.take() {
-                self.update(look);
-            }
+        self.section.set(section);
+        self.tabs.setSelectedSegment(index as isize);
+        if let Some(look) = self.last.get() {
+            self.open(section.family(look), look);
         }
     }
 
+    /// Browse related choices without changing the recording.
+    pub(crate) fn browse(&self, family: usize) {
+        if family < self.section.get().families().len()
+            && let Some(look) = self.last.get()
+        {
+            self.open(family, look);
+        }
+    }
+
+    pub(crate) fn family_names(&self) -> Vec<&'static str> {
+        self.section.get().families()
+    }
+
     pub(crate) fn choice(&self, i: usize) -> Option<Edit> {
-        self.section.get().choice(i)
+        self.section.get().choice(self.family.get(), i)
     }
 
     pub(crate) fn update(&self, look: Appearance) {
@@ -313,7 +405,49 @@ impl Picker {
         if previous == Some(look) {
             return;
         }
+        // Follow a new choice, but stay put when only the position changes.
         let section = self.section.get();
+        let family = section.family(look);
+        if previous.is_none_or(|old| section.family(old) != family) {
+            self.open(family, look);
+        } else {
+            self.render(look);
+        }
+    }
+
+    fn open(&self, family: usize, look: Appearance) {
+        let section = self.section.get();
+        self.family.set(family);
+        let labels = section.families();
+        self.families.setHidden(labels.is_empty());
+        if !labels.is_empty() {
+            self.families.setSegmentCount(labels.len() as isize);
+            for (i, label) in labels.into_iter().enumerate() {
+                self.families
+                    .setLabel_forSegment(&NSString::from_str(label), i as isize);
+            }
+            self.families.setSelectedSegment(family as isize);
+            self.families
+                .setAccessibilityLabel(Some(&NSString::from_str(&format!(
+                    "{} family",
+                    section.role()
+                ))));
+        }
+        self.description
+            .setFrame(frame(GUTTER, section.top() + 12., CONTENT, 19.));
+        for (i, tile) in self.tiles.iter().enumerate() {
+            let choice = self.choice(i);
+            tile.group.setHidden(choice.is_none());
+            if let Some(edit) = choice {
+                tile.configure(section, i, edit.apply(look));
+            }
+        }
+        self.render(look);
+    }
+
+    fn render(&self, look: Appearance) {
+        let section = self.section.get();
+        let home = section.family(look);
         let custom = look != look.color.preset(look.edge);
         let prefix = if custom { "Custom  ·  " } else { "" };
         self.summary.setStringValue(&NSString::from_str(&format!(
@@ -322,27 +456,26 @@ impl Picker {
             look.shape.label(),
             look.waveform.label()
         )));
+        let (title, description) = section.details(look);
         let description = if section == Section::Presets && custom {
-            "Choose a preset to replace the color, shape and waveform together."
+            "Choose a preset to replace the color, shape and waveform together.".into()
+        } else if self.family.get() == home {
+            description.to_owned()
         } else {
-            section.details(look).1
+            // No checkmark is in view. Say where to find it.
+            format!("Now using {title}, under {}.", section.families()[home])
         };
         self.description
-            .setStringValue(&NSString::from_str(description));
+            .setStringValue(&NSString::from_str(&description));
         if let Some(old) = self.animated.borrow_mut().take() {
             old.ivars().live.take();
             old.setNeedsDisplay(true);
         }
         for (i, tile) in self.tiles.iter().enumerate() {
             let Some(edit) = self.choice(i) else {
-                tile.group.setHidden(true);
                 continue;
             };
             let candidate = edit.apply(look);
-            if previous.is_none() {
-                tile.group.setHidden(false);
-                tile.configure(section, i, candidate);
-            }
             tile.update(candidate, candidate == look, section == Section::Shape);
             if section == Section::Waveform && candidate == look {
                 tile.artwork.ivars().live.replace(Some(self.meter.clone()));
@@ -353,6 +486,21 @@ impl Picker {
     }
 
     pub(crate) fn verify(&self, look: Appearance) -> Result<()> {
+        let section = self.section.get();
+        let labels = section.families();
+        anyhow::ensure!(
+            self.families.isHidden() == labels.is_empty()
+                && (labels.is_empty()
+                    || self.families.selectedSegment() == self.family.get() as isize),
+            "Wrong family marked for {section:?}"
+        );
+        for field in [&self.summary, &self.description] {
+            anyhow::ensure!(
+                text_width(field) <= field.frame().size.width,
+                "No room for {:?}",
+                field.stringValue()
+            );
+        }
         let mut selections = 0;
         for (i, tile) in self.tiles.iter().enumerate() {
             let Some(edit) = self.choice(i) else {
@@ -362,7 +510,7 @@ impl Picker {
             let selected = edit.apply(look) == look;
             anyhow::ensure!(
                 tile.artwork.ivars().live.borrow().is_some()
-                    == (selected && self.section.get() == Section::Waveform),
+                    == (selected && section == Section::Waveform),
                 "Incorrect active waveform tile for {edit:?}"
             );
             let rect = tile.group.frame();
@@ -371,8 +519,12 @@ impl Picker {
                     && rect.min().x >= GUTTER
                     && rect.max().x <= WIDTH - GUTTER + 0.1
                     && rect.min().y >= 24.
-                    && rect.max().y <= 331.,
+                    && rect.max().y <= self.description.frame().min().y,
                 "{edit:?} does not fit in the picker at {rect:?}"
+            );
+            anyhow::ensure!(
+                text_width(&tile.label) + tile.check.frame().size.width <= rect.size.width,
+                "The name of {edit:?} leaves no room for its checkmark"
             );
             anyhow::ensure!(
                 tile.check.isHidden() != selected
@@ -382,8 +534,12 @@ impl Picker {
             );
             selections += usize::from(selected);
         }
-        let custom = self.section.get() == Section::Presets && look != look.color.preset(look.edge);
-        anyhow::ensure!(selections == usize::from(!custom), "Ambiguous selection");
+        let custom = section == Section::Presets && look != look.color.preset(look.edge);
+        let here = self.family.get() == section.family(look);
+        anyhow::ensure!(
+            selections == usize::from(here && !custom),
+            "Ambiguous selection"
+        );
         Ok(())
     }
 
@@ -391,19 +547,36 @@ impl Picker {
         &self,
         check: impl Fn(&objc2_app_kit::NSControl, PreferencesAction) -> Result<()>,
     ) -> Result<()> {
+        let click = |control: &NSSegmentedControl, i: usize| {
+            control.setSelectedSegment(i as isize);
+            // SAFETY: Both controls send to this window's private target.
+            unsafe { control.sendAction_to(control.action(), control.target().as_deref()) };
+        };
+        let look = self.last.get().context("Missing example")?;
         for (index, section) in Section::ALL.into_iter().enumerate() {
-            self.tabs.setSelectedSegment(index as isize);
-            unsafe {
-                self.tabs
-                    .sendAction_to(self.tabs.action(), self.tabs.target().as_deref());
-            }
+            click(&self.tabs, index);
             anyhow::ensure!(self.section.get() == section, "Category failed to switch");
-            self.verify(self.last.get().context("Missing example")?)?;
-            for (i, tile) in self.tiles.iter().enumerate() {
-                if let Some(edit) = section.choice(i) {
-                    check(&tile.button, PreferencesAction::EditPreview(edit))?;
+            anyhow::ensure!(
+                self.family.get() == section.family(look),
+                "{section:?} opened away from the current choice"
+            );
+            for family in 0..section.families().len().max(1) {
+                if !self.families.isHidden() {
+                    click(&self.families, family);
+                }
+                anyhow::ensure!(self.family.get() == family, "Family failed to switch");
+                self.verify(look)?;
+                for (i, tile) in self.tiles.iter().enumerate() {
+                    if let Some(edit) = self.choice(i) {
+                        check(&tile.button, PreferencesAction::EditPreview(edit))?;
+                    }
                 }
             }
+            click(&self.tabs, index);
+            anyhow::ensure!(
+                self.family.get() == section.family(look),
+                "Clicking {section:?} again did not return to the current choice"
+            );
         }
         self.show(0);
         Ok(())

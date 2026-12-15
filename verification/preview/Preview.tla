@@ -8,7 +8,8 @@ vars == <<phase, choice, drawn, show, words, controls>>
 
 CONSTANT Compact
 \* The two compact examples preserve every type of edit for the diagram.
-\* The native catalog test checks the full set of recommended combinations.
+\* The full set uses the first 30 presets. No rule depends on which color or
+\* waveform is chosen. A native test keeps these examples in step with the app.
 Examples == {<<"Aurora","Capsule","Flow">>, <<"Iris","Round","Silk">>}
 Presets == IF Compact THEN Examples ELSE Examples \cup {
     <<"Tide","Cove","Current">>,

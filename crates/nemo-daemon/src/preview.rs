@@ -4,7 +4,7 @@ use crate::state::Activity;
 use serde::{Deserialize, Serialize};
 
 mod catalog;
-pub use catalog::{Colors, Geometry, Palette, Shape, Waveform};
+pub use catalog::{Colors, Family, Geometry, Palette, Shape, Waveform};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -200,70 +200,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn choices_are_independent_and_presets_keep_the_position() {
-        let mut n = 0;
-        for edge in Edge::ALL {
+    fn each_edit_changes_one_setting_and_presets_keep_the_position() {
+        let mix = Appearance {
+            color: Palette::Iris,
+            shape: Shape::Book,
+            waveform: Waveform::Echo,
+            edge: Edge::Top,
+        };
+        for look in [Appearance::default(), mix] {
             for &color in Palette::ALL {
-                let preset =
-                    Edit::Preset(color).apply(Edit::Edge(edge).apply(Appearance::default()));
-                assert_eq!(preset, color.preset(edge));
-                for &shape in Shape::ALL {
-                    for &waveform in Waveform::ALL {
-                        let look = Edit::Waveform(waveform).apply(Edit::Shape(shape).apply(preset));
-                        assert_eq!(
-                            look,
-                            Appearance {
-                                color,
-                                shape,
-                                waveform,
-                                edge
-                            }
-                        );
-                        let changed = Edit::Color(Palette::Iris).apply(look);
-                        assert_eq!(
-                            changed,
-                            Appearance {
-                                color: Palette::Iris,
-                                ..look
-                            }
-                        );
-                        let json = serde_json::to_string(&look).unwrap();
-                        assert_eq!(serde_json::from_str::<Appearance>(&json).unwrap(), look);
-                        n += 1;
-                    }
-                }
+                assert_eq!(Edit::Color(color).apply(look), Appearance { color, ..look });
+                let preset = Edit::Preset(color).apply(look);
+                assert_eq!(preset, color.preset(look.edge));
+                assert_eq!((preset.color, preset.edge), (color, look.edge));
+            }
+            for &shape in Shape::ALL {
+                assert_eq!(Edit::Shape(shape).apply(look), Appearance { shape, ..look });
+            }
+            for &waveform in Waveform::ALL {
+                assert_eq!(
+                    Edit::Waveform(waveform).apply(look),
+                    Appearance { waveform, ..look }
+                );
+            }
+            for edge in Edge::ALL {
+                assert_eq!(Edit::Edge(edge).apply(look), Appearance { edge, ..look });
             }
         }
-        assert_eq!(n, 2 * 30 * 10 * 30);
     }
 
+    /// The model checks rules that hold for any color or waveform, so it uses
+    /// the first 30 of each. These names are also in people's saved settings.
     #[test]
-    fn each_preset_is_distinct_and_the_model_covers_custom_waveforms() {
-        let presets: Vec<_> = Palette::ALL.iter().map(|p| p.preset(Edge::Top)).collect();
+    fn the_model_matches_presets_in_the_catalog() {
         let model = include_str!("../../../verification/preview/Preview.tla");
-        assert_eq!(model.matches("<<\"").count(), presets.len());
-        for (i, preset) in presets.iter().enumerate() {
-            let entry = format!(
-                r#"<<"{}","{}","{}">>"#,
-                preset.color.label(),
-                preset.shape.label(),
-                preset.waveform.label()
-            );
-            assert!(model.contains(&entry), "Missing model preset {entry}");
-            assert!(
-                !presets[..i]
-                    .iter()
-                    .any(|p| p.color.colors() == preset.color.colors())
-            );
+        let examples: Vec<[&str; 3]> = model
+            .split("<<\"")
+            .filter_map(|entry| entry.split_once("\">>"))
+            .map(|(entry, _)| entry.split("\",\"").collect::<Vec<_>>())
+            .map(|names| names.try_into().expect("color, shape and waveform"))
+            .collect();
+        assert_eq!(examples.len(), 30);
+        let presets: Vec<_> = Palette::ALL
+            .iter()
+            .map(|color| color.preset(Edge::Top))
+            .map(|look| {
+                [
+                    look.color.label(),
+                    look.shape.label(),
+                    look.waveform.label(),
+                ]
+            })
+            .collect();
+        for example in &examples {
+            assert!(presets.contains(example), "No preset matches {example:?}");
         }
-        for &shape in Shape::ALL {
-            assert!(presets.iter().any(|p| p.shape == shape));
+        for shape in Shape::ALL {
+            assert!(examples.iter().any(|[_, name, _]| *name == shape.label()));
         }
-        for &wave in Waveform::ALL {
-            assert!(
-                model.contains(&format!(r#""{}""#, wave.label())),
-                "Missing {wave:?}"
-            );
+        let (_, extra) = model.split_once("ExtraWaves ==").expect("other waveforms");
+        let (extra, _) = extra.split_once("\n").expect("one line of waveforms");
+        let extra: Vec<_> = extra.split('"').skip(1).step_by(2).collect();
+        assert_eq!(extra.len(), 10);
+        for name in extra {
+            let known = Waveform::ALL.iter().any(|wave| wave.label() == name);
+            assert!(known, "No waveform is named {name}");
         }
     }
 

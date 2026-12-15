@@ -5,7 +5,7 @@ description: Design and review Nemo’s native Settings and Setup & Repair panes
 
 # Design Nemo preferences
 
-Start with **Dictation** for the microphone, **While speaking**, shortcuts and a link to **Customization**. Keep presets, independent color, shape and waveform choices, and preview position in **Customization**. Reflect changes in the active panel and a separate synthetic example. Selecting a tab alone never edits the recording. Keep delivery and formatting in **Text & paste**, cues in **Sounds**, and startup and model behavior in **General**. **Setup & repair** shows the next required action first. Once ready, it puts the optional test first.
+Start with **Dictation** for the microphone, **While speaking**, shortcuts and a link to **Customization**. Keep presets, independent color, shape and waveform choices, and preview position in **Customization**. Reflect changes in the active panel and a separate synthetic example. Selecting a tab or family alone never edits the recording. Keep delivery and formatting in **Text & paste**, cues in **Sounds**, and startup and model behavior in **General**. **Setup & repair** shows the next required action first. Once ready, it puts the optional test first.
 
 ## Compose the pane
 

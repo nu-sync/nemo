@@ -127,12 +127,27 @@ timers stay independent of style selection.
    Mirror only the background at the top edge. Keep the timer, countdown,
    waveform and Stop target clear. Waveforms are independent in
    [waves.rs](../../crates/nemo-daemon/src/ui/waves.rs).
-3. Include each new shape in a preset. Add independent waveforms to
-   `ExtraWaves` and mirror any preset changes in
+3. Include each new shape in a preset and in the examples in
    [Preview.tla](Preview.tla), regenerate the diagram and update the bounds
    below. Run the [native checks](../../docs/live-preview.md#inspect-without-recording)
    including long drafts, corrections, live edits, both edges and Reduce Motion.
    See the [live preview skill](../../.agents/skills/nemo-live-preview/SKILL.md).
+
+## Add a color or waveform
+
+1. Add it to a family in [the catalog](../../crates/nemo-daemon/src/preview/catalog.rs)
+   with a one-word name and a description. The lowercase name is the saved
+   value, so keep every released name. The picker has room for 30 tiles per
+   family. Start another family when one is full.
+2. For a color, choose a light or dark surface, then text and two trace
+   colors that pass the contrast test.
+3. For a waveform, draw it in its family’s file under
+   [waves](../../crates/nemo-daemon/src/ui/waves) with the
+   [pen](../../crates/nemo-daemon/src/ui/waves/pen.rs). Use only the voice
+   history. A clock or timer would keep it moving in silence. Unit tests check
+   how fast it reacts, how it rests and whether it stays inside its lane.
+4. Run the [native checks](../../docs/live-preview.md#inspect-without-recording)
+   and look at the new tile in light and dark. The model stays the same.
 
 ## Check the model
 
@@ -149,9 +164,14 @@ cat "$report/full/report.md" "$report/diagram/chart.mmd"
 ```
 
 The full model covers 30 colors × 10 shapes × 30 waveforms, both edges,
-both visibility choices and the presence or absence of words. Sessions and
-edits can interleave. The model abstracts time, actual text, screen geometry
-and event delivery. It makes no guarantee that a worker eventually finishes.
+both visibility choices and the presence or absence of words. The app has
+150 colors and 150 waveforms. No rule depends on which one is chosen, so the
+rest would only repeat the same transitions. A Rust test checks that every
+example still exists in the app.
+
+Sessions and edits can interleave. The model abstracts time, actual text,
+screen geometry and event delivery. It makes no guarantee that a worker
+eventually finishes.
 
 Everystate 0.4.2 explored **234,000 states and 23,831,220 transitions**
 after 36,000 initial states. WellTyped, LiveAppearance, NoRevival,

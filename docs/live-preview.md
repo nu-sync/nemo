@@ -16,18 +16,22 @@ Escape cancels pending work.
 ## Customize the panel
 
 Open **Settings → Customization**. Choose a **Preset** for a complete look
-or adjust **Color**, **Shape** and **Waveform** independently. For example,
-choose Aurora, then try Silk under Waveform. This keeps Aurora’s colors and
-Capsule shape with the solid wave from Iris. Changing tabs only browses the
-choices. A checkmark identifies the current choice and **Custom** marks a mix.
+or mix 150 colors, 10 shapes and 150 waveforms yourself. Presets, colors and
+waveforms come in five families of 30. For example, choose Aurora from
+**Pink & purple**, then try Silk under **Waveform → Ribbons**. This keeps
+Aurora’s colors and Capsule shape with the solid wave from Iris.
 
-![Nemo Customization showing all 30 presets with Aurora at the top center](images/preview-customization.png)
+Changing tabs or families only browses the choices. Each tab opens at your
+current choice, which has a checkmark. After browsing other families, click
+the tab again to return to it. **Custom** marks a mix.
+
+![Nemo Customization showing the pink and purple presets with Aurora selected](images/preview-customization.png)
 
 Every selection updates both the example and a running dictation, even during
 silence. The words, elapsed time and audio history carry over. The example
 animates silently with simulated speech. Under **Waveform**, the selected
-tile moves in sync with the example. The other tiles stay still so you can
-scan all 30 choices. Reduce Motion keeps the example still. Opening
+tile moves in sync with the example. The other tiles stay still so they are
+easy to compare. Reduce Motion keeps the example still. Opening
 Customization never starts the microphone or displays a previous recording.
 To experiment without sending anything, cancel the recording with Escape.
 
@@ -61,40 +65,18 @@ within about a fifth of a second if not.
 ### Colors and presets
 
 The Color tab changes the surface, text and waveform colors together.
-Presets also apply the shape and waveform listed here.
+Presets also apply a shape and waveform chosen to suit them. Point at a tile
+to read its description.
 
-| Preset | Colors | Shape | Waveform |
-| --- | --- | --- | --- |
-| Aurora | Cyan and orchid over a midnight violet gradient. | Capsule | Flow |
-| Iris | Deep violet on pale lilac. | Round | Silk |
-| Tide | Seafoam and turquoise on deep teal. | Cove | Current |
-| Quartz | Sapphire on translucent, frosted white. | Panorama | Fine |
-| Slate | White and silver on solid graphite. | Slim | Echo |
-| Bluebell | Cobalt and mulberry over powder blue. | Card | Fold |
-| Glacier | Glacial blue and snow on a navy gradient. | Cut | Facets |
-| Mist | Petrol blue and indigo on sea glass. | Round | Strings |
-| Cobalt | Ice blue and apricot over saturated royal blue. | Panorama | Peaks |
-| Ink | Carbon black on cool white. | Console | Scope |
-| Fern | Fresh lime on forest green. | Leaf | Steps |
-| Matcha | Olive green and toasted amber on light sage. | Book | Ridge |
-| Lagoon | Mint and sunlight across a dark lagoon. | Cove | Plume |
-| Mint | Jade and denim blue on cool mint. | Capsule | Outline |
-| Moss | Chartreuse and honey on dark olive. | Cut | Fins |
-| Linen | Walnut on warm ivory. | Book | Bars |
-| Ember | Coral and gold over smoldering burgundy. | Leaf | Flare |
-| Honey | Burnt orange and bronze on pale honey. | Slim | Levels |
-| Copper | Copper and turquoise over dark umber. | Console | Fold |
-| Peach | Persimmon and plum on soft peach. | Cove | Brush |
-| Plum | Pink and marigold over rich aubergine. | Round | Flow |
-| Rose | Raspberry and purple on a rose wash. | Leaf | Plume |
-| Cherry | Blush and champagne on black cherry. | Card | Outline |
-| Orchid | Magenta and indigo on pale orchid. | Panorama | Cascade |
-| Dusk | Sunset peach and lavender on dusky purple. | Book | Ridge |
-| Sand | Espresso and dark teal on warm stone. | Console | Peaks |
-| Neon | Electric lime and aqua on blue black. | Cut | Strings |
-| Pearl | Steel and muted violet on pearl gray. | Slim | Fine |
-| Eclipse | Pale gold and bright white on near black. | Capsule | Cascade |
-| Classic | Cobalt and sky blue on soft black. | Card | Levels |
+![All 150 presets in five color families](images/preview-presets.png)
+
+| Family | Light surfaces | Dark surfaces |
+| --- | --- | --- |
+| Blue | Quartz, Frost, Polar, Mist, Breeze, Aqua, Powder, Sky, Azure, Horizon, Bluebell, Hydrangea | Tide, Peacock, Marine, Fjord, Abyss, Glacier, Denim, Storm, Blueprint, Cobalt, Sapphire, Lapis, Navy, Midnight, Orca, Harbor, Nocturne, Indigo |
+| Green | Mint, Aloe, Spearmint, Clover, Sage, Meadow, Matcha, Pistachio, Celery, Lime, Avocado, Melon | Fern, Forest, Ivy, Holly, Malachite, Emerald, Moss, Olive, Kelp, Basil, Jungle, Jade, Lagoon, Spruce, Juniper, Borealis, Venom, Terminal |
+| Warm | Linen, Sand, Butter, Lemon, Honey, Marigold, Tangerine, Apricot, Papaya, Sunrise, Peach, Coral | Ember, Rust, Brick, Paprika, Lava, Volcano, Copper, Cinnamon, Sunset, Campfire, Saffron, Amber, Mahogany, Cocoa, Bourbon, Bronze, Espresso, Tiger |
+| Pink & purple | Rose, Blush, Sakura, Peony, Flamingo, Taffy, Orchid, Mauve, Lilac, Lavender, Iris, Opal | Aurora, Dusk, Twilight, Nebula, Arcade, Violet, Amethyst, Grape, Raisin, Velvet, Plum, Fuchsia, Mulberry, Sangria, Cherry, Ruby, Garnet, Merlot |
+| Neutral | Snow, Paper, Ivory, Porcelain, Pearl, Ink, Chalk, Bone, Dove, Silver, Stone, Fog | Slate, Graphite, Smoke, Steel, Gunmetal, Titanium, Charcoal, Basalt, Carbon, Obsidian, Raven, Neon, Eclipse, Onyx, Noir, Volt, Laser, Classic |
 
 ### Shapes
 
@@ -126,38 +108,15 @@ and a very soft voice close to the background level may look quieter.
 This adjustment only affects the drawing. Nemo sends the original audio
 to the speech engine.
 
-| Waveform | Movement |
-| --- | --- |
-| Flow | Two colored traces cross over a translucent ribbon. |
-| Silk | A solid silhouette follows both peaks of your voice. |
-| Current | Three closely spaced lines follow each syllable. |
-| Fine | A dense row of fine, rounded vertical strokes. |
-| Echo | A fine trailing line follows a brighter lead. |
-| Bars | Wide, softly rounded bars scroll from right to left. |
-| Scope | A single fine line follows quick changes in speech. |
-| Flare | Two-tone bars spread out from the center. |
-| Steps | A segmented meter grows in small rectangular steps. |
-| Peaks | Two-tone columns show upper and lower peaks separately. |
-| Outline | Two outlines surround the shape of each word. |
-| Ridge | A filled landscape with a contrasting crest. |
-| Plume | Twin plumes unfold from the newest sound at the center. |
-| Strings | Five fine strands fan apart and meet as you speak. |
-| Fins | Slanted blades lean into the strongest syllables. |
-| Fold | A fine line folds through a translucent voice envelope. |
-| Facets | Angular peaks meet along a sharp, faceted edge. |
-| Cascade | Three staggered ridges fade behind the front trace. |
-| Brush | A fluid brushstroke bends and thickens with each syllable. |
-| Veil | Overlapping translucent waves follow the rise and fall of speech. |
-| Braid | Two thick strands weave around a fine center line. |
-| Canyon | Facing ridges open a winding gap as your voice grows. |
-| Swell | A smooth, mirrored wave rolls outward from the center. |
-| Delta | A staircase traces the strongest peak of each short interval. |
-| Prism | Two-tone diamonds stretch with the peaks of your voice. |
-| Harp | Fine vertical strings follow a bending voice contour. |
-| Radar | Paired bars fan out from the center above and below a narrow gap. |
-| Rails | Short horizontal strokes follow the upper and lower contours. |
-| Bloom | Tapered petals spread out on either side of the newest sound. |
-| Levels | Equalizer bars with brighter loud passages. |
+![All 150 waveforms in five families, drawn in Aurora’s colors](images/preview-waveforms.png)
+
+| Family | Movement | Waveforms |
+| --- | --- | --- |
+| Lines | Traces, strands and coils follow your voice. | Flow, Current, Echo, Scope, Outline, Strings, Braid, Cascade, Glow, Twin, Stitch, Contour, Ripple, Zigzag, Helix, Coil, Chorus, Mirage, Circuit, Wake, Staff, Cord, Lane, Comet, Tremor, Bounce, Pluck, Drift, Plait, Saw |
+| Ribbons | Filled shapes swell, fold and settle. | Silk, Ridge, Plume, Fold, Facets, Brush, Veil, Canyon, Swell, Delta, Dunes, Lantern, Ocean, Drape, Shadow, Agate, Terrace, Twist, Vapor, Lens, Summit, Flame, Pleat, Louver, Hatch, Ombre, Mirror, Cloud, Banner, Geode |
+| Dots | Beads, lamps and pixels grow or light up. | Steps, Rails, Beads, Buoys, Halftone, Matrix, Checkers, Confetti, Bubbles, Morse, Discs, Rings, Chain, Abacus, Braille, Stipple, Runway, Stereo, Necklace, Pebbles, Pianola, Zodiac, Polka, Fizz, Meteors, Dice, Punch, Pixels, Sequins, Cairn |
+| Patterns | Small drawings open, turn or grow. | Prism, Bloom, Chevron, Twinkle, Hearts, Plus, Daisy, Vine, Bunting, Sails, Honeycomb, Drops, Sonar, Hourglass, Bolt, Shoal, Pines, Lunar, Sparks, Brackets, Melody, Dials, Rainbow, Feather, Zipper, Trellis, Tulips, Curls, Flutter, Weave |
+| Bars | Columns and meters rise and fall. | Fine, Bars, Flare, Peaks, Fins, Harp, Radar, Equalizer, Icicles, Piano, Triad, Barcode, Slats, Stack, Hollow, Tubes, Candles, Gauge, Barbell, Pins, Fade, Seesaw, Reeds, Skyline, Pivot, Faders, Heat, Wedge, Tally, Levels |
 
 ### Design checks
 
@@ -169,6 +128,9 @@ include black and white desktops behind Quartz. These are design targets
 informed by W3C guidance for [text](https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum)
 and [graphics](https://www.w3.org/WAI/WCAG22/Understanding/non-text-contrast).
 Faint supporting fills, antialiasing and motion still need visual review.
+
+Each waveform must react to speech within 120 ms, return to rest in silence
+and stay inside its own area at full volume. Unit tests check all 150.
 
 See the [preview statechart](../verification/preview/README.md)
 for the session rules and checks each design must pass.
@@ -237,7 +199,7 @@ For a silent, interactive test of the real Settings picker and panel, run
 the command below. The example keeps changes in memory and has no delivery
 target. Close the window or click the square to end the demo. Use
 `--cycle` to switch presets automatically every half second. Omit
-`--presets` from the comparison export for the full catalog of 79,200 PNGs.
+`--presets` from the comparison export for the full catalog of 396,000 PNGs.
 
 ```sh
 target/release/examples/preview-motion --picker --preset Aurora --shape Round --waveform Flow --edge top --fps 120 --duration 90
