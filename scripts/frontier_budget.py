@@ -8,13 +8,16 @@ import argparse
 import json
 import math
 import os
+import select
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 
 BUDGET_ENV = "NEMO_FRONTIER_DEADLINE"
+SUPERVISOR_ENV = "NEMO_FRONTIER_SUPERVISOR"
 SCREEN_SECONDS = 60
 
 
@@ -26,11 +29,32 @@ def supervise_script():
     os.execv(sys.executable, args + ["--", sys.executable, *sys.argv])
 
 
+def stop_with_supervisor():
+    """Interrupt this benchmark, as Ctrl-C would, if kill -9 takes its supervisor.
+
+    A killed supervisor cannot retire the session it started, so the session has to notice.
+    """
+    if SUPERVISOR_ENV not in os.environ:
+        return
+    supervisor = int(os.environ[SUPERVISOR_ENV])
+
+    def watch():
+        try:
+            exits = select.kqueue()
+            exits.control([select.kevent(supervisor, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)], 0)
+            exits.control(None, 1)
+        except ProcessLookupError:
+            pass  # it was gone before we looked
+        os.kill(os.getpid(), signal.SIGINT)
+
+    threading.Thread(target=watch, daemon=True).start()
+
+
 def signal_group(pid, sig):
     try:
         os.killpg(pid, sig)
-    except ProcessLookupError:
-        pass
+    except (ProcessLookupError, PermissionError):
+        pass  # macOS denies the signal when only exited, uncollected processes are left
 
 
 def run(command, seconds, cancelled):
@@ -41,7 +65,7 @@ def run(command, seconds, cancelled):
     proc = None
     outcome, code = "launch_error", 125
     try:
-        env = dict(os.environ, **{BUDGET_ENV: str(deadline)})
+        env = dict(os.environ, **{BUDGET_ENV: str(deadline), SUPERVISOR_ENV: str(os.getpid())})
         proc = subprocess.Popen(command, env=env, start_new_session=True)
         while True:
             remaining = cutoff - time.monotonic()

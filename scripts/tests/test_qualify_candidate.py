@@ -741,6 +741,30 @@ class BootstrapAndMarkdownTests(unittest.TestCase):
         self.assertEqual(qc.parse_pmset_batt(batt_out), (False, "Battery Power"))
 
 
+class ConditionsLineTests(unittest.TestCase):
+    @staticmethod
+    def line(control, candidate):
+        def arm(**by_mac):
+            stops = sum(by_mac.values())
+            return {"conditions": {"by_mac": {name: {"stops": count} for name, count in by_mac.items()},
+                                   "stalls": {"stops": stops, "count": 1}}}
+
+        return qc._conditions_lines({"paced": {"baseline": arm(**control), "candidate": arm(**candidate)}})[0]
+
+    def test_unrecorded_stops_are_not_counted_as_busy(self):
+        line = self.line({"unknown": 8}, {"quiet": 7, "busy": 1})
+        self.assertIn("7 of 8 recorded Stops on a quiet Mac, 8 control Stops not recorded.", line)
+        self.assertIn("Stops over 90 ms: 1 control, 1 candidate", line)
+
+    def test_recorded_arms_say_nothing_about_missing_records(self):
+        self.assertIn("12 of 16 recorded Stops on a quiet Mac. ", self.line({"quiet": 8}, {"quiet": 4, "busy": 4}))
+
+    def test_two_old_binaries_report_no_quiet_share(self):
+        line = self.line({"unknown": 8}, {"unknown": 8})
+        self.assertIn("8 control Stops not recorded, 8 candidate Stops not recorded", line)
+        self.assertNotIn("quiet Mac", line)
+
+
 class PreflightGpuProbeTests(unittest.TestCase):
     def _mock_pmset_ac(self):
         return subprocess.CompletedProcess(
@@ -1157,6 +1181,8 @@ class CLIDryRunAndLiveTests(unittest.TestCase):
                         "--mode",
                         "screen",
                         "--allow-gpu-contention",
+                        "--launch",
+                        "shell",
                         "--bootstrap-iters",
                         "400",
                         "--output",
@@ -1257,6 +1283,7 @@ class CLIDryRunAndLiveTests(unittest.TestCase):
             self.assertEqual(captured_kwargs["band"], "short")
             self.assertEqual(captured_kwargs["limit"], 4)
             self.assertEqual(captured_kwargs["abrupt_ms"], 50)
+            self.assertEqual(captured_kwargs["launch"], "app")
             self.assertLessEqual(captured_kwargs["budget_seconds"], 55)
 
     def test_full_mode_suite_budgets_cover_two_arm_paced_replay(self):

@@ -8,6 +8,7 @@ you want to improve.
 | --- | --- |
 | How long do people actually wait? | [Live telemetry](#observe-real-usage-separately) measures Stop to paste dispatch. [Installed verification](verification.md) checks visible insertion when authorized. |
 | Did a Cohere streaming change help? | Use [paired local replay](#paired-local-replay) and check the [December evaluation](instant-dictation-results.md). |
+| Does replay still predict real use? | [Compare a replay with your own dictations](#compare-a-replay-with-real-use). |
 | How does a whole-file request behave? | `nemo-replay transcribe` runs any WAV. The [speech corpus](../benchmarks/speech/README.md) has pinned synthetic recordings from 1 to 300 seconds with reference text. |
 
 For the **50 ms** target report live p50, p95 and p99 and the sample size for
@@ -60,6 +61,57 @@ trailing quiet samples, preview state and verified or rewound tokens in replay
 rows. Turn it off for qualification. Record over-budget counts and p50, p95
 and p99 for each paced panel. Report energy, peak physical memory and every
 raw or formatted change. Keep the field dispatch check separate.
+
+### How the engine is started
+
+On a quiet M5 Max, macOS runs an engine that a background app started at about
+2.0–2.3 GHz, and one started from a shell near 4 GHz. Nemo is a background app.
+Paced suites therefore start the replay and its engine from
+`NemoReplayHost.app`, a background-only app that `scripts/replay_host.py` builds around `nemo-replay-host`. It has no window,
+menu or Dock item and needs a logged-in desktop session. When the benchmark
+ends, however it ends, the host kills the replay and its engine.
+
+On that Mac the app start added 6.7–8.3 ms at Stop (two measurements, 9 and
+13–14 pairs). On a busy Mac it made no consistent difference. Pass `--launch shell`
+to reproduce results from before December 15, 2026, and never compare the two
+starts with each other. `qualify-candidate.py` takes the same option.
+
+### What the Mac was doing
+
+Every paced row records the engine's clock, its share of time on the fastest
+cores, its processor and kernel time, the cores and GPU time other programs
+used, the thermal state and the power source. A Stop counts as quiet when others
+kept fewer than half of the Performance cores busy and used less than 15% of the
+GPU, without thermal pressure. Quiet does not cover the fastest (Super) cores:
+an engine started by an app hardly uses them, but one started from a shell does,
+and others may be keeping all of them busy. The report prints both loads. It
+summarizes quiet and busy Stops separately, prints `NOT A QUIET RUN` when there
+were any busy ones, and gives a paired result for the pairs that were quiet in
+both arms. Stops over 90 ms are listed on their own with the same readings. They
+occur with both starts and their cause is unknown, so read p95 with and without
+them. Raw result files name the running apps that used the GPU, so do not
+publish them.
+
+### Speech shaped like real use
+
+`--suite real-use` plays 24 public LibriSpeech utterances by 24 speakers with the
+lengths of real 5–15 second dictations. 16 stop on the last word and 8 stop
+0.4–1.5 s later. Each is played in three rooms: clean, with steady noise that
+the engine's silence rule of December 15, 2026 handles (`quiet-room`), and with
+noise that hides every pause from it (`noisy-room`). The report says how many
+Stops finished instantly for each combination. All 72 plays take about 13 minutes
+for one arm. `--limit 24` plays every clip once, and `--skip` continues from there.
+
+```sh
+guard=.agents/skills/continuous-hill-climbing/scripts/while_idle.py
+uv run --no-project "$guard" checkpoint --reason regression --seconds 360 -- \
+  uv run --no-project --with numpy --with scipy --with pyarrow scripts/benchmark-replay.py \
+  --suite real-use --limit 24 --capture-frames 512 --callback-jitter-ms 2 \
+  --drafts --remove-trailing-period --output "$out/real-use.json"
+```
+
+The guard starts when nobody is dictating and stops the run with exit code 75 when
+someone does. Discard that run and try again.
 
 ## Experiment cycle time for Rust/Metal
 
@@ -627,6 +679,41 @@ Use [installed verification](verification.md) and the delivery scratch-target
 checks in [delivery latency](delivery-latency.md) for final application-path
 validation. Those checks have separate permission and possible acoustic-playback
 requirements; they are not invoked by this harness.
+
+### Compare a replay with real use
+
+```sh
+uv run --no-project scripts/compare-real-use.py "$out/real-use.json"
+```
+
+This matches your own warm 5–15 second dictations of the last seven days with
+replayed clips of similar length. It prints medians, the gap with a 95%
+interval, sample sizes, and the shares of instant finishes and of Stops over 90 ms.
+It never prints a single dictation. Both sides end at formatted text, before
+the paste. `--since`, `--build` and `--mac quiet` narrow either side.
+
+Only the newest build in the log counts. Replay the engine that build contains, or
+the gap also measures the difference between two engines. `--all-builds` pools every
+build and has that flaw.
+
+On December 15, 2026, the installed app and the replay ran the same engine files. The
+gap, real minus replay, was:
+
+| Median | Real | Replay | Gap (95% interval) |
+| --- | ---: | ---: | ---: |
+| Stop to text | 37.1 ms | 32.2 ms | +5.5 ms (-0.5 to 11.4) |
+| Encoding | 24.2 ms | 20.4 ms | +3.7 ms (-0.5 to 7.2) |
+
+This covers 60 dictations and 25 replayed Stops that ran the model. The Mac was busy
+for 33 of the 36 plays. Replay probably still reads low, but the interval includes
+zero and reaches 11 ms, so treat the size of the gap as unknown. Pooling all 19
+builds of those seven days gives +10.6 ms (3.2 to 14.4, 513 dictations), which
+includes older engines. What remains after matching length, start and engine has no
+tested explanation. Measure the current gap before holding a replay result against
+the 50 ms target.
+
+None of the 60 dictations finished instantly, against 11 of the 36 plays. Today's
+real recordings therefore resemble `noisy-room` more than the other two rooms.
 
 ## Checks without transcription weights
 
