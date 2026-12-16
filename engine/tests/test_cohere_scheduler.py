@@ -124,6 +124,20 @@ def _silence(seconds: float, noise_rms: float = 0.0, seed: int = 0) -> np.ndarra
     return (rng.standard_normal(n) * noise_rms).astype("<f4")
 
 
+def _connect(sock_path: Path, deadline: float) -> socket.socket:
+    """Connect to a test server. Its file appears at bind, before it listens."""
+    while True:
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            client.connect(str(sock_path))
+            return client
+        except ConnectionRefusedError:
+            client.close()
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.01)
+
+
 def _last_word_after(seconds: float, text: str):
     """A model that writes the last word once it has heard it."""
     heard = round(seconds * cs.SAMPLE_RATE)
@@ -201,8 +215,7 @@ class ServerDisconnectCleanupTests(unittest.TestCase):
                 self.assertTrue(sock_path.exists())
 
                 # Connect, send a PING, then drop the socket abruptly.
-                c1 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                c1.connect(str(sock_path))
+                c1 = _connect(sock_path, deadline)
                 protocol.write_frame(c1, protocol.Op.PING, 0, 1)
                 op, _, _, _ = protocol.read_frame(c1)
                 self.assertEqual(op, protocol.Op.ACK)
@@ -1232,17 +1245,7 @@ class ServerGcAndProtocolZeroCopyTests(unittest.TestCase):
                     time.sleep(0.01)
                 self.assertTrue(sock_path.exists())
 
-                # The file appears at bind, but connecting only works once the server listens.
-                while True:
-                    c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                    try:
-                        c.connect(str(sock_path))
-                        break
-                    except ConnectionRefusedError:
-                        c.close()
-                        if time.monotonic() > deadline:
-                            raise
-                        time.sleep(0.01)
+                c = _connect(sock_path, deadline)
                 protocol.write_frame(c, protocol.Op.UNLOAD, 0, 0)
                 op, _, _, _ = protocol.read_frame(c)
                 self.assertEqual(op, protocol.Op.ACK)
