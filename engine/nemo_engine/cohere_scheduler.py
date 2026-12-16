@@ -38,7 +38,8 @@ from time import perf_counter
 import numpy as np
 
 from . import cohere_v2
-from .protocol import Decision, FinalMetrics, crc32_bytes
+from .protocol import Decision, FinalMetrics, Reuse, crc32_bytes
+from .room import Room
 
 SAMPLE_RATE = cohere_v2.SAMPLE_RATE
 FRAME_MS = 20
@@ -112,6 +113,19 @@ TAIL_SILENCE_PEAK_RATIO = 0.04
 SETTLE_SILENCE_MS = _env_int("NEMO_COHERE_SETTLE_SILENCE_MS", 180, minimum=120)
 FAST_ACCEPT_TOTAL_SILENCE_MS = 200
 FAST_ACCEPT_MAX_UNCOVERED_MS = 2000
+STOP_SOUND_MS = 60  # a sound this close to Stop is reported apart from others
+
+# Compare sounds with the room (`room.py`). Off restores the level rules below everywhere.
+ROOM_ENABLED = _env_flag("NEMO_COHERE_ROOM", True)
+# A draft can be reused for 2 s. Renew it during a longer pause so that Stop stays instant.
+PAUSE_RENEW_MS = 1500
+# Once nobody has said a word for 10 s, stop renewing. Small noises then start a draft at most
+# every 1.5 s, unless they come this close to the loudest speech.
+PAUSE_RENEW_LIMIT_MS = 10_000
+SPEECH_AGAIN_RATIO = 0.1  # 20 dB
+# The model sometimes skips a whisper next to louder speech, and writes it when it hears more of
+# the pause. So after this much sound without a new word, a second draft has to agree.
+UNWRITTEN_SOUND_MS = 500
 
 # Stationary real-room microphone noise-floor adaptation (zero change on clean studio audio)
 NOISE_FLOOR_MIN_FRAMES = 40  # >=0.8 s before estimating ambient noise floor
@@ -352,7 +366,31 @@ def can_fast_accept_draft(
     clean_mode: bool,
     language: str,
     full_rms: np.ndarray | None = None,
+    room: Room | None = None,
 ) -> bool:
+    """Decide whether to reuse the draft at Stop. `reuse_draft` says why."""
+    reuse = reuse_draft(
+        draft=draft,
+        audio=audio,
+        active_start=active_start,
+        clean_mode=clean_mode,
+        language=language,
+        full_rms=full_rms,
+        room=room,
+    )
+    return reuse is Reuse.REUSED
+
+
+def reuse_draft(
+    *,
+    draft: DraftState | None,
+    audio: np.ndarray,
+    active_start: int,
+    clean_mode: bool,
+    language: str,
+    full_rms: np.ndarray | None = None,
+    room: Room | None = None,
+) -> Reuse:
     """Decide whether to reuse the draft at Stop given the observed audio coverage.
 
     Two reuse paths:
@@ -360,50 +398,71 @@ def can_fast_accept_draft(
        the full model on the exact final audio buffer in the requested mode/language.
     2. Settled trailing silence: the draft itself already observed >=SETTLE_SILENCE_MS of
        trailing silence after the last speech, the entire uncovered tail `[draft.audio_samples:]`
-       stays below the adaptive silence threshold, total trailing silence is >=200 ms,
-       and the draft does not end with a hyphenated partial word.
+       holds no sound that stands out from the room, total trailing silence is >=200 ms,
+       the draft does not end with a hyphenated partial word, and it wrote what it heard.
     """
     if draft is None:
-        return False
+        return Reuse.NO_DRAFT
     if draft.clean_mode != clean_mode or draft.language != language:
-        return False
-    if draft.chunk_start != active_start:
-        return False
+        return Reuse.MODE_CHANGED
     total_samples = len(audio)
-    if draft.audio_samples > total_samples:
-        return False
+    if draft.chunk_start != active_start or draft.audio_samples > total_samples:
+        return Reuse.OTHER_CHUNK
     if draft.audio_samples == total_samples:
-        return True
+        return Reuse.REUSED
     if not draft.text or draft.text.rstrip().endswith("-"):
-        return False
-    return _is_settled_tail(
-        audio, active_start, draft.audio_samples, draft.trailing_silence_ms, full_rms
+        return Reuse.UNFINISHED_TEXT
+    reuse = _settled_tail(
+        audio, active_start, draft.audio_samples, draft.trailing_silence_ms, full_rms, room
     )
+    if reuse is Reuse.REUSED and room is not None and _left_sounds_out(draft, room):
+        return Reuse.UNWRITTEN_SOUND
+    return reuse
 
 
-def _is_settled_tail(
+def _left_sounds_out(draft: DraftState, room: Room) -> bool:
+    """Whether the draft heard enough sounds without writing a word that it may have skipped one."""
+    return room.sounds_ms(draft.unwritten_since, draft.audio_samples) >= UNWRITTEN_SOUND_MS
+
+
+def _plain_words(text: str) -> str:
+    return " ".join("".join(c for c in word if c.isalnum()) for word in text.lower().split())
+
+
+def _settled_tail(
     audio: np.ndarray,
     active_start: int,
     covered: int,
     quiet_ms: float,
     full_rms: np.ndarray | None,
-) -> bool:
-    """Use identical silence and quiet-resumption checks for pending and finished drafts."""
+    room: Room | None = None,
+) -> Reuse:
+    """Use identical checks for pending and finished drafts."""
     if quiet_ms < SETTLE_SILENCE_MS:
-        return False
+        # Without a room no pause can be noticed, so do not blame the speaker.
+        return Reuse.NOT_SETTLED if room is None or room.known else Reuse.ROOM_UNKNOWN
     end = len(audio)
     uncovered_ms = (end - covered) * 1000 / SAMPLE_RATE
-    if (
-        uncovered_ms > FAST_ACCEPT_MAX_UNCOVERED_MS
-        or quiet_ms + uncovered_ms < FAST_ACCEPT_TOTAL_SILENCE_MS
-    ):
-        return False
+    if uncovered_ms > FAST_ACCEPT_MAX_UNCOVERED_MS:
+        return Reuse.EXPIRED
+    if quiet_ms + uncovered_ms < FAST_ACCEPT_TOTAL_SILENCE_MS:
+        return Reuse.SHORT_PAUSE
 
     active = _frame_rms_slice(audio, active_start, end, full_rms)
     if active.peak < WHOLE_SILENCE_RMS:
-        return False
-    threshold = adaptive_silence_threshold(active.peak, active.complete)
-    return _pause_continues(audio, active_start, covered, threshold, full_rms)
+        return Reuse.SILENCE
+    if room is None:
+        threshold = adaptive_silence_threshold(active.peak, active.complete)
+        quiet = _pause_continues(audio, active_start, covered, threshold, full_rms)
+        return Reuse.REUSED if quiet else Reuse.LEVEL
+    if not room.known:
+        return Reuse.ROOM_UNKNOWN
+    sound = room.sound_before_stop(audio, covered)
+    if sound is None:
+        return Reuse.REUSED
+    if sound >= end - STOP_SOUND_MS * SAMPLE_RATE // 1000:
+        return Reuse.SOUND_AT_STOP
+    return Reuse.SOUND_AFTER_DRAFT
 
 
 @dataclass
@@ -427,6 +486,11 @@ class DraftState:
     peak_rms: float
     trailing_silence_ms: float
     settled: bool = False
+    # Where the first draft with these words ended. No new word has been heard since.
+    words_since: int = 0
+    # Sounds from here on may be words that the model skipped. Like `words_since`, until a
+    # second draft in the same pause has the same words.
+    unwritten_since: int = 0
 
 
 @dataclass
@@ -451,6 +515,10 @@ class CohereSession:
     in_flight_clean_mode: bool = False
     in_flight_trailing_silence_ms: float = 0
     closed: bool = False
+    room: Room | None = field(default=None, repr=False)
+    # A finished sentence and the sample to cut at, once a new word proves that speech went on.
+    sentence: tuple[DraftState, int] | None = None
+    last_word: int = 0  # where the last draft with a new word ended
     # Zero-copy growable float32 audio store + incremental 20 ms frame RMS store.
     # Reallocation replaces `_audio_buf` / `_rms_buf` with a fresh array so existing
     # slice views handed to an in-flight GPU preview remain immutable without copying.
@@ -499,6 +567,8 @@ class CohereSession:
             chunk_max = float(np.max(new_rms))
             if chunk_max > self._max_frame_rms:
                 self._max_frame_rms = chunk_max
+        if self.room is not None:
+            self.room.push(self._audio_buf, self.sample_count)
         return n_new
 
     def audio_view(self, end_samples: int | None = None) -> np.ndarray:
@@ -525,6 +595,11 @@ class CohereSession:
 
     def active_chunk_start(self) -> int:
         return self.frozen_chunks[-1].end if self.frozen_chunks else 0
+
+    def quiet_ms(self, energy: _FrameEnergy, threshold: float) -> float:
+        """How long the recording has ended in a pause, by its level or by the room."""
+        level = energy.trailing_ms(threshold)
+        return level if self.room is None else max(level, self.room.quiet_ms())
 
 
 @dataclass
@@ -845,6 +920,7 @@ class CohereRuntime:
                     session_id=session_id,
                     want_draft=want_draft,
                     clean_mode=clean_mode,
+                    room=Room() if ROOM_ENABLED else None,
                 )
                 self.sessions[session_id] = sess
             else:
@@ -917,13 +993,69 @@ class CohereRuntime:
         cut_frame = min(cut_frame, new_speech_frame - 1)
         cut_sample = active_start + cut_frame * FRAME_SAMPLES
 
-        chunk_ms = ((cut_sample - active_start) * 1000) // SAMPLE_RATE
-        if chunk_ms < MIN_FREEZE_CHUNK_MS:
+        if (cut_sample - active_start) * 1000 // SAMPLE_RATE < MIN_FREEZE_CHUNK_MS:
             return False
+        self._freeze(sess, draft, cut_sample)
+        return True
 
+    def _finished_sentence(
+        self, sess: CohereSession, draft: DraftState
+    ) -> tuple[DraftState, int] | None:
+        """The settled draft and where to cut, if its pause was long enough to end a sentence.
+
+        The sound that ended the pause may be a click or a truck. So the sentence is only frozen
+        when the next draft has more words. Otherwise noise would be transcribed on its own.
+        """
+        room = sess.room
+        if (
+            not self.sentence_freeze
+            or room is None
+            or not room.known
+            or not is_complete_sentence_text(draft.text)
+        ):
+            return None
+        covered = draft.audio_samples
+        new_sound = room.first_sound(covered)
+        pause_start = covered - int(draft.trailing_silence_ms * SAMPLE_RATE / 1000)
+        if (
+            new_sound is None
+            or new_sound - pause_start < FREEZE_PAUSE_MS * SAMPLE_RATE // 1000
+        ):
+            return None
+        margin = FREEZE_MIN_MARGIN_MS * SAMPLE_RATE // 1000
+        cut = min(max(pause_start + margin, new_sound - margin), new_sound - FRAME_SAMPLES)
+        cut -= cut % FRAME_SAMPLES
+        if (cut - draft.chunk_start) * 1000 // SAMPLE_RATE < MIN_FREEZE_CHUNK_MS:
+            return None
+        # Audio after the cut is read again. What the draft already wrote must not be in it.
+        if cut < covered and room.first_sound(cut) != new_sound:
+            return None
+        return draft, cut
+
+    def _freeze_if_speech_went_on(
+        self, sess: CohereSession, draft: DraftState, words: str
+    ) -> None:
+        """Freeze the finished sentence if `draft` continues it with another word."""
+        if sess.sentence is None or sess.closed:
+            return
+        sentence, cut = sess.sentence
+        before = _plain_words(sentence.text)
+        if words == before:
+            return
+        sess.sentence = None
+        rest = _frame_rms_slice(sess.audio_view(), cut, sess.sample_count)
+        if (
+            words.startswith(before + " ")
+            and (sentence.chunk_start, sentence.clean_mode) == (draft.chunk_start, draft.clean_mode)
+            and rest.peak >= WHOLE_SILENCE_RMS  # or the rest would be skipped as silence
+        ):
+            self._freeze(sess, sentence, cut)
+
+    @staticmethod
+    def _freeze(sess: CohereSession, draft: DraftState, cut_sample: int) -> None:
         sess.frozen_chunks.append(
             FrozenChunk(
-                start=active_start,
+                start=draft.chunk_start,
                 end=cut_sample,
                 clean_mode=draft.clean_mode,
                 language=draft.language,
@@ -932,7 +1064,39 @@ class CohereRuntime:
             )
         )
         sess.draft = None
-        return True
+
+    @staticmethod
+    def _unwritten_since(room: Room, before: DraftState | None, draft: DraftState) -> int:
+        """Where sounds without a word begin, for a draft with the same words as the one before."""
+        if before is None or before.words_since != draft.words_since:
+            return draft.words_since
+        if (
+            before.settled
+            and draft.settled
+            and not room.sounds_ms(before.audio_samples, draft.audio_samples)
+        ):
+            return draft.audio_samples  # two drafts of one pause agree
+        return before.unwritten_since
+
+    @staticmethod
+    def _should_renew(sess: CohereSession, draft: DraftState) -> bool:
+        """Whether a quiet pause needs another draft: the last one is old, or may lack a word."""
+        age_ms = (sess.sample_count - draft.audio_samples) * 1000 // SAMPLE_RATE
+        silent_ms = (sess.sample_count - draft.words_since) * 1000 // SAMPLE_RATE
+        return silent_ms < PAUSE_RENEW_LIMIT_MS and (
+            age_ms >= PAUSE_RENEW_MS or _left_sounds_out(draft, sess.room)
+        )
+
+    @staticmethod
+    def _nobody_speaks(sess: CohereSession, full_rms: np.ndarray) -> bool:
+        """Whether there was no new word for 10 s, and nothing as loud as speech right now."""
+        if sess.room is None or not full_rms.size:
+            return False
+        silent_ms = (sess.sample_count - sess.last_word) * 1000 // SAMPLE_RATE
+        return bool(
+            silent_ms >= PAUSE_RENEW_LIMIT_MS
+            and full_rms[-1] < SPEECH_AGAIN_RATIO * sess._max_frame_rms
+        )
 
     def _eval_preview_schedule(
         self, sess: CohereSession, elapsed_ms: int
@@ -953,6 +1117,8 @@ class CohereRuntime:
             return False, active_start, 0
 
         full_rms = sess.rms_view()
+        if gap_ms < PAUSE_RENEW_MS and self._nobody_speaks(sess, full_rms):
+            return False, active_start, 0
         # Before the next regular draft, only a newly settled pause can
         # trigger an unsettled draft. A loud last complete frame rules that
         # out even with the maximum noise floor and up to 319 quiet samples.
@@ -963,6 +1129,7 @@ class CohereRuntime:
             and active_start % FRAME_SAMPLES == 0
             and active_samples >= FRAME_SAMPLES
             and full_rms[-1] >= NOISE_FLOOR_MAX_CAP
+            and (sess.room is None or sess.room.quiet_ms() < SETTLE_SILENCE_MS)
         ):
             return False, active_start, 0
 
@@ -979,15 +1146,24 @@ class CohereRuntime:
             if not due:
                 return False, active_start, 0
             threshold = adaptive_silence_threshold(active_rms.peak, active_rms.complete)
-            return True, active_start, active_rms.trailing_ms(threshold)
+            return True, active_start, sess.quiet_ms(active_rms, threshold)
 
         peak_rms = max(sess.draft.peak_rms, active_rms.peak)
         thresh = adaptive_silence_threshold(peak_rms, active_rms.complete)
         if sess.draft.settled:
             # Avoid a new preview while the same quiet pause continues.
             covered = sess.draft.audio_samples
-            if _pause_continues(audio_view, active_start, covered, thresh, full_rms):
+            if sess.room is not None and sess.room.known:
+                if sess.room.first_sound(covered) is None:
+                    if not self._should_renew(sess, sess.draft):
+                        return False, active_start, 0
+                    return True, active_start, sess.quiet_ms(active_rms, thresh)
+            elif _pause_continues(audio_view, active_start, covered, thresh, full_rms):
                 return False, active_start, 0
+            if sess.room is not None:
+                # A click during the pause leaves the cut before it valid.
+                sess.sentence = self._finished_sentence(sess, sess.draft) or sess.sentence
+                return True, active_start, sess.quiet_ms(active_rms, thresh)
             # Only complete frames can establish the duration of the cut.
             # A soft or partial resumption still wakes verification even if
             # it cannot justify reusing an earlier sentence.
@@ -1000,7 +1176,7 @@ class CohereRuntime:
                 return True, start, tail.trailing_ms(threshold)
             return True, active_start, active_rms.trailing_ms(thresh)
 
-        tsil_now = active_rms.trailing_ms(thresh)
+        tsil_now = sess.quiet_ms(active_rms, thresh)
         snap_tsil = tsil_now if active_rms.peak >= WHOLE_SILENCE_RMS else 0
 
         if tsil_now >= SETTLE_SILENCE_MS:
@@ -1047,6 +1223,16 @@ class CohereRuntime:
         """
         if not sess.in_flight or sess.in_flight_clean_mode != clean_mode:
             return False
+        if sess.room is not None and can_fast_accept_draft(
+            draft=sess.draft,
+            audio=audio,
+            active_start=sess.active_chunk_start(),
+            clean_mode=clean_mode,
+            language=self.language,
+            full_rms=full_rms,
+            room=sess.room,
+        ):
+            return False  # the finished draft already answers, so do not wait for a renewal
         total_samples = len(audio)
         in_samples = sess.in_flight_samples
         active_start = sess.in_flight_chunk_start
@@ -1061,9 +1247,15 @@ class CohereRuntime:
             return False
         if in_samples == total_samples:
             return True
-        return _is_settled_tail(
-            audio, active_start, in_samples, sess.in_flight_trailing_silence_ms, full_rms
+        reuse = _settled_tail(
+            audio,
+            active_start,
+            in_samples,
+            sess.in_flight_trailing_silence_ms,
+            full_rms,
+            sess.room,
         )
+        return reuse is Reuse.REUSED
 
     def push_audio(
         self,
@@ -1084,6 +1276,7 @@ class CohereRuntime:
             if sample_offset != sess.sample_count:
                 # Continuity gap; clear draft & frozen chunks so Stop triggers NEED_FULL.
                 sess.draft = None
+                sess.sentence = None
                 sess.frozen_chunks.clear()
                 return
             sess.append_f32_bytes(f32_bytes)
@@ -1115,6 +1308,7 @@ class CohereRuntime:
             snap_samples,
             snap_clean,
             draft_cb,
+            snap_trail_sil,
         )
 
     def _mode_str(self, clean_mode: bool) -> str:
@@ -1186,6 +1380,7 @@ class CohereRuntime:
         snap_samples: int,
         clean_mode: bool,
         draft_cb,
+        quiet_ms: float = 0.0,
     ) -> None:
         import mlx.core as mx
 
@@ -1260,11 +1455,26 @@ class CohereRuntime:
             active_text = self.model.decode_text(toks)
             thresh = adaptive_silence_threshold(active_peak, active_rms.complete)
             trail_sil = active_rms.trailing_ms(thresh)
+            if sess.room is not None:
+                # `push_audio` measured this snapshot. The room has moved on since.
+                trail_sil = max(trail_sil, quiet_ms)
             settled = (
                 bool(active_text)
                 and not active_text.rstrip().endswith("-")
                 and trail_sil >= SETTLE_SILENCE_MS
             )
+
+            words = _plain_words(active_text)
+            if not words:
+                words_since = active_start
+            elif (
+                prev_draft is not None
+                and prev_draft.chunk_start == active_start
+                and _plain_words(prev_draft.text) == words
+            ):
+                words_since = prev_draft.words_since
+            else:
+                words_since = snap_samples
 
             next_draft = DraftState(
                 chunk_start=active_start,
@@ -1276,8 +1486,16 @@ class CohereRuntime:
                 peak_rms=active_peak,
                 trailing_silence_ms=trail_sil,
                 settled=settled,
+                words_since=words_since,
+                unwritten_since=words_since,
             )
             with self.lock:
+                if words and words_since == snap_samples:
+                    sess.last_word = snap_samples
+                elif sess.room is not None:
+                    next_draft.unwritten_since = self._unwritten_since(
+                        sess.room, prev_draft, next_draft
+                    )
                 # An adopted preview may still seed finalization after Stop, but a
                 # canceled or superseded preview must never replace the new state.
                 if sess.stop_event.is_set() or sess.clean_mode != clean_mode:
@@ -1285,12 +1503,15 @@ class CohereRuntime:
                     return
                 sess.draft = next_draft
                 sess.commit_updates += 1
-                if not sess.want_draft or sess.closed or not draft_cb:
-                    return
                 combined_text = cohere_v2.join_segment_texts(
                     [c.text for c in sess.frozen_chunks] + [active_text],
                     language=self.language,
                 )
+                if sess.room is not None:
+                    sess.room.learn(words_since, snap_samples)
+                    self._freeze_if_speech_went_on(sess, next_draft, words)
+                if not sess.want_draft or sess.closed or not draft_cb:
+                    return
                 if not combined_text or combined_text == sess.last_emitted_text:
                     return
                 sess.draft_rev += 1
@@ -1547,6 +1768,8 @@ class CohereRuntime:
         text = ""
         active_start = 0
         active_rms = None
+        reuse = Reuse.FULL_AUDIO if force_whole else Reuse.SILENCE
+        over_limit_db = 0.0
         seed: tuple[int, ...] = ()
         toks: list[int] | tuple[int, ...] = ()
 
@@ -1561,9 +1784,10 @@ class CohereRuntime:
 
             # Discard draft and frozen chunks immediately if clean_mode or language changed at Stop.
             draft = sess.draft
-            if draft is not None and (
+            mode_changed = draft is not None and (
                 draft.clean_mode != clean_mode or draft.language != self.language
-            ):
+            )
+            if mode_changed:
                 draft = None
                 sess.draft = None
                 sess.frozen_chunks.clear()
@@ -1594,20 +1818,26 @@ class CohereRuntime:
             active_audio = audio[active_start:active_end]
             active_rms = _frame_rms_slice(audio, active_start, active_end, full_rms)
             active_peak = active_rms.peak
+            silent = is_whole_audio_silent(active_audio, max_rms=active_peak)
+            if not silent and not force_whole:
+                reuse = reuse_draft(
+                    draft=draft,
+                    audio=audio,
+                    active_start=active_start,
+                    clean_mode=clean_mode,
+                    language=self.language,
+                    full_rms=full_rms,
+                    room=sess.room,
+                )
+                if mode_changed:
+                    reuse = Reuse.MODE_CHANGED
 
-            if is_whole_audio_silent(active_audio, max_rms=active_peak):
+            if silent:
                 active_text = ""
                 active_tokens = 0
                 decision = Decision.SPEAKER if prefix_spans else Decision.WHOLE
                 streamed = 1 if prefix_spans else 0
-            elif can_fast_accept_draft(
-                draft=draft,
-                audio=audio,
-                active_start=active_start,
-                clean_mode=clean_mode,
-                language=self.language,
-                full_rms=full_rms,
-            ):
+            elif reuse is Reuse.REUSED:
                 assert draft is not None
                 active_text = draft.text
                 active_tokens = len(draft.tokens)
@@ -1647,6 +1877,13 @@ class CohereRuntime:
                 prefix_texts + [active_text], language=self.language
             )
             output_tokens = prefix_tokens + active_tokens
+            if draft is not None and sess.room is not None:
+                heard = draft.audio_samples
+                if reuse is Reuse.NOT_SETTLED:
+                    settling = SETTLE_SILENCE_MS * SAMPLE_RATE // 1000
+                    over_limit_db = sess.room.over_limit_db(heard - settling, heard)
+                elif reuse in (Reuse.SOUND_AFTER_DRAFT, Reuse.SOUND_AT_STOP):
+                    over_limit_db = sess.room.over_limit_db(heard, len(audio))
 
         # No redundant `self.sync()` here: CPU already holds materialized `text` (and on
         # `SPEAKER`/silence zero GPU ops ran). Any discarded speculative post-EOS `async_eval`
@@ -1666,6 +1903,8 @@ class CohereRuntime:
             streamed=streamed,
             output_tokens=output_tokens,
             total_samples_16k=len(audio),
+            reuse_code=int(reuse),
+            over_limit_db=over_limit_db,
         )
         if profile is not None:
             profile.emit(metrics, len(audio) - active_start, active_rms, seed, toks)

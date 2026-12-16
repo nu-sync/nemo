@@ -10,7 +10,7 @@
     "mapping": "HelperReady, CancelPublishedResult, DropDownloadHelper, ReapDownloadHelper, ParentWatchdog, HelperKilled; fixed pipe has no audio parameter"
   },
   "crates/nemo-daemon/src/engine_worker.rs": {
-    "sha256": "6e822091867c3271b92dfe9b384b231eea16be93f16741d4fc05e512990b0b14",
+    "sha256": "f1d0709c56db4ae503f6da228ec4a7ab78f0b84a91532681067160c24796f9a9",
     "symbols": "EngineWorker::spawn/shutdown; build_engine_command; build_engine_command_with_python; resolve_direct_python_exec; spawn_engine",
     "mapping": "Infer, InferenceExits; one confined inference owner"
   },

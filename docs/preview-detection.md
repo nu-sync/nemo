@@ -2,8 +2,8 @@
 
 **History.** Measured on December 4, 2026 with the removed Nemo Fast engine. The
 thresholds and timings belong to that engine. The findings about telling quiet
-speech from noise still apply. Today's silence rules are in the
-[scheduler](../engine/nemo_engine/cohere_scheduler.py).
+speech from noise still apply. See [what counts as a pause
+now](cohere-transcribe-2-prototype.md#rolling-drafts--1-pass-parallel-verification-enginenemo_enginecohere_schedulerpy).
 
 **Decision.** We kept the scheduler that Nemo Fast had, and deferred both Silero VAD
 and the proposed threshold changes. The most promising

@@ -77,6 +77,7 @@ failed after it started, or a failed `delivery`, leaves none in the log.
 | `total_engine_ms`, `ipc_overhead_ms` | `ipc_and_engine_ms` split into the engine's own time and the rest |
 | `encode_ms`, `ctc_ms`, `score_ms`, `pending_ms` | Engine stages |
 | `decision` | How the engine settled the text: `whole`, `ctc_span`, `speaker` or `score` |
+| `draft_reuse`, `sound_over_limit_db`, `voice_dbfs`, `room_dbfs`, `quiet_before_stop_ms` | [Why a Stop was or was not instant](#why-a-stop-was-or-was-not-instant) |
 | `streamed`, `need_full_fallback` | Whether drafts made while recording were used, and whether the whole recording had to be sent again |
 | `preview_work_ms`, `pulse_updates`, `commit_updates` | Draft work while recording |
 | `reused_model` | No model load was needed for this recording's audio. A load started at Start still reads `true` |
@@ -121,6 +122,55 @@ and to the terminal. `transcription` has `audio_seconds`, `stop_to_final_ms`, `s
 `error` and the engine fields of `delivery`. They have no `session_id`, `build` or
 `monotonic_ms`.
 
+### Why a Stop was or was not instant
+
+Stop is instant when the engine can reuse its last draft. `delivery.draft_reuse`
+says whether it could, and `decision` is then `speaker`. If that draft was still
+running, Stop waited for it: `pending_ms` is the wait. The report counts those
+with 5 ms or more as `waited_for_draft`, not as instant.
+
+| `draft_reuse` | Meaning |
+| --- | --- |
+| `reused` | The draft was the final text. Instant, unless `pending_ms` shows a wait |
+| `no_draft` | There was no draft yet |
+| `mode_changed` | Clean mode or the language changed after the draft |
+| `other_chunk` | The draft belongs to an earlier part of the recording |
+| `unfinished_text` | The draft was empty or ended in a hyphen |
+| `not_settled` | The draft itself ended less than 180 ms after a sound. Usual when Stop follows the last word |
+| `expired` | The draft was more than 2 s old |
+| `short_pause` | Less than 200 ms of quiet |
+| `sound_after_draft` | A sound stood out from the room after the draft |
+| `sound_at_stop` | The same, but only in the last 60 ms. Perhaps the Stop key |
+| `room_unknown` | The engine could not tell voice and room apart: no pause yet, or less than 10 dB between them |
+| `unwritten_sound` | The draft heard 500 ms of sounds without writing a word for them, and no second draft had agreed yet |
+| `silence` | Nothing above -66 dBFS |
+| `full_audio` | The recording was sent again as a whole |
+| `level` | The older level rules refused, with the room detector off |
+| `unknown` | An older engine |
+
+`sound_over_limit_db` is how far the loudest sound was over the limit, in steps
+of 0.5 dB, for `not_settled`, `sound_after_draft` and `sound_at_stop`. One dB
+over points to a strict limit, 20 dB over to a real sound. Zero means that only
+the 60 ms average or the last 10 ms of the recording gave the sound away, and
+those are not measured. There is no single threshold to log: the engine compares
+eight pitch bands.
+
+The daemon measures three whole numbers after delivery, from 20 ms frames of at
+most the last minute:
+
+| Field | Meaning |
+| --- | --- |
+| `voice_dbfs` | 95th percentile of the frame levels |
+| `room_dbfs` | 10th percentile. Without a pause in the recording this is soft speech, not the room |
+| `quiet_before_stop_ms` | Time since a frame was last a quarter of the way from room to voice, or 6 dB over the room if that is more |
+
+They are one level each per dictation, never a level over time, and they are
+measured apart from the engine's decision. `quiet_before_stop_ms` reads too long,
+because the softest end of a word counts as quiet, and more so in a noisy room. On
+120 public recordings a pause of 400 ms read 430 ms without noise and 730 ms in a
+-50 dBFS room (medians). Stops on the last word read at most 200 ms. It is not
+`trailing_quiet_ms`, which older builds measured at a fixed level.
+
 ## A delivered dictation, in order
 
 ```text
@@ -133,6 +183,10 @@ at Stop. Fields that begin `start_to_`, and `duration_ms`, start at the record r
 `duration_ms` includes the time spent speaking.
 
 ## What the report derives
+
+The summary and `--comparison` count `instant_finishes` with the reasons for
+the rest, for all Stops and for those with a `quiet_before_stop_ms` of at least
+400.
 
 `scripts/telemetry-report.py` adds these to each row of `--rows`. None of them
 is in the log.

@@ -109,7 +109,10 @@ pub struct FinalMetrics {
     pub commit_updates: u32,
     pub decision_code: u8,
     pub streamed: u8,
-    pub reserved: [u8; 2],
+    /// Why the last draft was or was not the final text. See [`FinalMetrics::draft_reuse`].
+    pub reuse_code: u8,
+    /// How far a sound was over the limit at Stop, in steps of 0.5 dB.
+    pub over_limit_half_db: u8,
     pub output_tokens: u32,
     pub total_samples_16k: u32,
 }
@@ -130,7 +133,8 @@ impl FinalMetrics {
         buf[32..36].copy_from_slice(&self.commit_updates.to_le_bytes());
         buf[36] = self.decision_code;
         buf[37] = self.streamed;
-        buf[38..40].copy_from_slice(&self.reserved);
+        buf[38] = self.reuse_code;
+        buf[39] = self.over_limit_half_db;
         buf[40..44].copy_from_slice(&self.output_tokens.to_le_bytes());
         buf[44..48].copy_from_slice(&self.total_samples_16k.to_le_bytes());
         buf
@@ -157,7 +161,8 @@ impl FinalMetrics {
             commit_updates: u(32),
             decision_code: bytes[36],
             streamed: bytes[37],
-            reserved: [bytes[38], bytes[39]],
+            reuse_code: bytes[38],
+            over_limit_half_db: bytes[39],
             output_tokens: u(40),
             total_samples_16k: u(44),
         })
@@ -165,6 +170,33 @@ impl FinalMetrics {
 
     pub fn decision(&self) -> Decision {
         Decision::from_u8(self.decision_code)
+    }
+
+    /// The name of `Reuse` in `engine/nemo_engine/protocol.py`. Engines before it send 0.
+    pub fn draft_reuse(&self) -> &'static str {
+        match self.reuse_code {
+            1 => "reused",
+            2 => "no_draft",
+            3 => "mode_changed",
+            4 => "other_chunk",
+            5 => "unfinished_text",
+            6 => "not_settled",
+            7 => "expired",
+            8 => "short_pause",
+            9 => "sound_after_draft",
+            10 => "sound_at_stop",
+            11 => "room_unknown",
+            12 => "silence",
+            13 => "full_audio",
+            14 => "level",
+            15 => "unwritten_sound",
+            _ => "unknown",
+        }
+    }
+
+    /// How far the loudest sound was over the limit, if a sound kept Stop from being instant.
+    pub fn sound_over_limit_db(&self) -> Option<f32> {
+        matches!(self.reuse_code, 6 | 9 | 10).then(|| f32::from(self.over_limit_half_db) / 2.0)
     }
 }
 
@@ -758,7 +790,8 @@ mod tests {
             commit_updates: 5,
             decision_code: Decision::CtcSpan as u8,
             streamed: 1,
-            reserved: [0, 0],
+            reuse_code: 9,
+            over_limit_half_db: 13,
             output_tokens: 34,
             total_samples_16k: 160_000,
         };
@@ -778,6 +811,44 @@ mod tests {
         assert_eq!(decoded_text, text);
         assert_eq!(decoded_metrics, metrics);
         assert_eq!(decoded_metrics.decision(), Decision::CtcSpan);
+        assert_eq!(metrics.encode()[36..40], [1, 1, 9, 13]);
+        assert_eq!(decoded_metrics.draft_reuse(), "sound_after_draft");
+        assert_eq!(decoded_metrics.sound_over_limit_db(), Some(6.5));
+    }
+
+    #[test]
+    fn metrics_from_older_and_newer_engines_have_an_unknown_reason() {
+        for reuse_code in [0, 200] {
+            let metrics = FinalMetrics {
+                reuse_code,
+                over_limit_half_db: 4,
+                ..FinalMetrics::default()
+            };
+            let decoded = FinalMetrics::decode(&metrics.encode()).unwrap();
+            assert_eq!(decoded.draft_reuse(), "unknown");
+            assert_eq!(decoded.sound_over_limit_db(), None);
+        }
+    }
+
+    #[test]
+    fn reasons_have_the_names_that_the_engine_uses() {
+        let source = include_str!("../../../engine/nemo_engine/protocol.py");
+        let (_, reuse) = source.split_once("class Reuse(IntEnum):").unwrap();
+        let (reuse, _) = reuse.split_once("@dataclass").unwrap();
+        let mut codes = 0;
+        for line in reuse.lines() {
+            let Some((name, rest)) = line.trim().split_once(" = ") else {
+                continue;
+            };
+            let code = rest.split_whitespace().next().unwrap().parse().unwrap();
+            let metrics = FinalMetrics {
+                reuse_code: code,
+                ..FinalMetrics::default()
+            };
+            assert_eq!(metrics.draft_reuse(), name.to_lowercase());
+            codes += 1;
+        }
+        assert_eq!(codes, 16);
     }
 
     #[test]

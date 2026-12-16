@@ -48,7 +48,7 @@ import zlib
 
 MAGIC = b"NTM2"
 HEADER = struct.Struct("<4sBBHII")
-METRICS = struct.Struct("<7fIIBB2xII")
+METRICS = struct.Struct("<7fIIBBBBII")
 
 OP_AUDIO_16K = 0x01
 OP_STOP_TAIL = 0x02
@@ -103,7 +103,7 @@ def encode_final(text, total_samples, streamed=1):
     raw = text.encode("utf-8")
     metrics = METRICS.pack(
         1.2, 0.4, 3.1, 0.2, 4.9, 10.0, 128.0,
-        3, 1, 1, streamed, max(1, len(text.split())), total_samples,
+        3, 1, 1, streamed, 9, 13, max(1, len(text.split())), total_samples,
     )
     return struct.pack("<I", len(raw)) + raw + metrics
 
@@ -623,6 +623,17 @@ fn end_to_end_spsc_resample_uds_drafts_direct_worker_delivery_and_telemetry() {
     assert!(log_text.contains("\"stop_to_dispatch_ms\""));
     assert!(log_text.contains("\"speech_profile\":\"cohere-transcribe-2\""));
     assert!(log_text.contains("\"clean_transcript\":true"));
+    // Why Stop was not instant, and what room it was in: one number each.
+    let delivery: serde_json::Value = log_text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .find(|row: &serde_json::Value| row["event"] == "delivery")
+        .unwrap();
+    assert_eq!(delivery["draft_reuse"], "sound_after_draft");
+    assert_eq!(delivery["sound_over_limit_db"], 6.5);
+    for field in ["voice_dbfs", "room_dbfs", "quiet_before_stop_ms"] {
+        assert!(delivery[field].is_i64(), "{field}: {}", delivery[field]);
+    }
 
     telemetry.shutdown();
 }

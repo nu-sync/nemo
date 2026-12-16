@@ -16,6 +16,45 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
+/// How loud a recording was, in whole numbers, so that the log can tell in what rooms Nemo is used.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SoundLevels {
+    /// 95th percentile of the 20 ms levels.
+    pub voice_dbfs: i32,
+    /// 10th percentile. In a recording without a pause this is soft speech, not the room.
+    pub room_dbfs: i32,
+    /// Time since a frame was last a quarter of the way from the room to the voice, or 6 dB over
+    /// the room if that is more. A soft word ending counts as sound.
+    pub quiet_before_stop_ms: u32,
+}
+
+impl SoundLevels {
+    /// Measure at most the last minute of a 16 kHz recording. `None` under 20 ms.
+    pub fn measure(samples_16k: &[f32]) -> Option<Self> {
+        const FRAME: usize = 320;
+        let recent = &samples_16k[samples_16k.len().saturating_sub(60 * 16_000)..];
+        // The newest frame comes first.
+        let levels: Vec<f32> = recent
+            .rchunks_exact(FRAME)
+            .map(|frame| {
+                let power = frame.iter().map(|s| s * s).sum::<f32>() / FRAME as f32;
+                10.0 * power.max(1e-12).log10()
+            })
+            .collect();
+        let mut sorted = levels.clone();
+        sorted.sort_unstable_by(f32::total_cmp);
+        let last = sorted.len().checked_sub(1)?;
+        let (voice, room) = (sorted[last * 95 / 100], sorted[last / 10]);
+        let sound = room + ((voice - room) / 4.0).max(6.0);
+        let quiet = levels.iter().position(|&level| level > sound);
+        Some(Self {
+            voice_dbfs: voice.round() as i32,
+            room_dbfs: room.round() as i32,
+            quiet_before_stop_ms: quiet.unwrap_or(levels.len()) as u32 * 20,
+        })
+    }
+}
+
 enum Msg {
     Event {
         unix_ms: u64,
@@ -278,6 +317,64 @@ mod tests {
         assert_eq!(parsed["session_id"], 7);
         assert_eq!(parsed["build"], "deadbeef1234");
         assert_eq!(parsed["stop_to_dispatch_ms"], 22.5);
+    }
+
+    fn tone(ms: usize, amplitude: f32) -> impl Iterator<Item = f32> {
+        // A square wave, so that its level is its amplitude.
+        (0..ms * 16).map(move |i| {
+            if i / 20 % 2 == 0 {
+                amplitude
+            } else {
+                -amplitude
+            }
+        })
+    }
+
+    #[test]
+    fn sound_levels_tell_the_voice_the_room_and_the_pause_before_stop() {
+        let measure = |pieces: &[(usize, f32)]| {
+            let audio: Vec<f32> = pieces.iter().flat_map(|&(ms, a)| tone(ms, a)).collect();
+            SoundLevels::measure(&audio)
+        };
+        let levels = |voice_dbfs, room_dbfs, quiet_before_stop_ms| {
+            Some(SoundLevels {
+                voice_dbfs,
+                room_dbfs,
+                quiet_before_stop_ms,
+            })
+        };
+        // A room at -40 dBFS, above any level that the old rule called quiet.
+        let (voice, room) = (0.1, 0.01);
+        assert_eq!(
+            measure(&[(3000, voice), (800, room)]),
+            levels(-20, -40, 800)
+        );
+        assert_eq!(
+            measure(&[(1000, voice), (800, room), (1000, voice)]),
+            levels(-20, -40, 0)
+        );
+        // The soft end of a word is not a pause. Noise that rises by 5 dB is one.
+        let (ending, louder_room) = (0.022, 0.0178);
+        assert_eq!(
+            measure(&[(2000, voice), (800, room), (200, ending), (100, room)]),
+            levels(-20, -40, 100)
+        );
+        assert_eq!(
+            measure(&[(2000, voice), (800, room), (200, louder_room), (100, room)]),
+            levels(-20, -40, 1100)
+        );
+        // Digital silence has a level too, and a click of 20 ms counts as sound.
+        assert_eq!(
+            measure(&[(1000, voice), (500, 0.0), (20, voice), (100, 0.0)]),
+            levels(-20, -120, 100)
+        );
+        // Only the last minute counts.
+        assert_eq!(
+            measure(&[(5000, 0.5), (59_000, voice), (10_000, room)]),
+            levels(-20, -40, 10_000)
+        );
+        assert_eq!(measure(&[(100, room)]), levels(-40, -40, 100));
+        assert_eq!(measure(&[(19, voice)]), None);
     }
 
     #[test]
