@@ -14,6 +14,12 @@ cargo xtask package
 
 `check` runs formatting, Clippy with warnings denied, and workspace tests across the root Cargo workspace (`crates/*`, `xtask`) and Python test suites (`engine/tests/`, `scripts/tests/`) without model weights, microphone access, or audio playback. `package` bundles the release daemon together with the locked Cohere Transcribe 2 MLX speech engine (`engine/`) into a signed `dist/Nemo.app`.
 
+Every pull request runs two [hosted jobs](docs/development.md#hosted-checks). `check` runs the suite above. `offline model` checks the offline process model, which `cargo xtask check` leaves out. It fails after any edit to a file listed in [`source-map.json`](verification/offline/source-map.json). Review the edit against the mapping, then [refresh its hash](verification/offline/README.md#negative-controls-and-maintenance) in the same pull request. To run it yourself, with Java 17 or newer:
+
+```sh
+uv run --no-project scripts/verify-offline-model.py --fetch-tools --self-test --output "artifacts/offline-model-$(date +%s)"
+```
+
 Use `cargo xtask setup` on a fresh checkout to sync the locked Python runtime, download the pinned 4.3 GB Cohere Transcribe 2 (2B) model, and install `~/Applications/Nemo.app`. Use `cargo xtask install` to update your local app without re-downloading the model. It syncs the locked runtime if needed, preserves the signing-identity guard, refuses to interrupt active dictation, and retains the previous bundle. Set both `NEMO_DATA_DIR` and `NEMO_APP_PATH` to temporary absolute paths for isolated installation tests.
 
 ## Make a change
