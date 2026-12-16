@@ -69,8 +69,8 @@ Read a summary in this order:
    `empty` means no speech was found.
 2. `failed_steps`: the reasons, most common first. `delivery: None` is an empty or
    canceled transcript, not a fault. `failures` groups every current
-   failure under `null`, because the `dictation` event has no `error`. A failure in
-   the engine or in delivery has no reason in the log.
+   failure under `null`, because the `dictation` event has no `error`. An engine that
+   failed after it started, or a failed delivery, has no reason in the log.
 3. `delivered_timings`: where a delivered dictation spent its time. `finalization_ms`
    and `request_ms` are the report's names for `audio_finalize_ms` and
    `ipc_and_engine_ms`. `stop_to_inference_ms`, `trailing_quiet_ms` and

@@ -61,8 +61,8 @@ microphone that failed to open ends at `recording`. `dictation` on this event an
 `delivery` repeats `session_id`.
 
 This event has no `error`. Only `capture_start`, `model_load` and `audio_stream_load_error`
-give a reason, so an engine failure at `transcription` or a failed `delivery` leaves none in
-the log.
+give a reason. An engine that could not start leaves one in `model_load`. An engine that
+failed after it started, or a failed `delivery`, leaves none in the log.
 
 ### Delivery
 
@@ -95,7 +95,8 @@ these boundaries can and cannot show.
 | --- | --- | --- |
 | `daemon_started` | The app starts | `app`, `bundle_id`, `sandbox`, `dry_run_delivery`, `paste_enabled`, `drafts_enabled`, `idle_unload_secs`, `preload`, `speech_profile`, `clean_transcript`, `model_ready` |
 | `daemon_stopped` | The app quits normally | `relaunch` |
-| `model_load` | An engine load finishes or fails | `load_ms`, `python_cache_hit`, `python_resolve_ms`, `spawn_to_ready_ms`, `uds_connect_ms`, `sandbox`, `success`, `error` |
+| `model_load` | An engine load finishes or fails | `load_ms`, `python_cache_hit`, `python_resolve_ms`, `spawn_to_ready_ms`, `uds_connect_ms`, `sandbox`, `success`, `error`. If the engine stopped before it was ready, the error includes the last line it wrote to stderr |
+| `engine_check` | Nemo checked whether the engine can start: at launch, from Setup & Repair, and after a failed start | `ready`, `problem` (`app_incomplete`, `uv_missing`, `packages_missing`, `packages_broken`, or `start_failed` when the import hung), `error`, `check_ms` |
 | `model_unload` | The engine was unloaded | `reason`: `idle` (the idle timer), `model_change` or `manual` (the unload command) |
 | `audio_stream_load_error` | A load failed while audio was arriving. Stop tries again | `error` |
 | `overlay_presence` | WindowServer was not showing the recording panel, or shows it again | `repair` (`reorder`, `replace` or `restored`), `misses` (consecutive 50 to 100 ms checks off screen), `appkit_visible`, `appkit_on_active_space` (what AppKit claimed). Repeated reorders in one outage are not logged |
@@ -105,9 +106,9 @@ these boundaries can and cannot show.
 | `auto_relaunch_for_paste`, `relaunch_failed` | Nemo reopened itself to pick up a permission, or could not | `source`, or `error` |
 
 A `model_load` has a `session_id` when a dictation started it. A launch preload has none.
-A load stopped by a cancel writes no event, and neither does a failed load at Stop. That
-dictation ends as `failed` at `transcription`. Quitting and canceling can also unload the
-engine without a `model_unload`.
+A load stopped by a cancel writes no event. When a load fails at Stop, the dictation ends as
+`failed` at `transcription`. Quitting and canceling can also unload the engine without a
+`model_unload`.
 
 `speech_profile` is on `daemon_started`, `delivery` and `dictation`, and is always
 `cohere-transcribe-2`. `telemetry-report.py --by profile` puts events without it under

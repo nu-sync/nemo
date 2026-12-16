@@ -186,6 +186,8 @@ pub fn default_engine_cmd() -> Result<PathBuf> {
         }
     }
     let candidates = [
+        // Debug builds only: a release binary must not name the builder's folders.
+        #[cfg(debug_assertions)]
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../engine/run-engine.sh"),
         PathBuf::from("engine/run-engine.sh"),
     ];

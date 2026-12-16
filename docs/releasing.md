@@ -12,7 +12,7 @@ Before changing visibility:
 - Confirm that the README's public repository URL, supported macOS version, Apple Silicon restriction, storage requirement, installation commands, and license links match the release.
 - Retain the controller's MIT license, Handy sound attribution, the model license and pinned manifest, and the voice cleanup notices.
 - Plan the visibility change and private-reporting activation together. GitHub supports [private vulnerability reporting](https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/configure-vulnerability-reporting/configure-for-a-repository) for public repositories. The endpoint is unavailable while this repository is private. Immediately after making it public, enable the setting and confirm the private reporting form before announcing the source release.
-- Decide whether to enable hosted CI. The current workflow is manual and requires `NEMO_ENABLE_HOSTED_CI=true`; making the repository public does not change that setting.
+- Confirm that the [hosted checks](development.md#hosted-checks) passed on the intended commit. They use no microphone, speech model or signing identity, so they do not replace the checks below.
 
 The dated performance and verification documents describe specific local runs. Their measurements are not general hardware requirements or guarantees. Their older commands are historical; use the current development guide for setup.
 
@@ -33,13 +33,16 @@ Record the commit used for the release. Pin a tag or revision when validating a 
 
 ## Prepare a downloadable app
 
-Use `cargo xtask package` to build a candidate. Keep the candidate separate from the working installed app until it passes review. With a published signed artifact, the first install and later upgrades can use the normal Finder flow.
+Use `cargo xtask package` to build a candidate. Keep the candidate separate from the working installed app until it passes review. With a published signed artifact, people install and upgrade by dragging Nemo to an Applications folder. Nemo has no built-in updater.
+
+Today's package still needs `uv`, Python and the locked MLX packages on the Mac that runs it. On a Mac without them, Setup & Repair says what is missing, but its instructions assume a source checkout. A public download is not useful until the app carries that runtime itself.
 
 | Component | License and release input |
 | --- | --- |
 | Nemo controller and Rust tooling | MIT; retain `LICENSE` |
 | Cohere Transcribe 2 weights and adapted model code | Apache-2.0; retain `models/Cohere-Transcribe-2-Apache-2.0.txt` and the pinned `models/manifest.json` |
 | Python engine packages | Review the licenses of the packages pinned in `engine/nemo-engine.py.lock` |
+| Voice cleanup | Retain `models/voice-cleanup-credits.txt` and the license files of the prepared runtime |
 | Handy Marimba sounds | MIT; retain `assets/sounds/Handy-MIT.txt` |
 | Rust and native dependencies | Review dependency licenses and include all notices required for the shipped artifact |
 
@@ -48,10 +51,12 @@ A local Apple Development identity is useful for maintaining a developer's local
 Verify the actual downloadable archive:
 
 - Its SHA-256, release version, source commit, and model revision are recorded with the release.
-- Strict/deep code-signature verification succeeds after extracting it in a new location.
-- Native libraries resolve inside the app or to macOS system libraries; no developer-specific Homebrew paths remain.
+- Strict code-signature verification succeeds after extracting it in a new location. Check every nested executable and library on its own too: `codesign --verify --deep` does not prove that code under `Contents/Resources` was signed by you.
+- Native libraries resolve inside the app or to macOS system libraries; no developer-specific Homebrew paths remain. Packaging already fails if a file names the builder's home folder.
+- `LSMinimumSystemVersion` is at least the newest minimum of any binary it loads. MLX sets it today, at macOS 26.2.
 - The bundle contains its licenses, notices, model manifest, and installation receipt, but no model weights, local configuration, recordings, transcripts, or credentials.
-- A clean supported Mac can open the downloaded artifact through the normal macOS launch path. Gatekeeper, notarization, permissions, and first-run downloads are checked using that artifact.
+- A clean supported Mac can open the downloaded artifact through the normal macOS launch path. Use a Mac or account without Xcode, Homebrew, `uv` or a Nemo checkout, because a developer's Mac hides missing parts. Gatekeeper, notarization, permissions, and first-run downloads are checked using that artifact.
+- On that Mac, the first launch opens **Setup & Repair**, `nemo check-engine` reports that the engine can start, and one dictation completes after setup.
 - Two successive signed builds preserve expected permission behavior. Confirm clean first launch, denied and revoked grants, re-adding a stale Accessibility entry, a resumed download, and clipboard recovery after failed paste. Recording, transcription, cancellation, paste, shutdown, and model unloading are verified when real-audio testing is authorized.
 - Busy upgrade refusal, startup confirmation, rollback, and recovery from the retained backup are exercised.
 

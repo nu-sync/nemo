@@ -15,7 +15,7 @@
 //! kernel-enforced network AND microphone denial with zero hot-path IPC overhead
 //! (audio/inference still talk directly over the owner-only `0600` UDS socket).
 
-use crate::sandbox;
+use crate::{engine_stderr::StderrTail, sandbox};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -590,11 +590,12 @@ pub fn run_worker(parent_pid: u32) -> Result<()> {
                 for (k, v) in env {
                     cmd.env(k, v);
                 }
-                cmd.stdout(Stdio::piped())
-                    .stderr(Stdio::inherit())
-                    .process_group(0);
+                let (stderr, errors) = StderrTail::capture();
+                cmd.stdout(Stdio::piped()).stderr(stderr).process_group(0);
 
-                let mut child = match cmd.spawn() {
+                let spawned = cmd.spawn();
+                drop(cmd);
+                let mut child = match spawned {
                     Ok(child) => child,
                     Err(err) => {
                         emit_event(
@@ -707,12 +708,11 @@ pub fn run_worker(parent_pid: u32) -> Result<()> {
                             .ok()
                             .and_then(|mut g| g.take())
                             .and_then(|mut c| kill_and_wait(&mut c));
-                        emit_event(
-                            &mut out,
-                            &LauncherEvent::Failed {
-                                error: format!("{err} (exit={status:?})"),
-                            },
-                        )?;
+                        let mut error = format!("{err} (exit={status:?})");
+                        if let Some(reason) = errors.and_then(|errors| errors.last_line()) {
+                            error = format!("{reason}: {error}");
+                        }
+                        emit_event(&mut out, &LauncherEvent::Failed { error })?;
                     }
                 }
             }

@@ -223,6 +223,8 @@ pub struct ReadinessJson {
     pub activity: String,
     pub engine_loaded: bool,
     pub engine_pid: Option<u32>,
+    /// Whether the engine can start on this Mac. `None` while the check runs.
+    pub engine_runtime_ready: Option<bool>,
     pub model_ready: bool,
     pub microphone_ready: bool,
     pub accessibility_ready: bool,
@@ -612,6 +614,7 @@ mod tests {
                     activity: activity_wire_name(Activity::Recording).into(),
                     engine_loaded: true,
                     engine_pid: Some(4242),
+                    engine_runtime_ready: Some(true),
                     model_ready: true,
                     microphone_ready: true,
                     accessibility_ready: true,

@@ -19,6 +19,7 @@ use crate::{
         deliver_transcript_to,
     },
     engine_launcher::{EngineLauncher, LauncherEvent},
+    engine_stderr::StderrTail,
     sandbox::{ENGINE_LOCAL_ONLY_PROFILE, LOCAL_ONLY_PROFILE},
     session::Session,
     telemetry::Telemetry,
@@ -117,6 +118,13 @@ pub struct ResolvedEnginePython {
     lock_key: Option<String>,
 }
 
+impl ResolvedEnginePython {
+    /// uv's own environment for this engine, rather than a `NEMO_PYTHON` override.
+    pub fn is_locked_environment(&self) -> bool {
+        self.path.is_some() && self.lock_key.is_some()
+    }
+}
+
 fn lock_cache_key(script_path: &Path, lock_path: &Path) -> Result<String> {
     let canonical_script = script_path
         .canonicalize()
@@ -193,6 +201,24 @@ fn run_confined_uv(
         cmd.env("UV_CACHE_DIR", cache);
     }
     cmd.output().context("invoke offline uv")
+}
+
+/// Replace the locked packages of this copy of the engine with fresh ones from uv's cache.
+/// `uv sync` alone skips packages that are listed as installed, even if files are damaged.
+pub fn reinstall_locked_engine_packages(engine_cmd: &Path, sandbox_profile: Option<&str>) -> bool {
+    let script = engine_cmd.with_file_name("nemo-engine.py");
+    let mut args = [
+        "sync",
+        "--quiet",
+        "--offline",
+        "--locked",
+        "--reinstall",
+        "--script",
+    ]
+    .map(std::ffi::OsStr::new)
+    .to_vec();
+    args.push(script.as_os_str());
+    run_confined_uv(&args, sandbox_profile).is_ok_and(|out| out.status.success())
 }
 
 /// Resolve and cache the pre-synced offline Python executable for `run-engine.sh`,
@@ -465,6 +491,8 @@ pub enum EngineEvent {
     },
     SessionFailed {
         delivery: bool,
+        /// The engine never became ready, so trying again may not help.
+        startup: bool,
         session_id: u32,
         error: String,
     },
@@ -1221,12 +1249,16 @@ impl EngineSupervisor {
             let mut cmd =
                 build_engine_command_with_python(&self.cfg, &sock_path, resolved.path.as_deref());
 
+            let (stderr, errors) = StderrTail::capture();
+            cmd.stderr(stderr);
+
             let mut child = cmd.spawn().with_context(|| {
                 format!(
                     "failed to spawn nemo-engine {}",
                     self.cfg.engine_cmd.display()
                 )
             })?;
+            drop(cmd);
             let pid = child.id();
             let prev = self.active_helpers.fetch_add(1, Ordering::AcqRel);
             debug_assert_eq!(prev, 0, "helpers exceeded 1");
@@ -1306,7 +1338,11 @@ impl EngineSupervisor {
                     self.engine_pid.store(0, Ordering::Release);
                     self.active_helpers.fetch_sub(1, Ordering::AcqRel);
                     let _ = fs::remove_file(&sock_path);
-                    return Err(err.context(format!("exit={status:?}")));
+                    let reason = errors.and_then(|errors| errors.last_line());
+                    return Err(match reason {
+                        Some(reason) => err.context(format!("{reason} (exit={status:?})")),
+                        None => err.context(format!("exit={status:?}")),
+                    });
                 }
                 Ok(true) => LiveEngineChild::Direct(child),
             }
@@ -1540,6 +1576,14 @@ fn emit_model_load(
             "spawn_to_ready_ms": tel.spawn_to_ready_ms,
             "uds_connect_ms": tel.uds_connect_ms,
         }),
+    );
+}
+
+fn emit_model_load_failure(telemetry: &Telemetry, session_id: Option<u32>, err: &anyhow::Error) {
+    telemetry.emit(
+        session_id,
+        "model_load",
+        serde_json::json!({"success": false, "error": format!("{err:#}")}),
     );
 }
 
@@ -1857,14 +1901,7 @@ fn run_engine_worker(
                     }
                     Ok(None) => {}
                     Err(err) => {
-                        telemetry.emit(
-                            session_id,
-                            "model_load",
-                            serde_json::json!({
-                                "success": false,
-                                "error": format!("{err:#}"),
-                            }),
-                        );
+                        emit_model_load_failure(&telemetry, session_id, &err);
                         on_event(EngineEvent::PrepareFailed {
                             error: format!("{err:#}"),
                         });
@@ -2318,6 +2355,7 @@ fn run_engine_worker(
                     }
                     Err(err) => on_event(EngineEvent::SessionFailed {
                         delivery: true,
+                        startup: false,
                         session_id,
                         error: format!("{err:#}"),
                     }),
@@ -2489,8 +2527,10 @@ fn handle_stop_tail(
         }
         Ok(None) => false,
         Err(err) => {
+            emit_model_load_failure(telemetry, Some(session_id), &err);
             on_event(EngineEvent::SessionFailed {
                 delivery: false,
+                startup: true,
                 session_id,
                 error: format!("{err:#}"),
             });
@@ -2661,6 +2701,7 @@ fn handle_stop_tail(
                     let msg = format!("{err:#}");
                     on_event(EngineEvent::SessionFailed {
                         delivery: true,
+                        startup: false,
                         session_id,
                         error: msg,
                     });
@@ -2672,6 +2713,7 @@ fn handle_stop_tail(
             let msg = format!("{err:#}");
             on_event(EngineEvent::SessionFailed {
                 delivery: false,
+                startup: false,
                 session_id,
                 error: msg,
             });

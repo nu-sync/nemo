@@ -225,8 +225,45 @@ fn package_version() -> Result<String> {
         .context("Cannot find Nemo package version")
 }
 
+/// Rust flags that replace the home folder with `~` in panic locations and other
+/// embedded paths, keeping flags the caller set. Separated by 0x1f as Cargo expects.
+fn release_rustflags(
+    encoded: Option<std::ffi::OsString>,
+    plain: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<std::ffi::OsString> {
+    let mut flags = encoded.or_else(|| {
+        let plain = plain?.into_string().ok()?;
+        Some(
+            plain
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join("\x1f")
+                .into(),
+        )
+    });
+    if let Some(home) = home.filter(|home| Path::new(home).parent().is_some()) {
+        let flags = flags.get_or_insert_default();
+        if !flags.is_empty() {
+            flags.push("\x1f");
+        }
+        flags.push("--remap-path-prefix=");
+        flags.push(home);
+        flags.push("=~");
+    }
+    flags
+}
+
 fn build_workspace_binary(_root: &Path, package: &str, bin: &str) -> Result<PathBuf> {
-    let result = cargo()
+    let mut command = cargo();
+    if let Some(flags) = release_rustflags(
+        env::var_os("CARGO_ENCODED_RUSTFLAGS"),
+        env::var_os("RUSTFLAGS"),
+        env::var_os("HOME"),
+    ) {
+        command.env("CARGO_ENCODED_RUSTFLAGS", flags);
+    }
+    let result = command
         .args([
             "build",
             "--release",
@@ -686,6 +723,31 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn release_builds_hide_the_home_folder_and_keep_other_flags() {
+        let flags = |encoded: Option<&str>, plain: Option<&str>, home: Option<&str>| {
+            release_rustflags(
+                encoded.map(Into::into),
+                plain.map(Into::into),
+                home.map(Into::into),
+            )
+            .map(|flags| flags.into_string().unwrap())
+        };
+        let home = Some("/Users/a b");
+        let remap = "--remap-path-prefix=/Users/a b=~";
+        assert_eq!(flags(None, None, home).unwrap(), remap);
+        assert_eq!(
+            flags(None, Some("-C  debuginfo=1"), home).unwrap(),
+            format!("-C\x1fdebuginfo=1\x1f{remap}")
+        );
+        assert_eq!(
+            flags(Some("-Ccodegen-units=1"), Some("-Cignored"), home).unwrap(),
+            format!("-Ccodegen-units=1\x1f{remap}")
+        );
+        assert_eq!(flags(None, None, None), None);
+        assert_eq!(flags(None, None, Some("/")), None);
     }
 
     #[test]

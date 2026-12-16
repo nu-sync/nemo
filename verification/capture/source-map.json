@@ -42,7 +42,7 @@
   "crates/nemo-daemon/src/engine_launcher.rs": {
     "symbols": "EngineLauncher::spawn/start/send_spawn/send_spawn_with_args/reap_child_sync/wait_graceful_sync; wait_for_parent_exit_kqueue; run_worker",
     "mapping": "Pre-confined (deny network*)(deny device-microphone) launcher for live-daemon nemo-engine subprocesses; zero-wakeup kqueue parent watchdog + confirmed killpg/wait reaping",
-    "sha256": "8ff12371948b7e66c83b206933085d559c5dcbbd31fad5916dea6bc12e1dab68"
+    "sha256": "ed2fb70dc0e3424d04937049a9e47134824910504c37d5d6300cce4747beedbd"
   },
   "crates/nemo-daemon/src/coordinator.rs": {
     "symbols": "Coordinator::start/opened/ready/stop/send_stop/limit/cancel/finish_if_idle",

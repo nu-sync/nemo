@@ -7,6 +7,7 @@ use pages::{Navigation, SettingsViews};
 
 use crate::{
     audio_devices::{Inputs, Microphone},
+    engine_runtime::{EngineRuntime, RuntimeProblem},
     model_store::{MODEL_LABEL, MODEL_STATUS_LABEL},
     settings::{SoundPack, VoiceCleanup},
     window_style::{
@@ -115,6 +116,10 @@ pub enum RepairAction {
     RelaunchApp,
     DownloadModel,
     CancelDownload,
+    /// Look again after the person installed what was missing.
+    CheckEngine,
+    /// Load the engine now, because only that shows whether it starts.
+    StartEngine,
 }
 
 impl RepairAction {
@@ -128,6 +133,8 @@ impl RepairAction {
             Self::RelaunchApp => PreferencesAction::RelaunchApp,
             Self::DownloadModel => PreferencesAction::DownloadModel,
             Self::CancelDownload => PreferencesAction::CancelDownload,
+            Self::CheckEngine => PreferencesAction::CheckEngine,
+            Self::StartEngine => PreferencesAction::StartEngine,
         }
     }
 
@@ -141,6 +148,8 @@ impl RepairAction {
             Self::RelaunchApp => "Finish & Relaunch Nemo",
             Self::DownloadModel => "Prepare Model",
             Self::CancelDownload => "Cancel Download",
+            Self::CheckEngine => "Check Again",
+            Self::StartEngine => "Try Again",
         }
     }
 
@@ -165,6 +174,7 @@ pub struct SetupSnapshot {
     pub model_downloading: bool,
     pub model_progress_fraction: Option<u8>,
     pub model_status_text: String,
+    pub engine: EngineRuntime,
     pub engine_status_text: String,
     pub test_recording: bool,
     pub test_opening: bool,
@@ -184,12 +194,17 @@ impl SetupSnapshot {
         self.accessibility_trusted && self.post_events_allowed
     }
 
+    /// The weights are here and the engine that runs them can start.
+    fn speech_ready(&self) -> bool {
+        self.model_ready && !self.model_downloading && self.engine == EngineRuntime::Ready
+    }
+
     /// Count of completed required checks (Microphone, Shortcut & paste, Speech model).
     /// Optional dictation test state never contributes to setup progress.
     pub fn ready_count(&self) -> usize {
         usize::from(self.microphone_ready())
             + usize::from(self.shortcut_and_paste_ready())
-            + usize::from(self.model_ready && !self.model_downloading)
+            + usize::from(self.speech_ready())
     }
 
     /// True iff all three required setup checks are satisfied.
@@ -222,6 +237,14 @@ impl SetupSnapshot {
         if !self.post_events_allowed && self.can_relaunch {
             return Some(RepairAction::RelaunchApp);
         }
+        // Ask for a 4.3 GB download only once the engine could use it.
+        match self.engine {
+            EngineRuntime::Unavailable(RuntimeProblem::StartFailed) => {
+                return Some(RepairAction::StartEngine);
+            }
+            EngineRuntime::Unavailable(_) => return Some(RepairAction::CheckEngine),
+            EngineRuntime::Checking | EngineRuntime::Ready => {}
+        }
         if !self.model_ready {
             return Some(RepairAction::DownloadModel);
         }
@@ -235,7 +258,7 @@ impl SetupSnapshot {
             Some(0)
         } else if !self.shortcut_and_paste_ready() {
             Some(1)
-        } else if !self.model_ready {
+        } else if !self.speech_ready() {
             Some(2)
         } else {
             None
@@ -291,6 +314,8 @@ pub enum PreferencesAction {
     CopyAppPath,
     DownloadModel,
     CancelDownload,
+    CheckEngine,
+    StartEngine,
     ToggleDetails,
     StartTest,
     StopTest,
@@ -857,7 +882,6 @@ impl SetupViews {
         self.summary.setStringValue(&NSString::from_str(&summary));
 
         let active = snapshot.active_step_index();
-        let model_complete = snapshot.model_ready && !snapshot.model_downloading;
         self.steps[0].render(
             if snapshot.microphone_authorized && !snapshot.input_available {
                 "No input. Connect a microphone."
@@ -884,7 +908,7 @@ impl SetupViews {
             } else {
                 &snapshot.model_status_text
             },
-            model_complete,
+            snapshot.speech_ready(),
             active == Some(2),
         );
 
@@ -946,9 +970,24 @@ impl SetupViews {
                 };
                 ("Preparing the speech model", msg)
             }
+            Some(RepairAction::CheckEngine | RepairAction::StartEngine) => {
+                let problem = snapshot.engine.problem().unwrap_or(RuntimeProblem::StartFailed);
+                // Never break a command across two lines.
+                let guidance = problem
+                    .guidance()
+                    .replace("cargo xtask setup", "cargo\u{a0}xtask\u{a0}setup")
+                    .replace("brew install uv", "brew\u{a0}install\u{a0}uv")
+                    .replace("uv cache clean", "uv\u{a0}cache\u{a0}clean");
+                (problem.title(), guidance)
+            }
             None if !snapshot.shortcut_and_paste_ready() => (
                 "Restart to finish Accessibility setup",
                 "Accessibility is enabled and Right Option works now. Quit and reopen Nemo to activate auto-paste."
+                    .to_owned(),
+            ),
+            None if snapshot.engine == EngineRuntime::Checking => (
+                "Checking the speech engine",
+                "Nemo is making sure its speech engine can start on this Mac. This usually takes a moment, or up to a minute if Nemo has to repair it."
                     .to_owned(),
             ),
             None => (
@@ -1412,6 +1451,7 @@ pub fn render_preferences_preview_suite<T>(
         model_downloading: false,
         model_progress_fraction: None,
         model_status_text: format!("Ready — {MODEL_STATUS_LABEL}"),
+        engine: EngineRuntime::Ready,
         engine_status_text: format!("Warm — {MODEL_LABEL} resident in Seatbelt sandbox"),
         test_recording: false,
         test_opening: false,
@@ -1516,6 +1556,62 @@ pub fn render_preferences_preview_suite<T>(
     let adhoc_path = output_dir.join("setup-adhoc-accessibility.png");
     prefs.snapshot_png(&adhoc_path)?;
     outputs.push(adhoc_path);
+
+    // A first launch, then every reason the engine cannot start.
+    let engine_snap = |engine: EngineRuntime, status: &str| SetupSnapshot {
+        model_status_text: format!("Downloaded — {MODEL_STATUS_LABEL}"),
+        engine,
+        engine_status_text: status.into(),
+        ..setup_snap.clone()
+    };
+    let first_launch = SetupSnapshot {
+        microphone_authorized: false,
+        microphone_can_request: true,
+        microphone_status_text: "Permission not requested yet".into(),
+        accessibility_trusted: false,
+        post_events_allowed: false,
+        accessibility_status_text: "Enable in Privacy & Security → Accessibility".into(),
+        model_ready: false,
+        model_status_text: "Not downloaded yet (4.3 GB)".into(),
+        engine_status_text: "Loads on demand in a local sandbox".into(),
+        ..setup_snap.clone()
+    };
+    let mut states = vec![
+        ("first-launch".to_owned(), first_launch),
+        (
+            "engine-checking".to_owned(),
+            engine_snap(
+                EngineRuntime::Checking,
+                "Checking whether the speech engine can start…",
+            ),
+        ),
+    ];
+    for problem in [
+        RuntimeProblem::AppIncomplete,
+        RuntimeProblem::UvMissing,
+        RuntimeProblem::PackagesMissing,
+        RuntimeProblem::PackagesBroken,
+        RuntimeProblem::StartFailed,
+    ] {
+        states.push((
+            format!("engine-{}", problem.code().replace('_', "-")),
+            engine_snap(EngineRuntime::Unavailable(problem), problem.summary()),
+        ));
+    }
+    for (name, snapshot) in states {
+        prefs.apply_setup(&snapshot);
+        anyhow::ensure!(
+            !prefs.setup.start_button.isEnabled(),
+            "Test dictation must be disabled for {name}"
+        );
+        anyhow::ensure!(
+            prefs.setup.repair_button.isHidden() == (snapshot.engine == EngineRuntime::Checking),
+            "Unexpected repair button for {name}"
+        );
+        let path = output_dir.join(format!("setup-{name}.png"));
+        prefs.snapshot_png(&path)?;
+        outputs.push(path);
+    }
 
     prefs.select(Pane::Dictation);
     prefs.apply_setup(&SetupSnapshot {
@@ -1662,6 +1758,7 @@ mod tests {
             model_downloading: false,
             model_progress_fraction: None,
             model_status_text: "Ready".into(),
+            engine: EngineRuntime::Ready,
             engine_status_text: MODEL_STATUS_LABEL.into(),
             test_recording: false,
             test_opening: false,
@@ -1709,6 +1806,49 @@ mod tests {
     }
 
     #[test]
+    fn speech_is_not_ready_while_the_engine_cannot_start() {
+        let mut snap = ready_setup();
+        for engine in [
+            EngineRuntime::Checking,
+            EngineRuntime::Unavailable(RuntimeProblem::UvMissing),
+            EngineRuntime::Unavailable(RuntimeProblem::StartFailed),
+        ] {
+            snap.engine = engine;
+            assert_eq!(snap.ready_count(), 2, "{engine:?}");
+            assert_eq!(snap.active_step_index(), Some(2), "{engine:?}");
+        }
+        snap.engine = EngineRuntime::Checking;
+        assert_eq!(snap.next_repair_action(), None);
+
+        // Fix the engine before asking for a 4.3 GB download.
+        snap.engine = EngineRuntime::Unavailable(RuntimeProblem::UvMissing);
+        snap.model_ready = false;
+        assert_eq!(snap.next_repair_action(), Some(RepairAction::CheckEngine));
+        assert_eq!(
+            RepairAction::CheckEngine.to_preferences_action(),
+            PreferencesAction::CheckEngine
+        );
+        snap.engine = EngineRuntime::Unavailable(RuntimeProblem::StartFailed);
+        assert_eq!(snap.next_repair_action(), Some(RepairAction::StartEngine));
+        assert_eq!(
+            RepairAction::StartEngine.to_preferences_action(),
+            PreferencesAction::StartEngine
+        );
+        // Permissions still come first, and never interrupt a running download.
+        snap.model_downloading = true;
+        assert_eq!(
+            snap.next_repair_action(),
+            Some(RepairAction::CancelDownload)
+        );
+        snap.model_downloading = false;
+        snap.accessibility_trusted = false;
+        assert_eq!(
+            snap.next_repair_action(),
+            Some(RepairAction::OpenAccessibilitySettings)
+        );
+    }
+
+    #[test]
     fn setup_snapshot_next_repair_action_follows_priority_order() {
         let mut snap = SetupSnapshot {
             microphone_authorized: false,
@@ -1724,6 +1864,7 @@ mod tests {
             model_downloading: false,
             model_progress_fraction: None,
             model_status_text: "Not downloaded".into(),
+            engine: EngineRuntime::Ready,
             engine_status_text: "Idle".into(),
             test_recording: false,
             test_opening: false,
