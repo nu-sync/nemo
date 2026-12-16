@@ -1,7 +1,7 @@
 //! Native, lazily built Settings. Pane controls emit typed actions and consume
 //! diffed daemon snapshots. The synthetic preview never borrows real dictation text.
 mod pages;
-use crate::preview::{Appearance, Edge, Edit, Palette, Shape, Waveform};
+use crate::preview::{Appearance, Edge, Edit, Palette, Sensitivity, Shape, Waveform};
 use crate::window_style::SIDEBAR;
 use pages::{Navigation, SettingsViews};
 
@@ -422,6 +422,15 @@ define_class!(
         fn select_edge(&self, sender: &NSSegmentedControl) {
             if let Some(&edge) = Edge::ALL.get(sender.selectedSegment() as usize) {
                 (self.ivars().on_action)(PreferencesAction::EditPreview(Edit::Edge(edge)));
+            }
+        }
+
+        #[unsafe(method(selectSensitivity:))]
+        fn select_sensitivity(&self, sender: &NSPopUpButton) {
+            if let Some(&sensitivity) = Sensitivity::ALL.get(sender.indexOfSelectedItem() as usize) {
+                (self.ivars().on_action)(PreferencesAction::EditPreview(Edit::Sensitivity(
+                    sensitivity,
+                )));
             }
         }
 
@@ -1682,6 +1691,16 @@ pub fn render_preferences_preview_suite<T>(
         }
         mix.preview.shape = Shape::Cut;
         mix.preview.waveform = Waveform::Silk;
+        prefs.apply_settings(&mix);
+        picker.verify(mix.preview)?;
+        // The longest names have to fit beside the sensitivity menu.
+        mix.preview = Appearance {
+            color: Palette::Hydrangea,
+            shape: Shape::Panorama,
+            waveform: Waveform::Honeycomb,
+            sensitivity: Sensitivity::High,
+            ..mix.preview
+        };
         prefs.apply_settings(&mix);
         picker.verify(mix.preview)?;
         let path = output_dir.join("picker-custom.png");

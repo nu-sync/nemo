@@ -34,6 +34,30 @@ impl Edge {
     }
 }
 
+/// How far above the room a sound must rise before the waveform moves.
+/// This only affects the drawing, never the recording or the transcript.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sensitivity {
+    Low,
+    High,
+    #[default]
+    #[serde(other)]
+    Medium,
+}
+
+impl Sensitivity {
+    pub const ALL: [Self; 3] = [Self::Low, Self::Medium, Self::High];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Medium (recommended)",
+            Self::High => "High",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "StoredAppearance")]
 pub struct Appearance {
@@ -41,6 +65,14 @@ pub struct Appearance {
     pub shape: Shape,
     pub waveform: Waveform,
     pub edge: Edge,
+    pub sensitivity: Sensitivity,
+}
+
+impl Appearance {
+    /// Whether the color, shape and waveform differ from the color's preset.
+    pub fn is_custom(self) -> bool {
+        Edit::Preset(self.color).apply(self) != self
+    }
 }
 
 impl Default for Appearance {
@@ -73,6 +105,7 @@ struct StoredAppearance {
     shape: Option<StoredShape>,
     waveform: Option<Waveform>,
     edge: Edge,
+    sensitivity: Sensitivity,
 }
 
 impl From<StoredAppearance> for Appearance {
@@ -95,6 +128,7 @@ impl From<StoredAppearance> for Appearance {
         if let Some(waveform) = saved.waveform {
             look.waveform = waveform;
         }
+        look.sensitivity = saved.sensitivity;
         look
     }
 }
@@ -108,16 +142,24 @@ pub enum Edit {
     Shape(Shape),
     Waveform(Waveform),
     Edge(Edge),
+    Sensitivity(Sensitivity),
 }
 
 impl Edit {
     pub fn apply(self, look: Appearance) -> Appearance {
         match self {
-            Self::Preset(palette) => palette.preset(look.edge),
+            Self::Preset(palette) => Appearance {
+                sensitivity: look.sensitivity,
+                ..palette.preset(look.edge)
+            },
             Self::Color(color) => Appearance { color, ..look },
             Self::Shape(shape) => Appearance { shape, ..look },
             Self::Waveform(waveform) => Appearance { waveform, ..look },
             Self::Edge(edge) => Appearance { edge, ..look },
+            Self::Sensitivity(sensitivity) => Appearance {
+                sensitivity,
+                ..look
+            },
         }
     }
 }
@@ -200,19 +242,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn each_edit_changes_one_setting_and_presets_keep_the_position() {
+    fn each_edit_changes_one_setting_and_presets_keep_position_and_sensitivity() {
         let mix = Appearance {
             color: Palette::Iris,
             shape: Shape::Book,
             waveform: Waveform::Echo,
             edge: Edge::Top,
+            sensitivity: Sensitivity::Low,
         };
+        assert!(mix.is_custom());
         for look in [Appearance::default(), mix] {
             for &color in Palette::ALL {
                 assert_eq!(Edit::Color(color).apply(look), Appearance { color, ..look });
                 let preset = Edit::Preset(color).apply(look);
-                assert_eq!(preset, color.preset(look.edge));
+                let expected = color.preset(look.edge);
                 assert_eq!((preset.color, preset.edge), (color, look.edge));
+                assert_eq!(
+                    (preset.shape, preset.waveform),
+                    (expected.shape, expected.waveform)
+                );
+                assert_eq!(preset.sensitivity, look.sensitivity);
+                assert!(!preset.is_custom());
             }
             for &shape in Shape::ALL {
                 assert_eq!(Edit::Shape(shape).apply(look), Appearance { shape, ..look });
@@ -225,6 +275,15 @@ mod tests {
             }
             for edge in Edge::ALL {
                 assert_eq!(Edit::Edge(edge).apply(look), Appearance { edge, ..look });
+            }
+            for sensitivity in Sensitivity::ALL {
+                let next = Edit::Sensitivity(sensitivity).apply(look);
+                let expected = Appearance {
+                    sensitivity,
+                    ..look
+                };
+                assert_eq!(next, expected);
+                assert_eq!(next.is_custom(), look.is_custom());
             }
         }
     }

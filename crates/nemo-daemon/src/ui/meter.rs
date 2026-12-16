@@ -1,7 +1,10 @@
 //! One history entry per 5 ms of audio. A display frame only moves the
 //! read position, so 60 Hz and 120 Hz see the same consonants and pauses.
 use super::{WAVE_BARS, normalize_rms_level};
-use crate::capture::{VoiceBin, VoiceFrame};
+use crate::{
+    capture::{VoiceBin, VoiceFrame},
+    preview::Sensitivity,
+};
 
 const PERIOD: f64 = 0.005;
 const SAMPLES: usize = WAVE_BARS * 8 + 8;
@@ -14,13 +17,16 @@ struct Point {
     low: f32,
 }
 
-/// A soft downward expander for drawing only. Its clock is the incoming audio,
-/// never the display link. No lookahead or warmup delays the first syllable.
-#[derive(Default)]
-struct Ambient {
-    // RMS for up to 960 ms in 30 ms blocks. Only these scalar levels are
-    // needed to estimate the room, even for the signed and filled traces.
-    recent: [f32; 32],
+/// Separates speech from the room, for drawing only. Its clock is the incoming
+/// audio, never the display link. No lookahead delays the first syllable.
+///
+/// Speech leaves short gaps, so a low order statistic of the last five seconds
+/// follows the room even while someone talks. A sound moves the waveform once
+/// its power rises far enough above that floor. The sensitivity sets how far.
+/// docs/waveform-sensitivity.md has the sources, tuning and measurements.
+struct Room {
+    /// Mean power in 30 ms blocks. Only these scalars are kept.
+    blocks: [f32; WINDOW],
     bins: usize,
     power: f32,
     floor: f32,
@@ -28,60 +34,97 @@ struct Ambient {
     gain: f32,
 }
 
-impl Ambient {
-    fn observe(&mut self, rms: f32) {
-        const BLOCK: usize = 6; // 6 × 5 ms
-        const QUIET: f32 = 0.024; // Exclude ordinary sustained speech.
-        self.power += rms * rms;
+const BLOCK: usize = 6; // 6 × 5 ms
+const WINDOW: usize = 166; // 5 s of blocks
+const RECENT: usize = 32; // 1 s of blocks
+const EARLY: usize = 12; // 0.36 s of blocks
+
+impl Default for Room {
+    fn default() -> Self {
+        Self {
+            blocks: [0.; WINDOW],
+            bins: 0,
+            power: 0.,
+            floor: 1e-5, // A quiet room, −50 dBFS, until the first block.
+            envelope: 0.,
+            gain: 0.,
+        }
+    }
+}
+
+impl Room {
+    fn observe(&mut self, power: f32) {
+        self.power += power;
         self.bins += 1;
         if !self.bins.is_multiple_of(BLOCK) {
             return;
         }
-        let block = (self.power / BLOCK as f32).sqrt();
-        self.power = 0.;
         let count = self.bins / BLOCK;
-        self.recent[(count - 1) % self.recent.len()] = block;
+        self.blocks[(count - 1) % WINDOW] = self.power / BLOCK as f32;
+        self.power = 0.;
 
-        // Sort a small stack copy, preserving time order in the ring. Use
-        // the median of a steady room, ignoring the outer 10% at either end.
-        // During speech learn only from a cluster of eight quiet blocks
-        // (240 ms total) so a word or a click can't push the floor up.
-        let mut sorted = self.recent;
-        sorted[..count.min(self.recent.len())].sort_unstable_by(f32::total_cmp);
-        let estimate =
-            if count >= sorted.len() && sorted[28] < QUIET && sorted[28] < 2.5 * sorted[3] {
-                sorted[16]
-            } else if count >= 8 && sorted[7] < QUIET && sorted[7] <= 1.5 * sorted[0] {
-                sorted[3]
-            } else if block < 0.4 * self.floor {
-                // A quieter room must not hide the next soft word.
-                block
-            } else {
-                return;
-            };
-        self.floor = estimate.min(0.015);
+        // The 15th percentile sits below the average of a steady room, so
+        // scale it back up. Sort a small stack copy to keep the ring in order.
+        let heard = count.min(WINDOW);
+        let mut sorted = self.blocks;
+        let (_, low, _) =
+            sorted[..heard].select_nth_unstable_by((heard - 1) * 15 / 100, f32::total_cmp);
+        let mut floor = 1.4 * *low;
+        if count < RECENT {
+            // Someone may already be talking. Do not mistake that for the room.
+            floor = floor.min(3.6e-5);
+            // A fan that is already loud stays within 2 dB. Words do not.
+            if count >= EARLY {
+                let early = &self.blocks[count - EARLY..count];
+                let quietest = early.iter().copied().fold(f32::MAX, f32::min);
+                let loudest = early.iter().copied().fold(0., f32::max);
+                if loudest < 1.585 * quietest {
+                    floor = floor.max(early.iter().sum::<f32>() / EARLY as f32);
+                }
+            }
+        } else {
+            // Catch up within a second when a fan starts. Speech varies too
+            // much to look steady, and a loud held vowel is above the limit.
+            // A fan above it takes about four seconds, through the percentile.
+            let mut recent: [f32; RECENT] =
+                std::array::from_fn(|age| self.blocks[(count - 1 - age) % WINDOW]);
+            recent.sort_unstable_by(f32::total_cmp);
+            if recent[28] < 5.8e-4 && recent[28] < 6.25 * recent[3] {
+                floor = floor.max(recent[16]);
+            }
+        }
+        // No fan drowns out speech at −20 dBFS, so anything louder shows.
+        self.floor = floor.clamp(1e-7, 1e-2);
     }
 
-    fn gain(&mut self, rms: f32) -> f32 {
-        if !rms.is_finite() {
-            return 0.;
-        }
-        self.observe(rms);
-        let ratio = rms / self.floor.max(0.0005);
+    fn gain(&mut self, power: f32, sensitivity: Sensitivity) -> f32 {
+        // Decibels above the floor where the waveform starts to move. It is
+        // fully open 6 dB later.
+        const WIDTH: f32 = 6.;
+        let threshold = match sensitivity {
+            Sensitivity::Low => 9.,
+            // The least room noise shown plus speech hidden, when tuned.
+            Sensitivity::Medium => 3.5,
+            Sensitivity::High => -1.,
+        };
+        self.observe(power);
+        let ratio = power / self.floor;
         // A shout must not hold the gate open longer than ordinary speech.
-        self.envelope += 0.2 * (ratio.min(3.) - self.envelope);
-        // Smoothly open from 1.5× to 2× the floor. A strong onset (3×)
-        // bypasses the envelope in the very first 5 ms bin. Let gain fall
-        // over about 50 ms so small gaps don't break syllables apart.
-        let signal = self.envelope.max(ratio * (2. / 3.));
-        let t = (2. * (signal - 1.5)).clamp(0., 1.);
+        let cap = 10_f32.powf((threshold + WIDTH + 3.) / 10.);
+        self.envelope += 0.2 * (ratio.min(cap) - self.envelope);
+        // A strong onset skips the envelope in the very first 5 ms bin.
+        let signal = 10. * self.envelope.max(0.5 * ratio).max(1e-9).log10();
+        let t = ((signal - threshold) / WIDTH).clamp(0., 1.);
+        // Let gain fall over about 50 ms so small gaps don't break syllables.
         self.gain = (t * t * (3. - 2. * t)).max(self.gain * 0.9);
         self.gain
     }
 }
 
 pub(super) struct Meter {
-    ambient: Ambient,
+    /// Applies from the next audio on. History keeps what was already drawn.
+    pub(super) sensitivity: Sensitivity,
+    room: Room,
     history: [Point; SAMPLES],
     cursor: usize,
     lag: f64,
@@ -90,29 +133,43 @@ pub(super) struct Meter {
 
 impl Default for Meter {
     fn default() -> Self {
+        Self::new(Sensitivity::default())
+    }
+}
+
+impl Meter {
+    pub(super) fn new(sensitivity: Sensitivity) -> Self {
         Self {
-            ambient: Ambient::default(),
+            sensitivity,
+            room: Room::default(),
             history: [Point::default(); SAMPLES],
             cursor: 0,
             lag: HEADROOM,
             silence: 0.,
         }
     }
-}
 
-impl Meter {
     fn push(&mut self, bin: VoiceBin) {
         let previous = self.history[self.cursor];
-        let gain = self.ambient.gain(bin.rms);
-        let level = gain * normalize_rms_level(bin.rms);
+        let power = bin.rms * bin.rms;
+        let (gain, voice) = if power.is_finite() {
+            let gain = self.room.gain(power, self.sensitivity);
+            // Draw only what the sound adds to the room. The high-pass also
+            // takes some of a low voice, so restore its usual height.
+            let added = (1. - self.room.floor / power.max(1e-12)).max(0.);
+            (gain, 1.25 * added.sqrt())
+        } else {
+            (0., 0.)
+        };
+        let level = gain * normalize_rms_level(voice * bin.rms);
         // Fast onsets and a longer release between syllables. One fixed
         // 5 ms step gives time constants of about 8 ms and 54 ms.
         let factor = if level > previous.level { 0.47 } else { 0.088 };
         self.cursor = (self.cursor + 1) % SAMPLES;
         self.history[self.cursor] = Point {
             level: previous.level + factor * (level - previous.level),
-            high: gain * normalize_rms_level(bin.high * 0.5),
-            low: gain * normalize_rms_level(bin.low * 0.5),
+            high: gain * normalize_rms_level(voice * bin.high * 0.5),
+            low: gain * normalize_rms_level(voice * bin.low * 0.5),
         };
     }
 
@@ -188,25 +245,30 @@ impl Meter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture::voice_bins;
 
-    #[test]
-    fn a_fan_with_hum_and_hiss_settles_on_bars_fills_and_traces() {
-        // Generate samples, including unequal signed peaks, through the same
-        // 80-sample aggregation as the audio worker. Step up the fan halfway.
+    /// Hum, hiss and rumble through the same path as the audio worker.
+    fn room_noise(seconds: usize, amplitude: impl Fn(f32) -> f32) -> Vec<f32> {
         use std::f32::consts::TAU;
-        let mut meter = Meter::default();
         let mut seed = 98_u32;
         let mut filtered = 0.;
-        for i in 0..800 {
-            let amplitude = if i < 400 { 0.004 } else { 0.012 };
-            let samples: [f32; 80] = std::array::from_fn(|j| {
+        (0..seconds * 16_000)
+            .map(|i| {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
                 let hiss = (seed >> 8) as f32 / 8388608. - 1.;
                 filtered += 0.08 * (hiss - filtered);
-                let t = (i * 80 + j) as f32 / 16000.;
-                amplitude * (0.7 * (TAU * 60. * t).sin() + 0.5 * hiss + 2. * filtered)
-            });
-            let bin = VoiceBin::from_samples(&samples);
+                let t = i as f32 / 16_000.;
+                amplitude(t) * (0.7 * (TAU * 60. * t).sin() + 0.5 * hiss + 2. * filtered)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_fan_with_hum_and_hiss_settles_on_bars_fills_and_traces() {
+        // Step up the fan halfway.
+        let audio = room_noise(4, |t| if t < 2. { 0.004 } else { 0.012 });
+        let mut meter = Meter::default();
+        for (i, bin) in voice_bins(&audio, 0).enumerate() {
             meter.push(bin);
             if i % 400 >= 260 {
                 let (high, low) = meter.peaks(0.);
@@ -220,30 +282,146 @@ mod tests {
         }
     }
 
+    /// A laptop fan: the room noise above plus blade whine, which the voice
+    /// band keeps. An amplitude of 0.07 is about −26 dBFS after the filter.
+    fn fan_noise(seconds: usize, amplitude: impl Fn(f32) -> f32) -> Vec<f32> {
+        let whine = std::f32::consts::TAU * 1900.;
+        let mut audio = room_noise(seconds, &amplitude);
+        for (i, sample) in audio.iter_mut().enumerate() {
+            let t = i as f32 / 16_000.;
+            *sample += 0.3 * amplitude(t) * (whine * t).sin();
+        }
+        audio
+    }
+
+    #[test]
+    fn a_loud_fan_rests_from_the_first_half_second() {
+        for amplitude in [0.02, 0.07, 0.12] {
+            let mut meter = Meter::default();
+            for (i, bin) in voice_bins(&fan_noise(8, |_| amplitude), 0).enumerate() {
+                meter.push(bin);
+                if i >= 130 {
+                    let level = meter.at(-HEADROOM);
+                    assert!(level < 0.05, "{amplitude} at {i}: {level}");
+                }
+            }
+        }
+    }
+
+    /// The fan speeds up to a loud −29 dBFS while someone keeps talking.
+    #[test]
+    fn a_fan_that_speeds_up_mid_sentence_settles_and_speech_still_shows() {
+        let mut audio = fan_noise(18, |t| 0.002 * 25_f32.powf(((t - 2.) / 6.).clamp(0., 1.)));
+        // Syllables of 0.3 s, with a 0.2 s gap after each.
+        for (i, sample) in audio.iter_mut().enumerate() {
+            let t = i as f32 / 16_000.;
+            if t % 0.5 < 0.3 {
+                *sample += 0.25 * (std::f32::consts::TAU * 220. * t).sin();
+            }
+        }
+        let mut meter = Meter::default();
+        for (i, bin) in voice_bins(&audio, 0).enumerate() {
+            meter.push(bin);
+            let level = meter.at(-HEADROOM);
+            match i % 100 {
+                40 => assert!(level > 0.5, "speech hidden at {i}: {level}"),
+                // Five seconds after the fan reaches full speed.
+                99 if i >= 2600 => assert!(level < 0.05, "fan shows at {i}: {level}"),
+                _ => {}
+            }
+        }
+    }
+
+    /// Chatter in the next room rises and falls, unlike a fan. Each step up in
+    /// sensitivity may show more of it. None may hide clear speech.
+    #[test]
+    fn sensitivity_decides_how_much_of_an_uneven_room_shows() {
+        let audio = room_noise(12, |t| {
+            0.006 * (1. + 0.8 * (t * 9.).sin() * (t * 2.3).cos())
+        });
+        let run = |sensitivity| {
+            let mut meter = Meter::new(sensitivity);
+            let mut room = 0.;
+            for (i, bin) in voice_bins(&audio, 0).enumerate() {
+                meter.push(bin);
+                if i >= 400 {
+                    room += meter.at(-HEADROOM) / 2000.;
+                }
+            }
+            let mut heard = VoiceFrame {
+                count: 1,
+                ..VoiceFrame::default()
+            };
+            heard.bins[0] = VoiceBin {
+                rms: 0.05,
+                high: 0.12,
+                low: 0.1,
+            };
+            for _ in 0..12 {
+                meter.advance(PERIOD, &heard);
+            }
+            assert!(meter.at(0.) > 0.5, "{sensitivity:?} hid speech");
+            room
+        };
+        let [low, medium, high] = Sensitivity::ALL.map(run);
+        assert!(low <= medium && medium < 0.05, "{low} {medium}");
+        assert!(high > 1.5 * medium, "{high} {medium}");
+    }
+
     #[test]
     fn speech_opens_immediately_and_small_gaps_do_not_chop_syllables() {
-        let mut room = Ambient::default();
-        assert_eq!(room.gain(0.003), 1., "first quiet word");
+        let mut room = Room::default();
+        let mut gain = |rms: f32| room.gain(rms * rms, Sensitivity::Medium);
+        assert_eq!(gain(0.02), 1., "first word");
         for _ in 0..300 {
-            room.gain(0.004);
+            gain(0.004);
         }
-        assert!(room.gain(0.004) < 0.001);
-        assert_eq!(room.gain(0.013), 1., "first consonant after a pause");
-        assert!(room.gain(0.004) >= 0.9);
+        assert!(gain(0.004) < 0.001);
+        assert!(gain(0.02) > 0.9, "first consonant after a pause");
+        assert!(gain(0.004) > 0.8);
         // Even long, unchanging voiced levels must not become the floor.
         for _ in 0..500 {
-            assert_eq!(room.gain(0.035), 1.);
+            assert_eq!(gain(0.035), 1.);
         }
         for _ in 0..120 {
-            room.gain(0.004);
+            gain(0.004);
         }
-        assert!(room.gain(0.004) < 0.001);
-        for _ in 0..12 {
-            room.gain(0.0005);
+        assert!(gain(0.004) < 0.001);
+        for _ in 0..200 {
+            gain(0.001);
         }
-        assert_eq!(room.gain(0.003), 1., "soft word in a quieter room");
-        assert_eq!(room.gain(f32::NAN), 0.);
-        assert_eq!(room.gain(0.03), 1.);
+        assert_eq!(gain(0.005), 1., "soft word in a quieter room");
+    }
+
+    #[test]
+    fn talking_from_the_first_sample_does_not_become_the_room() {
+        let mut meter = Meter::default();
+        for i in 0..400 {
+            // Steady syllables with gaps, loud enough to fill the first second.
+            let rms = if i % 50 < 30 { 0.04 } else { 0.006 };
+            meter.push(VoiceBin {
+                rms,
+                high: 2. * rms,
+                low: 2. * rms,
+            });
+            if i % 50 == 20 {
+                assert!(meter.history[meter.cursor].level > 0.5, "hidden at {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_broken_sample_leaves_the_meter_working() {
+        let bin = |rms| VoiceBin {
+            rms,
+            high: rms,
+            low: rms,
+        };
+        let mut meter = Meter::default();
+        meter.push(bin(f32::NAN));
+        assert_eq!(meter.history[meter.cursor].level, 0.);
+        meter.push(bin(0.05));
+        assert!(meter.history[meter.cursor].level > 0.2);
     }
 
     #[test]
@@ -261,31 +439,28 @@ mod tests {
         for _ in 0..40 {
             meter.advance(0.03, &frame);
         }
-        let floor = meter.ambient.floor;
-        assert!((floor - 0.009).abs() < 1e-6);
+        let floor = meter.room.floor;
+        assert!((floor - 1.4 * 0.009 * 0.009).abs() < 1e-6);
         frame.bins[2] = VoiceBin {
             rms: 0.09,
             high: 0.28,
             low: 0.12,
         };
         meter.advance(0.03, &frame);
-        assert_eq!(meter.ambient.floor, floor);
+        assert_eq!(meter.room.floor, floor);
         assert!(meter.peaks(0.005).0 > 0.99);
-        let bins = meter.ambient.bins;
+        let bins = meter.room.bins;
         for _ in 0..20 {
             meter.advance(1. / 120., &VoiceFrame::default());
         }
-        assert_eq!(
-            meter.ambient.bins, bins,
-            "a missing sample is not room noise"
-        );
-        assert_eq!(meter.ambient.floor, floor);
+        assert_eq!(meter.room.bins, bins, "a missing sample is not room noise");
+        assert_eq!(meter.room.floor, floor);
 
         let mut fresh = Meter::default();
         fresh.push(VoiceBin {
-            rms: 0.005,
-            high: 0.010,
-            low: 0.006,
+            rms: 0.02,
+            high: 0.04,
+            low: 0.03,
         });
         assert!(fresh.history[fresh.cursor].level > 0.06);
     }
@@ -317,8 +492,8 @@ mod tests {
         };
         let a = run(60);
         let b = run(120);
-        assert_eq!(a.ambient.floor, b.ambient.floor);
-        assert_eq!(a.ambient.gain, b.ambient.gain);
+        assert_eq!(a.room.floor, b.room.floor);
+        assert_eq!(a.room.gain, b.room.gain);
         assert!(a.at(0.46) > 0.25, "peak {}", a.at(0.46));
         assert!(a.at(0.) < 0.01, "pause {}", a.at(0.));
         assert!(a.peaks(0.46).0 > a.peaks(0.46).1);

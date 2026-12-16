@@ -242,15 +242,26 @@ impl ThemeSwatch {
     pub(crate) fn new() -> Self {
         let mut state = CanvasState::new(true);
         state.footer_mode = FooterVisualMode::RecordingLive;
-        let mut speech = SampleSpeech::default();
-        // Prime a full history, including for static tiles and Reduce Motion.
-        for _ in 0..9 {
-            speech.advance(0.1, &mut state.meter);
-        }
-        Self {
+        let mut swatch = Self {
             state,
             typography: false,
-            speech,
+            // Still tiles show a moment with several words in view.
+            speech: SampleSpeech {
+                cursor: 180,
+                ..SampleSpeech::default()
+            },
+        };
+        swatch.prime(Sensitivity::default());
+        swatch
+    }
+
+    /// Fill the history, including for static tiles and Reduce Motion. A whole
+    /// cycle teaches the meter the room and returns to the same moment, so a
+    /// change of sensitivity shows at once on otherwise identical speech.
+    fn prime(&mut self, sensitivity: Sensitivity) {
+        self.state.meter = meter::Meter::new(sensitivity);
+        for _ in 0..48 {
+            self.speech.advance(0.05, &mut self.state.meter);
         }
     }
 
@@ -270,6 +281,9 @@ impl ThemeSwatch {
         self.typography = typography;
         if current.color != look.color || current.shape != look.shape {
             self.state.style = look.style();
+        }
+        if current.sensitivity != look.sensitivity {
+            self.prime(look.sensitivity);
         }
         self.state.appearance = look;
         true
@@ -332,7 +346,10 @@ impl SampleSpeech {
             let x = (t - center) / spread;
             envelope += strength * (1. - x * x).max(0.).powi(3);
         }
-        let rms = 0.0004 + envelope * (0.085 + 0.012 * (t * 0.57).sin() + 0.007 * (t * 1.73).cos());
+        // An uneven room between words, so each sensitivity looks different.
+        let room = 0.006 * (1. + 0.8 * (t * 0.21).sin() * (t * 0.047).cos());
+        let voice = envelope * (0.085 + 0.012 * (t * 0.57).sin() + 0.007 * (t * 1.73).cos());
+        let rms = room.hypot(voice);
         VoiceBin {
             rms,
             high: rms * (1.8 + 0.5 * (t * 0.37).sin()),
