@@ -29,19 +29,47 @@ flowchart LR
     A["16 kHz audio chunks<br/>(NTM2 UDS + CRC-32)"] --> B["Background rolling drafts<br/>(350 ms first, 200 ms active / 150 ms pause)"]
     B --> C{"Stop received"}
     C -->|"Whole clip silent"| D["Return '' (<1 ms)"]
-    C -->|"Draft settled >=180 ms silence<br/>+ silent tail (>=200 ms total)<br/>+ clean_mode matches"| E["Fast-accept draft<br/>Decision.SPEAKER (<1 ms)"]
+    C -->|"Draft ended in a pause >=180 ms<br/>+ no sound since (>=200 ms total)<br/>+ clean_mode matches"| E["Fast-accept draft<br/>Decision.SPEAKER (<1 ms)"]
     C -->|"Active tail or mode changed"| F["48L full-clip encode<br/>+ 1-pass 8L verify_and_continue<br/>+ tail tokens<br/>Decision.SCORE"]
 ```
 
 - **Why not Layer-8 CTC greedy pulses?** Benchmarking Cohere Transcribe 2's built-in Layer-8 CTC head (`word_timestamp_head[8]`) confirmed it is trained with Bayes-risk CTC for forced alignment against a known transcript rather than standalone greedy ASR; its raw argmax text is noisy.
 - **1-pass `verify_and_continue`:** Stop finalization runs one parallel teacher-forced pass (~2 ms) through the 8-layer decoder to verify all draft tokens against the final encoder memory, keeps the longest exact-matching prefix KV cache, and greedily decodes only from the first mismatch or trailing position—mathematically identical to decoding from scratch.
 
-The scheduler measures the final partial 20 ms frame independently. It counts
-only the actual quiet samples in that remainder and checks it before accepting
-or adopting a preview. Complete frames alone feed noise-floor estimation.
-On resumption, an eligible punctuated sentence of at least 4.5 seconds
-followed by 600 ms of quiet can be reused as a fixed prefix. This bounds work,
-but later speech cannot revise that prefix. In isolated replay, set
+**What counts as a pause.** [`room.py`](../engine/nemo_engine/room.py) measures
+eight pitch bands every 10 ms and learns the room from the quietest 200 ms of
+the last 10 seconds. A sound is what stands out from the room in any band and
+is not too far under the voice. So a pause is noticed next to a fan, and a soft
+"s" is heard over it.
+
+```text
+level in one band
+  voice  ───────────────  the loudest level that lasted 60 ms
+    │
+  -43 dB ── ── ── ── ──   at Stop: a louder sound after the draft runs the model
+  -53 dB ── ── ── ── ──   in a pause: a louder sound starts a new draft
+    │
+  room + 4.5 to 10.5 dB   for both. The higher line counts
+  room   ───────────────  the quietest 200 ms of the last 10 s
+```
+
+- A stretch that the model heard without writing a new word becomes the room,
+  so a fan that starts is learned.
+- A draft can be reused for 2 seconds. In a longer pause it is renewed every
+  1.5 seconds, until nobody has said a word for 10 seconds. After that, small
+  noises start a draft at most every 1.5 seconds. Sound within 20 dB of the
+  loudest speech does not have to wait.
+- The model sometimes leaves out a soft phrase after a louder sentence, and
+  writes it once it has heard more of the pause. So after 500 ms of sounds
+  without a new word, Stop runs the model until a second draft has the same words.
+  A phrase that the model leaves out of the whole recording too stays lost.
+- Until the first pause the room is unknown, and Stop runs the model.
+- `NEMO_COHERE_ROOM=0` restores the earlier level rules in replay and tests.
+  The installed app does not pass it on.
+
+A punctuated sentence of at least 4.5 seconds followed by 600 ms of quiet can
+be reused as a fixed prefix once the next word is written. A click alone does
+not fix it. This bounds work, but later speech cannot revise that prefix. In isolated replay, set
 `NEMO_COHERE_SENTENCE_FREEZE=0` to retain context across those pauses.
 Both modes split at quiet boundaries once the active chunk exceeds 35 seconds.
 

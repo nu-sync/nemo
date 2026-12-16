@@ -22,7 +22,7 @@ use crate::{
     engine_stderr::StderrTail,
     sandbox::{ENGINE_LOCAL_ONLY_PROFILE, LOCAL_ONLY_PROFILE},
     session::Session,
-    telemetry::Telemetry,
+    telemetry::{SoundLevels, Telemetry},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use nemo_protocol::{
@@ -2667,6 +2667,7 @@ fn handle_stop_tail(
                         "audio_seconds": audio_seconds,
                         "dropped_frames": dropped_frames,
                         "decision": metrics.decision().as_str(),
+                        "draft_reuse": metrics.draft_reuse(),
                         "streamed": metrics.streamed != 0,
                         "encode_ms": metrics.encode_ms,
                         "ctc_ms": metrics.ctc_ms,
@@ -2693,6 +2694,17 @@ fn handle_stop_tail(
                         }
                         if let Some(gap) = time_since_last_dictation_ms {
                             obj.insert("time_since_last_dictation_ms".into(), gap.into());
+                        }
+                        if let Some(db) = metrics.sound_over_limit_db() {
+                            obj.insert("sound_over_limit_db".into(), db.into());
+                        }
+                        if let Some(levels) = SoundLevels::measure(full_16k) {
+                            obj.insert("voice_dbfs".into(), levels.voice_dbfs.into());
+                            obj.insert("room_dbfs".into(), levels.room_dbfs.into());
+                            obj.insert(
+                                "quiet_before_stop_ms".into(),
+                                levels.quiet_before_stop_ms.into(),
+                            );
                         }
                     }
                     telemetry.emit(Some(session_id), "delivery", fields);

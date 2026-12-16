@@ -26,7 +26,7 @@ use std::{
 const IMPORT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Everything the engine is made of, next to `run-engine.sh`.
-const ENGINE_FILES: [&str; 9] = [
+const ENGINE_FILES: [&str; 10] = [
     "nemo-engine.py",
     "nemo-engine.py.lock",
     "nemo_engine/__init__.py",
@@ -35,6 +35,7 @@ const ENGINE_FILES: [&str; 9] = [
     "nemo_engine/cohere_scheduler.py",
     "nemo_engine/cohere_v2.py",
     "nemo_engine/protocol.py",
+    "nemo_engine/room.py",
     "nemo_engine/server.py",
 ];
 

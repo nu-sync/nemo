@@ -56,6 +56,10 @@ For a CPU-only comparison of preview scheduling, run
 The synthetic 12-second signal uses an immediately available preview worker.
 The test compares exact scheduled sample offsets before reporting costs.
 
+Set `NEMO_COHERE_ROOM=0` on one arm to compare the room detector with the
+earlier level rules. `stop_workload.py` picks its pauses with a fixed -48 dBFS
+level, so its clips favor those rules.
+
 For diagnosis only, set `NEMO_COHERE_REPLAY_PROFILE=1` to record coverage,
 trailing quiet samples, preview state and verified or rewound tokens in replay
 rows. Turn it off for qualification. Record over-budget counts and p50, p95

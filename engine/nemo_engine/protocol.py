@@ -8,7 +8,7 @@ import zlib
 
 MAGIC = b"NTM2"
 HEADER = struct.Struct("<4sBBHII")
-METRICS = struct.Struct("<7fIIBB2xII")
+METRICS = struct.Struct("<7fIIBBBBII")
 MAX_PAYLOAD_LEN = 64 * 1024 * 1024
 
 FLAG_WANT_DRAFT = 1 << 0
@@ -36,6 +36,27 @@ class Decision(IntEnum):
     SCORE = 3
 
 
+class Reuse(IntEnum):
+    """Why the last draft was or was not the final text. Older engines send 0."""
+
+    UNKNOWN = 0
+    REUSED = 1
+    NO_DRAFT = 2
+    MODE_CHANGED = 3
+    OTHER_CHUNK = 4
+    UNFINISHED_TEXT = 5
+    NOT_SETTLED = 6  # a sound in the last 180 ms that the draft heard
+    EXPIRED = 7  # more than 2 s of audio after the draft
+    SHORT_PAUSE = 8  # less than 200 ms of quiet in all
+    SOUND_AFTER_DRAFT = 9
+    SOUND_AT_STOP = 10  # only in the last 60 ms, such as the key that stopped the recording
+    ROOM_UNKNOWN = 11
+    SILENCE = 12
+    FULL_AUDIO = 13
+    LEVEL = 14  # refused by the level rules, with NEMO_COHERE_ROOM=0
+    UNWRITTEN_SOUND = 15  # the draft heard 500 ms of sounds and wrote no word for them
+
+
 @dataclass
 class FinalMetrics:
     encode_ms: float = 0.0
@@ -51,6 +72,8 @@ class FinalMetrics:
     streamed: int = 0
     output_tokens: int = 0
     total_samples_16k: int = 0
+    reuse_code: int = 0
+    over_limit_db: float = 0.0
 
     def encode(self) -> bytes:
         return METRICS.pack(
@@ -65,6 +88,8 @@ class FinalMetrics:
             self.commit_updates,
             self.decision_code,
             self.streamed,
+            self.reuse_code,
+            min(255, round(self.over_limit_db * 2)),
             self.output_tokens,
             self.total_samples_16k,
         )

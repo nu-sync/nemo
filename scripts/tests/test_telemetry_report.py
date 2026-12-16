@@ -169,6 +169,38 @@ class TelemetryReportTests(unittest.TestCase):
         self.assertEqual(panel["timings"]["stop_to_idle_ms"]["p95"], 56)
         self.assertEqual(telemetry.report(log)["groups"]["all"]["model_loads"]["n"], 1)
 
+    def test_instant_finishes_are_counted_with_the_reasons_for_the_rest(self):
+        stops = [
+            dict(decision="speaker", draft_reuse="reused", pending_ms=0.1, quiet_before_stop_ms=800, voice_dbfs=-22,
+                 room_dbfs=-51),
+            # It had to wait until the running draft was finished.
+            dict(decision="speaker", draft_reuse="reused", pending_ms=31, quiet_before_stop_ms=420, voice_dbfs=-22,
+                 room_dbfs=-51),
+            dict(decision="score", draft_reuse="not_settled", quiet_before_stop_ms=20, voice_dbfs=-20, room_dbfs=-45),
+            dict(decision="score", draft_reuse="sound_at_stop", sound_over_limit_db=4.5, quiet_before_stop_ms=400,
+                 voice_dbfs=-25, room_dbfs=-60),
+            dict(decision="score"),  # an older build
+        ]
+        log = [line for sid, stop in enumerate(stops, 1) for line in (
+            event("delivery", at(5000), session_id=sid, process_pid=7, audio_seconds=6, success=True,
+                  speech_profile="cohere", **stop),
+            event("dictation", at(5001), session_id=sid, process_pid=7, outcome="delivered", phase="delivery"))]
+        expected = {
+            "n": 5, "instant": 1, "share": 0.2, "waited_for_draft": 1,
+            "not_instant_because": {"not_settled": 1, "sound_at_stop": 1, "unknown": 1},
+            "after_a_pause_of_400_ms": {
+                "n": 3, "instant": 1, "share": 0.3333, "waited_for_draft": 1, "not_instant_because": {"sound_at_stop": 1}},
+        }
+        summary = telemetry.report(log)["groups"]["all"]
+        self.assertEqual(summary["instant_finishes"], expected)
+        self.assertEqual(summary["sound_levels"]["room_dbfs"]["p50"], -51)
+        self.assertEqual(summary["delivered_timings"]["quiet_before_stop_ms"]["n"], 4)
+        cohort = telemetry.report(log, view=telemetry.comparison)["groups"]["all"]["cohere"]["all"]
+        self.assertEqual(cohort["instant_finishes"], expected)
+        rows = telemetry.dictation_rows(telemetry.stamped_events(log)[0])
+        self.assertEqual(rows[3]["sound_over_limit_db"], 4.5)
+        self.assertIsNone(telemetry.instant_finishes([])["share"])
+
     def test_dispatch_budget_requires_successful_frontmost_pastes(self):
         row = dict(delivery_target="frontmost_app", delivery_success=True, stop_to_dispatch_ms=50)
         self.assertIsNone(telemetry.automatic_paste([{**row, "delivery_outcome": "empty"}])["within_50_ms"])

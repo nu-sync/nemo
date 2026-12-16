@@ -138,6 +138,12 @@ def _connect(sock_path: Path, deadline: float) -> socket.socket:
             time.sleep(0.01)
 
 
+def _last_word_after(seconds: float, text: str):
+    """A model that writes the last word once it has heard it."""
+    heard = round(seconds * cs.SAMPLE_RATE)
+    return lambda audio, _mode: text if len(audio) >= heard else text.rsplit(None, 1)[0]
+
+
 def _stream_deterministic(
     rt: cs.CohereRuntime,
     sid: int,
@@ -417,7 +423,7 @@ class SchedulerBehaviorTests(unittest.TestCase):
     def test_immediate_pause_settling_eliminates_refractory_speaker_misses(self):
         # Craft a clip where speech ends right after a rolling preview so the old 220 ms
         # refractory lockout would miss settling before a 260 ms trailing pause ends.
-        model = _FakeModel(text_fn=lambda a, m: "Finished sentence.")
+        model = _FakeModel(text_fn=_last_word_after(1.1, "Finished sentence."))
         rt = _make_mock_runtime(model)
         try:
             # 1.15 s speech + 0.26 s silence (total 1.41 s).
@@ -580,6 +586,7 @@ class SchedulerBehaviorTests(unittest.TestCase):
                 peak_rms=0.14,
                 trailing_silence_ms=240,
                 settled=True,
+                unwritten_since=len(room_prefix),
             )
             sess_room.last_draft_sched_ms = 600
             more_room = _silence(0.08, noise_rms=0.0026, seed=43)
@@ -590,7 +597,7 @@ class SchedulerBehaviorTests(unittest.TestCase):
             rt.executor.shutdown(wait=True)
 
     def test_room_noise_clip_fast_accepts_via_noise_floor_adaptation(self):
-        model = _FakeModel(text_fn=lambda a, m: "Room noise works.")
+        model = _FakeModel(text_fn=_last_word_after(2.1, "Room noise works."))
         rt = _make_mock_runtime(model)
         try:
             clean = np.concatenate([_tone(2.2, amp=0.25), _silence(0.35)])

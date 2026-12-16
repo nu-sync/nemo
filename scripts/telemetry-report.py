@@ -39,6 +39,7 @@ CAPTURE_TIMINGS = ("start_enqueue_ms", "input_discovery_ms", "input_config_ms", 
 STREAM_TIMINGS = ("stop_enqueue_ms", "audio_finalize_ms", "audio_to_engine_queue_ms", "ipc_and_engine_ms",
                   "total_engine_ms", "ipc_overhead_ms", "pending_ms", "encode_ms", "score_ms",
                   "clipboard_ms", "paste_ms", "confirmation_ms", "stop_to_close_ms", "stop_to_idle_ms")
+SOUND_LEVELS = ("voice_dbfs", "room_dbfs")
 # Step event -> the fields a dictation row takes from it.
 STEP_FIELDS = {
     "dictation_requested": ("start_enqueue_ms", "origin"),
@@ -57,10 +58,12 @@ STEP_FIELDS = {
     "backend_demoted": ("failed_profile", "fallback_profile"),
     "delivery": ("delivery_target", "audio_seconds", "reused_model", "decision", "stop_monotonic_ms",
                  "preview_work_ms", "pulse_updates", "commit_updates", "need_full_fallback", "dropped_frames",
-                 "tail_samples_16k", "auto_submit", "auto_submitted", "submit_outcome", *STREAM_TIMINGS),
+                 "tail_samples_16k", "auto_submit", "auto_submitted", "submit_outcome", "draft_reuse",
+                 "sound_over_limit_db", "quiet_before_stop_ms", *SOUND_LEVELS, *STREAM_TIMINGS),
 }
 TIMINGS = ("microphone_start_ms", "finalization_ms", "stop_to_inference_ms", "load_wait_ms", "request_ms",
-           "stop_to_dispatch_ms", "stop_to_formatted_text_ms", "duration_ms", "trailing_quiet_ms", *CAPTURE_TIMINGS, *STREAM_TIMINGS)
+           "stop_to_dispatch_ms", "stop_to_formatted_text_ms", "duration_ms", "trailing_quiet_ms", "quiet_before_stop_ms",
+           *CAPTURE_TIMINGS, *STREAM_TIMINGS)
 # Recording lengths at which older builds asked for a preview (PREVIEW_SECONDS in src/audio.rs then).
 # Those builds did not record which preview hinted a recording. The log tells the two apart only by
 # whether the build logged preview_tokens: the schedule changed in the commit that added the field.
@@ -73,11 +76,17 @@ GAP_SECONDS = (0, 1, 2, 3, 4)
 # its hint covers. Where the gap is derived from a schedule, it has also outlived the GPU residency
 # that preview left (about 2 s, docs/performance.md).
 LATE_SECONDS = 2
+# A pause this long before Stop gives the engine time to finish a draft that covers the last word.
+PAUSE_MS = 400
+# A Stop that starts later than this waited for a running draft. Without one it starts in well under 1 ms.
+WAITED_MS = 5
 SCOPE = ("stop_to_dispatch_ms ends at delivery completion. A successful frontmost_app delivery confirms "
          "paste dispatch. Visible insertion requires observation. Timings cover delivered dictations only; "
          "ts is UTC; a cold dictation is one a model load belongs to, and it waited_for_load when that load ended "
          "after Stop; load_wait_ms measures waiting after finalization where known; trailing_quiet_ms is how long the "
-         "recording was quiet before Stop, on builds that record it")
+         "recording was quiet before Stop, on builds that record it; instant_finishes counts Stops that reused a "
+         "draft without waiting for it, waited_for_draft counts those that reused one that was still running, and "
+         "not_instant_because is unknown on builds that do not log draft_reuse")
 PREVIEW_GAP = ("seconds_past_preview runs from a recording's last preview to its end, and gap_source says where each "
                "row's value comes from. On `recorded` rows the build logged preview_seconds, the audio covered by the "
                "preview behind the hint: the gap is audio_seconds minus preview_seconds, and there is none when "
@@ -276,6 +285,23 @@ def timings(delivered):
             for field in TIMINGS}
 
 
+def instant_finishes(rows):
+    """How many Stops reused a finished draft, and why the others did not, also for Stops after a pause."""
+    def count(stops):
+        reused = [row for row in stops if row["decision"] == "speaker"]
+        waited = sum(row.get("pending_ms", 0) >= WAITED_MS for row in reused)
+        instant = len(reused) - waited
+        return {
+            "n": len(stops), "instant": instant, "share": round(instant / len(stops), 4) if stops else None,
+            "waited_for_draft": waited,
+            "not_instant_because": dict(Counter(row.get("draft_reuse", "unknown") for row in stops
+                                                if row["decision"] != "speaker").most_common()),
+        }
+    stops = [row for row in rows if "decision" in row]
+    return {**count(stops), f"after_a_pause_of_{PAUSE_MS}_ms": count(
+        [row for row in stops if row.get("quiet_before_stop_ms", 0) >= PAUSE_MS])}
+
+
 def start_summary(rows):
     """Outcomes, cancel rate and delivered timings for the dictations that did, or did not, carry a model load."""
     finished = [row for row in rows if row["outcome"]]
@@ -314,6 +340,9 @@ def summarize(rows, events):
         "warm": start_summary([row for row in rows if not row["cold"]]),
         "audio_seconds": distribution([row["audio_seconds"] for row in delivered if "audio_seconds" in row]),
         "delivered_timings": timings(delivered),
+        "instant_finishes": instant_finishes(delivered),
+        "sound_levels": {field: distribution([row[field] for row in delivered if field in row])
+                         for field in SOUND_LEVELS},
         "model_loads": {"n": len(loads), "succeeded": load_outcomes["succeeded"],
                         "canceled": load_outcomes["canceled"], "failed": load_outcomes["failed"],
                         "load_ms": distribution([event["load_ms"] for event in loads
@@ -435,6 +464,7 @@ def comparison(rows, _events):
                     "delivered": len(cohort),
                     "delivery_targets": dict(Counter(row.get("delivery_target", "unknown") for row in cohort)),
                     "automatic_paste": automatic_paste(cohort),
+                    "instant_finishes": instant_finishes(cohort),
                     "timings": {
                         field: distribution([row[field] for row in cohort if field in row])
                         for field in dict.fromkeys(("stop_to_dispatch_ms", *TAIL_STEPS, *DELIVERY_TIMINGS, *CAPTURE_TIMINGS, *STREAM_TIMINGS))

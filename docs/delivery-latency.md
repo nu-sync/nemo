@@ -13,7 +13,7 @@ map](performance-mapping.md) links each step to its implementation.
 | `capture_first_input` | Audio worker first observed accepted input. This includes time to the drain tick. |
 | `capture_ready`, `ready_cue` | UI readiness, optional Start sound request and the worker call to the player. Neither a pixel presentation timestamp nor audible speaker onset is available. |
 | `stop_requested` | Original Stop clock and enqueue cost, including Stops while opening. |
-| `delivery` | Finalization, queue, IPC and engine, format, clipboard and dispatch. Check success, target and outcome. |
+| `delivery` | Finalization, queue, IPC and engine, format, clipboard and dispatch. Check success, target and outcome. Also [why Stop was or was not instant](../.agents/skills/read-nemo-telemetry/references/events.md#why-a-stop-was-or-was-not-instant), and the voice level, room level and quiet time, which are measured after dispatch. |
 | `audio_clip` | Audio Stop through file creation, clipboard and paste dispatch. Recorded separately from text delivery. |
 | `stream_closed` | Controller received the close receipt for a finalized stream. This can follow dispatch. |
 | `dictation` | One terminal record per accepted Start on normal shutdown or completion. Empty, failed and canceled sessions remain distinct. The result field distinguishes copies and paste dispatches. Both retain the control API's delivered status. |
