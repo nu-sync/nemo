@@ -2,12 +2,15 @@
 """Check Nemo's finite offline lifecycle model with checksum-pinned TLC."""
 import argparse
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,7 +28,21 @@ def check_sources(root):
     changed = [name for name, entry in bindings.items()
                if not (root / name).is_file() or digest(root / name) != entry['sha256']]
     if changed:
-        raise RuntimeError('Modeled source changed; review the action mapping and source-map.json: ' + ', '.join(changed))
+        raise RuntimeError('Modeled source changed; review the action mapping and source-map.json: ' + ', '.join(changed)
+                           + '. See "Negative controls and maintenance" in verification/offline/README.md')
+
+
+def fetch(url, attempts=4):
+    """Download a small file. Hosted checks run this on every pull request, so ride out a brief outage."""
+    for attempt in range(1, attempts + 1):
+        try:
+            with urllib.request.urlopen(url, timeout=30) as response:
+                return response.read()
+        except (OSError, http.client.HTTPException) as error:
+            if attempt == attempts:
+                raise
+            print(f'Download failed ({error}); retrying', file=sys.stderr)
+            time.sleep(2 ** attempt)
 
 
 def java_command():
@@ -116,7 +133,7 @@ def main():
         java, version = java_command()
         jar = args.jar.resolve()
         if not jar.exists() and args.fetch_tools:
-            data = urllib.request.urlopen(TLC_URL, timeout=30).read()
+            data = fetch(TLC_URL)
             if hashlib.sha256(data).hexdigest() != TLC_SHA256:
                 raise RuntimeError('Downloaded TLC checksum mismatch')
             jar.parent.mkdir(parents=True, exist_ok=True)

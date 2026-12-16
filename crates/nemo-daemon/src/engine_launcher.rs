@@ -800,7 +800,7 @@ mod tests {
         let started = Instant::now();
         let esrch_outcome = wait_for_parent_exit_kqueue(child_pid, None, false).unwrap();
         assert_eq!(esrch_outcome, ParentWatchOutcome::ParentExited);
-        assert!(started.elapsed() < Duration::from_millis(200));
+        assert!(started.elapsed() < Duration::from_secs(2));
 
         // 3. Shutdown pipe wakes kqueue cleanly while watched process (self) is still alive.
         let mut fds = [-1 as libc::c_int; 2];

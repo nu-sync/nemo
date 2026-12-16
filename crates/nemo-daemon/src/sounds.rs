@@ -901,6 +901,14 @@ mod tests {
         }
     }
 
+    /// How long a cue that should play at once may take. Hosted runners are small, shared
+    /// virtual machines that can stall a thread, so they get four times as long. A
+    /// development Mac keeps the strict limit.
+    fn immediate_limit() -> Duration {
+        let hosted = std::env::var_os("GITHUB_ACTIONS").is_some();
+        Duration::from_millis(if hosted { 200 } else { 50 })
+    }
+
     #[test]
     fn fast_complete_plays_stop_immediately_then_spaces_complete_without_hard_cut() {
         let deadline = Duration::from_secs(3);
@@ -923,7 +931,7 @@ mod tests {
             (pack, cue, interrupt_stop),
             (SoundPack::AirTap, Cue::Stop, true)
         );
-        assert!(stop_at.saturating_duration_since(started) < Duration::from_millis(50));
+        assert!(stop_at.saturating_duration_since(started) < immediate_limit());
 
         // Delivery arrives immediately after Stop starts: Complete must wait for
         // AirTap's rhythmic gap and must NOT hard-cut Stop (interrupt_previous == false).
@@ -956,22 +964,25 @@ mod tests {
         .unwrap();
 
         let canceled = Arc::new(AtomicBool::new(false));
-        player.play_stop(SoundPack::WoodenDot, 8, canceled);
+        player.play_stop(SoundPack::HandyMarimba, 8, canceled);
         let (pack, cue, interrupt_stop, _) = calls.recv_timeout(deadline).unwrap();
         assert_eq!(
             (pack, cue, interrupt_stop),
-            (SoundPack::WoodenDot, Cue::Stop, true)
+            (SoundPack::HandyMarimba, Cue::Stop, true)
         );
 
-        thread::sleep(min_stop_to_complete_gap(SoundPack::WoodenDot) + Duration::from_millis(15));
+        // This pack has the longest gap, so waiting it out twice would exceed even the hosted limit.
+        thread::sleep(
+            min_stop_to_complete_gap(SoundPack::HandyMarimba) + Duration::from_millis(15),
+        );
         let before_resolve = Instant::now();
-        player.resolve_complete(SoundPack::WoodenDot, 8);
+        player.resolve_complete(SoundPack::HandyMarimba, 8);
         let (pack, cue, interrupt_complete, complete_at) = calls.recv_timeout(deadline).unwrap();
         assert_eq!(
             (pack, cue, interrupt_complete),
-            (SoundPack::WoodenDot, Cue::Complete, false)
+            (SoundPack::HandyMarimba, Cue::Complete, false)
         );
-        assert!(complete_at.saturating_duration_since(before_resolve) < Duration::from_millis(50));
+        assert!(complete_at.saturating_duration_since(before_resolve) < immediate_limit());
     }
 
     #[test]

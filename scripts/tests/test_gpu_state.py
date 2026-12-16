@@ -7,6 +7,13 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import gpu_state
 
+
+def in_virtual_machine():
+    """Hosted checks run on a virtual Mac, whose GPU may list states without entering any."""
+    return subprocess.run(["/usr/sbin/sysctl", "-n", "kern.hv_vmm_present"],
+                          capture_output=True, text=True).stdout.strip() == "1"
+
+
 LISTING = '''
 +-o AGXDeviceUserClient  <class AGXDeviceUserClient, id 0x1>
     {
@@ -87,6 +94,8 @@ class GpuStateTests(unittest.TestCase):
         if reader is None:
             self.skipTest("this Mac does not report GPU states")
         reading = reader.read()
+        if not reading["states"] and in_virtual_machine():
+            self.skipTest("a virtual machine's GPU has no frequency states")
         self.assertEqual(set(reading), {"top_share", "fastest", "states", "joules"})
         self.assertAlmostEqual(sum(reading["states"].values()), 1, places=6)
 

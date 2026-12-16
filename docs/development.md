@@ -196,9 +196,30 @@ cargo xtask install --allow-permission-reset
 
 Then re-enable Nemo in Accessibility if macOS requires it. Retain the backup path printed by the installer for recovery; an ad hoc rollback can also require permission approval. For stable signed releases, set `NEMO_SIGN_IDENTITY` to a Developer ID Application identity when packaging. Developer ID signing, notarization, and permission continuity across signed releases still require release validation before public distribution.
 
-### CI without hosted minutes
+### Hosted checks
 
-`.github/workflows/check.yml` contains the same local check command. It has **no push or pull-request trigger**. Manual dispatch is also gated on the repository variable `NEMO_ENABLE_HOSTED_CI=true`; leave it unset while Actions minutes are unavailable. Run `cargo xtask check` locally before review. Hosted CI has not been run.
+[`check.yml`](../.github/workflows/check.yml) runs on every pull request, on every push to `main`, and on demand with `gh workflow run check.yml`. It uses the standard `macos-26` runner, which is [free for public repositories](https://docs.github.com/en/actions/reference/runners/github-hosted-runners). A newer push cancels the older run of the same pull request. Runs on `main` always finish.
+
+There are two jobs, so a stale review never hides a failing test:
+
+- `check` runs `cargo xtask check --skip-mlx`.
+- `offline model` runs the [offline process model](../verification/offline/README.md).
+
+Neither covers:
+
+| Not covered | Why | Check it locally |
+| --- | --- | --- |
+| Locked MLX engine tests | Nobody has shown that they pass on the runner's virtual GPU | `cargo xtask check --require-mlx` |
+| Transcription | The speech model is not downloaded | `cargo xtask verify` |
+| Voice cleanup on real audio | Its [optional files](#voice-cleanup) are not downloaded, and its tests pass without them | Prepare the files, then run `cargo xtask check` |
+| Microphone, paste, permissions, signing identities | They need a real Mac and its owner | [$verify-nemo](../.agents/skills/verify-nemo/SKILL.md) |
+
+The `offline model` job fails when a pull request changes a file listed in [`source-map.json`](../verification/offline/source-map.json), including `main.rs`, `engine_worker.rs` and `coordinator.rs`. Review the change against the mapping, then [refresh the hashes](../verification/offline/README.md#negative-controls-and-maintenance) in the same pull request. Run both checks before pushing:
+
+```sh
+cargo xtask check
+uv run --no-project scripts/verify-offline-model.py --fetch-tools --self-test --output "artifacts/offline-model-$(date +%s)"
+```
 
 Logs: `~/Library/Application Support/Nemo/daemon.log` and `inference.log`. Transcription timing events in `daemon.log` report model loading, request latency, audio duration, model reuse, and success as JSON, without audio or transcript content. Startup failures from Finder appear in `daemon.log`. Run `~/Applications/Nemo.app/Contents/MacOS/nemo readiness` to inspect permissions, microphone, and model status reported by the running daemon; `permissions --self` inspects the CLI process itself without opening a microphone stream. An app launched from Finder can have different permissions than a command run from a permitted terminal.
 

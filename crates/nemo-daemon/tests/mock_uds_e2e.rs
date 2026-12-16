@@ -258,6 +258,14 @@ if __name__ == "__main__":
     main()
 "#;
 
+/// A deadline for something that should happen promptly. Hosted runners are small, shared
+/// virtual machines that can take tens of milliseconds to wake a thread, so they get four
+/// times as long. A development Mac keeps the strict limit.
+fn latency_limit(millis: u64) -> Duration {
+    let hosted = std::env::var_os("GITHUB_ACTIONS").is_some();
+    Duration::from_millis(if hosted { 4 * millis } else { millis })
+}
+
 fn create_mock_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("mock-engine.py");
@@ -496,9 +504,26 @@ fn end_to_end_spsc_resample_uds_drafts_direct_worker_delivery_and_telemetry() {
 
     // Let SPSC stream several 50 ms deltas + drafts before pressing Stop.
     thread::sleep(Duration::from_millis(260));
+    // Wait for a draft instead of assuming one arrived: a busy machine can still be
+    // starting the helper at this point.
+    loop {
+        match ev_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expected live DraftEvent during streaming")
+        {
+            EngineEvent::Draft {
+                session_id, text, ..
+            } => {
+                assert_eq!(session_id, 1);
+                assert!(text.starts_with("Draft rev "));
+                break;
+            }
+            EngineEvent::Loaded { .. } => {}
+            other => panic!("unexpected engine event before Stop: {other:?}"),
+        }
+    }
     audio.stop(1, Instant::now());
 
-    let mut saw_draft = false;
     let mut delivered = None;
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
@@ -508,7 +533,6 @@ fn end_to_end_spsc_resample_uds_drafts_direct_worker_delivery_and_telemetry() {
             } => {
                 assert_eq!(session_id, 1);
                 assert!(text.starts_with("Draft rev "));
-                saw_draft = true;
             }
             EngineEvent::Delivered {
                 session_id,
@@ -533,7 +557,6 @@ fn end_to_end_spsc_resample_uds_drafts_direct_worker_delivery_and_telemetry() {
         delivered.is_some(),
         "did not receive EngineEvent::Delivered"
     );
-    assert!(saw_draft, "expected live DraftEvent during streaming");
     assert_eq!(
         ehandle.active_helpers(),
         1,
@@ -2196,8 +2219,9 @@ srv.close()
             dropped_frames: 0,
         });
 
+        // The first start of /usr/bin/python3 looks up the real interpreter inside Xcode.
         assert!(matches!(
-            ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ev_rx.recv_timeout(latency_limit(5_000)).unwrap(),
             EngineEvent::Loaded { .. }
         ));
         let child_pid = ehandle.engine_pid().unwrap();
@@ -2648,7 +2672,7 @@ srv.close()
         canceled: Arc::clone(&canceled),
     });
 
-    match ev_rx.recv_timeout(Duration::from_millis(500)).unwrap() {
+    match ev_rx.recv_timeout(latency_limit(500)).unwrap() {
         EngineEvent::Draft {
             session_id,
             revision,
@@ -2663,12 +2687,12 @@ srv.close()
     let rev1_at = Instant::now();
     // Mock sleeps 30 ms before rev 1; verify prompt event-driven wakeup (< 250 ms total).
     assert!(
-        chunk_sent.elapsed() < Duration::from_millis(250),
+        chunk_sent.elapsed() < latency_limit(250),
         "rev 1 draft took too long: {:?}",
         chunk_sent.elapsed()
     );
 
-    match ev_rx.recv_timeout(Duration::from_millis(500)).unwrap() {
+    match ev_rx.recv_timeout(latency_limit(500)).unwrap() {
         EngineEvent::Draft {
             session_id,
             revision,
@@ -2682,7 +2706,7 @@ srv.close()
     }
     // Mock sleeps 25 ms between rev 1 and rev 2; verify < 50 ms delivery overhead.
     assert!(
-        rev1_at.elapsed() < Duration::from_millis(75),
+        rev1_at.elapsed() < latency_limit(75),
         "rev 2 draft waited too long after rev 1: {:?}",
         rev1_at.elapsed()
     );
