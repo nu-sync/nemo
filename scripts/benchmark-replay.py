@@ -9,7 +9,11 @@ and reporting:
 - exact WER + paired bootstrap 95% CIs on word errors and WER,
 - libIOReport SoC GPU + DRAM Joules, GPU frequency top-state share, and thermal pressure,
 - true Apple Silicon physical memory footprint (`phys_footprint_mb` & lifetime peak GiB <= 38 GiB),
-- privacy-safe hashed-only comparison for opted-in `--retained` private recordings.
+- privacy-safe hashed-only comparison for opted-in `--retained` private recordings,
+- what the Mac was doing at each Stop, with quiet, busy and stalled Stops kept apart.
+
+Paced suites start the replay and its engine from a background app, as Nemo does. Pass
+`--launch shell` to reproduce results from before December 15, 2026.
 """
 
 import argparse
@@ -36,7 +40,10 @@ REPO_ROOT = SCRIPTS_DIR.parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from frontier_budget import BUDGET_ENV, signal_group, supervise_script
+from frontier_budget import BUDGET_ENV, signal_group, stop_with_supervisor, supervise_script
+import real_use_suite
+import replay_conditions
+from replay_host import AppLauncher, HostError, find_host
 from speech_corpus import DEFAULT_CORPUS, distribution, load_corpus, sha256, word_errors, words
 
 try:
@@ -627,6 +634,28 @@ def make_librispeech_long_suite(
     return all_cases
 
 
+def make_real_use_suite(
+    folder: Path,
+    source: Path,
+    *,
+    limit: int | None = None,
+    skip: int = 0,
+) -> list[BenchCase]:
+    """Public speech with the lengths, endings and room noise of real dictation (real_use_suite.py)."""
+    return [
+        BenchCase(
+            path=clip["path"],
+            reference=clip["text"],
+            split=clip["split"],
+            utterance_id=clip["id"],
+            audio_sha256=sha256(clip["path"]),
+            audio_seconds=clip["seconds"],
+            ending_offset_ms=clip["ending_ms"],
+        )
+        for clip in real_use_suite.make_clips(folder, source, limit, skip)
+    ]
+
+
 def make_retained_suite(
     folder: Path,
     retained_dir: Path,
@@ -708,8 +737,14 @@ def _run_streaming_arm_process(
     timeout: int,
     privacy_hash_only: bool,
     progress_every: int = 25,
+    launcher: AppLauncher | None = None,
+    sample_clips: bool = False,
 ) -> tuple[list[dict], str, dict, dict]:
-    """Run one arm process with deadline enforcement, MemoryWatch, and scored-window SoC energy metering."""
+    """Run one arm process with deadline enforcement, MemoryWatch, and scored-window SoC energy metering.
+
+    `launcher` starts it from a background app instead of from this process. With `sample_clips`
+    each reply gets `around`: other programs' GPU share, the thermal state and the power source.
+    """
     meter = make_soc_meter()
     if meter is not None:
         meter.read()  # Zero baseline right before spawn.
@@ -729,17 +764,31 @@ def _run_streaming_arm_process(
     scored_t0 = None
     scored_wall_s = None
 
+    sampler = (
+        replay_conditions.ClipSampler(gpu_state, time.monotonic) if sample_clips and gpu_state is not None else None
+    )
+
     with stderr_path.open("w", encoding="utf-8") as err_file:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=cwd,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=err_file,
-            text=True,
-            bufsize=1,
-            start_new_session=True,
-        )
+        if launcher is not None:
+            # The deadline variable also keeps the engine in the replay's process group, so one
+            # signal reaches both.
+            proc = launcher.start(
+                cmd,
+                env={BUDGET_ENV: str(deadline), **(os.environ if env is None else env)},
+                stderr_path=stderr_path,
+                deadline=deadline,
+            )
+        else:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=cwd,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=err_file,
+                text=True,
+                bufsize=1,
+                start_new_session=True,
+            )
         watch = MemoryWatch(proc.pid)
         watch.start()
         try:
@@ -762,6 +811,8 @@ def _run_streaming_arm_process(
                     continue
                 replies.append(json.loads(stripped))
                 count = len(replies)
+                if sampler is not None:
+                    replies[-1]["around"] = sampler.sample(watch.owned_pids())
                 if count == 1:
                     # Warmup just completed; snapshot start of scored window.
                     watch.sample_once()
@@ -798,7 +849,9 @@ def _run_streaming_arm_process(
                     pass
             # A worker can outlive the CLI after an interrupted read.
             signal_group(proc.pid, signal.SIGKILL)
-            proc.wait(timeout=0.5)
+            proc.wait(timeout=0.5 if launcher is None else 2)
+            if launcher is not None:
+                proc.close()
             watch.stop()
 
     stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace")
@@ -912,6 +965,7 @@ def run_replay_arm(
     privacy_hash_only: bool = False,
     omit_raw_text: bool = False,
     run_tag: str = "candidate",
+    launcher: AppLauncher | None = None,
 ) -> dict:
     visits = [warmup, *cases]
     cmd = [
@@ -945,6 +999,8 @@ def run_replay_arm(
         expected_lines=len(visits),
         timeout=timeout,
         privacy_hash_only=privacy_hash_only,
+        launcher=launcher,
+        sample_clips=not unpaced,
     )
 
     # Each nemo-replay process allocates sessions starting at 1, including
@@ -955,6 +1011,8 @@ def run_replay_arm(
         if Path(rep["file"]).name != case.path.name:
             raise ValueError(f"{arm_label} clip order mismatch: expected {case.path.name}, got {Path(rep['file']).name}")
         m = rep["metrics"]
+        conditions = {**(rep.get("conditions") or {}), **(rep.get("around") or {})}
+        mac, busy_with = replay_conditions.label(conditions)
         rows.append(
             {
                 "clip": case.path.name,
@@ -976,6 +1034,7 @@ def run_replay_arm(
                 "commit_updates": m["commit_updates"],
                 "preview_work_ms": m["preview_work_ms"],
                 "phys_footprint_mb": m["phys_footprint_mb"],
+                **({} if unpaced else {"conditions": conditions, "mac": mac, "busy_with": busy_with}),
                 **({"stop_profile": profiles[session_id]} if session_id in profiles else {}),
                 **_format_row_text_fields(
                     rep,
@@ -1048,6 +1107,7 @@ def summarize_arm(
                 "clips": len(grp),
                 "stop_to_text_ms": distribution([r["stop_to_text_ms"] for r in grp]),
                 "decisions": dict(Counter(str(r.get("decision") or "unknown") for r in grp)),
+                "instant_finishes": sum(map(replay_conditions.instant, grp)),
             }
             if has_refs:
                 sp_err = sum(r["errors"] for r in grp)
@@ -1077,6 +1137,7 @@ def summarize_arm(
         "memory": memory,
         "energy": _finalize_energy_rates(energy, len(scored), total_audio_s),
         "decisions": decisions,
+        "instant_finishes": sum(map(replay_conditions.instant, scored)),
     }
     if by_split:
         result["by_split"] = by_split
@@ -1098,6 +1159,8 @@ def summarize_arm(
                     "stop_to_text_ms": distribution([r["stop_to_text_ms"] for r in group]),
                     "over_50_ms": sum(r["stop_to_text_ms"] > 50.0 for r in group),
                 }
+    if any("mac" in r for r in scored):
+        result["conditions"] = replay_conditions.describe(scored)
     if blocks is not None:
         result["blocks"] = blocks
     return result
@@ -1351,6 +1414,9 @@ def compute_paired_comparison(
     else:
         comp["error_delta"] = None
 
+    if any("mac" in r for r in base_rows):
+        comp["quiet_pairs"] = replay_conditions.quiet_pairs(base_rows, cand_rows)
+
     pw1, pw2 = baseline_arm.get("total_preview_work_ms"), candidate_arm.get("total_preview_work_ms")
     if pw1 and pw2 is not None:
         comp["preview_work_delta_pct"] = round(((pw2 - pw1) / pw1) * 100.0, 2)
@@ -1365,6 +1431,10 @@ def compute_paired_comparison(
                 comp[f"{field}_delta_pct"] = round(pct, 2)
 
     return comp
+
+
+def _signed_ms(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:+.1f} ms"
 
 
 def save_report_atomic(output_path: Path, report: dict) -> None:
@@ -1411,7 +1481,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--suite",
-        choices=("quick", "stop-workload", "librispeech-150", "librispeech-paced", "librispeech-long", "retained"),
+        choices=("quick", "stop-workload", "librispeech-150", "librispeech-paced", "librispeech-long", "real-use", "retained"),
         default=None,
         help="Benchmark suite (defaults to 'retained' when --retained is given, else 'quick')",
     )
@@ -1429,6 +1499,8 @@ def main() -> int:
     )
     parser.add_argument("--band", choices=("typical", "short", "long"), default=None)
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--skip", type=int, default=0,
+                        help="Leave out the first N real-use plays, to split the suite over short GPU visits")
     parser.add_argument("--clip-id", action="append", default=[],
                         help="Replay a specific public stop-workload case by ID. Repeat for a fixed panel.")
     parser.add_argument("--abrupt-ms", type=int, default=None, help="Trim trailing silence to N ms (e.g. 50)")
@@ -1448,6 +1520,13 @@ def main() -> int:
     parser.add_argument("--callback-jitter-ms", type=int, choices=range(5), default=0,
                         help="Bound on deterministic callback delay, without changing Stop time")
     parser.add_argument("--unpaced", action="store_true")
+    parser.add_argument(
+        "--launch",
+        choices=("app", "shell"),
+        default=None,
+        help="What starts the replay and its engine: a background app, as in real use (default for paced "
+        "suites), or this shell (default with --unpaced, and for comparison with older results)",
+    )
     parser.add_argument("--bootstrap-iters", type=int, default=10_000)
     args = parser.parse_args()
 
@@ -1456,18 +1535,22 @@ def main() -> int:
         parser.error("--suite retained requires --retained DIRECTORY")
     if args.retained is not None and suite != "retained":
         parser.error("--retained cannot be combined with a different --suite")
-    if args.unpaced and (args.callback_jitter_ms or args.capture_frames != 480 or args.drafts or suite == "librispeech-paced"):
-        parser.error("callback options, drafts and librispeech-paced require paced replay")
+    if args.unpaced and (args.callback_jitter_ms or args.capture_frames != 480 or args.drafts or suite in ("librispeech-paced", "real-use")):
+        parser.error("callback options, drafts, librispeech-paced and real-use require paced replay")
     if args.abrupt_ms is not None and (suite not in ("quick", "stop-workload") or args.abrupt_ms < 0):
         parser.error("--abrupt-ms requires quick or stop-workload and a nonnegative offset")
     if args.clip_id and (suite != "stop-workload" or args.limit is not None):
         parser.error("--clip-id requires stop-workload without --limit")
+    if args.skip and (suite != "real-use" or args.skip < 0):
+        parser.error("--skip requires --suite real-use and a positive number")
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")
 
     order = args.order or ("abba" if args.baseline_bin is not None else "candidate-only")
     if order != "candidate-only" and args.baseline_bin is None:
         parser.error(f"--order {order} requires --baseline-bin")
+
+    launch = args.launch or ("shell" if args.unpaced else "app")
 
     privacy_hash_only = suite == "retained"
     omit_raw_text = suite in ("retained", "librispeech-long")
@@ -1491,9 +1574,18 @@ def main() -> int:
         elif suite == "librispeech-long":
             cases = make_librispeech_long_suite(tmp_path, args.librispeech_dir, limit=args.limit)
             warmup = make_warmup_5s(tmp_path)
+        elif suite == "real-use":
+            cases = make_real_use_suite(tmp_path, args.librispeech_dir, limit=args.limit, skip=args.skip)
+            if not cases:
+                parser.error("--skip leaves no clips")
+            warmup = make_warmup_5s(tmp_path)
         else:
             cases = make_retained_suite(tmp_path, args.retained, limit=args.limit)
             warmup = make_warmup_5s(tmp_path)
+
+        launcher = None
+        if launch == "app":
+            launcher = AppLauncher(find_host([args.candidate_bin]))
 
         canonical_order = [c.path.name for c in cases]
         total_audio_s = sum(c.audio_seconds for c in cases)
@@ -1502,6 +1594,7 @@ def main() -> int:
             "measurement": "whole_file_to_formatted" if args.unpaced else "stop_to_formatted",
             "profiled": os.getenv("NEMO_COHERE_REPLAY_PROFILE") == "1",
             "unpaced": args.unpaced,
+            "launch": launch,
             "clean_transcript": not args.verbatim,
             "remove_trailing_period": args.remove_trailing_period,
             "drafts": args.drafts,
@@ -1509,6 +1602,7 @@ def main() -> int:
             "callback_jitter_ms": None if args.unpaced else args.callback_jitter_ms,
             "abrupt_ms": args.abrupt_ms,
             "band": args.band,
+            **({"skipped": args.skip} if suite == "real-use" else {}),
             "order": order,
             "clips": len(cases),
             "total_audio_seconds": round(total_audio_s, 3),
@@ -1545,6 +1639,7 @@ def main() -> int:
                 privacy_hash_only=privacy_hash_only,
                 omit_raw_text=omit_raw_text,
                 run_tag=tag,
+                launcher=launcher,
             )
 
         if order == "candidate-only":
@@ -1631,6 +1726,12 @@ def main() -> int:
                     f"| >50ms={arm['over_50_ms']} "
                     f"| {err_s} | decisions={arm['decisions']}{pw}{ej}{fp}"
                 )
+                if suite == "real-use":
+                    for split, part in (arm.get("by_split") or {}).items():
+                        print(f"{k}, {split}: {part['instant_finishes']} of {part['clips']} finished instantly, "
+                              f"p50={part['stop_to_text_ms']['p50']:.1f}ms")
+                if "conditions" in arm:
+                    print("\n".join(replay_conditions.report_lines(k, arm["conditions"])))
         if "comparison" in report:
             c = report["comparison"]
             err_delta_s = (
@@ -1646,13 +1747,20 @@ def main() -> int:
                 f"p99 {c['p99_ms_delta']:+.1f} (CI {c['p99_ms_delta_ci95']}), "
                 f"{err_delta_s}, exact={c['exact_formatted_matches']}/{c['paired_observations']}"
             )
+            if quiet := c.get("quiet_pairs"):
+                print(f"delta on {quiet['pairs']} pairs with a quiet Mac in both arms: "
+                      f"median {_signed_ms(quiet['median_stop_ms_delta'])}")
     return 0
 
 
 if __name__ == "__main__":
     supervise_script()
+    stop_with_supervisor()
     try:
         sys.exit(main())
     except subprocess.TimeoutExpired:
         print("Replay exceeded its time budget", file=sys.stderr)
         sys.exit(124)
+    except HostError as exc:
+        print(exc, file=sys.stderr)
+        sys.exit(1)

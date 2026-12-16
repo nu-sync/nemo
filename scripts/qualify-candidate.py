@@ -794,6 +794,29 @@ def _format_ci_ms(ci: Sequence[float] | None) -> str:
     return f" (95% CI [{float(ci[0]):+.1f}, {float(ci[1]):+.1f}])"
 
 
+def _conditions_lines(suites: dict[str, Any]) -> list[str]:
+    """How quiet the Mac was and how many Stops stalled, over all paced suites. Not part of the verdict."""
+    stops = quiet = 0
+    stalls = {"baseline": 0, "candidate": 0}
+    unrecorded = {"baseline": 0, "candidate": 0}  # by a nemo-replay older than the recording of conditions
+    for suite in suites.values():
+        for arm in stalls:
+            described = ((suite or {}).get(arm) or {}).get("conditions")
+            if described:
+                unknown = described["by_mac"].get("unknown", {}).get("stops", 0)
+                unrecorded[arm] += unknown
+                stops += described["stalls"]["stops"] - unknown
+                quiet += described["by_mac"].get("quiet", {}).get("stops", 0)
+                stalls[arm] += described["stalls"]["count"]
+    if not stops and not any(unrecorded.values()):
+        return []
+    seen = [f"{quiet} of {stops} recorded Stops on a quiet Mac"] if stops else []
+    seen += [f"{count} {name} Stops not recorded"
+             for name, count in (("control", unrecorded["baseline"]), ("candidate", unrecorded["candidate"])) if count]
+    return [f"- **Mac during paced replay:** {', '.join(seen)}. "
+            f"Stops over 90 ms: {stalls['baseline']} control, {stalls['candidate']} candidate"]
+
+
 def render_pr_markdown(
     evidence: dict[str, Any],
     verdict_info: dict[str, Any],
@@ -837,6 +860,10 @@ def render_pr_markdown(
         host_bits.append(f"gpu_external_client_share={float(host['gpu_external_client_share']):.3f}")
     if host_bits:
         lines.append(f"- **Host conditions:** {', '.join(host_bits)}")
+
+    if evidence.get("launch"):
+        lines.append("- **Engines started by:** " + ("a background app, as in real use" if evidence["launch"] == "app" else "a shell"))
+    lines.extend(_conditions_lines(evidence.get("suites") or {}))
 
     tests = evidence.get("tests") or {}
     if tests:
@@ -995,6 +1022,8 @@ def render_pr_markdown(
     for name in ("verbatim", "drafts", "remove_trailing_period", "declared_default_change"):
         if evidence.get(name):
             flags.append("--" + name.replace("_", "-"))
+    if evidence.get("launch") == "shell":
+        flags.append("--launch shell")
     if policy.skip_librispeech:
         flags.append("--skip-librispeech")
     elif mode == "full" and not evidence.get("paced_human"):
@@ -1629,8 +1658,13 @@ def run_replay_suite(
     librispeech_dir: Path | None = None,
     verbatim: bool = False,
     bootstrap_iters: int = 4000,
+    launch: str = "app",
 ) -> dict[str, Any]:
-    """Invoke scripts/benchmark-replay.py with ABBA ordering and return its parsed report."""
+    """Invoke scripts/benchmark-replay.py with ABBA ordering and return its parsed report.
+
+    Paced suites start both arms as `launch` says: from a background app, as people's engines
+    start, or from this shell.
+    """
     if suite in ("librispeech-150", "librispeech-paced"):
         base_cmd = [
             "uv",
@@ -1686,8 +1720,10 @@ def run_replay_suite(
         base_cmd.extend(["--librispeech-dir", str(librispeech_dir)])
     if suite == "librispeech-150":
         base_cmd.append("--unpaced")
-    elif drafts:
-        base_cmd.append("--drafts")
+    else:
+        base_cmd.extend(["--launch", launch])
+        if drafts:
+            base_cmd.append("--drafts")
     if remove_trailing_period:
         base_cmd.append("--remove-trailing-period")
     if capture_frames != 480:
@@ -1838,6 +1874,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--drafts", action="store_true", help="Request drafts during all paced suites")
     parser.add_argument("--remove-trailing-period", action="store_true",
                         help="Use Nemo’s default trailing-period removal in both arms")
+    parser.add_argument("--launch", choices=("app", "shell"), default="app",
+                        help="What starts the engines in paced suites: a background app, as in real use "
+                             "(default), or this shell, as before December 15, 2026")
     parser.add_argument("--bootstrap-iters", type=int, default=4000, help="Bootstrap resamples for 95%% CIs")
     parser.add_argument(
         "--dry-run-from",
@@ -1900,6 +1939,7 @@ def main(argv: list[str] | None = None) -> int:
         "drafts": args.drafts,
         "remove_trailing_period": args.remove_trailing_period,
         "verbatim": args.verbatim,
+        "launch": args.launch,
         "mode": args.mode,
         "control_label": _git_short_identity(args.control_dir, "control"),
         "candidate_label": _git_short_identity(args.candidate_dir, "candidate"),
@@ -1961,6 +2001,7 @@ def main(argv: list[str] | None = None) -> int:
                 verbatim=args.verbatim,
                 drafts=args.drafts,
                 remove_trailing_period=args.remove_trailing_period,
+                launch=args.launch,
                 bootstrap_iters=args.bootstrap_iters,
                 **kwargs,
             )

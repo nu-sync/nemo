@@ -1,7 +1,11 @@
 //! Paced streaming replay & whole-file transcription matching Nemo v1's replay contract,
 //! using zero-copy incremental 16 kHz FIR decimation and UDS `STOP_TAIL` finalization.
 
-use crate::{engine::Engine, format::format_transcript};
+use crate::{
+    conditions::{AtStop, Conditions, Watch},
+    engine::Engine,
+    format::format_transcript,
+};
 use anyhow::Result;
 use clap::{Args, ValueEnum};
 use nemo_audio::{SILENCE_FLOOR, resample::StreamingResampler, wav::read_mono_pcm16};
@@ -72,6 +76,9 @@ pub struct ReplayReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_draft: Option<String>,
     pub metrics: FinalMetrics,
+    /// Paced replay only. Missing where macOS does not answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conditions: Option<Conditions>,
 }
 
 pub fn transcribe_replay(
@@ -100,6 +107,7 @@ pub fn transcribe_replay(
     let stream_stride_16k = 800usize; // 50 ms @ 16 kHz
     let mut sent_offset: usize = 0;
     let mut end: usize = 0;
+    let watch = engine.pid().and_then(Watch::start);
     let started = Instant::now();
 
     for (tick, chunk) in pcm.chunks(tick_frames).enumerate() {
@@ -131,6 +139,7 @@ pub fn transcribe_replay(
         }
     }
 
+    let at_stop = watch.and_then(Watch::stop);
     // ---- STOP CLOCK STARTS HERE ----
     let stopped = Instant::now();
     let prev_len = full_16k.len();
@@ -156,6 +165,7 @@ pub fn transcribe_replay(
             tail_samples_sent,
             last_draft: None,
             metrics: FinalMetrics::default(),
+            conditions: None,
         });
     }
 
@@ -171,6 +181,7 @@ pub fn transcribe_replay(
     let ipc_and_engine_ms = ipc_start.elapsed().as_secs_f64() * 1000.0;
     let formatted = format_transcript(&reply.text, remove_trailing_period).to_owned();
     let stop_to_text_ms = stopped.elapsed().as_secs_f64() * 1000.0;
+    let conditions = at_stop.and_then(AtStop::finish);
 
     Ok(ReplayReport {
         file: path.display().to_string(),
@@ -189,6 +200,7 @@ pub fn transcribe_replay(
         tail_samples_sent,
         last_draft: reply.last_draft,
         metrics: reply.metrics,
+        conditions,
     })
 }
 
@@ -232,6 +244,7 @@ pub fn transcribe_whole_file(
         tail_samples_sent: full_16k.len(),
         last_draft: reply.last_draft,
         metrics: reply.metrics,
+        conditions: None,
     })
 }
 

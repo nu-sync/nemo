@@ -207,7 +207,7 @@ class TestBenchmarkReplay(unittest.TestCase):
             self.assertEqual(br.with_ending_offset(pcm, offset), pcm[:4] + bytes(96 * offset))
 
     def test_unpaced_conflicts_are_rejected_before_any_replay(self):
-        for option in (["--suite", "librispeech-paced"], ["--capture-frames", "512"],
+        for option in (["--suite", "librispeech-paced"], ["--suite", "real-use"], ["--capture-frames", "512"],
                        ["--callback-jitter-ms", "2"], ["--drafts"]):
             proc = subprocess.run(
                 [sys.executable, "-B", str(BENCHMARK_SCRIPT), "--unpaced", *option, "--output", "unused.json"],
@@ -306,6 +306,8 @@ class TestBenchmarkReplay(unittest.TestCase):
                     "48365bd",
                     "--retained",
                     str(secret_dir),
+                    "--launch",
+                    "shell",
                     "--order",
                     "rotated",
                     "--bootstrap-iters",
@@ -376,6 +378,8 @@ class TestBenchmarkReplay(unittest.TestCase):
                     "48365bd",
                     "--suite",
                     "quick",
+                    "--launch",
+                    "shell",
                     "--capture-frames",
                     "512",
                     "--callback-jitter-ms",
@@ -424,6 +428,8 @@ class TestBenchmarkReplay(unittest.TestCase):
                     "48365bd",
                     "--suite",
                     "quick",
+                    "--launch",
+                    "shell",
                     "--output",
                     str(solo_json),
                 ],

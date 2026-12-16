@@ -8,6 +8,10 @@ import tempfile
 import time
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from frontier_budget import signal_group  # noqa: E402
+
 RUNNER = [sys.executable, str(Path(__file__).resolve().parents[1] / "frontier_budget.py")]
 
 
@@ -22,6 +26,15 @@ class FrontierBudgetTests(unittest.TestCase):
                                        "--", "/usr/bin/true"], capture_output=True)
         self.assertEqual(run.returncode, 0)
         self.assertEqual(json.loads(run.stderr)["outcome"], "completed")
+
+    def test_signalling_a_group_that_already_exited_is_no_error(self):
+        # Until someone collects its status, macOS answers "not permitted", not "no such process".
+        process = subprocess.Popen(["/usr/bin/true"], start_new_session=True, stdout=subprocess.PIPE)
+        process.stdout.read()
+        time.sleep(0.1)
+        signal_group(process.pid, signal.SIGKILL)
+        process.communicate()
+        signal_group(process.pid, signal.SIGKILL)
 
     def test_command_failure_preserves_status(self):
         run = subprocess.run(RUNNER + ["screen", "--", sys.executable, "-c", "raise SystemExit(7)"],

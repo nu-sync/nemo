@@ -353,6 +353,11 @@ impl Engine {
         let _ = fs::remove_file(&self.sock_path);
     }
 
+    /// The launcher replaces itself with the engine, so this is the engine's own process.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
     pub fn socket_path(&self) -> &Path {
         &self.sock_path
     }
