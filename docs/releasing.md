@@ -10,7 +10,7 @@ Before changing visibility:
 - Review the full Git history as well as the current tree for credentials, private URLs, signing material, recordings, transcripts, and personal data. Rotate any exposed credential before publication; deleting the current file does not remove it from history.
 - Keep `target/`, `dist/`, `vendor/`, `artifacts/`, model weights, and local configuration out of the source release. Inspect the actual source archive and Cargo package file lists.
 - Confirm that the README's public repository URL, supported macOS version, Apple Silicon restriction, storage requirement, installation commands, and license links match the release.
-- Retain the controller's MIT license, Handy sound attribution, the model license and pinned manifest, and native runtime notices.
+- Retain the controller's MIT license, Handy sound attribution, the model license and pinned manifest, and the voice cleanup notices.
 - Plan the visibility change and private-reporting activation together. GitHub supports [private vulnerability reporting](https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/configure-vulnerability-reporting/configure-for-a-repository) for public repositories. The endpoint is unavailable while this repository is private. Immediately after making it public, enable the setting and confirm the private reporting form before announcing the source release.
 - Decide whether to enable hosted CI. The current workflow is manual and requires `NEMO_ENABLE_HOSTED_CI=true`; making the repository public does not change that setting.
 
@@ -33,13 +33,13 @@ Record the commit used for the release. Pin a tag or revision when validating a 
 
 ## Prepare a downloadable app
 
-Use `cargo xtask package` to build a candidate. Keep the candidate separate from the working installed app until it passes review. With a published signed artifact, the first install can use the normal Finder flow, and subsequent reinstalls or upgrades can use **Setup & Repair → Install from File**.
+Use `cargo xtask package` to build a candidate. Keep the candidate separate from the working installed app until it passes review. With a published signed artifact, the first install and later upgrades can use the normal Finder flow.
 
 | Component | License and release input |
 | --- | --- |
 | Nemo controller and Rust tooling | MIT; retain `LICENSE` |
-| Nemotron model | OpenMDW-1.1; retain `models/LICENSE` and the pinned download manifest |
-| NeMo-Speech.cpp runtime | Apache-2.0 plus its bundled third-party notices; retain the upstream notices in the app |
+| Cohere Transcribe 2 weights and adapted model code | Apache-2.0; retain `models/Cohere-Transcribe-2-Apache-2.0.txt` and the pinned `models/manifest.json` |
+| Python engine packages | Review the licenses of the packages pinned in `engine/nemo-engine.py.lock` |
 | Handy Marimba sounds | MIT; retain `assets/sounds/Handy-MIT.txt` |
 | Rust and native dependencies | Review dependency licenses and include all notices required for the shipped artifact |
 
@@ -47,12 +47,12 @@ A local Apple Development identity is useful for maintaining a developer's local
 
 Verify the actual downloadable archive:
 
-- Its SHA-256, release version, source commit, runtime revision, and model revision are recorded with the release.
+- Its SHA-256, release version, source commit, and model revision are recorded with the release.
 - Strict/deep code-signature verification succeeds after extracting it in a new location.
 - Native libraries resolve inside the app or to macOS system libraries; no developer-specific Homebrew paths remain.
 - The bundle contains its licenses, notices, model manifest, and installation receipt, but no model weights, local configuration, recordings, transcripts, or credentials.
 - A clean supported Mac can open the downloaded artifact through the normal macOS launch path. Gatekeeper, notarization, permissions, and first-run downloads are checked using that artifact.
-- Two successive signed builds preserve expected permission behavior. Confirm clean first launch, denied and revoked grants, re-adding a stale Accessibility entry, both backend profiles, a resumed download, and clipboard recovery after failed paste. Recording, transcription, cancellation, paste, shutdown, and model unloading are verified when real-audio testing is authorized.
+- Two successive signed builds preserve expected permission behavior. Confirm clean first launch, denied and revoked grants, re-adding a stale Accessibility entry, a resumed download, and clipboard recovery after failed paste. Recording, transcription, cancellation, paste, shutdown, and model unloading are verified when real-audio testing is authorized.
 - Busy upgrade refusal, startup confirmation, rollback, and recovery from the retained backup are exercised.
 
 A successful `open` command only means macOS accepted a launch request. Confirm that the responding daemon reports the expected startup build identity. The silent indicator preview validates the panel; it does not replace the microphone, shortcut, transcription, or paste checks.

@@ -1,9 +1,9 @@
 # Offline process lifecycle model
 
 This finite TLA+ model checks one Nemo daemon family: controller, model-download
-helper, and native inference. Transfer activity is a boolean owned by the helper,
+helper, and the speech engine. Transfer activity is a boolean owned by the helper,
 not a separate process. HTTP runs inside the helper; its sandbox denies subprocess
-execution. This is not a proof of Rust, the native runtime, macOS or the network stack.
+execution. This is not a proof of Rust, the Python engine, macOS or the network stack.
 
 ## Run
 
@@ -42,7 +42,7 @@ searches are rejected.
 | `AudioConfined` | Every running audio holder is confined. |
 | `OfflineNoDownloadAuthority` | A sealed offline session has neither helper nor active transfer. |
 | `HelperHasNoAudio` | The download helper cannot obtain user audio. |
-| `InferenceConfined` | Native inference starts inside the confinement boundary. |
+| `InferenceConfined` | The speech engine starts inside the confinement boundary. |
 | `CleanupRevokesDownloadAuthority` | Completed parent-watchdog cleanup leaves no helper or transfer. |
 | `DownloadHasLiveOwner` | Active transfer always has a live helper owner. |
 | `UsableModelHasNoDownloadAuthority` | Usable models in idle/recording coexist with no download authority. |
@@ -60,17 +60,16 @@ the helper watchdog runs. The dead helper is reaped on protocol EOF/failure.
 
 Previously, cancellation between publication and accepted success returned
 `Canceled` and retained the helper. `Downloader::download` now retires and reaps
-on successful publication **before** checking late cancellation. `Job::Download`
-removes a retired helper independently of its UI result. Incomplete/canceled
+on successful publication **before** checking late cancellation. The `DownloadModel`
+action keeps a helper for another try only if it was not retired. Incomplete/canceled
 transfers that report an ordinary error can still retry through the existing
 helper. A dead helper cannot be recreated by the already-confined controller;
 repair with `nemo model download` and reopen Nemo.
 
 The checked-in protocol regressions use a deterministic fixture peer and the real
 `Downloader` to check late cancellation, abrupt death, retry and malformed replies.
-The real transfer/resume tests use a loopback fixture and pinned-host HEAD checks
-exercise the actual HTTPS implementation inside the helper sandbox. No full model
-body transfer is implied by these tests.
+The real transfer/resume tests use a loopback fixture. No test contacts the model
+hosts, and no full model body transfer is implied by these tests.
 
 ## Source correspondence and assumptions
 
@@ -79,24 +78,24 @@ gate is **not** Rust-to-TLA translation or a refinement proof.
 
 | Model action/state | Rust boundary |
 | --- | --- |
-| `ChooseStartup`, `LockSuccess/Failure` | `run`: cached/custom models skip the helper; an unprovisioned selected managed profile can reserve one helper before confinement; the user starts the transfer from Setup & Repair. Confinement precedes UI/audio. |
+| `ChooseStartup`, `LockSuccess/Failure` | `run_daemon`: usable weights skip the helper; missing or corrupt weights reserve one helper before confinement; the user starts the transfer from Setup & Repair. Confinement precedes UI/audio. |
 | `HelperReady` | `worker`: parent/group/handler/watchdog, restrictive policy, then ready reply. |
-| `StartTransfer`, `TransferCompletes` | In-process `model::transfer`; sequential HEAD/body requests and all profile assets coalesce into one owned activity. No subprocess registration step remains. |
+| `StartTransfer`, `TransferCompletes` | In-process `ModelStore::download`; sequential HEAD/body requests and all model files coalesce into one owned activity. No subprocess registration step remains. |
 | `Cancel`, `CancelCompletes` | SIGINT sets the helper's cancellation flag; transfer/hash checks stop the attempt before its error reply. |
-| `VerifySuccess/Failure` | Hash-checked publication; cached readiness checks pinned sizes and also checks executable Fast model sources. |
+| `VerifySuccess/Failure` | Hash-checked publication. Cached readiness checks that every pinned file is present at its exact size and honors a recorded hash mismatch. |
 | `CancelPublishedResult` | Late cancellation marks the request canceled but stays in retirement, not idle. |
 | `DropDownloadHelper`, `ReapDownloadHelper` | `Downloader::retire` kills the child then waits; these remain separate model actions. Only after wait can cancellation return to idle. |
-| `Record`, `Infer`, `InferenceExits` | Capture belongs to the controller. Native and Fast helpers launch through confined wrappers. The model tracks one inference owner. It abstracts warm reuse, preview scheduling and replacement after confirmed exit. The [reliability model](../reliability/README.md) separately checks cancellation and replacement ordering. |
+| `Record`, `Infer`, `InferenceExits` | Capture belongs to the controller. `nemo-engine` starts through the already confined `engine-launcher`. The model tracks one inference owner. It abstracts warm reuse, preview scheduling and replacement after confirmed exit. The [reliability model](../reliability/README.md) separately checks cancellation and replacement ordering. |
 | `ControllerExits`, `ParentWatchdog`, `HelperKilled` | Controller death, watchdog termination, and abrupt helper death are separate events. |
 
 The model assumes OS sandbox enforcement and successful process termination. It
-does not prove `sandbox_init`, SBPL, native C++, TLS/DNS/URL policy, or pre-sandbox
+does not prove `sandbox_init`, SBPL, MLX, TLS/DNS/URL policy, or pre-sandbox
 bootstrap. `running` means able to execute, not an unreaped PID. A successful kill
 ends execution atomically in this abstraction; wait remains separate.
 
 Kill failures, kernel signal timing, PID reuse, simultaneous app families, model
 replacement/deletion, local proxies, IPC/clipboard forwarding, secure erasure and
-source-install networking are excluded. The optional Setup & Repair probe inherits the controller's network denial and checks the locked MLX environment offline without starting an inference server. The model does not represent that probe as a separate process. There are no fairness/liveness properties;
+source-install networking are excluded. There are no fairness/liveness properties;
 `CHECK_DEADLOCK FALSE` permits idle and terminal states. Cancellation during a
 blocked HTTP read can take up to the configured 30-second read timeout. Keep the
 real [offline runtime checks](../../.agents/skills/verify-offline/SKILL.md) alongside

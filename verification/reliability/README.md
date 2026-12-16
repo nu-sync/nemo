@@ -108,17 +108,17 @@ stateDiagram-v2
     Checking --> Repair: Required access missing
     Repair --> Confirm: Reset Accessibility
     Confirm --> Checking: Cancel, failure, or already granted
-    Confirm --> AddApp: Reset succeeds
+    Confirm --> AddApp: Reset succeeds, System Settings opens
     Repair --> AddApp: Remove old row manually
-    AddApp --> Checking: Drag running app and enable it
+    AddApp --> Checking: Turn Nemo on
     Repair --> Checking: Observe grants
     Checking --> Accessible: Daemon confirms access
     Accessible --> Checking: Next upgrade or permission change
 ```
 
-Ad hoc upgrades work without a certificate. A stable signing identity can reduce repeated approvals. The [migration procedure](../../docs/development.md) preserves the two-way designated requirement check. A certificate on the build Mac can sign updates for a work Mac that has no local signing key. An ad hoc update can still require renewed approval.
+Ad hoc upgrades work without a certificate. A stable signing identity can reduce repeated approvals. The [migration procedure](../../docs/development.md#safe-upgrades) preserves the two-way designated requirement check. A certificate on the build Mac can sign updates for a work Mac that has no local signing key. An ad hoc update can still require renewed approval.
 
-The [install report](../../src/upgrade.rs) checks the running app's identity, active settings and grants. A permissions problem leaves the installed build in place. Deferred installs arrange a check on launch. The installer leaves permissions alone. In Setup & Repair, confirm **Reset Accessibility…** to clear the running bundle’s entry, then drag the app back and enable it. If reset fails, remove the old row manually.
+The [installer](../../crates/nemo-build/src/install.rs) checks the running app's identity, active settings and grants. A permissions problem leaves the installed build in place. Deferred installs arrange a check on launch. The installer clears old Accessibility entries only when the signer changed, `--allow-permission-reset` was given and the app is in a standard location. In Setup & Repair, **Reset & Open Accessibility…** clears the running bundle’s entry, registers this build again and opens System Settings. Turn Nemo on there. If reset fails, remove the old row and drag the app in.
 
 macOS refuses `tccutil` inside the dictation sandbox. Setup asks Launch Services to open the same app in a separate, short-lived repair mode. Launch Services strips arguments from sandboxed callers. An empty directory in the user’s temporary folder signals the request for this executable. The new instance consumes it once, within 30 seconds. The request can only open a confirmation dialog. That process runs outside the dictation sandbox, shows the confirmation, checks its own Accessibility trust, and can reset only its own bundle ID. It exits without loading a model or starting a daemon. The original daemon keeps its network restrictions and checks for the new grant.
 
@@ -126,38 +126,40 @@ The model allows a grant while confirmation is open. Removing the final trust ch
 
 ### Local ad hoc upgrade check
 
-On December 4, 2026, two ad hoc builds shared a disposable bundle ID and isolated data directory. The first daemon reported paste allowed. After replacement, System Settings still showed the switch on while the new daemon reported paste blocked. After microphone approval, **Reset Accessibility…** cleared the old row. Dragging the running app back and enabling it restored all three setup checks in the same daemon. Two short recordings reported successful delivery. Visible insertion in another app was unchecked.
+On December 4, 2026, two ad hoc builds shared a disposable bundle ID and isolated data directory. The first daemon reported paste allowed. After replacement, System Settings still showed the switch on while the new daemon reported paste blocked. After microphone approval, the reset button cleared the old row. Dragging the running app back and enabling it restored all three setup checks in the same daemon. Two short recordings reported successful delivery. Visible insertion in another app was unchecked.
 
 To repeat, use a separate bundle ID, app path, data directory and shortcut. Check the running daemon with `upgrade-status` at each step. Run the reset from the actual Setup button. Running `tccutil` directly misses the sandbox restriction, and launching a second copy with command-line arguments from Terminal misses Launch Services stripping those arguments.
 
 On the managed Mac, test two distinct signed builds. Grant access once, verify the shortcut, microphone and paste, upgrade again, and repeat without touching System Settings. A matching code requirement alone cannot establish permission continuity.
 
-## Fast recovery after Stop
+## Recovery after Stop
 
 ```mermaid
 stateDiagram-v2
     [*] --> Waiting: Stop
     Waiting --> Delivery: Current result
-    Waiting --> Retiring: Cancel or deadline
+    Waiting --> Retiring: Cancel, deadline or engine error
     Delivery --> Retiring: Cancel before dispatch
     Delivery --> Done: Dispatch committed
-    Retiring --> Retiring: Discard late result or veto retry
-    Retiring --> Blocked: Cannot confirm exit
-    Retiring --> Done: Cleanup confirmed and no retry
-    Retiring --> Retry: Cleanup confirmed and eligible timeout
-    Retry --> Delivery: Current result
-    Retry --> Retiring: Cancel or failure
+    Retiring --> Retiring: Discard late result
+    Retiring --> Done: Engine exit confirmed
 ```
 
-A single inference owner serializes previews and final work. Stop requests interruption cooperatively. If a preview cannot return, the [Stop budget](../../src/backend/deadline.rs) limits how long the controller waits. See [Fast recovery limits](../../docs/nemo-fast.md) and [diagnostic events](../../docs/development.md#trace-a-slow-or-canceled-dictation).
+One engine process serves previews and the final transcript. The [engine worker](../../crates/nemo-daemon/src/engine_worker.rs) bounds each wait.
 
-For an explicit transcription cancellation the UI invalidates the result immediately. It waits asynchronously for both the matching worker completion and retirement acknowledgment, in either order. A timeout is handled inside the worker, which confirms retirement before trying the original audio once on an available alternate. Cancellation can veto recovery. A successful alternate stays active until restart. Cleanup can outlast the request deadline. Nemo holds the slot while waiting and blocks reuse on an unconfirmed exit.
+| Wait | Limit |
+| --- | --- |
+| Engine start and model load | 120 s |
+| Final transcript after Stop | 60 s |
+| Engine acknowledges a cancel during recording | 500 ms |
 
-Recording discard can leave useful preload running. Delivery has separate clipboard and paste commitments. A cancellation cannot retract an already dispatched keystroke. The statechart abstracts these details.
+A timeout or engine error kills the engine, waits for it to exit and reports a failed dictation. There is no second engine and no automatic retry. The next recording starts a new engine. Canceling during transcription also stops the engine, and the canceled result cannot paste. Canceling during recording keeps the loaded engine if it acknowledges in time. Cancellation cannot retract an already dispatched keystroke.
+
+[Fast.tla](Fast.tla) models this ordering. Its name and its optional retry come from an engine removed on December 7, 2026. Today's daemon is the `available = FALSE` case, which the model also covers. See [diagnostic events](../../docs/development.md#trace-a-slow-or-canceled-dictation).
 
 ## Model checks
 
-Everystate 0.4.2 explored 13 states and 31 transitions for [Upgrade](Upgrade.tla), and 60 states and 113 transitions for [Fast](Fast.tla). All configured invariants and deadlock checks passed. Each model covers one attempt, with at most one retry. A blocked outcome is terminal for that attempt. The models check ordering under their assumptions. They cannot establish bounded OS cleanup, actual grants, wall-clock responsiveness or correspondence with every implementation path.
+TLC explores 16 states and 41 transitions for [Upgrade](Upgrade.tla), and 60 states and 113 transitions for [Fast](Fast.tla). All configured invariants and deadlock checks passed on December 15, 2026. Each model covers one attempt, with at most one retry. A blocked outcome is terminal for that attempt. The models check ordering under their assumptions. They cannot establish bounded OS cleanup, actual grants, wall-clock responsiveness or correspondence with every implementation path.
 
 From the repository root, with the statechart skill installed, run
 
@@ -169,43 +171,16 @@ for m in Upgrade Fast; do
 done
 ```
 
-As negative controls, copy each cfg, change FALSE to TRUE and pass that file with --config and a fresh output directory. Launch alone permits a false grant in one step. Reuse on worker completion alone permits overlapping helpers in three steps.
+As negative controls, copy each cfg, change FALSE to TRUE and pass that file with --config and a fresh output directory. Launch alone permits a false grant in one step. Reuse on worker completion alone breaks `NoPrematureIdle` in three steps, or `NoOverlap` when a retry is available.
 
-## Exercise the live queue without a microphone
-
-```sh
-cargo xtask check
-uv run --no-project python -m unittest verification/reliability/test_stalled_preview.py
-```
-
-The small test gates a fake runtime under the real session queue. For the hardware check below, prepare both Fast and MLX Audio and their locked dependencies first. Each invocation requires a new output path. It uses isolated data and app paths, links existing weights and injects a blocked preview only in a disposable runtime copy. It streams the public five-second recording through Rust and the local HTTP helper at recording pace.
+## Exercise the real worker without a microphone or model
 
 ```sh
-cargo build --release --locked
-out=$(mktemp -d)
-models="$HOME/Library/Application Support/Nemo/models"
-for mode in cancel timeout; do
-  set --
-  if [ "$mode" = cancel ]; then set -- --cancel; fi
-  uv run --no-project scripts/frontier_budget.py checkpoint --reason regression --seconds 220 -- \
-    uv run --no-project python verification/reliability/stalled_helper.py \
-    target/release/nemo "$models" "$out/$mode" "$@"
-done
+cargo test --locked -p nemo-daemon --test mock_uds_e2e
 ```
 
-Cancel uses the CLI interrupt after the helper records a queued final. The check requires confirmed exit, no replacement, no transcript and a canceled outcome. Timeout requires the failed queue trace to survive the next load, confirmed exit before replacement, and exactly one successful MLX Audio recovery. Inspect the resulting public-fixture transcript. Neither journey measures menu interaction, microphone capture or paste dispatch.
+These tests run the real coordinator and engine worker against a scripted engine. They cover canceling during a slow Stop, canceling during a cold load, an engine that disappears mid-recording, idle unload and shutdown. They cannot show a genuine GPU hang, microphone capture or visible paste.
 
-## Local verification on December 4, 2026
+## Signing check, December 4, 2026
 
-The release build was compared with revision `867352c`. Both used the same provisioned Nemotron weights and the same paced public audio. The one-second warm-up and four scored requests matched exactly in raw and formatted text. All four scored requests streamed, with no fallback in either ordinary run.
-
-| Stop to formatted text, 5 and 10 seconds repeated twice per build | p50 | p95 | p99 |
-| --- | ---: | ---: | ---: |
-| Original, n = 4 | 18.78 ms | 43.73 ms | 43.73 ms |
-| Combined, n = 4 | 18.85 ms | 20.49 ms | 20.49 ms |
-
-These are nearest-rank replay measurements. Both tail figures are just the maximum. The runs were sequential, other work was active, and this small check cannot establish a speedup or live paste latency.
-
-With a blocked preview, the five-second recording timed out after eight seconds. The old helper exited before the alternate started. MLX Audio returned exactly the original raw and formatted text 12.65 seconds after Stop, including loading. In the separate interrupt run, receipt to confirmed exit took 80.5 ms. No retry or text followed. These are single observations. The injected wait exercises the live queue without requiring a genuine GPU hang.
-
-For signing, two disposable app bundles contained the original and changed Nemo executables under the same test bundle identifier. With the same Apple Development certificate each passed the other's designated requirement. With ad hoc signatures both directions failed. Neither test bundle was installed. Permission continuity on the managed laptop and actual UI cancellation and paste still need device verification.
+Two disposable app bundles used the same test bundle identifier with different executables. With the same Apple Development certificate each passed the other's designated requirement. With ad hoc signatures both directions failed. Neither bundle was installed. Permission continuity on a managed laptop still needs a check on that device.

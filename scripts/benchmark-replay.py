@@ -419,7 +419,7 @@ def select_librispeech_150_rows(
     *,
     per_split: int = 75,
 ) -> list[dict]:
-    """Exact docs/expert-precision.md 150-clip English LibriSpeech selection.
+    """Exact 150-clip English LibriSpeech selection from benchmarks/speech/README.md.
 
     For each split in ('dev-clean', 'dev-other'):
       - Exclude utterances used in docs/nemo-fast-long-cases.json.
@@ -495,7 +495,7 @@ def make_librispeech_150_suite(
         if not parquet_path.is_file():
             raise FileNotFoundError(
                 f"Missing {parquet_path}. Download pinned rev 71cacbfb7e2354c4226d01e70d77d5fca3d04ba1 "
-                f"(see docs/nemo-fast.md:425-431)."
+                f"(see benchmarks/speech/README.md)."
             )
         pf = pq.ParquetFile(parquet_path)
         recs: list[dict] = []
@@ -514,7 +514,7 @@ def make_librispeech_150_suite(
     if total_words != LIBRISPEECH_150_EXPECTED_WORDS:
         raise ValueError(
             f"LibriSpeech-150 reference word count mismatch: got {total_words}, "
-            f"expected {LIBRISPEECH_150_EXPECTED_WORDS} (docs/expert-precision.md)"
+            f"expected {LIBRISPEECH_150_EXPECTED_WORDS} (benchmarks/speech/README.md)"
         )
     if paced_panel:
         selected = select_paced_librispeech_rows(selected)
@@ -583,7 +583,7 @@ def make_librispeech_long_suite(
         if not parquet_path.is_file():
             raise FileNotFoundError(
                 f"Missing {parquet_path}. Download pinned rev 71cacbfb7e2354c4226d01e70d77d5fca3d04ba1 "
-                f"(see docs/nemo-fast.md:425-431)."
+                f"(see benchmarks/speech/README.md)."
             )
         wanted = {uid for row in rows if row["split"] == split for uid in row["ids"]}
         pf = pq.ParquetFile(parquet_path)

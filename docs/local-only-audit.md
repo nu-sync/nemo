@@ -1,66 +1,47 @@
 # Local-only operation and audit
 
-Nemo performs inference on this Mac. Normal controller and native inference
-processes deny external networking at the OS boundary. Loopback TCP and local
-Unix sockets remain available. Sandbox setup errors stop the operation; there is
-no opt-out or cloud fallback.
+Nemo performs inference on this Mac. macOS denies the app and its speech engine
+external networking. Loopback TCP and local Unix sockets remain available. If a
+sandbox cannot be applied, the operation stops. There is no cloud fallback.
+Release builds have no opt-out. Debug builds accept `--no-sandbox`.
 
 ## Network authority
 
-`src/network.rs` applies the embedded `scripts/local-only.sb` policy before normal
-CLI work or daemon UI/recording starts. Inference additionally starts through
-`sandbox-exec` with that policy and an empty inherited environment. The HTTP client
-disables proxies and redirects and addresses only `127.0.0.1`. A random bearer key
-authenticates transcription requests to the local engine.
+| Process | Profile | Network | Microphone |
+| --- | --- | --- | --- |
+| App and CLI | [`local-only.sb`](../sandbox/local-only.sb) | Local only | Only while recording |
+| Speech engine | [`engine-local-only.sb`](../sandbox/engine-local-only.sb) | Local only | Denied |
+| Model download helper | Built in [`sandbox.rs`](../crates/nemo-daemon/src/sandbox.rs) | TCP port 443 | Denied |
 
-The MLX-Audio engine starts through the same `sandbox-exec` policy. It is a script, so
-instead of an empty environment it gets a fixed `PATH`, `HOME`, and `UV_CACHE_DIR` when
-set, and nothing else from the parent. Its helper checks the bearer key as of
-November 9, 2026; before that it answered any loopback caller. If its prepared Python
-environment is missing, the runner's `uv run` fallback cannot reach a package index
-from inside the sandbox, so the load fails and Nemo falls back to the bundled runtime.
+The app starts an `engine-launcher` that confines itself before the app does, so
+every engine it starts inherits the stricter profile. The app and engine talk
+over a Unix socket in a private temporary directory with mode 0700. The engine
+opens no port. Its environment is cleared, then given `PATH`, `HOME`,
+`UV_CACHE_DIR` and `NEMO_PYTHON` when set, plus fixed offline and MLX settings.
 
-A daemon with cached models creates no network-capable download helper. When
-managed weights are missing, it starts a dedicated helper before restricting the
-controller. The same scoped grant is used by `nemo backend setup mlx-audio` only
-when that profile is not already usable: the helper is started before the command
-applies `local_only()`, then receives the pinned profile name (never a URL or
-arbitrary destination) and downloads into that profile's managed revision directory.
-The command verifies every pinned digest after acquisition. The helper is retired
-and reaped on successful acquisition; failures and cancellation also retire it.
-A subsequent setup with usable weights starts no helper and performs local hash
-verification only. The private pipe accepts only the `download` operation, with no
-URL, file contents, audio or transcript parameter. The helper cannot read ordinary
-user files, cannot use the microphone, can write only its model workspace, and may
-connect only over TCP port 443. It exits after successful acquisition or when its
-controller dies.
-The helper performs HTTP transfers in-process and its sandbox denies subprocess
-execution, so killing it also ends its download activity.
+With a usable model, the app starts no network-capable helper. With a missing or
+damaged model, it starts one helper before confining itself. The user starts the
+transfer with **Prepare Model** or `nemo model download`. The private pipe to the
+helper carries no URL, file contents, audio or transcript. The helper cannot read
+ordinary user files, can write only the model folder, and cannot start other
+programs. Killing it ends the download. It exits after success or when Nemo quits.
 
-The helper constructs model URLs from the embedded pinned manifest. It checks
-every HEAD redirect against an explicit HTTPS host list before requesting it;
-the body request does not follow redirects. The HTTP client disables proxies and automatic redirects; its requests contain
-no user credentials. Size and SHA-256 must match before publication.
-The OS port restriction and the application host restriction are distinct controls:
-the sandbox does not itself authenticate DNS names. TLS authenticates the approved
-host. Observed downloads redirect from Hugging Face to `us.aws.cdn.hf.co`.
+The helper builds URLs from the pinned manifest. It checks every redirect
+against an HTTPS host list in [`model_store.rs`](../crates/nemo-daemon/src/model_store.rs)
+before following it. The body request does not follow redirects. Proxies are
+off and requests carry no credentials. Size and SHA-256 must match before a file
+becomes usable. The sandbox limits the port and the application limits the host.
+The sandbox does not authenticate DNS names. TLS does that.
 
-The menu verifies already-cached weights locally. If files disappear or are
-damaged after startup, use `nemo model download` to repair them, then reopen Nemo;
-the restricted controller cannot grant itself a new external-network capability.
+If model files disappear after startup, the confined app cannot grant itself
+network access. Run `nemo model download`, or reopen Nemo and choose **Prepare Model**.
 
-The [lifecycle model](../verification/offline/README.md) checks both previously
-failing cleanup properties: transfer activity cannot outlive its helper, and
-publication followed by cancellation must retire the helper before returning to
-idle/recording. Verified success and broken helper protocols terminate and reap
-the helper; ordinary incomplete/canceled transfers retain it for retry. Once the
-helper has died, repair missing models with the explicit CLI and reopen Nemo.
-The full diagnostic is expected to pass under its documented OS assumptions.
+The [lifecycle model](../verification/offline/README.md) checks that a transfer
+cannot outlive its helper, and that a finished helper is retired before
+recording resumes, under its documented OS assumptions.
 
-Building and installing from source is a separate network-capable workflow:
-Cargo, Homebrew, GitHub/submodules and signing timestamps may contact their servers.
-An unbundled bare `nemo` can bootstrap installation. These development/install
-operations are not covered by the model-only runtime allowance.
+Building from source is separate. Cargo, Homebrew, GitHub and signing timestamps
+may contact their servers.
 
 The optional [voice cleanup preparation](development.md#voice-cleanup) fetches
 a pinned model, libraries and licenses at build time. The running app loads
@@ -105,55 +86,31 @@ Automatic paste checks the frontmost process and available window and field
 identities. It never presses Return. Telemetry excludes file URLs, audio,
 text, target identity and clipboard contents.
 
-Daemon and inference logs have mode 0600. Timing events omit audio/transcript; a failed
-step records the same error text the menu shows, which can name a microphone or a
-model path. Failure text has no transcript, and
-HTTP failure bodies are not included in errors. Clearing the native environment
-also removes inherited debug tracing and optional backend/model settings.
+The app writes `daemon.log`. `nemo transcribe` writes `inference.log`. Both have
+mode 0600. Timing events omit audio and transcripts. A failed step records the
+same error text the app shows, which can name a microphone or a model path.
 This is not a secure-erasure guarantee for RAM, swap, OS diagnostics or clipboard.
 
 ## Licenses and dependencies
 
-Nemo is MIT; NeMo-Speech.cpp is Apache-2.0 with its upstream third-party notices;
-the model is OpenMDW-1.1; Handy-derived sounds are MIT. These licenses permit
-free-of-charge use subject to their terms and retained notices. There is no Nemo
-account, subscription or inference API requirement.
+Nemo is MIT. The Cohere Transcribe 2 weights and the code adapted from Hugging
+Face Transformers and mlx-audio are Apache-2.0. The Handy-derived sounds are MIT.
+The optional voice cleanup files carry their own notices. The app bundles these
+under `Contents/Resources/licenses`. There is no Nemo account, subscription or
+inference API requirement.
 
 The macOS Rust graph is checked against a permissive-license policy and approved
-registry sources using `deny.toml`. This check does not generate or collect license
-texts. Distribution notice completeness is outside this lifecycle experiment.
+registry sources using `deny.toml`. This check does not generate or collect
+license texts.
 
 ## Verification and limits
 
-Use [.agents/skills/verify-offline](../.agents/skills/verify-offline/SKILL.md) for exact
-journeys and evidence requirements. Real CLI inference under external-network
-denial, local-loopback success, denied IPv4/IPv6 connections, and denied descendant
-curl were exercised on macOS 26.5.2 / Apple Silicon. The production model hosts were
-checked using HEAD requests inside the constrained helper. Full model transfer was
-not repeated; transfer/resume/integrity regressions use a loopback fixture.
+[`verify-offline`](../.agents/skills/verify-offline/SKILL.md) runs real file
+transcription under external-network denial and checks that IPv4, IPv6 and child
+processes are refused while loopback works. With `--daemon` it also asks the kernel
+what the running app, launcher and engine are denied. Transfer, resume and digest tests use
+a local server. They do not contact the model hosts.
 
-The source audit reviewed the tracked textual repository and traced the native
-local-model serving, authentication, input decoding, network and logging paths.
-No substantiated attacker-to-impact vulnerability was established. Runtime network
-authority was a hardening gap addressed by this change.
-This is not an exhaustive audit of llama.cpp, ggml, audio parsers, macOS/GPU drivers,
-or every dependency's implementation. Authentication-key confidentiality across
-different local accounts remains untested; the current native CLI receives it in
-argv. Same-account malicious code and a compromised OS are outside this boundary.
-
-On November 9, 2026 the MLX-Audio path was checked on macOS 26.5.2: under the embedded
-policy its interpreter was denied IPv4, IPv6 and HTTPS connections while loopback
-worked, and during real transcriptions launched by the app each engine held only its
-`127.0.0.1` listening socket and the app's loopback connection. The setup-time download
-helper was not re-exercised. Evidence is in
-`artifacts/performance/engine-ab-20261109/final-check.log`.
-
-Evidence is kept under ignored `artifacts/local-only-audit/`, including failed
-attempts. The first externally sandboxed daemon attempt exposed macOS's rejection
-of a different nested helper policy; cached startup was changed to require no
-helper. The final report must distinguish subsequent passing runs from that failure.
-
-Boundary Discipline drove the separation of download authority from audio handling.
-Foundational Thinking drove the fixed pipe protocol and process ownership.
-Build the Lever drove the repeatable verifier. Prove It Works
-requires real model output and actual denied connections before claiming success.
+This is not an exhaustive audit of MLX, audio parsers, macOS, GPU drivers or every
+dependency. Malicious code in the same account and a compromised OS are outside
+this boundary.

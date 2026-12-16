@@ -5,11 +5,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import tempfile
 import time
-import tomllib
 
 import scratch
 
@@ -25,6 +23,13 @@ def wait(check, timeout=30):
     raise TimeoutError("Timed out waiting for " + check.__name__)
 
 
+def private_settings(source, visible_paste):
+    """The user's saved settings, or Nemo's defaults, with the delivery mode this run needs."""
+    saved = source / "settings.json"
+    settings = json.loads(saved.read_text()) if saved.exists() else {}
+    return {**settings, "paste": visible_paste}
+
+
 def run(app, output, visible_paste=False):
     binary = app.resolve() / "Contents/MacOS/nemo"
     source = Path.home() / "Library/Application Support/Nemo"
@@ -33,11 +38,7 @@ def run(app, output, visible_paste=False):
                                           env=dict(os.environ, NEMO_DATA_DIR=str(source)))
         if json.loads(current)["activity"] != "idle":
             raise RuntimeError("The regular Nemo daemon is busy")
-    config = (source / "config.toml").read_text()
-    paste = "true" if visible_paste else "false"
-    config = re.sub(r"(?m)^paste\s*=\s*(true|false)\b", f"paste = {paste}", config)
-    if tomllib.loads(config).get("paste") is not visible_paste:
-        raise RuntimeError("Could not establish the requested delivery mode")
+    settings = private_settings(source, visible_paste)
     output.mkdir(parents=True, exist_ok=False)
     evidence = []
 
@@ -47,9 +48,8 @@ def run(app, output, visible_paste=False):
 
     with tempfile.TemporaryDirectory(prefix="nemo-ops-", dir="/tmp") as tmp:
         data = Path(tmp)
-        (data / "config.toml").write_text(config)
+        (data / "settings.json").write_text(json.dumps(settings))
         (data / "models").symlink_to(source / "models")
-        (data / "setup-seen").touch()
         env = dict(os.environ, NEMO_DATA_DIR=str(data), NEMO_APP_PATH=str(app.resolve()))
         guard = data / "clipboard"
         subprocess.run(["swiftc", Path(__file__).with_name("Clipboard.swift"), "-o", guard], check=True)

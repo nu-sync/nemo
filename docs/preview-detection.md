@@ -1,7 +1,12 @@
-# Why Nemo Fast is deferring Silero and lower preview thresholds
+# Why Nemo does not use Silero or lower preview thresholds
 
-**Decision, December 4, 2026.** Keep the existing quiet-preview scheduler.
-Defer both Silero VAD and the proposed threshold changes. The most promising
+**History.** Measured on December 4, 2026 with the removed Nemo Fast engine. The
+thresholds and timings belong to that engine. The findings about telling quiet
+speech from noise still apply. Today's silence rules are in the
+[scheduler](../engine/nemo_engine/cohere_scheduler.py).
+
+**Decision.** We kept the scheduler that Nemo Fast had, and deferred both Silero VAD
+and the proposed threshold changes. The most promising
 alternative matched Silero on our examples using only audio levels, but we
 designed it around the same noise clips we used to test it. None of these
 experiments adds a setting, dependency or model to Nemo.
@@ -18,19 +23,18 @@ Scheduling still matters for accuracy because Nemo can reuse a draft at Stop.
 
 ## What lower thresholds recovered
 
-The [current scheduler](../scripts/nemo_fast/live.py) measures audio in 20 ms
-windows. It uses a minimum RMS level of 16 in PCM16 units. Above that floor,
-it normally requires six times the recent background power to wake and three
-times to continue. We tried a floor of 4, then lowered those ratios to 2 and
+The scheduler at that time measured audio in 20 ms windows. It used a minimum
+RMS level of 16 in PCM16 units. Above that floor, it normally required six times
+the recent background power to wake and three times to continue. We tried a floor of 4, then lowered those ratios to 2 and
 1.5 as well. The Silero comparison kept the original rules and also woke on
 a CPU score of at least 0.05.
 
 | Preview rule | Stop p50 | p95 | p99 | Speech word errors | Noise trials returning text |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Current | 71.6 ms | 228.2 ms | 228.2 ms | 8/182 | 0/4 |
+| Scheduler at the time | 71.6 ms | 228.2 ms | 228.2 ms | 8/182 | 0/4 |
 | Lower floor | 24.4 ms | 79.7 ms | 79.7 ms | 8/182 | 2/4 |
 | Lower floor and ratios | 24.9 ms | 78.0 ms | 78.0 ms | 2/182 | 2/4 |
-| Current plus Silero | 22.7 ms | 69.7 ms | 69.7 ms | 2/182 | 0/4 |
+| Same, plus Silero | 22.7 ms | 69.7 ms | 69.7 ms | 2/182 | 0/4 |
 
 Lowering both thresholds recovered 96% of Silero's median saving on this
 selection. The lower floor restored drafts on speech attenuated by 54 dB.
@@ -47,7 +51,7 @@ had at least four times the power of the quietest, about a 6 dB change in
 
 | Preview rule | Stop p50 | p95 | p99 | Speech word errors | Noise trials returning text |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Current, repeated | 61.8 ms | 195.9 ms | 195.9 ms | 8/182 | 0/4 |
+| Scheduler at the time, repeated | 61.8 ms | 195.9 ms | 195.9 ms | 8/182 | 0/4 |
 | Lower thresholds when levels vary | 30.8 ms | 70.7 ms | 70.7 ms | 2/182 | 0/4 |
 
 This rule matched Silero's final text on all 14 replays. Both still showed

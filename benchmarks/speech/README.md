@@ -56,32 +56,51 @@ remain necessary before shipping a dictation change.
 ## Stop workload
 
 [`stop-workload.json`](stop-workload.json) lists 38 clips cut from these recordings
-at pauses, for [the Stop benchmark](../../docs/benchmarking.md#hill-climb-the-request-after-stop).
+at pauses, for paced replay with `scripts/benchmark-replay.py`, which
+`scripts/qualify-candidate.py` runs.
 Each entry names its recording, its frames, a hash of the audio Nemo would send,
 and the accepted transcript. Clip lengths are quantiles of real recording
 lengths. `uv run scripts/stop_workload.py` verifies the file, and `build` chooses
 the clips again.
 
-## Known runtime results
+## LibriSpeech panels
 
-The frozen [Nemo smoke check](nemo-check.json) records a real installed-runtime
-run and a fresh-server stress confirmation. It is **not a latency baseline**.
-The IQ4_NL decoder and runtime hashes are included; reference texts were not
-changed to match predictions.
+`scripts/benchmark-replay.py` also replays real read speech. The recordings are
+not in this repository. Download the pinned files once. The script reads
+`artifacts/librispeech` unless you pass `--librispeech-dir`.
 
-| Fixture group | Nemo WER | Result at the 5% gate |
+```sh
+data=artifacts/librispeech
+rev=71cacbfb7e2354c4226d01e70d77d5fca3d04ba1
+mkdir -p "$data"
+for split in clean other; do
+  curl -fLsS "https://huggingface.co/datasets/openslr/librispeech_asr/resolve/$rev/$split/validation/0000.parquet" \
+    -o "$data/dev-$split.parquet"
+done
+```
+
+| Panel | Selection |
+| --- | --- |
+| 150 clips, 5–15 s | Sort the eligible utterances of each split by ID. Draw 75 with `random.Random("nemo-dev-clean")` and 75 with `random.Random("nemo-dev-other")`. Skip utterances used in the long panel. 3,539 reference words. |
+| 20 clips, 22–36 s | The joined utterances in [`nemo-fast-long-cases.json`](../../docs/nemo-fast-long-cases.json), with a hash for each |
+
+[LibriSpeech](https://www.openslr.org/12) is by Panayotov, Chen, Povey and
+Khudanpur, under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+## Historical result: removed native runtime, October 31, 2026
+
+[`nemo-check.json`](nemo-check.json) records NeMo-Speech.cpp with an IQ4_NL decoder. Nemo no
+longer ships it. The result says nothing about Cohere Transcribe 2.
+
+| Fixture group | Word errors | Result at the 5% gate |
 | --- | ---: | --- |
 | 1–60 seconds | 0–1.32% | Pass |
 | 90–100 seconds | 0–2.16% | Pass |
 | 200 seconds | 124.05% | Fail: largely unrelated output |
 | 300 seconds | 98.26% | Fail: largely unrelated output |
 
-The long-case failures repeat with a fresh server, including the 200-second clip
-as the first request. Independent Whisper WER on those same files is 0.20% and
-0.40%, respectively. These are retained as meaningful stress failures, not
-removed or counted as fast successes. Their runtime/model root cause has not
-been established. `--suite all` and `--suite stress` therefore currently exit
-nonzero on this recorded runtime/model; the default typical suite is separate.
+Both failures repeated with a fresh server. Whisper made 0.20% and 0.40% errors
+on the same files, so the recordings were not the cause.
 
 ## Provenance and licenses
 
@@ -105,4 +124,4 @@ Use ordinary Git for these modest FLAC assets; no LFS service or remote fixture
 download is required to benchmark after cloning. Do not regenerate existing
 files between A/B runs. To change content, create a new corpus version and
 rebaseline. See [benchmarking instructions](../../docs/benchmarking.md) for
-regeneration, candidate runtime/model comparisons, telemetry, and acceptance gates.
+regeneration, telemetry and acceptance gates.

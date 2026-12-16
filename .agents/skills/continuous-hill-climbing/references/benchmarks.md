@@ -8,7 +8,8 @@ numbers.
 ## Standard benchmark table
 
 Name the control SHA, candidate SHA, judge verdict, measured interval,
-workload, and hardware (e.g. Apple M5 Max, AC power, single-GPU serialized).
+workload, hardware and the power source you actually used (e.g. Apple M5 Max,
+AC power, single-GPU serialized).
 Always use **`Delta = Candidate - Control`**.
 
 | Workload and sample size | Metric | Before (control) | After (candidate) | Delta (95% CI) |
@@ -16,7 +17,8 @@ Always use **`Delta = Candidate - Control`**.
 | Paired ABBA `stop-workload` normal pauses (`n=24`, 5–15 s) | Stop to formatted text p50 / p95 / p99 | … / … / … ms | … / … / … ms | … / … / … ms `[…, …]` |
 | Paired ABBA `stop-workload` abrupt 50 ms (`n=24`, 5–15 s) | Stop to formatted text p50 / p95 / p99 | … / … / … ms | … / … / … ms | … / … / … ms `[…, …]` |
 | Same (`stop-workload`) | Exact raw / formatted match | 24/24 | 24/24 | 0 diffs |
-| LibriSpeech-150 paced 48->16 kHz (`n=150`, 3,539 words) | Overall WER (errors) | …% (…) | …% (…) | … pp (…) |
+| Paced human speech, 0–50 ms endings (`n=8` per capture size) | Stop to formatted text p50 / p95 / p99 | … / … / … ms | … / … / … ms | … / … / … ms |
+| LibriSpeech-150 unpaced (`n=150`, 3,539 words) | Overall WER (errors) | …% (…) | …% (…) | … pp (…) |
 | Same (LibriSpeech-150) | Exact raw / formatted match | 150/150 | 150/150 | 0 diffs |
 | Resource cost (full qualification) | Peak `phys_footprint` / SoC GPU+DRAM | … GiB / … J | … GiB / … J | … MiB / … J (…%) |
 
@@ -34,7 +36,7 @@ listing every trigger explicitly:
   reference text, control output, candidate output, and word-error delta.
 - **Default changes (`--declared-default-change`):** Old default, new default,
   affected setting/flag, and user-visible impact.
-- **Resource increases (`>+32 MiB` RAM or `>+3%` Joules):** Measured delta and
+- **Memory increase (`>+32 MiB`):** Measured delta and
   why the latency or reliability gain justifies the cost.
 
 ## Required PR body checks (`pr-body.sh`)

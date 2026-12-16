@@ -1,4 +1,9 @@
-# Conservative VAD experiment
+# Trimming silence with voice activity detection: rejected
+
+**History.** Measured on October 28, 2026 with an engine Nemo no longer ships
+(Nemotron on NeMo-Speech.cpp). The timings do not apply to Cohere Transcribe 2. The
+reasoning does: trimming saved 1–3% where 5% was required, and noise alone still
+produced invented words. Gather new evidence before trying it again.
 
 On October 28, 2026, a conservative edge-trimming VAD candidate was **rejected**. Production capture, inference, dependencies, configuration, and the installed app were not changed by this experiment.
 
@@ -62,36 +67,3 @@ Any candidate that passes replay screening still needs the full native-rate reco
 
 Treat suppression of background-only recordings as a separate correctness goal. A detector that returns the original audio when uncertain protects speech but can still allow hallucinations. A faster incorrect transcript is a failed result, even when it contains fewer invented words than the baseline.
 
-## Evidence and reproduction
-
-Validation passed: candidate formatting, Clippy, release build and nine unit tests; harness release build and Clippy; repository `scripts/check.sh` (44 unit tests, eight CLI tests, 21 Python tests, formatting, Clippy and shell syntax; the existing real-model unit test remained ignored). Frozen snapshot hashes were unchanged, and all experiment processes were gone after cleanup. No installation was performed.
-
-Local, intentionally ignored artifacts are under `artifacts/performance/vad-experiment/`:
-
-- `candidate/`: pinned standalone Rust candidate, CLI, nine behavioral tests, and verification output.
-- `snapshot/` and `harness/`: frozen production modules and isolated comparison harness. No application VAD dependency was added.
-- `make-fixtures.py` and `fixtures/manifest.json`: reproducible corpus with natural-speech license and provenance.
-- `run-comparison.py`, `PasteTarget.swift`, `comparison-03/results.json`, and `comparison-03/paste-events.jsonl`: paired run and insertion evidence.
-- `judge.py` and `judgment.json`: full sample-count, error, receipt/text/timestamp, accuracy, and latency checks; final verdict `reject`.
-
-`comparison-01` is excluded because foreground guards refused paste. `comparison-02` is excluded because the initial scratch app lacked a standard Edit/Paste menu. `comparison-03` reran both variants after fixing the target. A subsequent audit added strict receipt assertions to the runner and validated all existing successful samples with `judge.py`; the measured code and successful samples did not change.
-
-To reproduce locally, rebuild the candidate/harness and Swift target from those retained sources, then use a fresh output directory:
-
-```sh
-cargo test --locked --manifest-path artifacts/performance/vad-experiment/candidate/Cargo.toml
-cargo build --release --locked --manifest-path artifacts/performance/vad-experiment/harness/Cargo.toml
-xcrun swiftc artifacts/performance/vad-experiment/PasteTarget.swift -o 'artifacts/performance/vad-experiment/Nemo VAD Benchmark.app/Contents/MacOS/paste-target'
-python3 artifacts/performance/vad-experiment/run-comparison.py --paste --output artifacts/performance/vad-experiment/comparison-NEW
-python3 artifacts/performance/vad-experiment/judge.py
-```
-
-The final command audits the fixed retained `comparison-03`; change its input explicitly to audit a new run. The app bundle and frozen source snapshot are local experiment artifacts and are not supplied by a fresh clone.
-
-## Decisions shaped by principles
-
-- **Explain the Number:** registered a gate before measuring, alternated five pairs, retained ranges/failures, and rejected the candidate rather than treating a small noisy natural-speech difference as sufficient.
-- **Experience First:** required unchanged reference words and protected quiet/clipped speech with generous margins and fail-open behavior.
-- **Separate Before Serializing Shared State:** isolated the experiment and model process from concurrent indicator edits and the installed app.
-- **Build the Lever / Prove It Works:** retained rerunnable fixtures, a harness using actual production functions, target insertion receipts, and a machine-checked verdict.
-- **Test Behavior, Not Implementation:** tested exact retained ranges, preservation of internal pauses, partial tails, and fail-open outcomes.

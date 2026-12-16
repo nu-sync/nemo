@@ -39,7 +39,7 @@ the 40 misses the engine alone exceeded 50 ms. Historical builds could not
 separate Setup sessions. New sessions are tagged explicitly.
 
 ```sh
-uv run --no-project scripts/telemetry-report.py --comparison --by build \\
+uv run --no-project scripts/telemetry-report.py --comparison --by build \
   --since 2026-12-09T17:04:28 --until 2026-12-11T20:10:00
 ```
 

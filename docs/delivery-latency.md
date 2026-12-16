@@ -48,6 +48,8 @@ recognition is outside this change.
 
 ## Runtime ownership
 
+**Historical**, October 30, 2026. Some details below no longer match the app.
+
 The event loop owns Starting, Recording, and Working. Microphone attempts and stopped dictations have
 IDs that completion events match against the active state. The cancellation token
 follows the session through opening, preparation, finalization, inference, and delivery. The existing model worker still owns the inference process.
@@ -106,7 +108,7 @@ cannot establish why the callback started late.
 Run `uv run --no-project scripts/telemetry-report.py --comparison --by build`.
 `automatic_paste` shows successful frontmost-app dispatch and formatted-text
 distributions separately for 5–15 second recordings. Use `--rows` to
-inspect the timing boundaries and Fast finishing route per dictation. Older
+inspect the timing boundaries per dictation. Older
 logs lack these boundaries and structured targets. Visible insertion
 requires observation.
 
@@ -168,6 +170,8 @@ still wait for an unfinished preparation job. These events contain no audio or t
 
 ## Verification and measured scope
 
+**Historical**, October 30, 2026. The last command block no longer runs.
+
 On the M5 Max, ten alternating baseline/native pairs exercised actual NSTextView
 paste insertion with distinct Unicode fixtures. Every one of the twenty pastes
 produced exactly one receipt containing the expected text. Copy-only and pre-canceled
@@ -194,7 +198,7 @@ receipts contained exactly the expected text. Both copy/cancellation checks pass
 
 Evidence is retained locally in `artifacts/performance/latency-update/delivery-01/`
 and `artifacts/performance/latency-update/delivery-final/`.
-The reusable check builds an isolated probe against the actual `src/output.rs`,
+The reusable check builds an isolated probe against the actual delivery code,
 opens its own scratch app, alternates both paths, and restores prior plain-text
 clipboard content if the clipboard still contains its fixture:
 
@@ -240,6 +244,8 @@ python3 scripts/verify-performance.py --recording-only \
   one receipt per paste, copy-only output, and unchanged clipboard on pre-cancellation.
 
 ## Installed verification
+
+**Historical**, October 30, 2026. Use [verify-nemo](../.agents/skills/verify-nemo/SKILL.md) today.
 
 The final October 30 installed build includes the overlay Stop/Cancel controls
 from PR #5 and this latency update. The installer reused the existing signing

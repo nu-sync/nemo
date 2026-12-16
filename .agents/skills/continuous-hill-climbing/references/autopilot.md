@@ -5,10 +5,11 @@ authorized **Overnight Autopilot Mode**.
 
 ## Orthogonal idea backlog
 
-Baseline (`main` on Cohere Transcribe 2, `w8a8` encoder + `nax_i8` decoder,
-`clean_transcript = true`): `stop-workload` abrupt 50 ms endings already run
-at **26.6 / 33.4 / 36.2 ms** (p50/p95/p99), clearing `<50 ms`. Pick the
-highest-leverage untested hypothesis from live telemetry and these five tracks:
+Paced replay already clears 50 ms: `stop-workload` abrupt endings ran at
+**20.0 / 27.2 / 28.0 ms** (p50/p95/p99, `n=24`) after `10717cd`. Live dictation does
+not: 48 of 81 pastes between 5 and 15 seconds took longer. Read
+[current results](../../../../docs/instant-dictation-results.md) and `current.md`, then pick
+the highest-leverage untested hypothesis from live telemetry and these tracks:
 
 **Mandatory gate:** For any Track 1 GPU/engine hypothesis, load
 [optimize-metal-kernels](../../optimize-metal-kernels/SKILL.md) first to verify
@@ -21,14 +22,9 @@ its Speed-of-Light ceiling (`>= 1 ms` possible end-to-end gain) and check MLX IR
      `MLX_METAL_FAST_SYNCH=1` (alone and alongside `mx.async_eval` Stop
      pipelining) — zero-code runtime levers audited in
      [optimize-metal-kernels](../../optimize-metal-kernels/references/metal-profiling-and-mlx-flags.md).
-   - **Fix the silent 48-layer `head_dim=160` SDPA fallback (`cohere_v2.py:604`):**
-     Eliminate 144 extra launches + 48 `[1,8,T,T]` DRAM score buffers via
-     zero-copy `dh=192` + `force_fused=True` (in `fused_qkv_norm_rope` /
-     `nax_quant_o_proj_from_heads`) or a custom M5 NAX `dh=160` FlashAttention
-     kernel; sweep `T ∈ {37, 62, 125, 187, 375}`.
    - **Encoder NAX kernel & fusion audit (`cohere_kernels.py`, `cohere_v2.py`):**
-     Audit the 96 extra `quantize_activations_row_i8` launches on `down_proj`
-     (`T >= 64`), `nax_quant_swiglu` dual-accumulator occupancy, and `m_off`
+     Audit the separate `quantize_activations_row_i8` step that remains at 64–96
+     frames, `nax_quant_swiglu` dual-accumulator occupancy, and `m_off`
      tile overlap / low TG-per-core at `M=97..128` using `.gputrace` counters
      and read-only SLC-evicting microbenchmarks.
    - **Tile-bucketed `mx.compile` on `EncoderLayer`:** Verify via
@@ -62,6 +58,27 @@ its Speed-of-Light ceiling (`>= 1 ms` possible end-to-end gain) and check MLX IR
   M5 Max). Do not spend overnight iterations here while the 48-layer encoder
   sits `~3.6–4.6x` above its `~4.4–5.3 ms` Speed-of-Light floor.
 
+- **Kernel ideas rejected on `10717cd`** (details in `experiments.md`):
+
+  | Idea | Result |
+  | --- | --- |
+  | Fused RMS norm with INT8 output | Less than 0.3 ms possible |
+  | Split SwiGLU-to-INT8 path at 32–96 frames | 0.60–1.77 ms slower |
+  | SwiGLU with `KS=1` | 0.42 ms slower |
+  | `64x128` and `32x128` gate/up tiles | 0.36–1.36 ms slower |
+  | `mixed_a8` encoder | +0.057 pp word errors |
+  | 4-bit weights, group size 64 | +0.085 pp word errors |
+
+- **Scheduling ideas rejected on the previous engine, November 2026.** They
+  concern the GPU and the schedule more than the model, so expect the same
+  result until measured: short GPU pulses to hold the top clock, an unconditional
+  GPU wake at Stop (10% slower), two warm streams at once (about 6x slower), and
+  discarding drafts made in an early pause (p95 7.5 ms faster, p99 11.1 ms slower).
+- **Worked on the previous engine, not measured on Cohere:** continuous small GPU work
+  from the first audio to Stop. Requests took 9.4% less time and p95 fell 11.0%, for
+  about 9 W while recording. See
+  [the GPU clock](../../../../docs/performance.md#the-gpu-clock-also-drops-when-idle).
+
 ## Deterministic qualification judge (`scripts/qualify-candidate.py`)
 
 Always let `scripts/qualify-candidate.py` — never manual eye-balling — issue
@@ -81,16 +98,17 @@ Wrap both modes with [while_idle.py](../scripts/while_idle.py):
 - **Screen (< 60 s):** `uv run --no-project "$guard" screen -- uv run --no-project scripts/qualify-candidate.py ... --mode screen --skip-tests --output <screen.json>` (pass `--skip-tests` when `xtask check --require-mlx` just ran)
 - **Full (~15–20 min: ~7.5 min normal + ~7.5 min abrupt-50 ms + ~2 min LS-150):** `uv run --no-project "$guard" checkpoint --reason qualification --seconds 1800 -- uv run --no-project scripts/qualify-candidate.py ... --mode full --output <qualify.json> --markdown-out <qualify.md>`
 
-The judge enforces host guardrails (AC power, thermal state, GPU contention)
-and runs paired ABBA `stop-workload` (`n=24` normal pauses + `n=24` abrupt
-50 ms endings) plus LibriSpeech-150 (`n=150`).
+The judge checks thermal state and GPU contention. It runs paired ABBA
+`stop-workload` (`n=24` normal pauses + `n=24` abrupt 50 ms endings), two paced
+human-speech panels of 8 clips, and unpaced LibriSpeech-150 (`n=150`) for word
+errors. Battery power is allowed unless you pass `--require-ac-power`.
 
 | Verdict | Exit | Criteria | Autopilot action |
 | --- | ---: | --- | --- |
-| `PASS_EXACT` | `0` | 100% raw & formatted transcript match on `stop-workload` + LibriSpeech-150; 95% CI excludes zero on target metric; zero regression at p50/p95/p99/RAM/Joules; all tests green | Open PR with `--markdown-out` (verified via `pr-body.sh`), squash-merge, ff `main`, run `xtask install --verify-or-rollback` |
-| `PASS_NEEDS_REVIEW` | `0` | Wins without tail regression, but has `>=1` transcript diff (`<= +0.05 pp` WER), `--declared-default-change`, `>+32 MiB` RAM, or `>+3%` Joules | Open **Draft PR** listing every differing transcript, changed default, or RAM/energy table; do **not** merge or install |
-| `REJECT` | `1` | Test failure, WER regression, or tail regression | Discard worktree; append `REJECT` + reason to `experiments.md` |
-| `INCONCLUSIVE` | `2` | Battery power, thermal throttling, GPU contention, idle-guard exit `75`, or noisy CI crossing zero | Retry once if transient; otherwise defer GPU run and switch to CPU/analysis work |
+| `PASS_EXACT` | `0` | 100% raw & formatted transcript match on `stop-workload` + LibriSpeech-150; 95% CI excludes zero on target metric; zero regression at p50/p95/p99; at most +32 MiB RAM; all tests green | Open PR with `--markdown-out` (verified via `pr-body.sh`), squash-merge, ff `main`, run `xtask install --verify-or-rollback` |
+| `PASS_NEEDS_REVIEW` | `0` | Wins without tail regression, but has `>=1` transcript diff with no added word errors, `--declared-default-change`, or `>+32 MiB` RAM. Report Joules, but they do not change the verdict | Open **Draft PR** listing every differing transcript, changed default, or RAM/energy table; do **not** merge or install |
+| `REJECT` | `1` | Test failure, any added word error, tail regression, a paced p50, p95 or p99 over 50 ms, or over 38 GiB | Discard worktree; append `REJECT` + reason to `experiments.md` |
+| `INCONCLUSIVE` | `2` | Thermal throttling, GPU contention, idle-guard exit `75`, or noisy CI crossing zero | Retry once if transient; otherwise defer GPU run and switch to CPU/analysis work |
 
 ## Safe install & rollback gate (`xtask install --verify-or-rollback`)
 
@@ -135,7 +153,7 @@ loop by opening PRs for subsequent `PASS_EXACT` winners without installing them.
   before spending GPU budget on `qualify-candidate.py`.
 - **Circuit breakers:**
   - Stop auto-installing after any rollback.
-  - On battery or thermal throttling, pause GPU qualification and work on
+  - On thermal throttling, pause GPU qualification and work on
     CPU-only tasks (unit tests, telemetry analysis, instrumentation, cleanups).
   - Stop looping after **3 consecutive failed hypotheses** or when only blocked
     or low-signal work remains.

@@ -17,7 +17,7 @@
 Dimensions: 48L FastConformer encoder (`H=1280, I=3840, nH=8, Dh=160, 12.5 Hz`),
 8L GQA decoder (`H=1024, I=3072, nH=8, nKV=4, Dh=128, V=16384`).
 
-| Stage & Workload | Weights Read | Est. Act. Traffic | FLOPs | AI (OP/B) | `t_mem` (531 GB/s) | `t_comp` (60 TF / 120 TOPS) | Speed-of-Light Floor | Measured (`d16fbbc`/`iter1`) |
+| Stage & Workload | Weights Read | Est. Act. Traffic | FLOPs | AI (OP/B) | `t_mem` (531 GB/s) | `t_comp` (60 TF / 120 TOPS) | Speed-of-Light Floor | Measured at `d16fbbc`, before PR #83 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Encoder `w8a8` — 3 s (`T=37`) | 1.966 GB | 218 MB | 146 G | 66.6 | 4.11 ms | 2.42 / 1.21 ms | **4.11 ms** | ~15–19 ms |
 | Encoder `w8a8` — 5 s (`T=62`) | 1.966 GB | 366 MB | 244 G | 104.6 | 4.39 ms | 4.06 / 2.03 ms | **4.39 ms** | ~16–20 ms |
@@ -27,32 +27,23 @@ Dimensions: 48L FastConformer encoder (`H=1280, I=3840, nH=8, Dh=160, 12.5 Hz`),
 | Decoder `cross_kv_mega` (once) | 16.8 MB | ~4 MB | 4.2 G | ~200 | **0.039 ms** | 0.070 ms | **0.07 ms** | ~0.2–0.4 ms |
 | Decoder `nax_i8` (1 verify or `M=1` step) | 134.2 MB | <2 MB | 0.27–11 G | 2–80 | **0.253 ms** | 0.004–0.18 ms | **0.25 ms** | ~2.8–3.6 ms total (`score_ms`) |
 
+The measured column predates PR #83, which added the attention kernel and the fused
+SwiGLU step below. Measure again before ranking work from it.
+
 **Weight-byte sensitivity (encoder 48L):** BF16 = `3.932 GB` (`7.40 ms`), W8 = `1.966 GB` (`3.70 ms`), Mixed W4-FFN/W8-Attn+Conv = `1.258 GB` (`2.37 ms`), W4-all = `0.983 GB` (`1.85 ms`).
 
-## Audited high-leverage targets (`engine/nemo_engine/`)
+## Audited kernel targets (`engine/nemo_engine/`)
 
-1. **Silent 48-layer `head_dim=160` SDPA fallback (`cohere_v2.py:604`):**
-   - Verified via `mx.export_to_dot` and `force_fused=True`: `mlx==0.32.4` only
-     fuses `head_dim ∈ {64, 72, 80, 96, 128, 192, 256, 512}`. Encoder
-     `head_dim=160` silently expands into 4 unfused kernels (`Multiply` +
-     `Matmul` + `Softmax` + `Matmul` = **192 launches** + **48 `[1,8,T,T]` DRAM
-     score buffers** per Stop, pushing total encoder launches to ~960).
-   - **Exact candidate A (zero-copy `dh=192` + `force_fused=True`):** Emit
-     stride-192 Q/K/V with 32 trailing zeros in `fused_qkv_norm_rope`
-     (`cohere_kernels.py`), run `sdpa(..., scale=160**-0.5, force_fused=True)`,
-     and read the first 160 cols with `stride=192` in
-     `nax_quant_o_proj_from_heads` (zero extra pad/slice kernels).
-   - **Exact candidate B:** Custom M5 NAX `head_dim=160` bidirectional
-     FlashAttention kernel (avoids 20% `192`-dim padding overhead; folds scale).
-   - Always sweep `T ∈ {37, 62, 125, 187, 375}`—short `T` may prefer unfused.
+1. **Done: `head_dim=160` attention.** `mlx==0.32.4` fuses only
+   `head_dim ∈ {64, 72, 80, 96, 128, 192, 256, 512}` and silently splits 160 into 4
+   kernels per layer. PR #83 added `nax_flash_attention_dh160` in `cohere_kernels.py`.
+   `cohere_v2.py` uses it when there is no mask. Check new attention shapes with
+   `mx.export_to_dot` and `force_fused=True`.
 
-2. **96 extra `quantize_activations_row_i8` launches on `down_proj` (`cohere_v2.py:405`):**
-   - `FeedForward.forward_residual` sets `act_i8=self._q_act_i8 and (h.shape[1] >= 64)`
-     (contradicting the comment at `cohere_v2.py:363`). For every clip >5.1 s,
-     `nax_quant_swiglu` writes `[T, 3840]` BF16, then `quantize_activations_row_i8`
-     reads it back and writes `[T, 3840]` INT8 across 48 × 2 = **96 extra
-     launches**. Sweep the `M` threshold (`64` vs `128` vs `off`/W8A16) under
-     cold-SLC benches before building fused SwiGLU→INT8.
+2. **Mostly done: the extra quantize step before `down_proj`.** In
+   `FeedForward.forward_residual`, `nax_quant_swiglu_to_i8` writes INT8 directly at 97
+   frames and above. A separate `quantize_activations_row_i8` launch remains only at
+   64–96 frames. Extending the fused path to 32–96 frames was 0.60–1.77 ms slower.
 
 3. **Occupancy, dual-accumulator pressure & `m_off` tile overlap (`cohere_kernels.py`):**
    - `_get_hw_dynk_swiglu_kernel` holds `Dgate` + `Dup` (`64×32` `int32_t` each)
@@ -64,8 +55,7 @@ Dimensions: 48L FastConformer encoder (`H=1280, I=3840, nH=8, Dh=160, 12.5 Hz`),
      to `M=128` under cold-SLC eviction.
 
 4. **Decoder `M=1` SRAM & conversion bandwidth (`cohere_decoder.py`, lower priority):**
-   - `threadgroup bfloat4 x_tg[768]` allocates 6 KB SRAM on all `M=1` GEMV
-     kernels even though 5/6 projections have `K=1024` (`K4=256`, 2 KB).
+   - The kernels that fix `threadgroup bfloat4 x_tg[768]` allocate 6 KB SRAM even though 5/6 projections have `K=1024` (`K4=256`, 2 KB).
    - Verify achieved DRAM GB/s of the `char4`/`bfloat4` → `float4` FMA loop via
      `.gputrace` (analog of Nabil's FP8 conversion-throttled bandwidth case).
 

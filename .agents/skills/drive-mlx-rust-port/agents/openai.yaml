@@ -1,4 +1,0 @@
-interface:
-  display_name: "Drive Nemo's Rust/Metal profile"
-  short_description: "Profile and qualify exact Rust/Metal inference improvements"
-  default_prompt: "Use $drive-mlx-rust-port to compare native target scoring with pinned MLX and test the change through the dictation controller."
