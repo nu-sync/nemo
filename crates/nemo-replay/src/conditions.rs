@@ -72,7 +72,8 @@ impl ProcessCounters {
 pub struct EngineUse {
     pub cpu_ms: f64,
     pub kernel_ms: f64,
-    /// Average clock while the engine ran. None when it did no work.
+    /// Average clock while the engine ran. None when it did no work, and on a virtual Mac,
+    /// which does not count cycles.
     pub ghz: Option<f64>,
     /// Share of its processor time on the fastest cores (Super on M5, Performance before).
     pub fastest_core_share: Option<f64>,
@@ -84,7 +85,7 @@ impl From<ProcessCounters> for EngineUse {
         Self {
             cpu_ms: used.cpu_ms,
             kernel_ms: used.kernel_ms,
-            ghz: ratio(used.cycles / 1e6),
+            ghz: ratio(used.cycles / 1e6).filter(|ghz| *ghz > 0.0),
             fastest_core_share: ratio(used.fastest_core_ms),
         }
     }
@@ -162,18 +163,23 @@ fn core_ticks() -> Vec<[u32; 4]> {
 }
 
 fn fastest_core_count() -> usize {
+    sysctl(c"hw.perflevel0.logicalcpu").max(0) as usize
+}
+
+/// A whole-number system setting, or 0 when this Mac does not have it.
+fn sysctl(name: &std::ffi::CStr) -> libc::c_int {
     let mut value: libc::c_int = 0;
     let mut size = size_of::<libc::c_int>();
     let rc = unsafe {
         libc::sysctlbyname(
-            c"hw.perflevel0.logicalcpu".as_ptr(),
+            name.as_ptr(),
             (&mut value as *mut libc::c_int).cast(),
             &mut size,
             std::ptr::null_mut(),
             0,
         )
     };
-    if rc == 0 { value.max(0) as usize } else { 0 }
+    if rc == 0 { value } else { 0 }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -266,7 +272,10 @@ mod tests {
             .into();
         // A loaded Mac may take the processor away, but never all of it.
         assert!(used.cpu_ms > 3.0, "{used:?}");
-        assert!((0.3..8.0).contains(&used.ghz.unwrap()), "{used:?}");
+        match used.ghz {
+            Some(ghz) => assert!((0.3..8.0).contains(&ghz), "{used:?}"),
+            None => assert_eq!(sysctl(c"kern.hv_vmm_present"), 1, "{used:?}"),
+        }
         assert!((0.0..=1.0).contains(&used.fastest_core_share.unwrap()));
     }
 
