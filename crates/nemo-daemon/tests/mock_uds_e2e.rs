@@ -2387,6 +2387,7 @@ fn create_empty_engine(dir: &Path) {
         "nemo_engine/cohere_scheduler.py",
         "nemo_engine/cohere_v2.py",
         "nemo_engine/protocol.py",
+        "nemo_engine/room.py",
         "nemo_engine/server.py",
     ] {
         fs::write(dir.join(name), "").unwrap();
