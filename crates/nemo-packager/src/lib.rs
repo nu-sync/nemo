@@ -39,7 +39,9 @@ pub const ENGINE_FILES: &[&str] = &[
 
 const MICROPHONE_USAGE_DESCRIPTION: &str =
     "Nemo records your voice when you toggle dictation. Audio stays on this Mac.";
-const MINIMUM_SYSTEM_VERSION: &str = "26.0";
+/// The locked MLX wheels carry a `macosx_26_0` tag, but their libraries and GPU
+/// code are built for 26.2 (`vtool -show-build`, `strings mlx.metallib`).
+const MINIMUM_SYSTEM_VERSION: &str = "26.2";
 const SANDBOX_PROFILES: &[&str] = &["local-only.sb", "engine-local-only.sb"];
 
 /// Inputs for building a signed, verified `Nemo.app` bundle.
@@ -209,6 +211,72 @@ pub fn bundle_inputs(repo_root: &Path) -> Result<String> {
         digest.update(sha256(&path)?);
     }
     Ok(format!("{:x}", digest.finalize()))
+}
+
+/// Fail if any bundled file names the home folder of the account that built it.
+/// A packaged app may leave this Mac, and the path discloses the account name.
+fn ensure_no_home_paths(app: &Path, home: &Path) -> Result<()> {
+    // "/" and "" would match everything.
+    if home.parent().is_none() {
+        return Ok(());
+    }
+    let mut needle = home.as_os_str().as_encoded_bytes().to_vec();
+    needle.push(b'/');
+    let mut found = Vec::new();
+    for file in files_under(app)? {
+        let count = count_in_file(&file, &needle)?;
+        if count > 0 {
+            let name = file.strip_prefix(app).unwrap_or(&file);
+            found.push(format!("{} ({count})", name.display()));
+        }
+    }
+    ensure!(
+        found.is_empty(),
+        "Bundled files contain the builder's home folder: {}. Package with `cargo xtask package`, which removes these paths from Rust binaries",
+        found.join(", ")
+    );
+    Ok(())
+}
+
+/// Regular files below `root`, without following symlinks, in a stable order.
+fn files_under(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).with_context(|| format!("Cannot list {}", dir.display()))? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() {
+                files.push(entry.path());
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Count occurrences of `needle` without loading the whole file.
+fn count_in_file(path: &Path, needle: &[u8]) -> Result<usize> {
+    let mut file = File::open(path).with_context(|| format!("Cannot open {}", path.display()))?;
+    let mut window = Vec::new();
+    let mut chunk = vec![0u8; 1024 * 1024];
+    let mut count = 0;
+    loop {
+        let read = file.read(&mut chunk)?;
+        if read == 0 {
+            return Ok(count);
+        }
+        window.extend_from_slice(&chunk[..read]);
+        count += window
+            .windows(needle.len())
+            .filter(|bytes| *bytes == needle)
+            .count();
+        // Keep one byte less than a match so none is counted twice.
+        let keep = window.len().min(needle.len() - 1);
+        window.drain(..window.len() - keep);
+    }
 }
 
 fn build_codesign_command(
@@ -426,6 +494,10 @@ pub fn build_bundle(options: &PackageOptions) -> Result<PathBuf> {
         serde_json::to_vec_pretty(&receipt)?,
     )
     .context("Cannot write Contents/Resources/install-receipt.json")?;
+
+    if let Some(home) = std::env::var_os("HOME") {
+        ensure_no_home_paths(&app, Path::new(&home))?;
+    }
 
     // 6. Code sign with entitlements and verify strictly before publishing.
     let entitlements = options.repo_root.join("scripts/entitlements.plist");
@@ -652,7 +724,7 @@ mod tests {
         assert_eq!(
             info.get("LSMinimumSystemVersion")
                 .and_then(Value::as_string),
-            Some("26.0")
+            Some("26.2")
         );
         assert_eq!(
             info.get("LSUIElement").and_then(Value::as_boolean),
@@ -745,6 +817,27 @@ mod tests {
         )
         .unwrap();
         assert!(verify_bundle(&output).is_err());
+    }
+
+    #[test]
+    fn packaging_rejects_the_builders_home_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("Nemo.app");
+        let macos = app.join("Contents/MacOS");
+        fs::create_dir_all(&macos).unwrap();
+        let home = Path::new("/Users/builder");
+
+        fs::write(macos.join("nemo"), b"~/.cargo/registry /Users/builders/x").unwrap();
+        ensure_no_home_paths(&app, home).unwrap();
+        // A home of "/" must not reject every absolute path.
+        ensure_no_home_paths(&app, Path::new("/")).unwrap();
+
+        // One match crosses the boundary between two reads.
+        let mut bytes = vec![b'.'; 1024 * 1024 - 5];
+        bytes.extend_from_slice(b"/Users/builder/.cargo /Users/builder/src");
+        fs::write(macos.join("nemo"), bytes).unwrap();
+        let err = ensure_no_home_paths(&app, home).unwrap_err().to_string();
+        assert!(err.contains("Contents/MacOS/nemo (2)"), "{err}");
     }
 
     #[test]

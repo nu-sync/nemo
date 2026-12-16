@@ -16,6 +16,7 @@ use nemo_daemon::{
     },
     downloader::{self, Downloader},
     engine_launcher::{self, EngineLauncher},
+    engine_runtime::{EngineRuntime, RuntimeProblem, check_engine_runtime},
     engine_worker::{EngineCmd, EngineEvent, EngineWorker, EngineWorkerConfig},
     hotkey::{HotkeyAction, RightOptionMonitor},
     model_store::{MODEL_LABEL, MODEL_STATUS_LABEL, ModelStore, PROFILE_NAME, ProfileState},
@@ -33,6 +34,7 @@ use nemo_daemon::{
     },
     sandbox,
     settings::{Settings, SoundPack},
+    setup_prompt::{Parts, SetupGuide},
     sounds::{Cue, SoundPlayer},
     startup,
     state::{Activity, AudioCloseTransition, CancelTarget, DaemonState, PauseLease},
@@ -203,6 +205,8 @@ enum Command {
     },
     /// Print effective configuration TOML.
     Config,
+    /// Check whether this Mac can start the speech engine, without loading the model.
+    CheckEngine,
     /// Transcribe one or more WAV files offline using a confined nemo-engine subprocess.
     Transcribe {
         #[arg(long)]
@@ -302,6 +306,7 @@ enum DaemonEvent {
     PermissionsRefresh,
     Audio(AudioEvent),
     Engine(EngineEvent),
+    EngineChecked(Result<(), RuntimeProblem>),
     DownloadProgress(u8),
     DownloadFinished(Result<(), String>),
     Quit,
@@ -579,6 +584,29 @@ fn main() -> Result<()> {
             print!("{}", settings.to_config_toml(&model_dir, &engine_cmd));
             Ok(())
         }
+        Some(Command::CheckEngine) => {
+            let data_dir = ensure_data_dir(&resolve_data_dir(&cli)?)?;
+            let engine_cmd = match &cli.engine_cmd {
+                Some(p) => p.clone(),
+                None => default_engine_cmd()?,
+            };
+            let profile = cli
+                .sandbox_enabled()
+                .then_some(sandbox::ENGINE_LOCAL_ONLY_PROFILE);
+            let cache = engine_python_cache(&data_dir);
+            match check_engine_runtime(&engine_cmd, Some(&cache), profile, true) {
+                Ok(()) => {
+                    println!("The speech engine can start.");
+                    Ok(())
+                }
+                Err(failure) => {
+                    if let Some(detail) = &failure.detail {
+                        eprintln!("{detail}");
+                    }
+                    bail!(engine_problem_text(failure.problem))
+                }
+            }
+        }
         Some(Command::Transcribe { json, wavs }) => {
             let data_dir = ensure_data_dir(&resolve_data_dir(&cli)?)?;
             let settings = Settings::load_from_dir(&data_dir).unwrap_or_default();
@@ -611,7 +639,15 @@ fn main() -> Result<()> {
                 voice_cleanup: settings.voice_cleanup,
                 extra_env: cli.extra_env(),
             };
-            let results = transcribe_wavs(wavs, &cfg)?;
+            let results = transcribe_wavs(wavs, &cfg).map_err(|err| {
+                // Say what is missing, not only that the engine exited.
+                let profile = cfg.sandbox.then_some(sandbox::ENGINE_LOCAL_ONLY_PROFILE);
+                let cache = engine_python_cache(&cfg.data_dir);
+                match check_engine_runtime(&cfg.engine_cmd, Some(&cache), profile, true) {
+                    Ok(()) => err,
+                    Err(failure) => err.context(engine_problem_text(failure.problem)),
+                }
+            })?;
             if *json {
                 if results.len() == 1 {
                     println!("{}", serde_json::to_string_pretty(&results[0])?);
@@ -634,6 +670,15 @@ fn main() -> Result<()> {
         Some(Command::PreviewOverlay { output }) => run_preview_overlay(output),
         Some(Command::PreviewPreferences { output }) => run_preview_preferences(output),
     }
+}
+
+/// Where the daemon and the CLI remember the engine's resolved Python.
+fn engine_python_cache(data_dir: &Path) -> PathBuf {
+    data_dir.join("run/engine-python-cache.json")
+}
+
+fn engine_problem_text(problem: RuntimeProblem) -> String {
+    format!("{}. {}", problem.summary(), problem.guidance())
 }
 
 fn send_and_print(cli: &Cli, command: &str) -> Result<()> {
@@ -871,7 +916,17 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
     };
 
     let engine_proxy = proxy.clone();
-    let python_cache_file = data_dir.join("run/engine-python-cache.json");
+    let python_cache_file = engine_python_cache(&data_dir);
+    let engine_check = EngineCheck {
+        engine_cmd: engine_cfg.engine_cmd.clone(),
+        cache_file: python_cache_file.clone(),
+        // The same profile as this process, which macOS requires for a nested sandbox.
+        sandbox_profile: sandbox_enabled.then_some(sandbox::LOCAL_ONLY_PROFILE),
+        running: Arc::default(),
+        repair_failed: Arc::default(),
+        telemetry: telemetry.clone(),
+        proxy: proxy.clone(),
+    };
     let mut engine_worker = Some(EngineWorker::spawn_with_launcher_and_python_cache(
         engine_cfg,
         engine_launcher,
@@ -924,6 +979,9 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
     let mut test_message = String::new();
     let mut pending_test: Option<PendingTest> = None;
     let mut settings_message = String::new();
+    let mut setup_guide = SetupGuide::new(&data_dir, !cli.dry_run_delivery, move || {
+        engine_check.start()
+    });
 
     let app_bundle = app_bundle_path(&exe);
     let can_relaunch = app_bundle.as_ref().is_some_and(|p| p.is_dir());
@@ -974,9 +1032,15 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
     // menu-bar daemon saves ~15–20 MB of idle AppKit/CoreAnimation memory.
     let mut prefs: Option<PreferencesWindow> = None;
 
-    // If the user clicked "Relaunch Nemo" from Setup & Repair, reopen Setup & Repair
-    // so they immediately see the updated Shortcut & paste status.
-    if permissions::take_reopen_setup(&data_dir) {
+    // Open Setup & Repair at once after "Relaunch Nemo", so people see the updated
+    // Shortcut & paste status, and on a launch without the speech model or a permission.
+    // The engine check can open it a moment later.
+    let reopen_setup = permissions::take_reopen_setup(&data_dir);
+    let parts = Parts {
+        model_ready,
+        permissions: observed_perms,
+    };
+    if setup_guide.launched(reopen_setup, parts) {
         let prefs_proxy = proxy.clone();
         if let Ok(win) = PreferencesWindow::new(&event_loop, move |act| {
             let _ = prefs_proxy.send_event(DaemonEvent::Preferences(act, Instant::now()));
@@ -992,6 +1056,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                 model_state,
                 downloading,
                 download_progress,
+                setup_guide.engine(),
                 coordinator.state.engine_loaded(),
                 false,
                 &test_message,
@@ -1050,6 +1115,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                     test_message.clear();
                     pending_test = None;
                     p.hide();
+                    setup_guide.closed(Parts { model_ready, permissions: observed_perms });
                 }
             }
             TaoEvent::WindowEvent {
@@ -1058,6 +1124,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                 ..
             } if prefs.as_ref().is_some_and(|p| p.window_id() == window_id) => {
                 let _ = proxy.send_event(DaemonEvent::PermissionsRefresh);
+                setup_guide.focused();
             }
             TaoEvent::UserEvent(daemon_ev) => {
                 let mut notice: Option<&'static str> = None;
@@ -1076,9 +1143,8 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                     sp.play_warning();
                                 }
                                 status_note = Some(pause_status_note(&coordinator.state));
-                            } else if !model_ready {
-                                status_note =
-                                    Some("Speech model not ready — open Setup & Repair".into());
+                            } else if let Some(blocker) = setup_guide.blocker(model_ready) {
+                                status_note = Some(blocker.note().into());
                                 ensure_prefs_show(&mut prefs, Pane::Setup);
                             } else {
                                 let testing =
@@ -1115,8 +1181,8 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                         if coordinator.state.is_paused(Instant::now(), pid_is_alive) {
                                             coordinator.state.clear_pause_lease();
                                             status_note = None;
-                                        } else if !model_ready {
-                                            status_note = Some("Speech model not ready — open Setup & Repair".into());
+                                        } else if let Some(blocker) = setup_guide.blocker(model_ready) {
+                                            status_note = Some(blocker.note().into());
                                             ensure_prefs_show(&mut prefs, Pane::Setup);
                                         } else {
                                             coordinator.start(&workers, Origin::Menu, at, dry_run, &settings);
@@ -1146,7 +1212,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                 MenuAction::ToggleModel => {
                                     if coordinator.state.engine_loaded() {
                                         engine_handle.send(EngineCmd::Unload);
-                                    } else if model_ready {
+                                    } else if setup_guide.blocker(model_ready).is_none() {
                                         engine_handle.send(EngineCmd::Prepare {
                                             session_id: None,
                                             canceled: Arc::new(AtomicBool::new(false)),
@@ -1442,6 +1508,19 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                     download_cancel.store(true, Ordering::Release);
                                 }
                             }
+                            PreferencesAction::CheckEngine => setup_guide.check_again(),
+                            PreferencesAction::StartEngine => {
+                                if setup_guide.try_again(
+                                    coordinator.state.engine_loaded(),
+                                    coordinator.state.is_busy(),
+                                    model_ready,
+                                ) {
+                                    engine_handle.send(EngineCmd::Prepare {
+                                        session_id: None,
+                                        canceled: Arc::new(AtomicBool::new(false)),
+                                    });
+                                }
+                            }
                             PreferencesAction::StartTest => {
                                 if coordinator.state.activity() == Activity::Idle
                                     && pending_test.is_none()
@@ -1508,6 +1587,10 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                 activity: activity_wire_name(coordinator.state.activity()).into(),
                                 engine_loaded: coordinator.state.engine_loaded(),
                                 engine_pid: engine_handle.engine_pid(),
+                                engine_runtime_ready: match setup_guide.engine() {
+                                    EngineRuntime::Checking => None,
+                                    state => Some(state == EngineRuntime::Ready),
+                                },
                                 model_ready,
                                 microphone_ready: perms.recording_allowed(),
                                 accessibility_ready: perms.accessibility,
@@ -1541,8 +1624,8 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                     }
                                     status_note = Some(pause_status_note(&coordinator.state));
                                     req.respond("ERR:paused");
-                                } else if !model_ready {
-                                    req.respond("ERR:model not ready");
+                                } else if let Some(blocker) = setup_guide.blocker(model_ready) {
+                                    req.respond(blocker.refusal());
                                 } else if coordinator.start(&workers, Origin::Control, at, dry_run, &settings) {
                                     req.respond("starting");
                                 } else {
@@ -1578,8 +1661,8 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                             }
                         }
                         ControlCommand::Warm => {
-                            if !model_ready {
-                                req.respond("ERR:model not ready");
+                            if let Some(blocker) = setup_guide.blocker(model_ready) {
+                                req.respond(blocker.refusal());
                             } else {
                                 unloaded_status_hint = false;
                                 engine_handle.send(EngineCmd::Prepare {
@@ -1812,6 +1895,8 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                 model_ready = model_state.is_usable();
                                 engine_handle.send(EngineCmd::SetModelDir(ready_dir));
                                 status_note = None;
+                                setup_guide
+                                    .refresh(Parts { model_ready, permissions: observed_perms });
                             }
                             Err(err) => {
                                 download_progress = None;
@@ -1909,6 +1994,8 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                     DaemonEvent::Engine(engine_ev) => match engine_ev {
                         EngineEvent::Loaded { .. } => {
                             coordinator.state.set_engine_loaded(true);
+                            setup_guide
+                                .engine_loaded(Parts { model_ready, permissions: observed_perms });
                             unloaded_status_hint = false;
                         }
                         EngineEvent::Unloaded { .. } => {
@@ -2007,8 +2094,12 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                         EngineEvent::SessionFailed {
                             session_id,
                             delivery,
+                            startup,
                             ..
                         } => {
+                            if startup {
+                                setup_guide.engine_start_failed();
+                            }
                             if coordinator.engine_finished(
                                 session_id,
                                 Outcome::Failed,
@@ -2021,7 +2112,10 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                 coordinator
                                     .state
                                     .set_engine_loaded(engine_handle.active_helpers() > 0);
-                                notice = Some(if coordinator.testing() {
+                                notice = Some(if startup {
+                                    test_message.clear();
+                                    ENGINE_START_FAILED
+                                } else if coordinator.testing() {
                                     test_message = "Test failed. Try again.".into();
                                     "Test failed. Try again."
                                 } else if coordinator.session().and_then(|s| s.stopped.get())
@@ -2035,11 +2129,24 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                 status_note = notice.map(str::to_owned);
                             }
                         }
-                        EngineEvent::PrepareFailed { error } => {
+                        // The reason is in the `model_load` event of daemon.log.
+                        EngineEvent::PrepareFailed { .. } => {
                             coordinator.state.set_engine_loaded(false);
-                            status_note = Some(format!("Model load failed: {error}"));
+                            setup_guide.engine_start_failed();
+                            status_note = Some(ENGINE_START_FAILED.into());
                         }
                     },
+                    DaemonEvent::EngineChecked(result) => {
+                        if setup_guide.engine_checked(
+                            result,
+                            coordinator.state.engine_loaded(),
+                            coordinator.state.is_busy(),
+                            Parts { model_ready, permissions: observed_perms },
+                            &mut status_note,
+                        ) {
+                            ensure_prefs_show(&mut prefs, Pane::Setup);
+                        }
+                    }
                     DaemonEvent::Quit => {
                         should_quit = true;
                     }
@@ -2156,6 +2263,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                             model_state,
                             downloading,
                             download_progress,
+                            setup_guide.engine(),
                             coordinator.state.engine_loaded(),
                             coordinator.testing() && coordinator.state.activity() == Activity::Recording,
                             &test_message,
@@ -2226,6 +2334,63 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
             None => ControlFlow::Wait,
         };
     });
+}
+
+const ENGINE_START_FAILED: &str = "Speech engine didn’t start. Open Setup & Repair.";
+
+/// Looks for the engine's runtime on a separate thread, one check at a time.
+struct EngineCheck {
+    engine_cmd: PathBuf,
+    cache_file: PathBuf,
+    sandbox_profile: Option<&'static str>,
+    running: Arc<AtomicBool>,
+    /// Reinstalling did not help. Do not repeat it each time the window gets focus.
+    repair_failed: Arc<AtomicBool>,
+    telemetry: Telemetry,
+    proxy: tao::event_loop::EventLoopProxy<DaemonEvent>,
+}
+
+impl EngineCheck {
+    /// Report through [`DaemonEvent::EngineChecked`]. A request during a check is dropped,
+    /// because the result already on its way answers it.
+    fn start(&self) {
+        if self.running.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (engine_cmd, cache_file) = (self.engine_cmd.clone(), self.cache_file.clone());
+        let (profile, telemetry) = (self.sandbox_profile, self.telemetry.clone());
+        let (running, proxy) = (Arc::clone(&self.running), self.proxy.clone());
+        let repair_failed = Arc::clone(&self.repair_failed);
+        let spawned = thread::Builder::new()
+            .name("nemo-engine-check".into())
+            .spawn(move || {
+                let started = Instant::now();
+                let repair = !repair_failed.load(Ordering::Relaxed);
+                let result =
+                    check_engine_runtime(&engine_cmd, Some(&cache_file), profile, repair);
+                let broken = matches!(&result, Err(failure) if failure.problem == RuntimeProblem::PackagesBroken);
+                repair_failed.store(broken, Ordering::Relaxed);
+                telemetry.emit(
+                    None,
+                    "engine_check",
+                    serde_json::json!({
+                        "ready": result.is_ok(),
+                        "problem": result.as_ref().err().map(|failure| failure.problem.code()),
+                        "error": result.as_ref().err().and_then(|failure| failure.detail.clone()),
+                        "check_ms": started.elapsed().as_secs_f64() * 1000.,
+                    }),
+                );
+                running.store(false, Ordering::Release);
+                let _ = proxy.send_event(DaemonEvent::EngineChecked(
+                    result.map_err(|failure| failure.problem),
+                ));
+            });
+        if spawned.is_err() {
+            // Unknown is not broken: let a dictation find out.
+            self.running.store(false, Ordering::Release);
+            let _ = self.proxy.send_event(DaemonEvent::EngineChecked(Ok(())));
+        }
+    }
 }
 
 /// Only the Setup field is observed. Sample for a bounded interval so a
@@ -2412,6 +2577,7 @@ fn build_setup_snapshot(
     model_state: ProfileState,
     model_downloading: bool,
     model_progress_fraction: Option<u8>,
+    engine: EngineRuntime,
     engine_loaded: bool,
     test_recording: bool,
     test_message: &str,
@@ -2437,8 +2603,13 @@ fn build_setup_snapshot(
             Some(pct) => format!("Downloading {MODEL_LABEL}… {pct}%"),
             None => format!("Downloading {MODEL_LABEL}…"),
         }
-    } else if model_ready {
+    } else if model_ready && engine == EngineRuntime::Ready {
         format!("Ready — {MODEL_STATUS_LABEL}")
+    } else if model_ready {
+        format!("Downloaded — {MODEL_STATUS_LABEL}")
+    } else if matches!(model_state, ProfileState::Unprovisioned { missing, total } if missing == total)
+    {
+        "Not downloaded yet (4.3 GB)".into()
     } else {
         format!(
             "{MODEL_LABEL} — {}",
@@ -2450,7 +2621,11 @@ fn build_setup_snapshot(
     let engine_status_text = if engine_loaded {
         format!("Warm — {MODEL_LABEL} resident in Seatbelt sandbox")
     } else {
-        "Loads on demand in a local sandbox".into()
+        match engine {
+            EngineRuntime::Checking => "Checking whether the speech engine can start…".into(),
+            EngineRuntime::Ready => "Loads on demand in a local sandbox".into(),
+            EngineRuntime::Unavailable(problem) => problem.summary().into(),
+        }
     };
     SetupSnapshot {
         microphone_authorized: perms.recording_allowed(),
@@ -2467,6 +2642,7 @@ fn build_setup_snapshot(
         model_downloading,
         model_progress_fraction,
         model_status_text,
+        engine,
         engine_status_text,
         test_recording,
         test_opening: false,
@@ -2601,6 +2777,47 @@ mod tests {
     }
 
     #[test]
+    fn setup_never_calls_speech_ready_without_a_working_engine() {
+        let snapshot = |engine| {
+            build_setup_snapshot(
+                PermissionsSnapshot {
+                    accessibility: true,
+                    post_events: true,
+                    microphone: MicrophoneStatus::Authorized,
+                },
+                MicrophonePrompt::Finished,
+                true, // Input connected.
+                true,
+                false,
+                true, // Model downloaded.
+                ProfileState::Verified,
+                false,
+                None,
+                engine,
+                false,
+                false,
+                "",
+                "~/Applications/Nemo.app",
+            )
+        };
+        let ready = snapshot(EngineRuntime::Ready);
+        assert!(ready.all_ready());
+        assert!(ready.model_status_text.starts_with("Ready"));
+        for engine in [
+            EngineRuntime::Checking,
+            EngineRuntime::Unavailable(RuntimeProblem::UvMissing),
+            EngineRuntime::Unavailable(RuntimeProblem::PackagesMissing),
+            EngineRuntime::Unavailable(RuntimeProblem::StartFailed),
+        ] {
+            let setup = snapshot(engine);
+            assert!(!setup.all_ready(), "{engine:?}");
+            assert!(!setup.model_status_text.contains("Ready"), "{engine:?}");
+        }
+        let absent = snapshot(EngineRuntime::Unavailable(RuntimeProblem::UvMissing));
+        assert!(absent.engine_status_text.contains("uv isn’t installed"));
+    }
+
+    #[test]
     fn setup_snapshot_distinguishes_missing_ax_stale_post_events_and_ready() {
         let missing = build_setup_snapshot(
             PermissionsSnapshot {
@@ -2616,6 +2833,7 @@ mod tests {
             ProfileState::Verified,
             false,
             None,
+            EngineRuntime::Ready,
             false,
             false,
             "",
@@ -2642,6 +2860,7 @@ mod tests {
             ProfileState::Verified,
             false,
             None,
+            EngineRuntime::Ready,
             false,
             false,
             "",
@@ -2668,6 +2887,7 @@ mod tests {
             ProfileState::Verified,
             false,
             None,
+            EngineRuntime::Ready,
             false,
             false,
             "",
@@ -2692,6 +2912,7 @@ mod tests {
             ProfileState::Verified,
             false,
             None,
+            EngineRuntime::Ready,
             false,
             false,
             "",

@@ -95,7 +95,7 @@ ends execution atomically in this abstraction; wait remains separate.
 
 Kill failures, kernel signal timing, PID reuse, simultaneous app families, model
 replacement/deletion, local proxies, IPC/clipboard forwarding, secure erasure and
-source-install networking are excluded. There are no fairness/liveness properties;
+source-install networking are excluded. The engine check at launch and in Setup & Repair inherits the controller's network denial and imports the locked MLX environment offline. If that import fails, it runs `uv sync --offline --reinstall` once under the same denial. It loads no model, receives no audio and starts no inference server. The model does not represent that probe as a separate process. There are no fairness/liveness properties;
 `CHECK_DEADLOCK FALSE` permits idle and terminal states. Cancellation during a
 blocked HTTP read can take up to the configured 30-second read timeout. Keep the
 real [offline runtime checks](../../.agents/skills/verify-offline/SKILL.md) alongside

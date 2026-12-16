@@ -102,7 +102,7 @@ def utterances(source, wanted):
     for split in ("dev-clean", "dev-other"):
         path = Path(source) / f"{split}.parquet"
         if not path.is_file():
-            raise FileNotFoundError(f"Missing {path.name} in the LibriSpeech folder. See docs/nemo-fast.md for the pinned download.")
+            raise FileNotFoundError(f"Missing {path.name} in the LibriSpeech folder. See benchmarks/speech/README.md for the pinned download.")
         for batch in parquet.ParquetFile(path).iter_batches(64, columns=["id", "audio", "text"]):
             for row in batch.to_pylist():
                 if row["id"] in wanted:

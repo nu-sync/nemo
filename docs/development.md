@@ -70,7 +70,7 @@ Choose **Settings…** from Nemo’s menu bar icon (or run `~/Applications/Nemo.
 - **Text & paste** controls automatic paste (`paste`), trailing period removal (`remove_trailing_period`) and filler reduction (`clean_transcript`). All three default to on.
 - **Sounds** lets you choose a pack or Off and preview Start, Stop and Finish separately. **Compact finish** (`compact_finish_cue`, default off) keeps Stop and skips Finish for successful delivery within 120 ms.
 - **General** shows the model, offers **Open Nemo at login** when running Nemo.app and sets the idle unload interval to Never, 1 minute, 5 minutes (default) or 15 minutes.
-- **Setup & repair** shows permission, input and model readiness. Once ready, you can test dictation in a dedicated field.
+- **Setup & repair** shows permission, input, model and speech engine readiness. Once ready, you can test dictation in a dedicated field.
 
 To inspect the effective configuration from the terminal:
 
@@ -108,6 +108,7 @@ NEMO="$HOME/Applications/Nemo.app/Contents/MacOS/nemo"
 "$NEMO" status
 "$NEMO" status --json
 "$NEMO" readiness
+"$NEMO" check-engine
 "$NEMO" permissions
 "$NEMO" start
 "$NEMO" stop
@@ -137,7 +138,7 @@ The older `keep_recent_recordings` key is retained for compatibility. The daemon
 
 ## Build and verify
 
-Requires Apple Silicon (16 GB+ unified memory recommended), macOS 26+, Rust, Homebrew, `uv`, and Xcode Command Line Tools. The pinned Cohere Transcribe 2 (2B) speech model download is **4.3 GB** (`4,296,643,625` B across 5 files) and uses about 2.8 GB of unified memory on M5 Macs and 4.8 GB on M1–M4 while loaded. Allow additional space for dependencies and builds. This is currently macOS-only.
+Requires Apple Silicon (16 GB+ unified memory recommended), macOS 26.2+ (the locked MLX files are built for 26.2), Rust, Homebrew, `uv`, and Xcode Command Line Tools. The pinned Cohere Transcribe 2 (2B) speech model download is **4.3 GB** (`4,296,643,625` B across 5 files) and uses about 2.8 GB of unified memory on M5 Macs and 4.8 GB on M1–M4 while loaded. Allow additional space for dependencies and builds. This is currently macOS-only.
 
 ```sh
 cargo xtask check          # formatting, Clippy, and tests across the Rust workspace and Python test suites
@@ -231,6 +232,10 @@ Use `uv run --no-project scripts/telemetry-report.py --comparison --by build`. C
 
 The Nemo window’s **Setup & Repair** tab shares the daemon’s readiness snapshot. It guides you through the three required checks (**Microphone**, **Shortcut & paste**, and **Speech model**) and includes an optional dictation test. Choose **Prepare Model** to start or resume the pinned model download inside the constrained download sandbox.
 
+The speech model only counts as ready when the engine can start too. At launch, Nemo resolves the engine's Python as a dictation would and imports the engine on a background thread, without loading the model. If `uv`, the locked packages or engine files are missing, **Setup & Repair** names the missing part and what to do, and Nemo starts no recording that it could not transcribe. If the packages are installed but do not load, the check reinstalls them from uv's cache, still offline. The app tries that once and repeats it only after a check has passed. uv keeps a separate environment for each copy of the engine, so syncing the source checkout does not repair the app's. Nemo checks again when you return to the window, choose **Check Again**, try to dictate, or after the engine fails to start. Run `nemo check-engine` for the same check without the app. If the engine stops before it is ready, the last line it wrote to stderr is in the failed `model_load` event in `daemon.log`.
+
+Nemo opens **Setup & Repair** by itself at launch while the model, the engine, microphone access or Accessibility is missing. Closing the window is remembered in `run/setup-dismissed` for those parts, so it stays closed on later launches until something else is missing. The rules are in `setup_prompt.rs`, where they can be tested without a window.
+
 For live Accessibility testing, keep the signed review bundle in an Applications folder under a distinct bundle identifier and the test data in its isolated directory. A temporary bundle can receive a grant while failing System Settings’ app lookup, leaving the Accessibility list without a visible row. If dragging is ignored, use **Copy App Path**, then click **+** in Accessibility and use **Shift–Command–G** to paste the path to the running app.
 
 Run `~/Applications/Nemo.app/Contents/MacOS/nemo readiness` (or `status --json`) to read the structured readiness snapshot from the running app. Readiness does not require a loaded model: the inference worker loads it automatically during recording.
@@ -239,6 +244,7 @@ Run `~/Applications/Nemo.app/Contents/MacOS/nemo readiness` (or `status --json`)
 | --- | --- |
 | Accessibility absent for Right Option | Accessibility blocker; settings action available |
 | Accessibility granted while running, `post_events` cached false | Right Option registers live via `com.apple.accessibility.api`; auto-relaunches once to activate auto-paste when **Setup & Repair** is open and idle (otherwise **Finish & Relaunch Nemo** offered) |
+| Engine runtime missing (`engine_runtime_ready: false`) | Speech model blocker with instructions; **Check Again** available |
 | Shortcut registered and all dependencies available | Ready when idle |
 | Permission revoked or dependency lost | Corresponding blocker returns |
 | Recording/transcription begins | Activity changes; existing blockers remain visible |

@@ -26,7 +26,7 @@ For a quieter voice recording, open **Settings → Dictation → Voice cleanup**
 
 ## Install
 
-You’ll need an **Apple Silicon Mac** (16 GB+ unified memory recommended) running **macOS 26 or newer**, [Rust](https://rustup.rs), Homebrew, and Apple’s Command Line Tools (`xcode-select --install`). The pinned speech model download is **4.3 GB** and uses about **2.8 GB** of memory on Apple M5 Macs (**~4.8 GB** on M1–M4) while running.
+You’ll need an **Apple Silicon Mac** (16 GB+ unified memory recommended) running **macOS 26.2 or newer**, [Rust](https://rustup.rs), Homebrew, and Apple’s Command Line Tools (`xcode-select --install`). The pinned speech model download is **4.3 GB** and uses about **2.8 GB** of memory on Apple M5 Macs (**~4.8 GB** on M1–M4) while running.
 
 ```sh
 brew install uv
@@ -37,7 +37,7 @@ cargo xtask setup
 
 `cargo xtask setup` prepares the local speech runtime, downloads and verifies Cohere Transcribe 2 (2B), and installs and opens `~/Applications/Nemo.app`. If you prefer to download the model inside the app instead, run `cargo xtask install` and use **Setup & Repair**. To keep macOS Microphone and Accessibility permissions intact across future rebuilds without an Apple Developer account, run `cargo xtask setup-signing` once before installing (or see [Upgrade Nemo](docs/upgrading.md#avoid-permission-resets-across-upgrades)).
 
-Open **Setup & Repair** from Nemo’s menu bar icon. Enable **Accessibility** for the shortcut and automatic paste (Nemo relaunches automatically to activate auto-paste when granted while idle), allow **Microphone** access when prompted, and try dictating in the test field. **Clean transcript** is on by default to drop `"uh"`/`"um"` fillers and repeated words. You can change it in **Settings → Text & paste**.
+The first launch opens **Setup & Repair** while a permission, the model or the speech engine is missing. You can always open it from Nemo’s menu bar icon. Enable **Accessibility** for the shortcut and automatic paste (Nemo relaunches automatically to activate auto-paste when granted while idle), allow **Microphone** access when prompted, and try dictating in the test field. **Clean transcript** is on by default to drop `"uh"`/`"um"` fillers and repeated words. You can change it in **Settings → Text & paste**.
 
 Open **Settings → Customization** to try [150 presets](docs/live-preview.md#customize-the-panel) or combine your own from 150 colors, 10 shapes and 150 waveforms. Changes appear even while you dictate. The full draft grows upward from the bottom center or downward from the top center. Nemo starts with Classic at the bottom. To hide the words, choose **Settings → Dictation → While speaking → Meter only**.
 

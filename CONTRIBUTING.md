@@ -1,6 +1,6 @@
 # Contributing to Nemo
 
-Nemo targets Apple Silicon Macs (16 GB+ unified memory recommended) running macOS 26 or newer. Install Rust, Homebrew, `uv` (`brew install uv`), and Xcode Command Line Tools before working on the app.
+Nemo targets Apple Silicon Macs (16 GB+ unified memory recommended) running macOS 26.2 or newer. Install Rust, Homebrew, `uv` (`brew install uv`), and Xcode Command Line Tools before working on the app.
 
 ## Build and check
 

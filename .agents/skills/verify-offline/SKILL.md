@@ -4,7 +4,7 @@ description: Verify Nemo's local-only inference, OS network denial, constrained 
 ---
 # Verify local-only Nemo
 
-Work from the repository root on Apple Silicon macOS 26+. Read the
+Work from the repository root on Apple Silicon macOS 26.2+. Read the
 [journey index](references/journeys.md) and select the relevant checks.
 Real inference needs Python 3.11+, a built Nemo binary, the five pinned model files in
 `models/manifest.json`, and the locked engine environment from

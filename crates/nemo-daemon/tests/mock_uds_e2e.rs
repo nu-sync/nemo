@@ -1342,6 +1342,111 @@ fn cancel_during_cold_load_kills_and_reaps_child_immediately() {
     engine.shutdown();
 }
 
+fn assert_a_failed_start_is_explained(through_launcher: bool) {
+    let (tmp, script, model_dir) = create_mock_fixture();
+    // How a Python engine fails before it is ready.
+    fs::write(
+        &script,
+        "#!/bin/sh\necho Traceback >&2\necho 'ValueError: the weights are damaged' >&2\nexit 1\n",
+    )
+    .unwrap();
+    // The app starts its engine through this helper, the command line without it.
+    let launcher = through_launcher.then(|| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_nemo-daemon"));
+        command
+            .args(["engine-launcher", "--parent-pid"])
+            .arg(std::process::id().to_string())
+            .env_clear();
+        EngineLauncher::start(&mut command).unwrap()
+    });
+    let log_path = tmp.path().join("daemon.log");
+    let telemetry = Telemetry::start(Some(&log_path), false, None).unwrap();
+    let sink = Arc::new(DryRunDeliverySink::new(true));
+    let (ev_tx, ev_rx) = mpsc::channel();
+    let mut engine = EngineWorker::spawn_with_launcher(
+        base_cfg(
+            &script,
+            &model_dir,
+            false,
+            Vec::new(),
+            Duration::from_secs(60),
+        ),
+        launcher,
+        Arc::clone(&sink) as Arc<dyn DeliverySink>,
+        LastDictation::default(),
+        telemetry.clone(),
+        Arc::new(move |ev| {
+            let _ = ev_tx.send(ev);
+        }),
+    )
+    .unwrap();
+    let pcm = vec![0.2f32; 3200];
+    let mut crc = nemo_protocol::Crc32::new();
+    crc.update_f32(&pcm);
+    engine.handle().send(EngineCmd::StopTail {
+        session_id: 1,
+        total_samples: pcm.len() as u64,
+        crc32: crc.finalize(),
+        tail: pcm.clone(),
+        full_16k: pcm,
+        canceled: Arc::new(AtomicBool::new(false)),
+        stopped_at: Instant::now(),
+        audio_finalize_ms: 0.2,
+        audio_seconds: 0.2,
+        dropped_frames: 0,
+    });
+    let event = ev_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        matches!(
+            event,
+            EngineEvent::SessionFailed {
+                startup: true,
+                delivery: false,
+                session_id: 1,
+                ..
+            }
+        ),
+        "{event:?}"
+    );
+    assert!(sink.pasted().is_empty());
+
+    engine.handle().send(EngineCmd::Prepare {
+        session_id: None,
+        canceled: Arc::new(AtomicBool::new(false)),
+    });
+    let event = ev_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        matches!(event, EngineEvent::PrepareFailed { .. }),
+        "{event:?}"
+    );
+    engine.shutdown();
+
+    // Setup & Repair sends people to this file for the reason.
+    telemetry.flush();
+    let log = fs::read_to_string(&log_path).unwrap();
+    let reasons: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("\"model_load\""))
+        .collect();
+    assert_eq!(reasons.len(), 2, "{log}");
+    for line in reasons {
+        assert!(
+            line.contains("ValueError: the weights are damaged"),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn a_failed_engine_start_is_reported_and_logged_with_its_reason() {
+    assert_a_failed_start_is_explained(false);
+}
+
+#[test]
+fn the_engine_launcher_reports_why_the_engine_failed_to_start() {
+    assert_a_failed_start_is_explained(true);
+}
+
 #[test]
 fn idle_auto_unload_reaps_and_subsequent_dictation_respawns_cleanly() {
     let (_tmp, script, model_dir) = create_mock_fixture();
@@ -2248,6 +2353,164 @@ srv.close()
             "--nocapture",
         ])
         .env(MARKER, "1")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+/// Every engine file that the runtime check expects, without content.
+fn create_empty_engine(dir: &Path) {
+    fs::create_dir_all(dir.join("nemo_engine")).unwrap();
+    for name in [
+        "run-engine.sh",
+        "nemo-engine.py",
+        "nemo-engine.py.lock",
+        "nemo_engine/__init__.py",
+        "nemo_engine/cohere_decoder.py",
+        "nemo_engine/cohere_kernels.py",
+        "nemo_engine/cohere_scheduler.py",
+        "nemo_engine/cohere_v2.py",
+        "nemo_engine/protocol.py",
+        "nemo_engine/server.py",
+    ] {
+        fs::write(dir.join(name), "").unwrap();
+    }
+}
+
+#[test]
+fn a_confined_daemon_can_check_the_engine_runtime() {
+    // The running app checks from inside its own sandbox, where macOS only accepts a
+    // nested sandbox with the same profile.
+    const MARKER: &str = "NEMO_CONFINED_CHECK_E2E";
+    if std::env::var_os(MARKER).is_some() {
+        sandbox::confine_local_only().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        create_empty_engine(tmp.path());
+        let check = || {
+            nemo_daemon::engine_runtime::check_engine_runtime(
+                &tmp.path().join("run-engine.sh"),
+                None,
+                Some(sandbox::LOCAL_ONLY_PROFILE),
+                true,
+            )
+        };
+        assert_eq!(check(), Ok(()));
+        fs::write(
+            tmp.path().join("nemo_engine/cohere_scheduler.py"),
+            "import nemo_package_that_does_not_exist",
+        )
+        .unwrap();
+        let failure = check().unwrap_err();
+        assert_eq!(failure.problem.code(), "packages_broken");
+        assert!(
+            failure
+                .detail
+                .unwrap()
+                .contains("nemo_package_that_does_not_exist")
+        );
+        return;
+    }
+
+    let result = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_confined_daemon_can_check_the_engine_runtime",
+            "--nocapture",
+        ])
+        .env(MARKER, "1")
+        .env("NEMO_PYTHON", "/usr/bin/python3")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn damaged_packages_are_reinstalled_once_from_the_cache() {
+    // uv calls an environment complete from its package list, so only an import notices a
+    // damaged file. A stand-in for uv repairs the stand-in interpreter on `--reinstall`.
+    const MARKER: &str = "NEMO_REINSTALL_E2E";
+    if let Some(home) = std::env::var_os(MARKER).map(PathBuf::from) {
+        sandbox::confine_local_only().unwrap();
+        let engine = home.join("engine/run-engine.sh");
+        let cache = home.join("python-cache.json");
+        let calls = || fs::read_to_string(home.join("calls")).unwrap_or_default();
+        let reinstalls = || calls().matches("--offline --locked --reinstall").count();
+        let check_with = |repair| {
+            nemo_daemon::engine_runtime::check_engine_runtime(
+                &engine,
+                Some(&cache),
+                Some(sandbox::LOCAL_ONLY_PROFILE),
+                repair,
+            )
+        };
+        let check = || check_with(true);
+
+        // Damaged, and the cache holds good packages.
+        fs::write(home.join("cache-is-good"), "").unwrap();
+        assert_eq!(check(), Ok(()), "{}", calls());
+        assert_eq!(reinstalls(), 1);
+        assert_eq!(check(), Ok(()));
+        assert_eq!(reinstalls(), 1, "a working engine is left alone");
+
+        // Damaged again, now with a saved Python path.
+        fs::remove_file(home.join("repaired")).unwrap();
+        assert_eq!(check(), Ok(()));
+        assert_eq!(reinstalls(), 2);
+
+        // Damaged in the cache too: say so after one attempt.
+        fs::remove_file(home.join("repaired")).unwrap();
+        fs::remove_file(home.join("cache-is-good")).unwrap();
+        assert_eq!(check().unwrap_err().problem.code(), "packages_broken");
+        assert_eq!(reinstalls(), 3);
+        let failure = check_with(false).unwrap_err();
+        assert_eq!(failure.problem.code(), "packages_broken");
+        assert_eq!(reinstalls(), 3);
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    create_empty_engine(&home.join("engine"));
+    let executable = |path: PathBuf, text: String| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let at = home.display();
+    executable(
+        home.join("venv/bin/python3"),
+        format!(
+            "#!/bin/sh\n[ -f '{at}/repaired' ] || {{ echo 'ImportError: damaged' >&2; exit 1; }}\n"
+        ),
+    );
+    fs::write(home.join("venv/pyvenv.cfg"), "").unwrap();
+    executable(
+        home.join(".local/bin/uv"),
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{at}/calls'\ncase \"$*\" in\n\
+             *--reinstall*) [ -f '{at}/cache-is-good' ] && touch '{at}/repaired' ;;\n\
+             'python find'*) echo '{at}/venv/bin/python3' ;;\nesac\nexit 0\n"
+        ),
+    );
+    let result = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "damaged_packages_are_reinstalled_once_from_the_cache",
+            "--nocapture",
+        ])
+        .env(MARKER, &home)
+        .env("HOME", &home)
+        .env_remove("NEMO_PYTHON")
         .output()
         .unwrap();
     assert!(
