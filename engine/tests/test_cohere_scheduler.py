@@ -1232,8 +1232,17 @@ class ServerGcAndProtocolZeroCopyTests(unittest.TestCase):
                     time.sleep(0.01)
                 self.assertTrue(sock_path.exists())
 
-                c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                c.connect(str(sock_path))
+                # The file appears at bind, but connecting only works once the server listens.
+                while True:
+                    c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    try:
+                        c.connect(str(sock_path))
+                        break
+                    except ConnectionRefusedError:
+                        c.close()
+                        if time.monotonic() > deadline:
+                            raise
+                        time.sleep(0.01)
                 protocol.write_frame(c, protocol.Op.UNLOAD, 0, 0)
                 op, _, _, _ = protocol.read_frame(c)
                 self.assertEqual(op, protocol.Op.ACK)
