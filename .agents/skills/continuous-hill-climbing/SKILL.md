@@ -74,7 +74,7 @@ flowchart TD
    writing code.
 4. Pick the highest-leverage untested hypothesis from the orthogonal backlog
    (full details in [autopilot reference](references/autopilot.md)):
-   1. **Tail latency & dispatch** (SDPA `head_dim=160` fusion, Metal NAX kernels, hidden MLX runtime flags, `mx.compile`, exact dispatch cuts)
+   1. **Tail latency & dispatch** (Metal NAX kernels, hidden MLX runtime flags, `mx.compile`, exact dispatch cuts)
    2. **Preview GPU energy & duty cycle**
    3. **Cold start & `microphone_start_ms`**
    4. **Memory & idle cost**
@@ -118,8 +118,8 @@ flowchart TD
 
 ### Stage 4 — Full Qualification (~15–20 min)
 Run the idle-guarded deterministic judge (`n=24` paired ABBA `stop-workload`
-normal ~7.5 min + abrupt 50 ms ~7.5 min + `n=150` LibriSpeech-150 ~2 min,
-peak RAM, SoC GPU+DRAM Joules, and host guardrails):
+normal ~7.5 min + abrupt 50 ms ~7.5 min, two paced human-speech panels of 8 clips,
+unpaced `n=150` LibriSpeech-150 ~2 min for word errors only, peak RAM, SoC GPU+DRAM Joules, and host guardrails):
 
 ```sh
 guard=.agents/skills/continuous-hill-climbing/scripts/while_idle.py
@@ -134,11 +134,12 @@ Pass `--declared-default-change` whenever a default setting or mode changes.
 
 - `PASS_EXACT` (exit `0`): 100% raw & formatted transcript match on
   `stop-workload` + LibriSpeech-150, 95% CI excludes zero on target metric,
-  zero regression at p50/p95/p99/RAM, all tests green. Higher Joules is
+  zero regression at p50/p95/p99, at most +32 MiB RAM, all tests green. Higher Joules is
   acceptable for faster performance (still report Joules in tables).
 - `PASS_NEEDS_REVIEW` (exit `0`): wins without tail regression, but has `>=1`
-  transcript diff (`<= +0.05 pp` WER), changed default, or `>+32 MiB` RAM.
-- `REJECT` (exit `1`): test failure, WER regression, or tail regression.
+  transcript diff with no added word errors, a changed default, or `>+32 MiB` RAM.
+- `REJECT` (exit `1`): test failure, any added word error, tail regression, a
+  paced p50, p95 or p99 over 50 ms, or more than 38 GiB of memory.
 - `INCONCLUSIVE` (exit `2`): thermal throttling, GPU contention,
   idle-guard exit `75`, or noisy CI crossing zero.
 
@@ -205,5 +206,7 @@ artifacts/performance/hill-climbing/current.md.
   health gates, subagent/worktree hygiene, and morning handoff format).
 - Read [measurement guide](references/measurement.md) when choosing what to
   measure, diagnosing live telemetry vs. replay, or profiling Cohere Transcribe 2.
+- Use [measure-experiment-cycle](../measure-experiment-cycle/SKILL.md) to time how long
+  each hypothesis takes from selection to verdict.
 - Read [benchmark PR format](references/benchmarks.md) before opening a PR or
   Draft PR (`--markdown-out`, `pr-body.sh` checks, and required tables).

@@ -26,7 +26,7 @@ Use `cargo xtask setup` on a fresh checkout to sync the locked Python runtime, d
 
 Keep modules focused, follow the existing Rust naming conventions, and cover changed behavior with regression tests. The main event loop owns recording state and native UI updates; microphone setup and inference belong off the UI thread. Preserve pinned model/runtime revisions, fail-closed Seatbelt confinement (`sandbox/local-only.sb`, `sandbox/engine-local-only.sb`), and bundled license notices.
 
-For dictation latency work, start with [Cohere Transcribe 2 engine & benchmarks](docs/cohere-transcribe-2-prototype.md) and the [next encoder-windowing optimization plan](docs/next-optimization-encoder-windowing.md). Report paced Stop-to-formatted-text latency (p50/p95/p99), sample sizes, memory/energy costs, and exact transcript matches when proposing a performance change.
+For dictation latency work, start with [Cohere Transcribe 2 engine & benchmarks](docs/cohere-transcribe-2-prototype.md) and [current results and next experiments](docs/instant-dictation-results.md). Encoder windowing was [tried and rejected](docs/next-optimization-encoder-windowing.md). Report paced Stop-to-formatted-text latency (p50/p95/p99), sample sizes, memory/energy costs, and exact transcript matches when proposing a performance change.
 
 A pull request should explain the problem, resulting behavior, and exact verification commands. Include screenshots for visible UI changes (`nemo preview-preferences` / `nemo preview-overlay` render native AppKit panes offscreen). State which microphone, paste, signing, and installation paths were actually exercised; successful compilation does not prove those paths.
 

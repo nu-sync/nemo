@@ -8,10 +8,7 @@ you want to improve.
 | --- | --- |
 | How long do people actually wait? | [Live telemetry](#observe-real-usage-separately) measures Stop to paste dispatch. [Installed verification](verification.md) checks visible insertion when authorized. |
 | Did a Cohere streaming change help? | Use [paired local replay](#paired-local-replay) and check the [December evaluation](instant-dictation-results.md). |
-| Did a historical Nemo Fast change help? | Compare isolated packaged builds with [paced replay](nemo-fast.md#measure-the-right-interval). Replay ends at formatted text. The [projection comparison](nemo-fast.md#reproduce-the-projection-comparison) illustrates a larger workload with energy, memory and transcript checks. |
-| Did the older MLX Audio helper improve? | The [Stop benchmark](#hill-climb-the-request-after-stop) targets that helper. |
-| Did a Rust/Metal change qualify? | Follow the [native controls and qualification criteria](performance.md#rustmetal-performance-frontier). |
-| How does a whole-file request behave? | The [corpus harness](../.agents/skills/benchmark-nemo/SKILL.md) measures HTTP latency on synthetic speech from 1 to 300 seconds with pinned audio and reference text. |
+| How does a whole-file request behave? | `nemo-replay transcribe` runs any WAV. The [speech corpus](../benchmarks/speech/README.md) has pinned synthetic recordings from 1 to 300 seconds with reference text. |
 
 For the **50 ms** target report live p50, p95 and p99 and the sample size for
 5–15 second recordings. Keep failures, cancellations and clipboard-only results
@@ -66,7 +63,9 @@ raw or formatted change. Keep the field dispatch check separate.
 
 ## Experiment cycle time for Rust/Metal
 
-Use active experiment cycle time (ECT) to measure the development loop. Start at hypothesis selection, before design or implementation. Stop after cleanup and review of the recorded verdict. Active ECT excludes recorded GPU queue time and closed intervals before a hypothesis reopens. Elapsed ECT includes both. Keep the same ID across retries. Start the 60-second screen supervisor after GPU admission. [Clock and reporting procedure](../.agents/skills/measure-experiment-cycle/SKILL.md) · [One-pass and two-pass replay](../.agents/skills/measure-experiment-cycle/references/native-replay.md)
+**Historical.** This cohort timed a Rust/Metal engine that was removed on December 7, 2026 (`3ba110c`).
+
+Use active experiment cycle time (ECT) to measure the development loop. Start at hypothesis selection, before design or implementation. Stop after cleanup and review of the recorded verdict. Active ECT excludes recorded GPU queue time and closed intervals before a hypothesis reopens. Elapsed ECT includes both. Keep the same ID across retries. Start the 60-second screen supervisor after GPU admission. [Clock and reporting procedure](../.agents/skills/measure-experiment-cycle/SKILL.md)
 
 **December 1, 2026 reference cohort.** Five consecutive hypotheses on one M5 Max used the reusable resident replay. Four used the 11.390 s one-pass affected recording and one used the 6.115 s two-pass recording. All used the 9.310 s guard and both visit orders.
 
@@ -79,9 +78,11 @@ The cohort met the **under-90 s median active ECT target**. Three outcomes were 
 
 Two decisive outcomes in 744.67 s gave **9.67 decisive experiments per campaign hour**. Implementation took 242.48 candidate-seconds. A further 267.66 s elapsed between a reviewed verdict and the next selection; those gaps count toward throughput and fall outside individual ECTs. The five screens took 69.14 s in total. The machine-local audit and per-candidate receipts are under `artifacts/performance/rust-metal-frontier.8lcCnA/replay-five/audit/`.
 
-For the next comparable cohort, retain consecutive drops, advances and inconclusives. Report active and elapsed p50/p95 with n, decisive outcomes per elapsed campaign hour, GPU wait and time between selections. Use 90 s as a working median target for candidates that fit these replay modes. Accumulate 20 prospectively timed hypotheses for the broader baseline. Evaluate engine speedups separately through the [paced qualification gates](performance.md#rustmetal-performance-frontier).
+For the next comparable cohort, retain consecutive drops, advances and inconclusives. Report active and elapsed p50/p95 with n, decisive outcomes per elapsed campaign hour, GPU wait and time between selections. Use 90 s as a working median target for candidates that fit these replay modes. Accumulate 20 prospectively timed hypotheses for the broader baseline. Evaluate engine speedups separately through [paired local replay](#paired-local-replay).
 
 ## Compare two Macs
+
+**Historical.** The tools named here were removed on December 7, 2026 (`3ba110c`). Do not run these commands.
 
 Run the benchmark from the latest public `main` and compare it with the
 [latest published reference](#latest-reference-results). Record the commit,
@@ -103,7 +104,7 @@ weights, and clips. Keep both on AC and record their power modes.
 
 For Macs that cannot run this MLX-Audio profile, use the
 [default-engine benchmark](#compare-engines-through-the-app-path) on both Macs.
-The [November 9 engine comparison](engine-comparison-2026-11-09.md#warm-requests)
+The November 9 engine comparison (`a2476ed:docs/engine-comparison-2026-11-09.md`)
 has historical warm-request results for the default engine on the M5 Max.
 
 After ordinary use, export aggregate field timings from each Mac with the
@@ -125,14 +126,14 @@ events, per-dictation IDs and timestamps, and error strings.
 
 The field sample shows how much time the app spends in each step during
 actual use, where speech and model readiness vary across devices. For a slowdown
-inside a matched request, the [MLX stage profiler](performance.md#where-an-mlx-request-spends-its-time)
+inside a matched request, the MLX stage profiler
 can distinguish encode, hint verification, and decoding on frozen recordings.
 
 ### Latest reference results
 
 | Reference device | Measured | Report | Per-clip data |
 | --- | --- | --- | --- |
-| Apple M5 Max, 128 GB | November 30, 2026 | [Replay and field telemetry](performance-baseline-m5-max-2026-11-30.md) | [JSON](../benchmarks/baselines/m5-max-2026-11-30.json) |
+| Apple M5 Max, 128 GB | November 30, 2026 | `a2476ed:docs/performance-baseline-m5-max-2026-11-30.md` | `a2476ed:benchmarks/baselines/m5-max-2026-11-30.json` |
 
 Update this row when a newer reference run is published. Keep dated results
 available for reproducing earlier comparisons.
@@ -147,8 +148,8 @@ Return measured results and the paths to the artifacts you saved.
 Repository: https://github.com/nu-sync/nemo
 Latest reference report and per-clip JSON:
 https://github.com/nu-sync/nemo/blob/main/docs/benchmarking.md#latest-reference-results
-Runner: https://github.com/nu-sync/nemo/blob/main/scripts/benchmark-stop.py
-MLX setup: https://github.com/nu-sync/nemo/blob/main/docs/mlx-audio-setup.md
+Runner: https://github.com/nu-sync/nemo/blob/9e1327c6ecf80bb6fa412fffd037c1e605a854a3/scripts/benchmark-stop.py
+MLX setup: https://github.com/nu-sync/nemo/blob/9e1327c6ecf80bb6fa412fffd037c1e605a854a3/docs/mlx-audio-setup.md
 Model manifest: https://github.com/nu-sync/nemo/blob/main/models/manifest.json
 
 1. Fetch current main and use a clean clone or worktree at that revision. Read
@@ -206,6 +207,8 @@ summary.md, and any aggregate field export. Leave the evidence on disk.
 ```
 
 ## Hill-climb the request after Stop
+
+**Historical.** The tools named here were removed on December 7, 2026 (`3ba110c`). Do not run these commands.
 
 `scripts/benchmark-stop.py` times the legacy MLX Audio helper's final request on 24 clips sized
 like real dictations, and fails when a transcript differs from the accepted one.
@@ -379,16 +382,15 @@ benchmarks/speech/
   audio/*.flac       # Frozen lossless audio, suitable for ordinary Git
   manifest.json      # Actual durations, PCM/file hashes, generation provenance
   reference-check.json  # Frozen independent Whisper check, raw text and WER
-  nemo-check.json    # Frozen native-runtime smoke evidence, including failures
+  nemo-check.json    # Historical smoke evidence from a removed native runtime
   README.md          # Corpus scope, attribution, and reference limitations
-benchmarks/baselines/  # Dated per-clip reference measurements
 scripts/
   generate-speech-corpus.py       # Local Kokoro TTS; uv inline dependencies
   generate-speech-corpus.py.lock  # Locked generation environment
   verify-speech-references.py     # Optional independent, text-unprompted ASR check
   verify-speech-references.py.lock
   speech_corpus.py               # Integrity checks, decoding, WER
-  benchmark-corpus.py            # Paired warm-runtime experiments
+  benchmark-replay.py            # Paced and whole-file replay through the engine
   latency-report.py              # Actual daemon telemetry, reported separately
 ```
 
@@ -402,8 +404,8 @@ Run all Python commands through **uv**. This Rust repository has no root Python
 project: use `uv run --no-project` for standard-library scripts/tests, and
 `uv run --locked` for the TTS/independent-ASR scripts with adjacent locks.
 
-Normal benchmarking requires uv, Python 3.11+, macOS `afconvert`, an existing Nemo
-runtime, and downloaded transcription weights. It does **not** need TTS packages,
+Normal benchmarking requires uv, Python 3.11+, macOS `afconvert`, the locked engine
+environment, and downloaded transcription weights. It does **not** need TTS packages,
 network access (with Python already available), microphone permission, or
 Accessibility permission.
 
@@ -465,15 +467,15 @@ hypothesis, and word edits. Use `--durations 200 300` to narrow an investigation
 A failed check requires review; do not automatically replace source references
 with either recognizer's output.
 
-The checked-in `nemo-check.json` also records the installed runtime's smoke test.
+The checked-in `nemo-check.json` also records a smoke test of a native runtime that Nemo no longer ships.
 All clips through 100 seconds passed the same 5% WER gate. **The 200- and
 300-second clips failed badly, repeatedly, even with a fresh server**, despite
 independent Whisper WER of 0.20% and 0.40% on those files. The cause in the native
-runtime/model is unresolved; the fixtures are retained as stress cases. Full or
-stress-only benchmark runs therefore currently exit nonzero on that recorded
-runtime/model. This is an accuracy finding, not an apparent speed improvement.
+runtime/model is unresolved; the fixtures are retained as stress cases.
 
 ## Quick baseline and candidate comparison
+
+**Historical.** The tools named here were removed on December 7, 2026 (`3ba110c`). Do not run these commands.
 
 Choose the installed runtime and model explicitly:
 
@@ -526,6 +528,8 @@ them.
 
 ## Reading and gating results
 
+**Historical.** The tools named here were removed on December 7, 2026 (`3ba110c`). Do not run these commands.
+
 Each new output directory contains raw response text, per-request timings and
 word errors, per-duration p50/p95/p99, paired latency changes, runtime logs, corpus
 identity, configuration, and hardware/power metadata. Results are saved after
@@ -577,6 +581,8 @@ a candidate faster merely because a single warm request beat the baseline.
 
 ## Compare engines through the app path
 
+**Historical.** The tools named here were removed on December 7, 2026 (`3ba110c`). Do not run these commands.
+
 `benchmark-corpus.py` drives an engine's HTTP contract. To compare engines the way the
 app runs them (engine chosen by `config.toml`, launched by the app under its sandbox,
 timed by the app's own `request_ms`), package the checkout and use `benchmark-app.py`:
@@ -595,7 +601,7 @@ the engine's memory footprint, and per-clip word errors. A process that overlapp
 live dictation, or a workload named with `--competitor`, is discarded and repeated; an
 engine failure is recorded and the process repeated; and no verdict is given when one
 engine's warm repeats on a clip spread more than 1.25x. The
-[November 9 comparison](engine-comparison-2026-11-09.md) is its first result.
+November 9 comparison is its first result.
 
 ## Observe real usage separately
 
@@ -630,8 +636,7 @@ uv run --no-project scripts/speech_corpus.py
 cargo xtask check
 ```
 
-Tests exercise real local HTTP against an owned stub server, candidate pairing,
-accuracy failure with retained latency, transport failure, checksum drift,
-scoring, duration fitting, and telemetry scope. The opt-in hosted check workflow
+Tests exercise checksum drift,
+scoring, duration fitting, and telemetry scope. The hosted check workflow
 also runs the Python tests and corpus integrity check, without TTS or ASR weights.
 Full latency runs remain explicit local experiments, not hosted CI jobs.

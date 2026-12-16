@@ -2,10 +2,10 @@
 
 Nemo uses **Cohere Transcribe 2** (`CohereLabs/cohere-transcribe-2.0`, 2.15B parameters, Apache 2.0) as its sole built-in speech recognition engine, with **Clean transcript** enabled by default (`clean_transcript = true`) to remove filler words (`"uh"`, `"um"`) and stutters while preserving a live toggle to verbatim mode.
 
-- **Lighter footprint for 16 GB+ Macs:** Cuts download size from ~19.5 GB to **4.30 GB** (`4,296,643,625` B across 5 pinned files) and peak physical memory from **19.20 GiB -> 4.89 GiB** (`-74.5%`).
+- **Lighter footprint for 16 GB+ Macs:** Cuts download size from ~19.5 GB to **4.30 GB** (`4,296,643,625` B across 5 pinned files) and peak physical memory from **19.20 GiB -> 4.89 GiB** (`-74.5%`) with the prototype's BF16 encoder. Today's W8A8 encoder peaks at about 2.9 GB in replay on M5 Max.
 - **Higher accuracy & lower energy:** On LibriSpeech-150 (`n=150`, 3,539 words), Cohere Transcribe 2 reduces word errors from **2.402% (85)** to **2.034% (72)** (`1.950%` / 69 raw 16 kHz whole-file) while cutting preview GPU work by **53.5%** and SoC GPU+DRAM energy by **40.6%**.
 - **Zero new Python dependencies:** Runs inside Nemo's locked offline Python 3.12 + `mlx==0.32.4` + `mlx-audio[stt]==0.6.3` environment under the fail-closed `sandbox/engine-local-only.sb` Seatbelt sandbox.
-- See [current timing and quality evidence](instant-dictation-results.md). The [encoder-windowing experiment](next-optimization-encoder-windowing.md) regressed word errors and remains excluded. Precision and timings below describe the original prototype.
+- See [current timing and quality evidence](instant-dictation-results.md). The [encoder-windowing experiment](next-optimization-encoder-windowing.md) regressed word errors and was rejected. The Architecture section describes the current engine. The measurements below are from the original prototype (BF16 encoder, Q8 decoder).
 
 ---
 
@@ -15,9 +15,9 @@ Nemo uses **Cohere Transcribe 2** (`CohereLabs/cohere-transcribe-2.0`, 2.15B par
 
 `cohere_v2.py` provides a self-contained Apache-2.0 MLX implementation of `cohere_asr_v2`:
 
-- **Encoder:** 48-layer FastConformer kept in **BF16** (compute-bound on Apple Silicon) with exact in-place fusions: fused QKV projections, fused Gate+Up SwiGLU, 1x1 GEMM pointwise convolutions, and FP32 eval BatchNorm folding. Runs as a single MLX graph at Stop finalization, and inserts cooperative checkpoints every eight layers by default during background rolling previews so Stop/Cancel interrupts promptly.
-- **Decoder:** 8-layer GQA Transformer decoder quantized in memory to **8-bit (`group_size=64`)** at load (~10 ms) when `NEMO_COHERE_DECODER_Q8=1` (the default; set `NEMO_COHERE_DECODER_Q8=0` for pure BF16). Decoding is bandwidth-bound at batch size 1, so Q8 speeds up token steps with exact WER parity.
-- **Loading & memory bounds:** Loads pinned `model.safetensors` with `strict=True` (ignoring `fp8_scales.safetensors`), sets a 512 MB MLX buffer cache limit, and warms 3 s / 6 s / 11 s tile buckets (`warm_ms ~131 ms`).
+- **Encoder:** 48-layer FastConformer. `NEMO_COHERE_ENCODER_QUANT=auto` (the default) picks **W8A8** on M5-class GPUs with neural accelerators and **BF16** elsewhere. The quantized weights are cached on disk unless `NEMO_COHERE_W8A8_DISK_CACHE=0`. Both use in-place fusions: fused QKV projections, fused Gate+Up SwiGLU, 1x1 GEMM pointwise convolutions, and FP32 eval BatchNorm folding. Runs as a single MLX graph at Stop finalization, and inserts cooperative checkpoints every eight layers by default during background rolling previews so Stop/Cancel interrupts promptly.
+- **Decoder:** 8-layer GQA Transformer decoder quantized to 8 bits at load. `NEMO_COHERE_DECODER_MODE=auto` (the default) picks `nax_i8` on M5-class GPUs and `q8` (`group_size=64`) elsewhere. It also accepts `nax_i8`, `q8` and `bf16`. With `auto`, `NEMO_COHERE_DECODER_Q8=0` picks `bf16`. Decoding is bandwidth-bound at batch size 1, so 8-bit weights speed up token steps.
+- **Loading & memory bounds:** Loads pinned `model.safetensors` with `strict=True` (ignoring `fp8_scales.safetensors`), sets a 512 MB MLX buffer cache limit, and warms the 3 s tile bucket before `READY`. The 11 s, 6 s and 1.5 s buckets warm in the background and yield to a recording.
 - **Language:** Defaults to `en` via `NEMO_COHERE_LANGUAGE` (accepts `auto` or any of the 14 supported languages: `ar`, `de`, `el`, `en`, `es`, `fr`, `it`, `ja`, `ko`, `nl`, `pl`, `pt`, `vi`, `zh`). Explicit `en` is the default because Cohere documents higher WER under `language="auto"` on clips shorter than 4 s.
 
 ### Rolling Drafts & 1-Pass Parallel Verification (`engine/nemo_engine/cohere_scheduler.py`)
@@ -30,7 +30,7 @@ flowchart LR
     B --> C{"Stop received"}
     C -->|"Whole clip silent"| D["Return '' (<1 ms)"]
     C -->|"Draft settled >=180 ms silence<br/>+ silent tail (>=200 ms total)<br/>+ clean_mode matches"| E["Fast-accept draft<br/>Decision.SPEAKER (<1 ms)"]
-    C -->|"Active tail or mode changed"| F["48L BF16 encode (~20-38 ms)<br/>+ 1-pass 8L verify_and_continue (~2 ms)<br/>+ tail tokens (~1-6 ms)<br/>Decision.SCORE"]
+    C -->|"Active tail or mode changed"| F["48L full-clip encode<br/>+ 1-pass 8L verify_and_continue<br/>+ tail tokens<br/>Decision.SCORE"]
 ```
 
 - **Why not Layer-8 CTC greedy pulses?** Benchmarking Cohere Transcribe 2's built-in Layer-8 CTC head (`word_timestamp_head[8]`) confirmed it is trained with Bayes-risk CTC for forced alignment against a known transcript rather than standalone greedy ASR; its raw argmax text is noisy.
@@ -48,7 +48,7 @@ Both modes split at quiet boundaries once the active chunk exceeds 35 seconds.
 ### Clean Mode (`FLAG_CLEAN_MODE`)
 
 - **Wire protocol:** `FLAG_CLEAN_MODE = 1 << 1` sits alongside `FLAG_WANT_DRAFT = 1 << 0` in `crates/nemo-protocol/src/lib.rs` and `engine/nemo_engine/protocol.py` without changing `MAGIC`, `HEADER_LEN`, `Decision`, or `FinalMetrics`.
-- **Default ON, zero-restart toggle:** `clean_transcript` defaults to `true` in `settings.json` and **Settings -> Delivery & formatting -> Clean transcript**. Toggling it via Settings or `control.sock` (`set-clean on` / `set-clean off`) takes effect on the next dictation without restarting the engine; if a rolling draft was generated in the opposite mode, `STOP_TAIL` discards the draft and decodes in the requested mode immediately.
+- **Default ON, zero-restart toggle:** `clean_transcript` defaults to `true` in `settings.json` and **Settings -> Text & paste -> Clean transcript**. Toggling it via Settings or `control.sock` (`set-clean on` / `set-clean off`) takes effect on the next dictation without restarting the engine; if a rolling draft was generated in the opposite mode, `STOP_TAIL` discards the draft and decodes in the requested mode immediately.
 - **Verification (`bcn_weather.wav`, 11.04 s):**
   - Verbatim (30 tokens): `"Yesterday it was, uh, 35 degrees in Barcelona, but today the temperature will go go down to minus, uh, 20 degrees."`
   - Clean (23 tokens): `"Yesterday it was 35 degrees in Barcelona, but today the temperature will go down to minus 20 degrees."`
@@ -56,7 +56,7 @@ Both modes split at quiet boundaries once the active chunk exceeds 35 seconds.
 
 ---
 
-## Benchmarks (Apple M5 Max)
+## Prototype measurements, December 2026 (Apple M5 Max, BF16 encoder, Q8 decoder)
 
 **Hardware:** Apple M5 Max, 128 GB unified memory, macOS 26.x.  
 **Measurement boundaries:**
@@ -72,7 +72,7 @@ Live human dictation checks on the installed `Nemo.app` confirmed 11/11 successf
 
 - Representative live Stop-to-dispatch sequence across mode switch (#3–#6): **34.20 ms** (1.88 s, verbatim), **52.81 ms** (14.45 s, verbatim), **51.80 ms** (4.04 s, clean, `pending_ms=10.46`), **41.54 ms** (4.58 s, clean).
 - Fast-accept `speaker` stops on longer utterances: **3.72 ms** (28.82 s, #7) and **1.95 ms** (21.69 s, #8).
-- Across typical `score` stops, `encode_ms` (`26.95–45.18 ms`) accounted for **76–86%** of Stop-to-dispatch while `verify_and_continue` + tail decode (`score_ms`) took **3.55–6.86 ms**—directly motivating [`docs/next-optimization-encoder-windowing.md`](next-optimization-encoder-windowing.md).
+- Across typical `score` stops, `encode_ms` (`26.95–45.18 ms`) accounted for **76–86%** of Stop-to-dispatch while `verify_and_continue` + tail decode (`score_ms`) took **3.55–6.86 ms**. That motivated the [encoder-windowing experiment](next-optimization-encoder-windowing.md), which was rejected for word errors.
 
 ### 2. LibriSpeech-150 Paced Streaming vs. Retired Nemotron 30B Twin v2 (`n=150`, 3,539 words)
 
@@ -144,7 +144,7 @@ Standalone comparison on this M5 Max (warm whole-file raw 16 kHz, zero GPU conte
 ~/Applications/Nemo.app/Contents/MacOS/nemo config
 ```
 
-Clean Mode (`clean_transcript = true` by default) can be toggled live in **Settings -> Delivery & formatting -> Clean transcript** (no engine restart) or per invocation with `--clean` / `--verbatim` on `nemo transcribe` and `nemo-replay`.
+Clean Mode (`clean_transcript = true` by default) can be toggled live in **Settings -> Text & paste -> Clean transcript** (no engine restart) or per invocation with `--clean` / `--verbatim` on `nemo transcribe` and `nemo-replay`.
 
 ### Run tests & workspace checks
 
@@ -179,6 +179,6 @@ target/release/nemo-replay replay --drafts --clean --json <disfluent-clip.wav>
 
 ## Limits & Next Steps
 
-- **Abrupt-stop slow tail:** Normal-pause 5–15 s dictation clears `<50 ms` across p50/p95/p99 (`35.0 / 48.2 / 48.8 ms`), while abrupt 50 ms endings run `p95=76.6 / p99=89.3 ms` (~35–41 ms full 48L encode + ~15–47 ms suffix re-decode). See [`docs/next-optimization-encoder-windowing.md`](next-optimization-encoder-windowing.md) for the next 15–25 ms optimization plan.
+- **Abrupt-stop slow tail:** The prototype ran `p95=76.6 / p99=89.3 ms` on abrupt 50 ms endings. The W8A8 encoder and `nax_i8` decoder cut the same suite to `33.4 / 36.2 ms`. Live dictation is slower than replay. See [current evidence and next experiments](instant-dictation-results.md#next-latency-experiments). [Encoder windowing](next-optimization-encoder-windowing.md) was tried and rejected.
 - **Hardware coverage:** All measurements above are from Apple M5 Max (128 GB); M1–M4 Macs (including 16–24 GB unified memory machines enabled by Cohere 2's 4.9 GiB footprint) have not yet been benchmarked.
 - **Optional Nano (`450M`) profile:** Standalone M5 Max whole-file measurements (`30.0 / 45.4 / 58.7 ms` Q8, `1.3–1.6 GiB` RAM, `2.26%` LS-150 WER) remain available as a future ultra-low-memory profile.

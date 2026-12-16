@@ -1,13 +1,13 @@
-# Next Optimization: Cached Left-Prefix + Trailing Overlap Encoder Windowing
+# Encoder windowing: tested and rejected (December 2026)
 
 > **Status: Evaluated and REJECTED on `d16fbbc` (not merged).**  
 > After Wave 1 (`d16fbbc`, PR #79) brought `w8a8` encoder + `nax_i8` decoder Stop latency down to **26.6 / 33.4 / 36.2 ms** even on abrupt 50 ms endings, full-prefix + trailing-overlap encoder windowing was implemented and evaluated on Apple M5 Max against Section 5's gates. Every config failed LibriSpeech-150 accuracy by **12×–588×** (`+0.59 to +29.39 pp` WER) while delivering statistically insignificant Stop latency savings (**-1.13 ms** p50, **+0.03 ms** p95). See [Section 6](#6-qualification-result-rejected-on-d16fbbc).
 
 ---
 
-## 1. Evidence: Where Stop Time Goes Today
+## 1. Evidence: where Stop time went before `d16fbbc`
 
-With Cohere Transcribe 2 (2B) running fused 48-layer BF16 FastConformer + 8-bit (`group_size=64`) 8-layer GQA decoder + 1-pass parallel `verify_and_continue`, **the full-utterance encoder now dominates ~76–86% of Stop latency** whenever Stop cannot fast-accept a settled silence draft (`Decision.SPEAKER`).
+With Cohere Transcribe 2 (2B) running fused 48-layer BF16 FastConformer + 8-bit (`group_size=64`) 8-layer GQA decoder + 1-pass parallel `verify_and_continue`, **the full-utterance encoder dominated ~76–86% of Stop latency** whenever Stop cannot fast-accept a settled silence draft (`Decision.SPEAKER`).
 
 ### Live M5 Max Dictation Telemetry (`n=11`, `cohere-transcribe-2`, 4.76–4.80 GB RAM)
 
@@ -50,7 +50,7 @@ From `models/manifest.json` (`CohereLabs/cohere-transcribe-2.0`, rev `48365bd792
 
 ---
 
-## 3. Proposed Design: Cached Left-Prefix + Trailing Overlap Window
+## 3. Design that was tested: Cached Left-Prefix + Trailing Overlap Window
 
 ```mermaid
 flowchart LR
@@ -97,7 +97,7 @@ flowchart LR
 
 ---
 
-## 4. Expected Impact
+## 4. Predicted impact (not achieved)
 
 For a typical 10–15 s recording (`125–188` encoder frames) where Stop arrives `0.2–0.5 s` (`3–7` frames) after the last preview:
 
@@ -110,7 +110,7 @@ For a typical 10–15 s recording (`125–188` encoder frames) where Stop arrive
 
 ---
 
-## 5. Qualification Gates (Required Before Adoption)
+## 5. Qualification gates
 
 Run paired A/B comparisons (`unwindowed control` vs `windowed candidate`, sweeping `L_overlap ∈ {24, 32, 40}` and `R_right ∈ {12, 16, 20}`) on Apple M5 Max:
 
@@ -166,11 +166,11 @@ Control (`WINDOW_ENABLE=0`) vs best Stage 1 config (`L40_R16_B16`, `PREVIEW=0`, 
 
 ---
 
-## 7. Secondary Follow-Up Optimizations (Mathematically Exact)
+## 7. What happened to the follow-up ideas
 
-Ordered by expected return on complexity:
+1. **Compile encoder layers with `mx.compile` over fixed tile sizes:** still open. It was predicted to save 3–8 ms of Python dispatch per BF16 encode. Measure it again on the current W8A8 encoder first.
+2. **Append to the cross-attention cache instead of rebuilding it:** it depended on the frozen encoder prefix rejected above.
+3. **Cohere Transcribe 2 Nano (450M):** measured at 30.0 / 45.4 / 58.7 ms on whole files with 1.3–1.6 GiB of memory, but 2.26% word errors on LibriSpeech-150. The 2B model made 1.98% in the same comparison.
+4. **A Rust `mlx-c` worker:** worthwhile only to remove the ~460 MiB Python environment. See [the runtime comparison](cohere-transcribe-2-prototype.md#4-runtime-evaluation-python-mlx-engine-vs-second-statecohere_transcribe_rs-v200).
 
-1. **Whole-layer / tile-bucketed `mx.compile` on `EncoderLayer`:** Compiling the fused 48-layer Conformer body over fixed tile buckets (e.g., 32 / 48 / 64 / 96 frames) eliminates Python dispatch overhead across 48 layers × ~18 ops/layer and can shave another **3–8 ms** from every encode with exact mathematical parity.
-2. **Incremental cross-attention KV cache append:** `Decoder` currently re-projects `k_proj(memory)` and `v_proj(memory)` across all 8 layers and all `T_final` frames at Stop. Caching cross-KV for `[0, T_commit)` and projecting only `[T_commit, T_final)` removes redundant work when `verify_and_continue` matches a long prefix.
-3. **Optional `Cohere Transcribe 2 Nano (450M)` compact profile:** Standalone M5 Max evaluation measured Nano at **30.0 / 45.4 / 58.7 ms** whole-file Q8 (`1.3–1.6 GiB` RAM, `2.26%` LS-150 WER) with zero preview GPU work. Worth revisiting later as an optional ultra-low-memory or battery-saver profile for 8–16 GB Macs.
-4. **Native Rust + `mlx-c` worker (long-term footprint):** Revisit only if removing the ~460 MiB Python/`uv` environment justifies maintaining a BF16/MLX-0.32+/async/Q8/verify-capable Rust worker with vendored offline Metal shader compilation (see `docs/cohere-transcribe-2-prototype.md`).
+Current ideas are in [Next latency experiments](instant-dictation-results.md#next-latency-experiments).

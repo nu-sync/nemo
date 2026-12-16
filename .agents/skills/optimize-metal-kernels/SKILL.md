@@ -41,7 +41,7 @@ and **~120 TOPS** est. INT8 NAX.
 - **Reject low-ceiling ideas upfront.** If making a stage infinitely fast saves
   `< 1 ms` end-to-end (for example, `cross_kv_mega` reads `16.8 MB` → `0.032 ms`
   floor, `< 0.3 ms` ceiling), skip it and focus on the dominant bottleneck
-  (today: the 48-layer encoder at `~18–23 ms` vs its `~4.4–5.3 ms` floor).
+  (the 48-layer encoder: `~18–23 ms` before PR #83, against a `~4.4–5.3 ms` floor).
 - **Check whether sequence length actually moves the bound.** Under `w8a8`, 48
   encoder layers stream **1.966 GB** of cold weights (`3.70 ms` weight-read
   floor regardless of clip length), so shrinking `T` below ~125 frames cannot
@@ -57,7 +57,8 @@ instruction chains. Check before guessing:
 - **MLX primitive graph (zero GPU):** Use `mx.export_to_dot` and
   `force_fused=True` probes to verify whether ops actually fuse. (For example,
   in `mlx==0.32.4`, `mx.fast.scaled_dot_product_attention` silently expands
-  Cohere encoder's `head_dim=160` into 4 unfused kernels across all 48 layers.)
+  `head_dim=160` into 4 unfused kernels. Nemo's encoder avoids this with its own
+  `nax_flash_attention_dh160` kernel.)
 - **Compiled shader & dispatch inspection:** Check `mlx.metallib` symbols,
   `libmlx.dylib` env flags, Metal AIR (`xcrun metal -S -emit-llvm`), and
   `MTLComputePipelineState` (`maxTotalThreadsPerThreadgroup`,
@@ -98,8 +99,8 @@ Prioritize levers in this order when closing a measured gap to roofline:
    `libmlx.dylib` (`MLX_MAX_OPS_PER_BUFFER`, `MLX_MAX_MB_PER_BUFFER`,
    `MLX_METAL_FAST_SYNCH=1`, `MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS`,
    `MLX_RESIDENCY_SET_MAX_PCT`). Zero-code wins beat custom shaders.
-2. **Eliminate redundant launches & DRAM round-trips:** Fix silent fallbacks
-   (`head_dim=160` SDPA), fuse adjacent elementwise/quant ops, and align
+2. **Eliminate redundant launches & DRAM round-trips:** Fix silent
+   fallbacks, fuse adjacent elementwise/quant ops, and align
    command-buffer flushes (`mx.async_eval`) to hide CPU build latency.
 3. **Saturate all 40 cores & protect occupancy:** Keep enough threadgroups per
    core to hide cold DRAM latency (use split-K for small `M`/`N`), avoid

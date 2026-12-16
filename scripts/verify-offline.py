@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verify real file inference under external-network denial on macOS."""
 import argparse
-import errno
+import ctypes
 import hashlib
 import json
 import os
@@ -40,7 +40,27 @@ def words(text):
     return ''.join(c.lower() if c.isalnum() else ' ' for c in text).split()
 
 
-def daemon_journey(binary, sandbox, data, env, report, output):
+def sandboxed(profile):
+    return ['/usr/bin/sandbox-exec', '-p', (ROOT / 'sandbox' / profile).read_text()]
+
+
+def kernel_denies(pid, operation):
+    """Whether the sandbox already applied to a running process denies an operation."""
+    return ctypes.CDLL(None).sandbox_check(pid, operation.encode(), 0) == 1
+
+
+def children(parent):
+    processes = subprocess.check_output(['ps', '-axo', 'pid=,ppid='], text=True)
+    return [int(pid) for pid, ppid in map(str.split, processes.splitlines()) if int(ppid) == parent]
+
+
+def command_line(pid):
+    return subprocess.check_output(['ps', '-ww', '-p', str(pid), '-o', 'command='], text=True).strip()
+
+
+def daemon_journey(binary, data, env, report, output):
+    # The daemon confines itself. macOS refuses a second, different profile, so
+    # wrapping it in sandbox-exec would stop its engine launcher from starting.
     def status():
         return lifecycle_status(lambda command: control(data, command))
     def await_status(expected, timeout):
@@ -57,22 +77,30 @@ def daemon_journey(binary, sandbox, data, env, report, output):
         raise AssertionError(f'Expected {expected}; observed {last}')
     owned = []
     with (output / 'daemon-startup.log').open('w') as log:
-        daemon = subprocess.Popen(sandbox + [str(binary), 'run'], env=env, stdout=log,
+        daemon = subprocess.Popen([str(binary), 'run'], env=env, stdout=log,
                                   stderr=log, start_new_session=True)
         try:
             await_status('Ready', 15)
             identity = json.loads(control(data, 'identity'))
             assert identity['pid'] == daemon.pid
-            processes = subprocess.check_output(['ps', '-axo', 'pid=,ppid='], text=True)
-            owned = [int(row.split()[0]) for row in processes.splitlines() if int(row.split()[1]) == daemon.pid]
-            assert not owned, f'An offline daemon with cached models must not need a download helper: {owned}'
-            report['daemon'] = {'pid': daemon.pid, 'identity': identity, 'idle_children': owned}
+            owned = children(daemon.pid)
+            assert len(owned) == 1 and ' engine-launcher ' in command_line(owned[0]), (
+                f'With a cached model the only child must be the engine launcher: {owned}')
+            launcher = owned[0]
+            assert not children(launcher), 'The engine must not run before the model is requested'
+            report['daemon'] = {'pid': daemon.pid, 'identity': identity, 'engine_launcher': launcher}
             control(data, 'warm')
             await_status('Model loaded', 120)
-            processes = subprocess.check_output(['ps', '-axo', 'pid=,ppid='], text=True)
-            owned = [int(row.split()[0]) for row in processes.splitlines() if int(row.split()[1]) == daemon.pid]
-            assert len(owned) == 1, f'Expected inference runtime: {owned}'
-            report['daemon']['loaded_children'] = owned
+            engine = json.loads(control(data, 'readiness'))['engine_pid']
+            assert children(launcher) == [engine], f'Expected one engine under the launcher: {children(launcher)}'
+            assert children(daemon.pid) == [launcher], 'Loading the model must not add another child'
+            owned += [engine, *children(engine)]
+            report['daemon']['engine'] = engine
+            assert all(kernel_denies(pid, 'network-outbound') for pid in (daemon.pid, *owned)), (
+                'Every Nemo process must be denied external networking')
+            assert all(kernel_denies(pid, 'device-microphone') for pid in owned), (
+                'The launcher and engine must be denied the microphone')
+            report['daemon']['confinement_verified'] = True
             control(data, 'quit')
             assert daemon.wait(timeout=10) == 0
             deadline = time.monotonic() + 5
@@ -105,9 +133,10 @@ def main():
               'platform': subprocess.check_output(['sw_vers'], text=True),
               'coverage': 'CLI WAV transcription and descendant external-network denial; no microphone or paste claim'}
     try:
-        profile = (ROOT / 'sandbox/local-only.sb').read_text()
-        (output / 'local-only.sb').write_text(profile)
-        sandbox = ['/usr/bin/sandbox-exec', '-p', profile]
+        # `transcribe` applies this profile to itself. macOS accepts the same profile
+        # twice and refuses a different one, so the wrapper must match it.
+        sandbox = sandboxed('engine-local-only.sb')
+        (output / 'engine-local-only.sb').write_text(sandbox[-1])
         listener = socket.socket()
         listener.bind(('127.0.0.1', 0))
         listener.listen()
@@ -178,7 +207,7 @@ print(json.dumps({{'loopback':'passed','external_ipv4_ipv6_errno':denied,'descen
             assert PHRASE.lower() not in log.read_text().lower()
             (output / 'inference.log').write_bytes(log.read_bytes())
             if args.daemon:
-                daemon_journey(binary, sandbox, data, env, report, output)
+                daemon_journey(binary, data, env, report, output)
             assert hashlib.sha256(binary.read_bytes()).hexdigest() == report['binary_sha256'], 'Binary changed during verification'
             assert hashlib.sha256(pathlib.Path(report['runtime']).read_bytes()).hexdigest() == report['runtime_sha256'], 'Runtime changed during verification'
             report['passed'] = True

@@ -9,7 +9,7 @@ import textwrap
 import unittest
 
 SCRIPTS = Path(__file__).resolve().parents[1]
-PATTERNS = ("benchmark*", "measure-*", "profile-*", "rust_frontier_workload.py")
+PATTERNS = ("benchmark*", "measure-*", "profile-*")
 
 # Python loads sitecustomize in both the original process and its supervised
 # re-exec. Substitute a fake workload at main() entry in the target CLI only.

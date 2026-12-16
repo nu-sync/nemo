@@ -1,6 +1,6 @@
 ---
 name: operate-nemo
-description: Operate Nemo autonomously through its CLI, verify retry-safe recording and clipboard recovery, correlate delivery with a dictation ID, and inspect the native menu without a person clicking the status dot.
+description: Operate Nemo autonomously through its CLI, verify retry-safe recording and clipboard recovery, and correlate delivery with a dictation ID.
 ---
 
 # Operate Nemo from the CLI
@@ -9,23 +9,23 @@ Use the executable in the target app bundle for both control and identity. With 
 
 ## Read-only preflight
 
-Run `nemo identity` and `nemo status --json`. Check the executable and PID. An idle daemon reports `activity: idle`. An active recording belongs to its current operator. Leave it alone. For a readiness blocker use `nemo assist --dry-run`. OS permission grants require the Mac owner. For silent verification use the [file and offline journeys](../verify-nemo/SKILL.md).
+Run `nemo identity` and `nemo status --json`. Check the executable and PID. An idle daemon reports `activity: idle`. An active recording belongs to its current operator. Leave it alone. For a blocker read `nemo readiness`, which reports `model_ready`, `microphone_ready`, `accessibility_ready`, `paste_ready` and `relaunch_required_for_paste`. `nemo setup` opens the window that fixes them. OS permission grants require the Mac owner. For silent verification use the [file and offline journeys](../verify-nemo/SKILL.md).
 
 ## Recording and recovery
 
 | Task | Command | What to verify |
 | --- | --- | --- |
-| Begin | `nemo start` | Wait for `activity: recording` and save `active_dictation_id`. Repeating Start during this recording returns `recording` with the same ID. |
+| Begin | `nemo start` | Wait for `activity: recording` and save `active_dictation_id`. Repeating Start during this recording returns `recording` with the same ID. Start can be refused with `paused`, `model not ready` or `busy`. |
 | Finish | `nemo stop` | A Stop during microphone startup is queued. Repeating Stop during processing or idle returns `already-stopped`. |
-| Check delivery | `nemo status --json` | Poll with a deadline until `last_completed.id` matches the saved ID. Outcomes are `delivered`, `failed` and `canceled`. Delivery follows the configured clipboard or paste mode. |
+| Check delivery | `nemo status --json` | Poll with a deadline until `last_completed.id` matches the saved ID. Outcomes are `delivered`, `empty`, `failed` and `canceled`. Delivery follows the configured clipboard or paste mode. |
 | Recover | `nemo copy-last` | `copied` means the clipboard write succeeded. `empty` means the app has no remembered transcript. On `busy`, wait for delivery/cancellation and retry within a deadline. |
-| Inspect the UI | `nemo menu` | In a graphical macOS session inspect the running PID’s native menu and choose Settings… through accessibility. Confirm the Settings window appears. |
+| Open the UI | `nemo settings` or `nemo setup` | The window takes focus, so ask first. |
 
 Status holds one completed result. If a different ID supersedes yours, report the original result as unverified. Recall always copies the most recent remembered text. After a failed dictation this may still be an earlier transcript. A new Start from idle begins a new session.
 
 ## Run the acoustic acceptance check
 
-With permission for speaker playback, microphone and clipboard testing, run this from the repo root on a Mac with the model prepared. Use a fresh evidence directory. The helper starts a signed app executable with a private data directory and a copy of the current config with paste disabled. Supply `--app /absolute/path/to/Nemo.app` to exercise a staged build.
+With permission for speaker playback, microphone and clipboard testing, run this from the repo root on a Mac with the model prepared. Use a fresh evidence directory. The helper starts a signed app executable with a private data directory and a copy of the current settings with paste disabled. Supply `--app /absolute/path/to/Nemo.app` to exercise a staged build.
 
 ```sh
 uv run --no-project --python 3.13 python .agents/skills/operate-nemo/scripts/verify.py \
@@ -43,7 +43,7 @@ uv run --no-project --python 3.13 python .agents/skills/operate-nemo/scripts/ver
   --visible-paste --output "artifacts/operate-paste-$(date +%s)"
 ```
 
-This mode enables paste in the test daemon’s private config. The helper checks the foreground PID before Start and Stop. After Nemo sends the paste keystroke, the editor checks its focused text view for the spoken fixture and compares the inserted string with the clipboard. The verifier claims that clipboard generation, overwrites it with a sentinel, calls `nemo copy-last`, and checks exact recovery. It closes the scratch editor and restores the original clipboard when it still owns it.
+This mode enables paste in the test daemon’s private settings. The helper checks the foreground PID before Start and Stop. After Nemo sends the paste keystroke, the editor checks its focused text view for the spoken fixture and compares the inserted string with the clipboard. The verifier claims that clipboard generation, overwrites it with a sentinel, calls `nemo copy-last`, and checks exact recovery. It closes the scratch editor and restores the original clipboard when it still owns it.
 
 [View the contact sheet from a live run](../../../docs/images/scratch-editor-contact-sheet.png) to see the pasted text, the replacement clipboard value, and the exact text recovered by `nemo copy-last`.
 

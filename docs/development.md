@@ -137,7 +137,7 @@ The older `keep_recent_recordings` key is retained for compatibility. The daemon
 
 ## Build and verify
 
-Requires Apple Silicon (16 GB+ unified memory recommended), macOS 26+, Rust, Homebrew, `uv`, and Xcode Command Line Tools. The pinned Cohere Transcribe 2 (2B) speech model download is **4.3 GB** (`4,296,643,625` B across 5 files) and uses ~4.9 GB of unified memory while loaded. Allow additional space for dependencies and builds. This is currently macOS-only.
+Requires Apple Silicon (16 GB+ unified memory recommended), macOS 26+, Rust, Homebrew, `uv`, and Xcode Command Line Tools. The pinned Cohere Transcribe 2 (2B) speech model download is **4.3 GB** (`4,296,643,625` B across 5 files) and uses about 2.8 GB of unified memory on M5 Macs and 4.8 GB on M1–M4 while loaded. Allow additional space for dependencies and builds. This is currently macOS-only.
 
 ```sh
 cargo xtask check          # formatting, Clippy, and tests across the Rust workspace and Python test suites
@@ -157,9 +157,9 @@ cargo xtask verify         # run checks and transcribe a generated WAV offline
 
 Model revisions and SHA-256 digests are pinned in `models/manifest.json`; the Python MLX runtime is locked in `engine/nemo-engine.py.lock`. `cargo xtask check` needs no model weights, microphone, or Accessibility permission. `NEMO_DATA_DIR` selects a separate absolute data directory for isolated tests.
 
-The benchmark and test checks in `cargo xtask check` require `uv` and Python 3.11+. The same tools run the optional diagnostics under `scripts/`, such as `verify-package.py`, `verify-lifecycle.py`, `verify-offline.py`, `verify-offline-model.py`, benchmarks, and the installed-audio verification helper. `cargo xtask verify` needs the locked runtime and pinned Cohere Transcribe 2 weights; it generates speech to a WAV file and transcribes it offline without speaker playback or microphone capture. Live dictation checks require explicit authorization when speaker playback or microphone use would be disruptive.
+The benchmark and test checks in `cargo xtask check` require `uv` and Python 3.11+. The same tools run the optional diagnostics under `scripts/`, such as `verify-offline.py`, `verify-offline-model.py` and benchmarks. `cargo xtask verify` needs the locked runtime and pinned Cohere Transcribe 2 weights; it generates speech to a WAV file and transcribes it offline without speaker playback or microphone capture. Live dictation checks require explicit authorization when speaker playback or microphone use would be disruptive.
 
-See [release preparation](releasing.md) for source publication and signed app distribution. The dated verification documents record earlier implementations and test runs; their old commands are historical evidence, not current setup instructions.
+See [release preparation](releasing.md) for source publication and signed app distribution. See [verification](verification.md) to choose a check.
 
 ### Silent UI preview
 
@@ -182,7 +182,7 @@ When an upgrade to a standard `~/Applications` or `/Applications` destination re
 
 After launch, installation reports the running app’s permissions and readiness, including when the installed payload was already current. Missing grants open Setup & Repair. A failed readiness query leaves the verified installation in place and reports that readiness is unverified. Run `~/Applications/Nemo.app/Contents/MacOS/nemo upgrade-status` (or `readiness`) to check again. Installs that defer launch report unchecked permissions when the app is stopped and request a check on the next launch.
 
-If Accessibility looks enabled but Nemo still needs access (or when running an ad hoc build), choose **Reset & Open Accessibility…** (or **Reset Accessibility…**) in **Setup & Repair** and confirm. Nemo atomically runs `tccutil reset Accessibility computer.nemo.dictate`, calls `AXIsProcessTrustedWithOptions(kAXTrustedCheckOptionPrompt=true)` to register the current build in the Accessibility list, and opens **Privacy & Security → Accessibility** so you only need to flip the toggle ON. When Accessibility flips from off to on while **Setup & Repair** is open and Nemo is idle, Nemo automatically relaunches itself once to activate auto-paste (`CGPreflightPostEventAccess`) and reopens **Setup & Repair** (otherwise click **Finish & Relaunch Nemo**). The reset affects only Accessibility for copies sharing this bundle ID. If the old row remains, remove it with **−** and add the app again. If controls are locked, contact your administrator.
+If Accessibility looks enabled but Nemo still needs access (or when running an ad hoc build), choose **Reset & Open Accessibility…** in **Setup & Repair** and confirm. Nemo atomically runs `tccutil reset Accessibility computer.nemo.dictate`, calls `AXIsProcessTrustedWithOptions(kAXTrustedCheckOptionPrompt=true)` to register the current build in the Accessibility list, and opens **Privacy & Security → Accessibility** so you only need to flip the toggle ON. When Accessibility flips from off to on while **Setup & Repair** is open and Nemo is idle, Nemo automatically relaunches itself once to activate auto-paste (`CGPreflightPostEventAccess`) and reopens **Setup & Repair** (otherwise click **Finish & Relaunch Nemo**). The reset affects only Accessibility for copies sharing this bundle ID. If the old row remains, remove it with **−** and add the app again. If controls are locked, contact your administrator.
 
 On managed Macs, prefer successive builds from the same approved signer. After migrating, verify shortcut recording and paste, then install a second changed build without allowing a permission reset. Confirm the same grants and repeat the dictation test. A successful signature check alone cannot confirm these permissions.
 
@@ -221,16 +221,11 @@ cargo xtask check
 uv run --no-project scripts/verify-offline-model.py --fetch-tools --self-test --output "artifacts/offline-model-$(date +%s)"
 ```
 
-Logs: `~/Library/Application Support/Nemo/daemon.log` and `inference.log`. Transcription timing events in `daemon.log` report model loading, request latency, audio duration, model reuse, and success as JSON, without audio or transcript content. Startup failures from Finder appear in `daemon.log`. Run `~/Applications/Nemo.app/Contents/MacOS/nemo readiness` to inspect permissions, microphone, and model status reported by the running daemon; `permissions --self` inspects the CLI process itself without opening a microphone stream. An app launched from Finder can have different permissions than a command run from a permitted terminal.
+Logs: the app writes `~/Library/Application Support/Nemo/daemon.log`, and `nemo transcribe` writes `inference.log` beside it. Timing events report model loading, request latency, audio duration, model reuse, and success as JSON, without audio or transcript content. Run `~/Applications/Nemo.app/Contents/MacOS/nemo readiness` to inspect permissions, microphone, and model status reported by the running daemon; `permissions --self` inspects the CLI process itself without opening a microphone stream. An app launched from Finder can have different permissions than a command run from a permitted terminal.
 
 ### Trace a slow or canceled dictation
 
 Use `uv run --no-project scripts/telemetry-report.py --comparison --by build`. Correlate `session_id` or `dictation` within the same build and process. The [timing events](delivery-latency.md#timing-events) distinguish Start, audio readiness, Stop, dispatch, closure and idle. Audio attachments emit their own `audio_clip` event to keep encoding time out of text latency statistics. Use the automatic paste group for the dispatch goal.
-
-Standalone transcription uses the `cli/` log directory when using the default data directory or sharing a directory with a running daemon. This keeps CLI loads from rotating the daemon’s active log. Isolated replays with an explicit data directory keep their usual paths.
-
-On each load, Nemo keeps the last 256 KiB of each of the previous three nonempty helper logs in `inference.1.log` (newest) through `inference.3.log`. The first line can be partial. If rotation fails, Nemo records `helper_log_rotation_failed` and tries appending to the active log instead. Demotion also keeps a snapshot of the same size in `inference-failed.log`. These owner-only files can contain runtime diagnostics alongside timing records. Review them before sharing. New lifecycle events contain only fixed labels, timing, IDs and status. No audio, transcript, model tokens or authorization headers are added.
-
 
 ### Readiness and recovery
 
@@ -250,11 +245,11 @@ Run `~/Applications/Nemo.app/Contents/MacOS/nemo readiness` (or `status --json`)
 
 ## Verify the MacBook audio path
 
-Use the project skill [$verify-nemo](../.agents/skills/verify-nemo/SKILL.md) to test the installed app with real speaker playback and microphone capture. It checks loading during recording, start → stop → transcribe, actual text delivery, and the full five-minute idle timeout. The skill includes permission checks, evidence capture, and cleanup. It requires an audible speaker output, authorized microphone access, and a controlled paste destination.
+Use the project skill [$verify-nemo](../.agents/skills/verify-nemo/SKILL.md) to test the installed app with real speaker playback and microphone capture. It needs permission to play sound and use the microphone. Checking visible paste also needs a scratch text field.
 
 ## Design
 
-The app and `xtask` share the Rust native builder, packaging, and installer library; the developer command does not wrap Python or Bash scripts. The main event loop owns the recording state, indicator, and all menu updates. Microphone opening and model work happen off the UI thread. Starting, recording, and working are explicit states; busy toggles cannot create overlapping inference jobs. Working records the job kind so only transcription shows the processing indicator. Cancellation marks a job before stopping its owned subprocess, so a late result cannot paste text. One authenticated loopback server serves the daemon's requests; the control socket is in a private directory. No window takes focus during dictation.
+The app and `xtask` share the Rust native builder, packaging, and installer library; the developer command does not wrap Python or Bash scripts. The main event loop owns the recording state, indicator, and all menu updates. Microphone opening and model work happen off the UI thread. Starting, recording, and working are explicit states; busy toggles cannot create overlapping inference jobs. Working records the job kind so only transcription shows the processing indicator. Cancellation marks a job before stopping its owned subprocess, so a late result cannot paste text. The daemon talks to one engine process over a Unix socket in a private directory. The control socket is also private. No window takes focus during dictation.
 
 The [recording panel](live-preview.md) stays on the pointer’s display, centered along the chosen edge of the visible area. It accepts the first click without activating Nemo. Stop stays pinned as words wrap. Only Stop during opening or recording can request finalization. Escape cancels dictation, including a pending result during transcription. A stale click cannot start a recording.
 
@@ -268,7 +263,7 @@ The controller is MIT licensed. Cohere Transcribe 2 weights and MLX model code a
 
 ## Model and runtime
 
-Uses [Cohere Transcribe 2 (2B)](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (Apache 2.0, pinned revision `48365bd792a8542f8a833ee468c261106a9dc80d`) running inside Nemo’s Seatbelt-confined (`sandbox/local-only.sb`, `sandbox/engine-local-only.sb`) local MLX engine (`engine/`). The controller, microphone capture, shortcut, and paste integration are Rust (`crates/`). No cloud service or API key is required at runtime. See [Cohere Transcribe 2 engine & benchmarks](cohere-transcribe-2-prototype.md) and [the next encoder-windowing optimization plan](next-optimization-encoder-windowing.md).
+Uses [Cohere Transcribe 2 (2B)](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (Apache 2.0, pinned revision `48365bd792a8542f8a833ee468c261106a9dc80d`) running inside Nemo’s Seatbelt-confined (`sandbox/local-only.sb`, `sandbox/engine-local-only.sb`) local MLX engine (`engine/`). The controller, microphone capture, shortcut, and paste integration are Rust (`crates/`). No cloud service or API key is required at runtime. See [Cohere Transcribe 2 engine & benchmarks](cohere-transcribe-2-prototype.md) and [current results](instant-dictation-results.md).
 
 ## Microphone selection
 
@@ -293,6 +288,7 @@ For automated audio and microphone regression checks:
 
 ```sh
 cargo test --package nemo-audio --offline
+cargo test --package nemo-daemon --offline audio_devices
 ```
 
-This verifies capture ring-buffer, resampling, and device-fallback behavior without requiring a live microphone.
+The first covers the capture ring buffer and resampling. The second covers device selection. Neither records audio.

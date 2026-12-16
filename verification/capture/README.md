@@ -118,3 +118,10 @@ stateDiagram-v2
 7. `duplicate-stream-no-permit` (`LinearPermit = FALSE` -> `SinglePermitConservation`)
 
 And mutating `sandbox/engine-local-only.sb` in scratch space must fail the `source-map.json` drift gate.
+
+## When watched source changes
+
+`cargo xtask check` does not run this model. Run it after changing a file listed in
+[`source-map.json`](source-map.json). Review the change against that file's mapping,
+update its `sha256`, then run the command above. A stale hash fails as source drift
+before any property is checked.

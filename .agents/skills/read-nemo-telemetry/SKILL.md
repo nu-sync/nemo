@@ -11,16 +11,15 @@ Run commands from the repository root.
 
 ## Where the data comes from
 
-1. Code calls `telemetry::emit`, `emit_result`, or the `*_dictation` functions in
-   [`src/telemetry.rs`](../../../src/telemetry.rs). That module is the only writer.
-2. Each call prints one JSON object on stderr.
-3. The daemon redirects stderr to `~/Library/Application Support/Nemo/daemon.log`
-   (mode 0600, append-only; `NEMO_DATA_DIR` moves it). Plain status lines share the
-   file. `nemo transcribe` prints the same events to the terminal instead.
+Both logs hold one JSON object per line, are append-only and have mode 0600.
 
-The engine's own output goes to `inference.log` beside it. That file is truncated
-on every model load; `inference-failed.log` keeps the copy from an engine that
-was replaced by the included one.
+| Log | Holds | Written by |
+| --- | --- | --- |
+| `daemon.log` | Every dictation in the app | `Telemetry::emit` in [`telemetry.rs`](../../../crates/nemo-daemon/src/telemetry.rs) |
+| `inference.log` | `nemo transcribe` runs, also printed to the terminal | `emit_inference_event` in [`transcribe.rs`](../../../crates/nemo-daemon/src/transcribe.rs) |
+
+They are in `~/Library/Application Support/Nemo`, or in `NEMO_DATA_DIR` when it is set.
+Older builds also wrote plain status lines to `daemon.log`.
 
 [Event reference](references/events.md) lists every event and field. The data
 is local and never leaves the Mac. It has no audio and no transcript text, but
@@ -55,22 +54,27 @@ events had timestamps; `scripts/latency-report.py` still reads those.
 | How do 5–15 s dictations compare across devices? | `... --comparison --by build` |
 | Did a new build change anything? | `... --by build` |
 | When did something start? | `... --by day`, then narrow with `--since 2026-11-22T01:24 --until ...` (UTC) |
-| What happened in one dictation? | `... --dictation last`, `--dictation slowest`, or `--dictation <id>` |
+| What happened in one dictation? | `... --dictation last`, `--dictation slowest`, or `--dictation <id>`. IDs repeat after a restart, so check that every line has the same `process_pid` |
 | What made the slowest dictations slow? | `... --tail` |
-| Does the request slow down as a recording runs past its last preview? | `... --previews` |
 | I want to analyze it myself | `... --rows` prints one JSON row per dictation |
 
-`--tail` and `--previews` accept `--by`, `--since` and `--until` like the summary.
+`--tail` accepts `--by`, `--since` and `--until` like the summary. `--previews` reads
+only [older builds](#builds-before-december-7-2026).
 Keep proof with `--output artifacts/telemetry/NAME.json`. `artifacts/` is ignored
 by git, and the script refuses to overwrite a file.
 
 Read a summary in this order:
 
 1. `outcomes` and `delivered_rate`: how many dictations reached the user.
-2. `failures` and `failed_steps`: the reasons, most common first.
-3. `delivered_timings`: where a delivered dictation spent its time. Its
-   `trailing_quiet_ms` is not a step: it is how long the recording was quiet
-   before Stop.
+   `empty` means no speech was found.
+2. `failed_steps`: the reasons, most common first. `delivery: None` is an empty or
+   canceled transcript, not a fault. `failures` groups every current
+   failure under `null`, because the `dictation` event has no `error`. A failure in
+   the engine or in delivery has no reason in the log.
+3. `delivered_timings`: where a delivered dictation spent its time. `finalization_ms`
+   and `request_ms` are the report's names for `audio_finalize_ms` and
+   `ipc_and_engine_ms`. `stop_to_inference_ms`, `trailing_quiet_ms` and
+   `confirmation_ms` are `null` on current builds.
 4. `cold_dictations` and `waited_for_load`: how many dictations a model load ran
    in, and how many of those were still waiting for it after Stop. The rest
    loaded while the person was speaking. `warm_start_rate` and
@@ -78,25 +82,19 @@ Read a summary in this order:
    and `model_unloads` counts unloads by reason.
 5. `cold` and `warm`: outcomes, cancel rate and delivered timings for each
    group. `load_wait_ms` under `cold` is the wait after Stop.
-6. `model_loads`: loads that `succeeded`, were `canceled` along with their
-   dictation, or `failed`.
+6. `model_loads`: loads that `succeeded` or `failed`. Current builds do not log a
+   load that a cancel stopped.
 
 A dictation is cold when a `model_load` belongs to it. `reused_model` cannot
-tell you that: the load starts at the record request, ahead of the
-transcription request, so the field stays true even when the dictation waited.
+tell you that: the load starts at the record request, ahead of the audio, so the
+field stays true even when the dictation waited.
 
 For the product goal, filter to 5–15 seconds inclusive and identify automatic
 paste dispatches. Some builds emit the same delivery fields for clipboard-only
 and Setup tests. Label mixed or uncertain samples. Report p50, p95, p99, count
 and the fraction above 50 ms. Dispatch cannot establish visible insertion.
 
-For Nemo Fast check the runtime profile and the original transcription event.
-A legacy engine label or zero hint tokens can coexist with successful streaming.
-Inspect `nemo_fast_mode`, `nemo_fast_decision`, `pending_ms` and preview work
-where available. Older hint schedules and derived gaps below apply to legacy
-helpers. Time between worker completion and delivery can also explain a miss.
-
-## Read the tail and the previews
+## Read the tail
 
 `--tail` lists each delivered dictation above the p95 `stop_to_dispatch_ms`,
 slowest first, with its `finalization_ms`, `load_wait_ms`, `request_ms` and
@@ -106,32 +104,22 @@ those steps:
 | Label | The dictation |
 | --- | --- |
 | `cold start` | Spent longest waiting for a model load |
-| `long recording` | Ran 24 seconds or more, past the last preview |
-| `no hint` | Was offered no preview tokens: it ended before its first preview, or no preview finished in time |
-| `late-ending` | Ended 2 seconds or more after its last preview |
-| `unexplained` | Fits none of these. Trace it with `--dictation <id>` |
+| `engine whole`, `engine ctc_span`, `engine speaker`, `engine score` | Spent longest in the request. The second word is the engine's `decision` |
+| `unexplained` | Fits none of these. Trace it with `--dictation last`, `slowest` or its ID |
 
-`--previews` prints `request_ms` by the seconds between a recording's last
-preview and its end, in 1-second bins: pooled for recordings of 2 to 24
-seconds, then inside each length band. `gap_source` counts the rows whose gap
-the build recorded and the rows where the report derived it from an older
-build's preview schedule. `hint_offered` gives the recordings of 2 seconds or
-more, how many of them come from a build that logs `preview_tokens`, and the
-share of those that were offered tokens. The view covers warm delivered
-dictations only, because a model load holds up the previews of a cold one.
-Pool builds that share a `gap_source` with `--since` and `--until`, or split
-them with `--by build`.
+An `engine` label does not say why the request was slow. Compare `encode_ms`,
+`score_ms`, `pending_ms` and `ipc_overhead_ms` in `--rows`.
 
 ## Turn a reading into an improvement
 
 1. Save a baseline report for the running build before changing anything.
 2. Name one finding and the number that should move, such as "`failed at
-   microphone` falls" or "`stop_to_dispatch_ms` p50 falls".
+   recording` falls" or "`stop_to_dispatch_ms` p50 falls".
 3. Choose the route:
    - A failure reason: trace one case with `--dictation <id>`, then reproduce
      and fix it as a bug.
    - Inference time (`request_ms`, `load_ms`): use
-     [optimize-nemo-inference](../optimize-nemo-inference/SKILL.md), which
+     [continuous-hill-climbing](../continuous-hill-climbing/SKILL.md), which
      measures on frozen audio. Field data only confirms the result afterward.
    - A step the log cannot explain: add the missing event or field first.
 4. Make the change and run `cargo xtask check`.
@@ -155,15 +143,49 @@ them with `--by build`.
   daemon stopped mid-dictation.
 - `version` is the Cargo version and is the same for every development build.
   Compare by `build`.
-- `cold`, `load_wait_ms` and `seconds_past_preview` are derived by the report,
-  not logged. [The event reference](references/events.md#what-the-report-derives)
-  says how.
-- `seconds_past_preview` is exact only where `gap_source` is `recorded`: the
-  build logged `preview_seconds`, the preview its hint came from. Elsewhere the
-  report assumes the schedule the build used, 2, 4, 8, 12, 18 and 24 seconds
-  for rows with `preview_tokens` and 3, 6, 12 and 24 seconds for rows without.
-  That is too long a gap for a build that previews every second and does not
-  log `preview_seconds`.
+- `cold` and `load_wait_ms` are derived by the report, not logged.
+  [The event reference](references/events.md#what-the-report-derives) says how.
+- A `--tail` label is a lead. Confirm a cause on frozen audio before acting on
+  it.
+
+## Builds before December 7, 2026
+
+Earlier engines logged different events, and a long-lived log still holds them.
+[Their event reference](references/events.md#builds-before-december-7-2026) lists the
+fields. Nothing in this section reads a current build: `--previews` reports zero
+dictations and `gap_source` is `unknown`.
+
+Check the runtime profile and the original `transcription` event. A legacy engine label
+or zero hint tokens can coexist with successful streaming. Inspect `nemo_fast_mode`,
+`nemo_fast_decision`, `pending_ms` and preview work where available. Time between worker
+completion and delivery can also explain a miss.
+
+`--tail` has more labels for these builds:
+
+| Label | The dictation |
+| --- | --- |
+| `worker handoff` | Spent longest between the worker's result and delivery |
+| `Fast ...` | Spent longest in the request. The rest is `nemo_fast_decision` |
+| `long recording` | Ran 24 seconds or more, past the last preview |
+| `no hint` | Was offered no preview tokens: it ended before its first preview, or no preview finished in time |
+| `late-ending` | Ended 2 seconds or more after its last preview |
+
+`--previews` prints `request_ms` by the seconds between a recording's last
+preview and its end, in 1-second bins: pooled for recordings of 2 to 24
+seconds, then inside each length band. `gap_source` counts the rows whose gap
+the build recorded and the rows where the report derived it from the build's
+preview schedule. `hint_offered` gives the recordings of 2 seconds or
+more, how many of them come from a build that logs `preview_tokens`, and the
+share of those that were offered tokens. The view covers warm delivered
+dictations only, because a model load holds up the previews of a cold one.
+Pool builds that share a `gap_source` with `--since` and `--until`, or split
+them with `--by build`.
+
+State these limits with any result:
+
+- `seconds_past_preview` is exact only where `gap_source` is `recorded`. Elsewhere the
+  report [assumes a schedule](references/events.md#derived-preview-gaps). That is too
+  long a gap for a build that previews every second and does not log `preview_seconds`.
 - `trailing_quiet_ms` measures level, not speech. Quiet speech under the voice
   level counts as quiet, and steady noise above it counts as sound.
 - `preview_tokens` counts hint tokens offered at Stop, not tokens the engine
@@ -172,19 +194,17 @@ them with `--by build`.
   GPU loses residency about 2 seconds after its last work, and the hint covers
   less of the audio. A jump between the `1-2 s` and `2-3 s` bins points to
   residency; a steady rise points to uncovered audio.
-- A `--tail` label is a lead. Confirm a cause on frozen audio before acting on
-  it.
 
 ## Add an event or a field
 
-1. Emit through `src/telemetry.rs`. Use `emit_result` for a step that can fail so
-   it gets `success` and `error`.
+1. Emit through `crates/nemo-daemon/src/telemetry.rs`. Give a step that can fail
+   `success` and `error` fields.
 2. Never include audio, transcript text, clipboard contents or the target app.
    Counts, durations, sizes and enumerated labels are fine.
-3. Keep existing field names: `scripts/verify-installed.py`,
-   `scripts/benchmark-app.py` and `scripts/latency-report.py` read them.
-4. If a dictation can end in a new place, call `finish_dictation` there, and
-   `advance_dictation` when it enters a new phase.
+3. Keep existing field names: `scripts/verify-installed.py` and
+   `scripts/latency-report.py` read them.
+4. A dictation that ends in a new place must still write its one `dictation` event in
+   `crates/nemo-daemon/src/coordinator.rs`.
 5. Add the field to [events.md](references/events.md) and
    `docs/delivery-latency.md`, read it in `scripts/telemetry-report.py`, and cover
    both with a test.
