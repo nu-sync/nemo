@@ -409,8 +409,11 @@ class TestBenchmarkReplay(unittest.TestCase):
             self.assertEqual(data["schedule"][0]["order"], ["baseline", "candidate"])
             self.assertEqual(data["schedule"][1]["order"], ["candidate", "baseline"])
             self.assertEqual(data["comparison"]["exact_text_matches"], 5)
-            self.assertIsNotNone(data["baseline"]["energy"]["gpu_plus_dram_joules"])
-            self.assertIsNotNone(data["candidate"]["energy"]["gpu_plus_dram_joules"])
+            # A virtual Mac, such as a GitHub runner, has no energy counters to read.
+            meter = br.make_soc_meter()
+            if meter is not None and meter.read().get("gpu_plus_dram_joules") is not None:
+                self.assertIsNotNone(data["baseline"]["energy"]["gpu_plus_dram_joules"])
+                self.assertIsNotNone(data["candidate"]["energy"]["gpu_plus_dram_joules"])
             self.assertIsNotNone(data["candidate"]["peak_gib"])
             self.assertTrue(data["candidate"]["within_38gib_budget"])
 
