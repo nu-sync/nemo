@@ -429,6 +429,7 @@ fn base_cfg(
     EngineWorkerConfig {
         engine_cmd: script.to_path_buf(),
         model_dir: model_dir.to_path_buf(),
+        shared_socket_path: None,
         sandbox,
         extra_env,
         idle_unload,

@@ -66,6 +66,11 @@ pub fn ensure_data_dir(dir: &Path) -> Result<PathBuf> {
     Ok(dir.to_path_buf())
 }
 
+/// Path to the shared owner-only `NTM2` engine socket (`<data_dir>/engine.sock`).
+pub fn engine_socket_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("engine.sock")
+}
+
 /// Resolve the Cohere Transcribe 2 (2B) model directory.
 pub fn default_model_dir() -> Result<PathBuf> {
     if let Ok(explicit) = env::var("NEMO_MODEL_DIR")
@@ -243,6 +248,7 @@ mod tests {
         ensure_data_dir(&data_dir).unwrap();
         let mode = fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
+        assert_eq!(engine_socket_path(&data_dir), data_dir.join("engine.sock"));
     }
 
     #[test]
