@@ -46,6 +46,8 @@ enum LauncherRequest {
         args: Vec<String>,
         model_dir: String,
         socket: String,
+        #[serde(default)]
+        shared_socket: Option<String>,
         env: Vec<(String, String)>,
     },
     Reap,
@@ -148,11 +150,26 @@ impl EngineLauncher {
         socket: &Path,
         env: &[(String, String)],
     ) -> Result<()> {
+        self.send_spawn_with_shared_socket(engine_cmd, args, model_dir, socket, None, env)
+    }
+
+    /// Ask the confined launcher to spawn `engine_cmd` with leading arguments, an optional
+    /// well-known shared socket path, and explicit allowlisted env.
+    pub fn send_spawn_with_shared_socket(
+        &mut self,
+        engine_cmd: &Path,
+        args: &[String],
+        model_dir: &Path,
+        socket: &Path,
+        shared_socket: Option<&Path>,
+        env: &[(String, String)],
+    ) -> Result<()> {
         self.send(&LauncherRequest::Spawn {
             engine_cmd: engine_cmd.to_string_lossy().into_owned(),
             args: args.to_vec(),
             model_dir: model_dir.to_string_lossy().into_owned(),
             socket: socket.to_string_lossy().into_owned(),
+            shared_socket: shared_socket.map(|p| p.to_string_lossy().into_owned()),
             env: env.to_vec(),
         })
     }
@@ -571,6 +588,7 @@ pub fn run_worker(parent_pid: u32) -> Result<()> {
                 args,
                 model_dir,
                 socket,
+                shared_socket,
                 env,
             } => {
                 // Enforce `Fast.tla` `helpers <= 1` defensively before spawning.
@@ -585,8 +603,11 @@ pub fn run_worker(parent_pid: u32) -> Result<()> {
                     .arg("--model-dir")
                     .arg(&model_dir)
                     .arg("--socket")
-                    .arg(&socket)
-                    .env_clear();
+                    .arg(&socket);
+                if let Some(ref shared) = shared_socket {
+                    cmd.arg("--shared-socket").arg(shared);
+                }
+                cmd.env_clear();
                 for (k, v) in env {
                     cmd.env(k, v);
                 }

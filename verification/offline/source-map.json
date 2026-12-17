@@ -1,6 +1,6 @@
 {
   "crates/nemo-daemon/src/main.rs": {
-    "sha256": "b4e0e0d69cf82c092538c9cded24bf655766082206f0485b9305caca69b61a94",
+    "sha256": "bb6767e1da7a596a83e894b545ad7799e26ca67ef5ab2cc2511f4d8a02e8a339",
     "symbols": "run_daemon; Downloader; sandbox::confine_local_only",
     "mapping": "ChooseStartup, LockSuccess/Failure, BeginDownload, DropDownloadHelper, ReapDownloadHelper. Live recording requires the confined event loop."
   },
@@ -10,7 +10,7 @@
     "mapping": "HelperReady, CancelPublishedResult, DropDownloadHelper, ReapDownloadHelper, ParentWatchdog, HelperKilled; fixed pipe has no audio parameter"
   },
   "crates/nemo-daemon/src/engine_worker.rs": {
-    "sha256": "f1d0709c56db4ae503f6da228ec4a7ab78f0b84a91532681067160c24796f9a9",
+    "sha256": "4470055d1d3bfbdf13ee0558815fe90ec96ee2c78abcfe9c91cc0c95592ca910",
     "symbols": "EngineWorker::spawn/shutdown; build_engine_command; build_engine_command_with_python; resolve_direct_python_exec; spawn_engine",
     "mapping": "Infer, InferenceExits; one confined inference owner"
   },

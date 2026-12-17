@@ -383,6 +383,7 @@ pub fn resolve_locked_engine_python(
 pub struct EngineWorkerConfig {
     pub engine_cmd: PathBuf,
     pub model_dir: PathBuf,
+    pub shared_socket_path: Option<PathBuf>,
     pub sandbox: bool,
     pub extra_env: Vec<(String, String)>,
     pub idle_unload: Duration,
@@ -1002,8 +1003,11 @@ pub fn build_engine_command_with_python(
     cmd.arg("--model-dir")
         .arg(&cfg.model_dir)
         .arg("--socket")
-        .arg(sock_path)
-        .env_clear();
+        .arg(sock_path);
+    if let Some(ref shared) = cfg.shared_socket_path {
+        cmd.arg("--shared-socket").arg(shared);
+    }
+    cmd.env_clear();
     for (k, v) in build_engine_env(cfg, resolved_python, direct.is_some()) {
         cmd.env(k, v);
     }
@@ -1166,15 +1170,23 @@ impl EngineSupervisor {
             let direct = resolve_direct_python_exec(&self.cfg.engine_cmd, resolved.path.as_deref());
             let env = build_engine_env(&self.cfg, resolved.path.as_deref(), direct.is_some());
             if let Some(ref exec) = direct {
-                launcher.send_spawn_with_args(
+                launcher.send_spawn_with_shared_socket(
                     &exec.program,
                     &exec.prefix_args,
                     &self.cfg.model_dir,
                     &sock_path,
+                    self.cfg.shared_socket_path.as_deref(),
                     &env,
                 )?;
             } else {
-                launcher.send_spawn(&self.cfg.engine_cmd, &self.cfg.model_dir, &sock_path, &env)?;
+                launcher.send_spawn_with_shared_socket(
+                    &self.cfg.engine_cmd,
+                    &[],
+                    &self.cfg.model_dir,
+                    &sock_path,
+                    self.cfg.shared_socket_path.as_deref(),
+                    &env,
+                )?;
             }
 
             let deadline = Instant::now() + READY_TIMEOUT;
@@ -1226,6 +1238,9 @@ impl EngineSupervisor {
                         self.active_helpers.fetch_sub(1, Ordering::AcqRel);
                     }
                     let _ = fs::remove_file(&sock_path);
+                    if let Some(ref shared) = self.cfg.shared_socket_path {
+                        let _ = fs::remove_file(shared);
+                    }
                     return Ok(SpawnOutcome::Canceled);
                 }
                 Err(err) => {
@@ -1235,6 +1250,9 @@ impl EngineSupervisor {
                         self.active_helpers.fetch_sub(1, Ordering::AcqRel);
                     }
                     let _ = fs::remove_file(&sock_path);
+                    if let Some(ref shared) = self.cfg.shared_socket_path {
+                        let _ = fs::remove_file(shared);
+                    }
                     return Err(err);
                 }
                 Ok(true) => {
@@ -1331,6 +1349,9 @@ impl EngineSupervisor {
                     self.engine_pid.store(0, Ordering::Release);
                     self.active_helpers.fetch_sub(1, Ordering::AcqRel);
                     let _ = fs::remove_file(&sock_path);
+                    if let Some(ref shared) = self.cfg.shared_socket_path {
+                        let _ = fs::remove_file(shared);
+                    }
                     return Ok(SpawnOutcome::Canceled);
                 }
                 Err(err) => {
@@ -1338,6 +1359,9 @@ impl EngineSupervisor {
                     self.engine_pid.store(0, Ordering::Release);
                     self.active_helpers.fetch_sub(1, Ordering::AcqRel);
                     let _ = fs::remove_file(&sock_path);
+                    if let Some(ref shared) = self.cfg.shared_socket_path {
+                        let _ = fs::remove_file(shared);
+                    }
                     let reason = errors.and_then(|errors| errors.last_line());
                     return Err(match reason {
                         Some(reason) => err.context(format!("{reason} (exit={status:?})")),
@@ -1368,6 +1392,9 @@ impl EngineSupervisor {
                 self.engine_pid.store(0, Ordering::Release);
                 self.active_helpers.fetch_sub(1, Ordering::AcqRel);
                 let _ = fs::remove_file(&sock_path);
+                if let Some(ref shared) = self.cfg.shared_socket_path {
+                    let _ = fs::remove_file(shared);
+                }
                 return Err(err);
             }
         };
@@ -1423,6 +1450,9 @@ impl EngineSupervisor {
             }
         }
         let _ = fs::remove_file(&live.sock_path);
+        if let Some(ref shared) = self.cfg.shared_socket_path {
+            let _ = fs::remove_file(shared);
+        }
         self.engine_pid.store(0, Ordering::Release);
         self.active_helpers.fetch_sub(1, Ordering::AcqRel);
         true
@@ -1444,6 +1474,9 @@ impl EngineSupervisor {
             }
         }
         let _ = fs::remove_file(&live.sock_path);
+        if let Some(ref shared) = self.cfg.shared_socket_path {
+            let _ = fs::remove_file(shared);
+        }
         self.engine_pid.store(0, Ordering::Release);
         self.active_helpers.fetch_sub(1, Ordering::AcqRel);
         true
@@ -2896,6 +2929,7 @@ mod tests {
         let cfg = EngineWorkerConfig {
             engine_cmd: "/unused".into(),
             model_dir: "/unused".into(),
+            shared_socket_path: None,
             sandbox: true,
             extra_env: vec![],
             idle_unload: Duration::from_secs(60),
@@ -2968,6 +3002,7 @@ mod tests {
         let cfg = EngineWorkerConfig {
             engine_cmd: PathBuf::from("/runtime/nemo-engine"),
             model_dir: PathBuf::from("/models/48365bd"),
+            shared_socket_path: None,
             sandbox: true,
             extra_env: vec![("NEMO_COHERE_DECODER_Q8".into(), "1".into())],
             idle_unload: Duration::from_secs(300),
@@ -3118,6 +3153,7 @@ mod tests {
         let cfg = EngineWorkerConfig {
             engine_cmd: run_sh.clone(),
             model_dir: PathBuf::from("/models/cohere"),
+            shared_socket_path: None,
             sandbox: true,
             extra_env: vec![],
             idle_unload: Duration::from_secs(300),
@@ -3144,6 +3180,22 @@ mod tests {
         assert_eq!(args[6], "/models/cohere");
         assert_eq!(args[7], "--socket");
         assert_eq!(args[8], "/tmp/engine.sock");
+
+        let cfg_with_shared = EngineWorkerConfig {
+            shared_socket_path: Some(PathBuf::from("/tmp/nemo-data/engine.sock")),
+            ..cfg
+        };
+        let cmd_shared = build_engine_command_with_python(
+            &cfg_with_shared,
+            Path::new("/tmp/engine.sock"),
+            Some(&fake_py),
+        );
+        let shared_args: Vec<String> = cmd_shared
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(shared_args[9], "--shared-socket");
+        assert_eq!(shared_args[10], "/tmp/nemo-data/engine.sock");
 
         let envs: Vec<(String, Option<String>)> = cmd
             .get_envs()

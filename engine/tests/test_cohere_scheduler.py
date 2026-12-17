@@ -186,7 +186,7 @@ def _stream_deterministic(
 
 
 class ServerDisconnectCleanupTests(unittest.TestCase):
-    def test_server_calls_cancel_all_on_client_disconnect(self):
+    def test_server_cancels_active_session_on_client_disconnect(self):
         with tempfile.TemporaryDirectory() as tmp:
             model_dir = Path(tmp) / "model"
             model_dir.mkdir()
@@ -196,10 +196,10 @@ class ServerDisconnectCleanupTests(unittest.TestCase):
             fake_rt.warm.return_value = {}
             disconnect_done = threading.Event()
 
-            def on_cancel_all():
+            def on_cancel(_sid):
                 disconnect_done.set()
 
-            fake_rt.cancel_all.side_effect = on_cancel_all
+            fake_rt.cancel.side_effect = on_cancel
 
             with (
                 mock.patch.object(server, "create_runtime", return_value=fake_rt),
@@ -214,14 +214,16 @@ class ServerDisconnectCleanupTests(unittest.TestCase):
                     time.sleep(0.01)
                 self.assertTrue(sock_path.exists())
 
-                # Connect, send a PING, then drop the socket abruptly.
+                # Connect, start an active session, then drop the socket abruptly.
                 c1 = _connect(sock_path, deadline)
                 protocol.write_frame(c1, protocol.Op.PING, 0, 1)
                 op, _, _, _ = protocol.read_frame(c1)
                 self.assertEqual(op, protocol.Op.ACK)
+                payload = (0).to_bytes(8, "little") + b"\x00\x00\x00\x00"
+                protocol.write_frame(c1, protocol.Op.AUDIO_16K, 0, 1, payload)
                 c1.close()
                 self.assertTrue(disconnect_done.wait(timeout=3.0))
-                self.assertGreaterEqual(fake_rt.cancel_all.call_count, 1)
+                self.assertGreaterEqual(fake_rt.cancel.call_count, 1)
 
                 # Cleanly stop the server via UNLOAD.
                 c2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -232,6 +234,7 @@ class ServerDisconnectCleanupTests(unittest.TestCase):
                 c2.close()
                 t.join(timeout=3.0)
                 self.assertFalse(t.is_alive())
+                self.assertGreaterEqual(fake_rt.cancel_all.call_count, 1)
 
 
 @unittest.skipUnless(HAS_MLX_DEPS, "requires mlx/numpy nemo-engine environment")

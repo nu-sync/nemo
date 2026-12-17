@@ -22,7 +22,8 @@ use nemo_daemon::{
     model_store::{MODEL_LABEL, MODEL_STATUS_LABEL, ModelStore, PROFILE_NAME, ProfileState},
     paths::{
         APP_NAME, BUNDLE_ID, app_bundle_path, bundle_is_adhoc_signed, check_model_dir,
-        default_data_dir, default_engine_cmd, ensure_data_dir, resolve_model_dir,
+        default_data_dir, default_engine_cmd, engine_socket_path, ensure_data_dir,
+        resolve_model_dir,
     },
     permissions::{
         self, AccessibilityObserver, MicrophonePrompt, MicrophoneStatus, PermissionRecheck,
@@ -907,6 +908,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
     let engine_cfg = EngineWorkerConfig {
         engine_cmd,
         model_dir: model_dir.clone(),
+        shared_socket_path: Some(engine_socket_path(&data_dir)),
         sandbox: sandbox_enabled,
         extra_env: cli.extra_env(),
         idle_unload: Duration::from_secs(settings.idle_unload_secs),
