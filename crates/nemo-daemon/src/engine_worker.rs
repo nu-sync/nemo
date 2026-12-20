@@ -672,6 +672,25 @@ pub struct EngineWorkerHandle {
 }
 
 impl EngineWorkerHandle {
+    /// Local capture diagnostic. No engine, helper, delivery or file writer.
+    #[cfg(feature = "native-capture")]
+    pub(crate) fn probe_sink() -> Result<(Self, mpsc::Receiver<EngineCmd>, impl Send)> {
+        let (tx, rx) = mpsc::channel();
+        let (writer, reader) = create_cmd_wake_pair()?;
+        Ok((
+            Self {
+                tx,
+                cmd_wake: Arc::new(writer),
+                wake: Arc::new(WakePipe::new()?),
+                shutting_down: Arc::new(AtomicBool::new(false)),
+                active_helpers: Arc::new(AtomicUsize::new(0)),
+                engine_pid: Arc::new(AtomicU32::new(0)),
+            },
+            rx,
+            reader,
+        ))
+    }
+
     pub fn send(&self, cmd: EngineCmd) {
         if self.tx.send(cmd).is_ok() {
             self.cmd_wake.notify();

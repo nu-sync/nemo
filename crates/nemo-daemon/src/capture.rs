@@ -21,7 +21,13 @@
 
 mod levels;
 mod paths;
+#[cfg(feature = "native-capture")]
+mod prepared;
+#[cfg(feature = "native-capture")]
+pub mod probe;
 mod replay;
+#[cfg(test)]
+mod timing;
 use levels::MeterLevel;
 pub use levels::{VoiceBin, VoiceFrame, voice_bins};
 use paths::AudioPaths;
@@ -29,7 +35,7 @@ pub(crate) use replay::cleaned_speech;
 pub use replay::preview_voice_cleanup;
 
 use crate::{
-    audio_devices::{Inputs, Microphone},
+    audio_devices::{CaptureDevice, Inputs, Microphone},
     engine_worker::{EngineCmd, EngineWorkerHandle},
     session::Output,
     settings::VoiceCleanup,
@@ -159,6 +165,8 @@ pub struct LiveStream {
     permit: RecordingPermit,
     guard: Option<Box<dyn Send>>,
     timings: Option<OpenTimings>,
+    #[cfg(feature = "native-capture")]
+    native_error: Option<Arc<AtomicBool>>,
 }
 
 impl LiveStream {
@@ -174,6 +182,8 @@ impl LiveStream {
             permit,
             guard: Some(guard),
             timings: None,
+            #[cfg(feature = "native-capture")]
+            native_error: None,
         }
     }
 
@@ -189,11 +199,15 @@ impl LiveStream {
     }
 }
 
-/// Pluggable capture backend (CoreAudio `cpal` in production; synthetic SPSC source in tests).
+/// Pluggable capture backend (native CoreAudio or CPAL in production; synthetic SPSC source in tests).
 ///
 /// Opening a stream requires consuming a [`RecordingPermit`]. On error the backend
 /// returns the unconsumed permit so the worker can revoke it cleanly.
 pub trait CaptureBackend: Send + Sync + 'static {
+    /// Only register an inert callback here. Only open may activate input.
+    #[cfg(feature = "native-capture")]
+    fn prepare_idle(&self) {}
+
     #[allow(clippy::too_many_arguments)]
     fn open(
         &self,
@@ -210,13 +224,90 @@ pub trait CaptureBackend: Send + Sync + 'static {
 /// Production macOS CoreAudio capture backend using `cpal` with a wait-free RT callback.
 pub struct CoreAudioCapture;
 
+pub fn packaged_backend() -> Arc<dyn CaptureBackend> {
+    #[cfg(feature = "native-capture")]
+    if let Some(backend) = prepared::Native::configured() {
+        return Arc::new(backend);
+    }
+    Arc::new(CoreAudioCapture)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputPath {
+    Standard,
+    Fast,
+    #[cfg(test)]
+    Native,
+    #[cfg(any(test, feature = "native-capture"))]
+    CompareCpal,
+}
+
 struct OpenTimings {
+    #[cfg(any(test, feature = "native-capture"))]
+    native: bool,
+    #[cfg(feature = "native-capture")]
+    native_frames: Option<u32>,
     discovery_ms: f64,
-    config_ms: f64,
+    config: ConfigTimings,
     build_ms: f64,
     play_ms: f64,
     cached: bool,
     refreshed: bool,
+}
+
+impl OpenTimings {
+    fn backend(&self) -> &'static str {
+        #[cfg(any(test, feature = "native-capture"))]
+        if self.native {
+            return "native_hal";
+        }
+        "cpal"
+    }
+}
+
+#[derive(Default)]
+struct ConfigTimings {
+    capability_ms: f64,
+    format_ms: f64,
+    fast_path: bool,
+}
+
+impl ConfigTimings {
+    fn probe(
+        &mut self,
+        input: &CaptureDevice,
+        allow_fast: bool,
+    ) -> Result<cpal::SupportedStreamConfig> {
+        fn timed<T>(ms: &mut f64, read: impl FnOnce() -> T) -> T {
+            let start = Instant::now();
+            let value = read();
+            *ms += start.elapsed().as_secs_f64() * 1000.0;
+            value
+        }
+
+        if allow_fast
+            && timed(&mut self.capability_ms, || input.builtin_input_only()).unwrap_or(false)
+            && let Some(config) = timed(&mut self.format_ms, || input.current_input_format())
+        {
+            self.fast_path = true;
+            return Ok(config);
+        }
+
+        // On any ambiguous HAL result, use the original CPAL preflight and
+        // re-read the current format after it in case the route changed.
+        ensure!(
+            timed(&mut self.capability_ms, || input.device.supports_input()),
+            "Selected audio device has no input stream"
+        );
+        timed(&mut self.format_ms, || {
+            if let Some(config) = input.current_input_format() {
+                return Ok(config);
+            }
+            input.device.default_input_config().context(
+                "Cannot open microphone. Check System Settings -> Privacy & Security -> Microphone",
+            )
+        })
+    }
 }
 
 /// CPAL consumes the unique producer when building the stream. Only retry
@@ -237,6 +328,7 @@ fn prepare_input<T>(
 }
 
 impl CoreAudioCapture {
+    #[allow(clippy::too_many_arguments)]
     fn open_device_stream(
         selected: Option<&Microphone>,
         producer: Producer<f32>,
@@ -244,36 +336,67 @@ impl CoreAudioCapture {
         canceled: Arc<AtomicBool>,
         dropped: Arc<AtomicU64>,
         stream_error: Arc<AtomicBool>,
-    ) -> Result<(Microphone, u32, cpal::Stream, OpenTimings)> {
+        path: InputPath,
+    ) -> Result<(Microphone, u32, Box<dyn Send>, OpenTimings)> {
         let mut discovery_ms = 0.0;
-        let mut config_ms = 0.0;
+        let mut config_timings = ConfigTimings::default();
+        let allow_fast = path != InputPath::Standard;
         let prepare = |refresh| -> Result<_> {
             let started = Instant::now();
             let resolved = Inputs::capture_device(selected, refresh);
             discovery_ms += started.elapsed().as_secs_f64() * 1000.0;
             let input = resolved?;
-            let started = Instant::now();
-            // Avoid CPAL's output-only loopback fallback. Read the current
-            // format so opening the mic cannot restore an obsolete sample rate.
-            let supported = if !input.device.supports_input() {
-                Err(anyhow::anyhow!("Selected audio device has no input stream"))
-            } else if let Some(config) = input.current_input_format() {
-                Ok(config)
-            } else {
-                input.device.default_input_config().context(
-                    "Cannot open microphone. Check System Settings -> Privacy & Security -> Microphone",
-                )
-            };
-            config_ms += started.elapsed().as_secs_f64() * 1000.0;
+            let supported = config_timings.probe(&input, allow_fast);
             Ok((input, supported?, refresh))
         };
         let (input, supported, refreshed) = prepare_input(&active, &canceled, prepare)?;
-        let device = input.device;
+
+        #[cfg(any(test, feature = "native-capture"))]
+        if !matches!(path, InputPath::Standard | InputPath::Fast) {
+            ensure!(
+                selected == Some(&input.microphone)
+                    && config_timings.fast_path
+                    && supported.channels() == 1
+                    && supported.sample_format() == cpal::SampleFormat::F32
+                    && !input.running_somewhere()?,
+                "timing test route changed or busy"
+            );
+        }
         let sample_rate = supported.sample_rate();
         let channels = usize::from(supported.channels()).max(1);
         let config = supported.config();
 
         let build_started = Instant::now();
+        #[cfg(test)]
+        if path == InputPath::Native {
+            ensure!(config_timings.fast_path, "ineligible input");
+            let gate = Arc::clone(&active);
+            let stop = Arc::clone(&canceled);
+            let mut stream = input.register_mono(sample_rate, stream_error, move |data| {
+                if !stop.load(Ordering::Acquire) {
+                    rt_push_f32_mono(data, &gate, &producer, &dropped);
+                }
+            })?;
+            let play_started = Instant::now();
+            ensure!(
+                active.load(Ordering::Acquire) && !canceled.load(Ordering::Acquire),
+                "canceled before start"
+            );
+            stream.start()?;
+            let timings = OpenTimings {
+                native: true,
+                #[cfg(feature = "native-capture")]
+                native_frames: None,
+                discovery_ms,
+                config: config_timings,
+                build_ms: play_started.duration_since(build_started).as_secs_f64() * 1000.0,
+                play_ms: play_started.elapsed().as_secs_f64() * 1000.0,
+                cached: input.cached,
+                refreshed,
+            };
+            return Ok((input.microphone, sample_rate, Box::new(stream), timings));
+        }
+        let device = input.device;
         let stream = match (supported.sample_format(), channels) {
             (cpal::SampleFormat::F32, 1) => build_rt_stream_f32_mono(
                 &device,
@@ -319,14 +442,18 @@ impl CoreAudioCapture {
         let play_started = Instant::now();
         stream.play().context("start CoreAudio input stream")?;
         let timings = OpenTimings {
+            #[cfg(any(test, feature = "native-capture"))]
+            native: false,
+            #[cfg(feature = "native-capture")]
+            native_frames: None,
             discovery_ms,
-            config_ms,
+            config: config_timings,
             build_ms: play_started.duration_since(build_started).as_secs_f64() * 1000.0,
             play_ms: play_started.elapsed().as_secs_f64() * 1000.0,
             cached: input.cached,
             refreshed,
         };
-        Ok((input.microphone, sample_rate, stream, timings))
+        Ok((input.microphone, sample_rate, Box::new(stream), timings))
     }
 }
 
@@ -402,10 +529,28 @@ impl CaptureBackend for CoreAudioCapture {
         dropped: Arc<AtomicU64>,
         stream_error: Arc<AtomicBool>,
     ) -> std::result::Result<LiveStream, (anyhow::Error, RecordingPermit)> {
-        match Self::open_device_stream(selected, producer, active, canceled, dropped, stream_error)
-        {
+        let path = if std::env::var("NEMO_EXPERIMENT_HAL_INPUT").as_deref() == Ok("1") {
+            InputPath::Fast
+        } else {
+            InputPath::Standard
+        };
+        #[cfg(feature = "native-capture")]
+        let path = if std::env::var("NEMO_TEST_MICROPHONE").as_deref() == Ok("1") {
+            InputPath::CompareCpal
+        } else {
+            path
+        };
+        match Self::open_device_stream(
+            selected,
+            producer,
+            active,
+            canceled,
+            dropped,
+            stream_error,
+            path,
+        ) {
             Ok((mic, sample_rate, stream, timings)) => {
-                let mut live = LiveStream::new(permit, sample_rate, mic, Box::new(stream));
+                let mut live = LiveStream::new(permit, sample_rate, mic, stream);
                 live.timings = Some(timings);
                 Ok(live)
             }
@@ -667,7 +812,18 @@ fn run_audio_worker(
             let delay = if std::mem::take(&mut just_opened) {
                 Duration::ZERO
             } else if session.total_input_samples == 0 {
-                FIRST_INPUT_INTERVAL
+                #[cfg(feature = "native-capture")]
+                let interval = prepared::first_poll(
+                    session
+                        .stream
+                        .timings
+                        .as_ref()
+                        .and_then(|t| t.native_frames),
+                    session.opened_at.elapsed(),
+                );
+                #[cfg(not(feature = "native-capture"))]
+                let interval = FIRST_INPUT_INTERVAL;
+                interval
             } else {
                 DRAIN_INTERVAL
             };
@@ -677,6 +833,8 @@ fn run_audio_worker(
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         } else {
+            #[cfg(feature = "native-capture")]
+            backend.prepare_idle();
             match rx.recv() {
                 Ok(cmd) => Some(cmd),
                 Err(_) => break,
@@ -715,6 +873,19 @@ fn run_audio_worker(
                     session_id,
                     accepted_at,
                 });
+                #[cfg(feature = "native-capture")]
+                if let Some(t) = sess.stream.timings.as_ref().filter(|t| t.native) {
+                    telemetry.emit(
+                        Some(session_id),
+                        "native_input_ready",
+                        serde_json::json!({
+                            "prepared": t.cached,
+                            "requested_frames": t.native_frames,
+                            "first_drain_frames": count,
+                            "first_drain_nonzero": drain_buf.iter().any(|v| *v != 0.0),
+                        }),
+                    );
+                }
                 telemetry.emit(
                     Some(session_id),
                     "capture_first_input",
@@ -870,6 +1041,8 @@ fn run_audio_worker(
                     Arc::clone(&stream_error),
                 ) {
                     Ok(stream) => {
+                        #[cfg(feature = "native-capture")]
+                        let stream_error = stream.native_error.clone().unwrap_or(stream_error);
                         let opened_at = Instant::now();
                         let open_ms = opened_at.duration_since(open_started).as_secs_f64() * 1000.0;
                         if canceled.load(Ordering::Acquire) {
@@ -895,9 +1068,12 @@ fn run_audio_worker(
                                         "session_kind": stream.permit.context().kind(),
                                         "microphone_start_ms": open_ms,
                                         "stream_open_ms": open_ms,
-                                        "capture_backend": if t.is_some() { "cpal" } else { "custom" },
+                                        "capture_backend": t.map_or("custom", OpenTimings::backend),
                                         "input_discovery_ms": t.map(|t| t.discovery_ms),
-                                        "input_config_ms": t.map(|t| t.config_ms),
+                                        "input_config_ms": t.map(|t| t.config.capability_ms + t.config.format_ms),
+                                        "input_capability_ms": t.map(|t| t.config.capability_ms),
+                                        "input_format_ms": t.map(|t| t.config.format_ms),
+                                        "input_fast_path": t.map(|t| t.config.fast_path),
                                         "stream_build_ms": t.map(|t| t.build_ms),
                                         "stream_play_ms": t.map(|t| t.play_ms),
                                         "input_cache_hit": t.map(|t| t.cached),
@@ -1192,6 +1368,32 @@ fn finalize_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a built-in input-only default microphone, queries metadata only"]
+    fn profile_metadata() {
+        let input = Inputs::capture_device(None, true).unwrap();
+        let mut times = [Vec::new(), Vec::new()];
+        let mut expected = None;
+        for i in 0..100 {
+            for j in [i % 2, 1 - i % 2] {
+                let mut timings = ConfigTimings::default();
+                let t = Instant::now();
+                let config = timings.probe(&input, j == 1).unwrap();
+                times[j].push(t.elapsed().as_micros());
+                assert_eq!(timings.fast_path, j == 1);
+                let settings = (config.config(), config.sample_format());
+                assert_eq!(expected.get_or_insert_with(|| settings.clone()), &settings);
+            }
+        }
+        for mut values in times {
+            values.sort();
+            eprintln!(
+                "p50/p95/p99 us: {} {} {}",
+                values[49], values[94], values[98]
+            );
+        }
+    }
 
     #[test]
     fn stale_input_refreshes_once_and_honors_stop_and_cancel() {

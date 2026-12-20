@@ -4,6 +4,9 @@
 //! `kAudioHardwarePropertyDevices` and `kAudioHardwarePropertyDefaultInputDevice`.
 //! Zero 2-second polling loops and zero thread spawns.
 
+#[cfg(any(test, feature = "native-capture"))]
+pub(crate) mod native;
+
 use anyhow::{Context, Result, ensure};
 use block2::{DynBlock, RcBlock};
 use cpal::traits::{DeviceTrait, HostTrait};
@@ -12,15 +15,18 @@ use objc2_core_audio::{
     AudioObjectAddPropertyListenerBlock, AudioObjectGetPropertyData,
     AudioObjectGetPropertyDataSize, AudioObjectHasProperty, AudioObjectID,
     AudioObjectPropertyAddress, AudioObjectRemovePropertyListenerBlock,
-    kAudioAggregateDevicePropertyTapList, kAudioDevicePropertyDeviceUID,
-    kAudioDevicePropertyStreamFormat, kAudioDevicePropertyStreams,
+    kAudioAggregateDevicePropertyTapList, kAudioDevicePropertyAvailableNominalSampleRates,
+    kAudioDevicePropertyDeviceUID, kAudioDevicePropertyStreamFormat, kAudioDevicePropertyStreams,
+    kAudioDevicePropertyTransportType, kAudioDeviceTransportTypeBuiltIn,
     kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDevices,
     kAudioObjectPropertyElementMain, kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal,
-    kAudioObjectPropertyScopeInput, kAudioObjectSystemObject, kAudioObjectUnknown,
+    kAudioObjectPropertyScopeInput, kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject,
+    kAudioObjectUnknown,
 };
 use objc2_core_audio_types::{
-    AudioStreamBasicDescription, kAudioFormatFlagIsNonInterleaved, kAudioFormatFlagIsPacked,
-    kAudioFormatFlagIsSignedInteger, kAudioFormatFlagsNativeFloatPacked, kAudioFormatLinearPCM,
+    AudioStreamBasicDescription, AudioValueRange, kAudioFormatFlagIsNonInterleaved,
+    kAudioFormatFlagIsPacked, kAudioFormatFlagIsSignedInteger, kAudioFormatFlagsNativeFloatPacked,
+    kAudioFormatLinearPCM,
 };
 use objc2_core_foundation::{CFArray, CFRetained, CFString};
 use serde::{Deserialize, Serialize};
@@ -60,6 +66,49 @@ pub(crate) struct CaptureDevice {
 }
 
 impl CaptureDevice {
+    #[cfg(feature = "native-capture")]
+    pub(crate) fn same_device(&self, other: &Self) -> bool {
+        self.hal_id == other.hal_id && self.microphone.id == other.microphone.id
+    }
+
+    #[cfg(any(test, feature = "native-capture"))]
+    pub(crate) fn running_somewhere(&self) -> Result<bool> {
+        read_scalar::<u32>(
+            self.hal_id,
+            &address(
+                objc2_core_audio::kAudioDevicePropertyDeviceIsRunningSomewhere,
+                kAudioObjectPropertyScopeGlobal,
+            ),
+        )
+        .map(|v| v != 0)
+    }
+
+    /// CPAL 0.17.3 repeats supports_input inside build_input_stream.
+    /// Both probes construct a temporary AudioUnit for buffer limits.
+    /// Only a built-in microphone with no output to loop back can skip
+    /// the duplicate check, and only with a valid native PCM format.
+    pub(crate) fn builtin_input_only(&self) -> Result<bool> {
+        let transport: u32 = read_scalar(
+            self.hal_id,
+            &address(
+                kAudioDevicePropertyTransportType,
+                kAudioObjectPropertyScopeGlobal,
+            ),
+        )?;
+        let outputs = property_size(
+            self.hal_id,
+            &address(kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput),
+        )?;
+        let rates = property_size(
+            self.hal_id,
+            &address(
+                kAudioDevicePropertyAvailableNominalSampleRates,
+                kAudioObjectPropertyScopeGlobal,
+            ),
+        )?;
+        Ok(input_only_preflight(transport, outputs, rates))
+    }
+
     /// Read the same input property as CPAL 0.17.3's default_input_config.
     /// CPAL also creates a temporary AudioUnit to query buffer size limits.
     /// Nemo always requests BufferSize::Default, so it never uses those limits.
@@ -77,6 +126,15 @@ impl CaptureDevice {
         }
         input_format(format)
     }
+}
+
+// capture_device already checked input streams, UID and taps. The current
+// PCM format proves a nonzero channel count at a valid sample rate.
+fn input_only_preflight(transport: u32, output_bytes: u32, rate_bytes: u32) -> bool {
+    transport == kAudioDeviceTransportTypeBuiltIn
+        && output_bytes == 0
+        && rate_bytes != 0
+        && (rate_bytes as usize).is_multiple_of(size_of::<AudioValueRange>())
 }
 
 /// Only handle unambiguous native PCM here. CPAL chooses an interleaved
@@ -468,6 +526,17 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
+    #[test]
+    fn only_builtin_input_without_outputs_can_skip_duplicate_probe() {
+        let builtin = kAudioDeviceTransportTypeBuiltIn;
+        let rate = size_of::<AudioValueRange>() as u32;
+        assert!(input_only_preflight(builtin, 0, rate));
+        assert!(!input_only_preflight(0, 0, rate));
+        assert!(!input_only_preflight(builtin, 4, rate));
+        assert!(!input_only_preflight(builtin, 0, 0));
+        assert!(!input_only_preflight(builtin, 0, rate - 1));
+    }
+
     const MONO: AudioStreamBasicDescription = AudioStreamBasicDescription {
         mSampleRate: 48000.0,
         mFormatID: kAudioFormatLinearPCM,
@@ -538,6 +607,26 @@ mod tests {
             edit(&mut format);
             assert!(input_format(format).is_none(), "{format:?}");
         }
+    }
+
+    #[test]
+    fn fresh_resolution_retries_saved_uid_after_default_fallback() {
+        let builtin = Microphone {
+            id: "coreaudio:builtin".into(),
+            name: "Built-in".into(),
+        };
+        let saved = Microphone {
+            id: "coreaudio:usb".into(),
+            name: "Samson Q9U".into(),
+        };
+        let mut inputs = Inputs {
+            devices: vec![builtin.clone()],
+            default: Some(builtin.clone()),
+        };
+        assert_eq!(inputs.resolve(Some(&saved)), Some(&builtin));
+        inputs.devices.push(saved.clone());
+        assert_eq!(inputs.resolve(Some(&saved)), Some(&saved));
+        assert_eq!(inputs.resolve(None), Some(&builtin));
     }
 
     #[test]

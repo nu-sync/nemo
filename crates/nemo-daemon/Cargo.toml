@@ -16,6 +16,10 @@ path = "src/main.rs"
 name = "accessibility_observer_main"
 harness = false
 
+[features]
+default = ["native-capture"]
+native-capture = []
+
 [dependencies]
 anyhow = "1"
 block2 = "0.6"

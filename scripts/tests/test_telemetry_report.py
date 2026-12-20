@@ -139,6 +139,17 @@ RECORDED_LOG = [
 
 
 class TelemetryReportTests(unittest.TestCase):
+    def test_native_route_and_buffer_are_distinct_from_first_drain_size(self):
+        events = [
+            event("capture_start", at(0), session_id=1, capture_backend="native_hal"),
+            event("native_input_ready", at(40), session_id=1, requested_frames=32, prepared=True,
+                  first_drain_frames=512, first_drain_nonzero=True),
+            event("dictation", at(2000), 1, outcome="delivered", phase="delivery"),
+        ]
+        row, = telemetry.dictation_rows(telemetry.stamped_events(events)[0])
+        self.assertEqual((row["capture_backend"], row["requested_frames"], row["first_drain_frames"]),
+                         ("native_hal", 32, 512))
+
     def test_modern_streaming_clocks_and_non_live_exclusion(self):
         def record(kind, sid, **fields):
             return event(kind, at(5000), session_id=sid, process_pid=7, **fields)

@@ -5,7 +5,7 @@ use coordinator::{Coordinator, Workers, compact_finish};
 use nemo_daemon::session::{Origin, Outcome, Output};
 use nemo_daemon::{
     audio_devices::{DeviceChangeListener, Inputs},
-    capture::{AudioEvent, AudioWorker, CoreAudioCapture},
+    capture::{AudioEvent, AudioWorker, packaged_backend},
     control::{
         self, ControlCommand, ControlRequest, ControlServer, ReadinessJson, StatusJson,
         activity_wire_name,
@@ -138,6 +138,10 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Isolated microphone timing with no speech engine or delivery.
+    #[cfg(feature = "native-capture")]
+    #[command(hide = true)]
+    ProbeCapture,
     /// Run the menu-bar live dictation daemon (default when no subcommand is given).
     Run,
     /// Query the running daemon's identity JSON (or print this executable's identity with --self).
@@ -446,6 +450,11 @@ fn main() -> Result<()> {
     }
 
     match &cli.command {
+        #[cfg(feature = "native-capture")]
+        Some(Command::ProbeCapture) => {
+            sandbox::confine_local_only()?;
+            nemo_daemon::capture::probe::run()
+        }
         None | Some(Command::Run) => {
             let exe_sha256 = sha256_file(&exe)?;
             run_daemon(cli, exe, exe_sha256)
@@ -944,7 +953,7 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
 
     let audio_proxy = proxy.clone();
     let mut audio_worker = Some(AudioWorker::spawn(
-        Arc::new(CoreAudioCapture),
+        packaged_backend(),
         engine_handle.clone(),
         telemetry.clone(),
         Arc::new(move |ev| {
