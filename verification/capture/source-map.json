@@ -10,9 +10,9 @@
     "sha256": "3b618df3af1fe1431171b5e40614cec3667a1d603bcc70c1bb8923e2e7e85b23"
   },
   "crates/nemo-daemon/src/main.rs": {
-    "symbols": "HotkeyAction::Toggle; MenuAction::Toggle; PreferencesAction::StartTest; ControlCommand::Start; DaemonEvent::Audio/Engine; should_quit",
-    "mapping": "Explicit user actions invoke Coordinator::start. The optional confined probe uses explicit Start permits and Cancel without delivery.",
-    "sha256": "705ec8fa36b8e2db7b580735975271da86af507b7c624dfdbd72e1803191d754"
+    "symbols": "HotkeyAction::Toggle/StartLatched/StartHold/Stop/Prewarm; MenuAction::Toggle; PreferencesAction::StartTest; ControlCommand::Start; DaemonEvent::Audio/Engine; should_quit",
+    "mapping": "Explicit user actions invoke Coordinator::start: a Right Option tap latches, and a 220 ms hold starts push-to-talk. Prewarm only asks the confined engine to load and never reaches the audio worker. The optional confined probe uses explicit Start permits and Cancel without delivery.",
+    "sha256": "3f9533699743b9765c642be677f3dc43dd845a0a941141c9f61ef2bc967cfe03"
   },
   "crates/nemo-daemon/src/sandbox.rs": {
     "symbols": "ENGINE_LOCAL_ONLY_PROFILE; confine_engine_local_only; confine_download_only",
@@ -26,8 +26,8 @@
   },
   "crates/nemo-daemon/src/engine_worker.rs": {
     "symbols": "build_engine_command; build_engine_command_with_python; resolve_direct_python_exec",
-    "mapping": "Launches nemo-engine fail-closed under /usr/bin/sandbox-exec -p ENGINE_LOCAL_ONLY_PROFILE. The isolated capture probe constructs a command sink without launching any process.",
-    "sha256": "7d793b40530d96e3e033fd47a6686a735de363fe122da43ef3ae16f23f93f719"
+    "mapping": "Launches nemo-engine fail-closed under /usr/bin/sandbox-exec -p ENGINE_LOCAL_ONLY_PROFILE. The isolated capture probe constructs a command sink without launching any process. The memory-pressure listener only unloads the idle engine and never starts one or opens a microphone.",
+    "sha256": "f5249888f6d17c51bfbb8fc0ca98b795940802add18536c1cb897d1a04e9ce13"
   },
   "crates/nemo-daemon/src/transcribe.rs": {
     "symbols": "build_transcribe_command; transcribe_wavs",
@@ -45,9 +45,9 @@
     "sha256": "de1ea95f570944b6752a5f0f9b37ff2e4938cff227878db2c6ce834d156dd0f7"
   },
   "crates/nemo-daemon/src/coordinator.rs": {
-    "symbols": "Coordinator::start/opened/ready/stop/send_stop/limit/cancel/finish_if_idle",
-    "mapping": "UserStart transfers the unique permit to AudioWorker. UserQueueStopDuringStart, UserStop and UserCancel freeze capture synchronously. ControllerReceiveStarted drains any queued Stop. The cleanup mode travels with the permit to start_with_cleanup. Audio and text Stop both freeze the same active stream.",
-    "sha256": "8c7ce4255bb8dc69f7c00658c9af96ccb452a7ef74b58b239914901ca7099875"
+    "symbols": "Coordinator::start/prewarm/opened/ready/stop/send_stop/limit/cancel/finish_if_idle",
+    "mapping": "UserStart transfers the unique permit to AudioWorker. Prewarm sends only an engine Prepare with no permit, session or audio worker call. UserQueueStopDuringStart, UserStop and UserCancel freeze capture synchronously. ControllerReceiveStarted drains any queued Stop. The cleanup mode travels with the permit to start_with_cleanup. Audio and text Stop both freeze the same active stream.",
+    "sha256": "77dbcac1cb1969252fb0e48d5f79333cb13fd29b3273f796a6957351f481986a"
   },
   "crates/nemo-daemon/src/session.rs": {
     "symbols": "Session::new/stop; Stop; Output",
