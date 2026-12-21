@@ -1,8 +1,6 @@
 """Checks for greedy tree verification on sibling and incomplete paths."""
 import unittest
 
-import numpy as np
-
 from test_cohere_decoder import HAS_MLX_DEPS, cohere_decoder as cd, mx
 
 
@@ -51,6 +49,7 @@ class EndingTreeTests(unittest.TestCase):
 
     def test_vocabulary_bias_follows_every_tree_path_exactly(self):
         """Each tree row gets the bonus of its own path, as token-by-token greedy decoding would."""
+        import numpy as np
         from nemo_engine import vocabulary
 
         vocab = 24
