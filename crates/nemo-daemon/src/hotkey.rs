@@ -28,8 +28,8 @@ use crate::delivery::is_accessibility_trusted;
 use anyhow::{Context, Result, bail, ensure};
 use block2::RcBlock;
 use dispatch2::{
-    DispatchObject, DispatchQueue, DispatchRetained, DispatchSource, DispatchTime,
-    _dispatch_source_type_timer,
+    _dispatch_source_type_timer, DispatchObject, DispatchQueue, DispatchRetained, DispatchSource,
+    DispatchTime,
 };
 use objc2::{rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{NSEvent, NSEventMask, NSEventType};
@@ -210,9 +210,9 @@ impl HotkeyStateMachine {
             // Dictation finished or canceled while a modifier was still held: ignore its release
             // so it never accidentally starts a new recording or fires a stray Stop.
             self.tap = match self.tap {
-                TapPhase::HoldRecording | TapPhase::RightOptionAlone | TapPhase::RightCommandAlone => {
-                    TapPhase::PressedInChord
-                }
+                TapPhase::HoldRecording
+                | TapPhase::RightOptionAlone
+                | TapPhase::RightCommandAlone => TapPhase::PressedInChord,
                 TapPhase::HoldAudioPair | TapPhase::AudioPair => TapPhase::AudioConsumed,
                 other => other,
             };
@@ -331,8 +331,7 @@ impl HotkeyStateMachine {
                 };
                 return (action, self.aux_mode());
             } else {
-                let start_latched =
-                    self.tap == TapPhase::RightOptionPendingHold && !rcmd;
+                let start_latched = self.tap == TapPhase::RightOptionPendingHold && !rcmd;
                 if self.tap == TapPhase::RightOptionPendingHold {
                     self.hold_generation = self.hold_generation.wrapping_add(1);
                 }
@@ -919,10 +918,7 @@ mod tests {
         // Accidental non-Escape key or modifier while holding does NOT swallow release.
         assert_eq!(sm.on_key_down(0, RIGHT_DOWN).0, None);
         assert_eq!(sm.on_mouse_down().0, None);
-        assert_eq!(
-            sm.on_flags_changed(56, RIGHT_DOWN | (1 << 17)).0,
-            None
-        );
+        assert_eq!(sm.on_flags_changed(56, RIGHT_DOWN | (1 << 17)).0, None);
 
         // Release Right Option -> Stop immediately!
         let (act, mode) = sm.on_flags_changed(RIGHT_OPTION_KEYCODE, 0);
@@ -936,7 +932,10 @@ mod tests {
         let mut sm = HotkeyStateMachine::new();
         let (_, _) = sm.on_flags_changed(RIGHT_OPTION_KEYCODE, RIGHT_DOWN);
         let generation = sm.pending_hold_generation().unwrap();
-        assert_eq!(sm.on_hold_timeout(generation).0, Some(HotkeyAction::StartHold));
+        assert_eq!(
+            sm.on_hold_timeout(generation).0,
+            Some(HotkeyAction::StartHold)
+        );
 
         // Released before main loop called set_cancel_active(true), while Shift brushed.
         let (act, mode) = sm.on_flags_changed(RIGHT_OPTION_KEYCODE, 1 << 17);
@@ -956,9 +955,15 @@ mod tests {
         // Order 1: release Right Option first.
         sm.on_flags_changed(RIGHT_OPTION_KEYCODE, RIGHT_DOWN);
         let generation = sm.pending_hold_generation().unwrap();
-        assert_eq!(sm.on_hold_timeout(generation).0, Some(HotkeyAction::StartHold));
+        assert_eq!(
+            sm.on_hold_timeout(generation).0,
+            Some(HotkeyAction::StartHold)
+        );
         sm.set_cancel_active(true);
-        assert_eq!(sm.on_flags_changed(RIGHT_COMMAND_KEYCODE, BOTH_DOWN).0, None);
+        assert_eq!(
+            sm.on_flags_changed(RIGHT_COMMAND_KEYCODE, BOTH_DOWN).0,
+            None
+        );
         assert_eq!(
             sm.on_flags_changed(RIGHT_OPTION_KEYCODE, RCMD_DOWN).0,
             Some(HotkeyAction::StopWithAudio)
@@ -969,9 +974,15 @@ mod tests {
         // Order 2: release Right Command first.
         sm.on_flags_changed(RIGHT_OPTION_KEYCODE, RIGHT_DOWN);
         let generation = sm.pending_hold_generation().unwrap();
-        assert_eq!(sm.on_hold_timeout(generation).0, Some(HotkeyAction::StartHold));
+        assert_eq!(
+            sm.on_hold_timeout(generation).0,
+            Some(HotkeyAction::StartHold)
+        );
         sm.set_cancel_active(true);
-        assert_eq!(sm.on_flags_changed(RIGHT_COMMAND_KEYCODE, BOTH_DOWN).0, None);
+        assert_eq!(
+            sm.on_flags_changed(RIGHT_COMMAND_KEYCODE, BOTH_DOWN).0,
+            None
+        );
         assert_eq!(
             sm.on_flags_changed(RIGHT_COMMAND_KEYCODE, RIGHT_DOWN).0,
             Some(HotkeyAction::StopWithAudio)
@@ -985,7 +996,10 @@ mod tests {
         let mut sm = HotkeyStateMachine::new();
         sm.on_flags_changed(RIGHT_OPTION_KEYCODE, RIGHT_DOWN);
         let generation = sm.pending_hold_generation().unwrap();
-        assert_eq!(sm.on_hold_timeout(generation).0, Some(HotkeyAction::StartHold));
+        assert_eq!(
+            sm.on_hold_timeout(generation).0,
+            Some(HotkeyAction::StartHold)
+        );
         sm.set_cancel_active(true);
 
         // Pressing Escape while Right Option is still held emits Cancel immediately.
@@ -1004,7 +1018,10 @@ mod tests {
         const BOTH_DOWN: u64 = RIGHT_DOWN | RCMD_DOWN;
         sm.on_flags_changed(RIGHT_OPTION_KEYCODE, RIGHT_DOWN);
         let generation = sm.pending_hold_generation().unwrap();
-        assert_eq!(sm.on_hold_timeout(generation).0, Some(HotkeyAction::StartHold));
+        assert_eq!(
+            sm.on_hold_timeout(generation).0,
+            Some(HotkeyAction::StartHold)
+        );
         sm.set_cancel_active(true);
         sm.on_flags_changed(RIGHT_COMMAND_KEYCODE, BOTH_DOWN);
         assert_eq!(
@@ -1076,7 +1093,10 @@ mod tests {
         }
 
         // If Transcribing finishes while Right Option is mid-tap, releasing must NOT start anew.
-        assert_eq!(sm.on_flags_changed(RIGHT_OPTION_KEYCODE, RIGHT_DOWN).0, None);
+        assert_eq!(
+            sm.on_flags_changed(RIGHT_OPTION_KEYCODE, RIGHT_DOWN).0,
+            None
+        );
         assert_eq!(sm.set_cancel_active(false), AuxMonitorMode::None);
         assert_eq!(sm.on_flags_changed(RIGHT_OPTION_KEYCODE, 0).0, None);
     }
