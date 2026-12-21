@@ -2741,6 +2741,7 @@ fn handle_stop_tail(
         Ok(StopTailResult::Final {
             text,
             metrics,
+            response_flags,
             need_full_fallback,
         }) => {
             let ipc_and_engine_ms = ipc_start.elapsed().as_secs_f64() * 1000.0;
@@ -2844,6 +2845,7 @@ fn handle_stop_tail(
                         "session_kind": context.map_or("dry_run", Session::kind),
                     });
                     if let Some(obj) = fields.as_object_mut() {
+                        add_preview_telemetry(obj, response_flags);
                         if let Some(gap) = gap_since_last_draft_ms {
                             obj.insert("gap_since_last_draft_ms".into(), gap.into());
                         }
@@ -2903,10 +2905,37 @@ fn final_failure(err: &anyhow::Error) -> &'static str {
     }
 }
 
+/// Decode only content-free FINAL_TEXT response flags. Legacy engines send zero.
+/// The request flags and the fixed 48-byte metrics payload are unchanged.
+fn add_preview_telemetry(fields: &mut serde_json::Map<String, serde_json::Value>, flags: u8) {
+    if flags & 0x80 == 0 {
+        return;
+    }
+    let preview = ["none", "preempt", "adopt", "bypass"][usize::from(flags & 3)];
+    let verification = [
+        "none",
+        "linear_match",
+        "linear_repair",
+        "tree_primary",
+        "tree_alternative",
+        "tree_partial",
+        "tree_miss",
+        "unknown",
+    ][usize::from((flags >> 2) & 7)];
+    fields.insert("preview_trial".into(), "parallel_v1".into());
+    fields.insert("preview_at_stop".into(), preview.into());
+    fields.insert("verification_path".into(), verification.into());
+    if !matches!(verification, "none" | "unknown") {
+        let rewind = ["0", "1-3", "4-15", "16+"][usize::from((flags >> 5) & 3)];
+        fields.insert("rewound_tokens_band".into(), rewind.into());
+    }
+}
+
 enum StopTailResult {
     Final {
         text: String,
         metrics: FinalMetrics,
+        response_flags: u8,
         need_full_fallback: bool,
     },
     Canceled,
@@ -3035,6 +3064,7 @@ fn execute_stop_tail(
                     return Ok(StopTailResult::Final {
                         text,
                         metrics,
+                        response_flags: frame.flags,
                         need_full_fallback,
                     });
                 }
@@ -3063,6 +3093,21 @@ fn execute_stop_tail(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_flags_distinguish_old_engines_reuse_and_partial_recovery() {
+        let mut fields = serde_json::Map::new();
+        add_preview_telemetry(&mut fields, 0);
+        assert!(fields.is_empty());
+        add_preview_telemetry(&mut fields, 0x83);
+        assert_eq!(fields["preview_at_stop"], "bypass");
+        assert_eq!(fields["verification_path"], "none");
+        assert!(!fields.contains_key("rewound_tokens_band"));
+        add_preview_telemetry(&mut fields, 0xd6);
+        assert_eq!(fields["preview_at_stop"], "adopt");
+        assert_eq!(fields["verification_path"], "tree_partial");
+        assert_eq!(fields["rewound_tokens_band"], "4-15");
+    }
 
     #[test]
     fn audio_stop_racing_cancel_completes_once_then_a_short_clip_needs_no_draft() {

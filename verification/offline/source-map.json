@@ -10,7 +10,7 @@
     "mapping": "HelperReady, CancelPublishedResult, DropDownloadHelper, ReapDownloadHelper, ParentWatchdog, HelperKilled; fixed pipe has no audio parameter"
   },
   "crates/nemo-daemon/src/engine_worker.rs": {
-    "sha256": "44cb05ae05a93238225130c52807151c93e3ef6196816c1eef6da5fb7c1091f7",
+    "sha256": "ed6568738c4f651279ebd0d32dc5168a7ae4cfef14684ff90303b60e6517134d",
     "symbols": "EngineWorker::spawn/shutdown; build_engine_command; build_engine_command_with_python; resolve_direct_python_exec; spawn_engine; spawn_engine_attempt; reap_until; handle_stop_tail; EngineWorkerHandle::probe_sink",
     "mapping": "Infer, InferenceExits. One confined inference owner. A final disconnect may start one replacement through the same confined launch path after confirmed exit. The optional diagnostic uses an in-process receiver without spawning an engine."
   },

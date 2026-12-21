@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from unittest import mock
@@ -138,6 +139,44 @@ def _stream_audio_and_wait(
 
 
 class ProtocolAndDispatchTests(unittest.TestCase):
+    def test_preview_trial_flags_are_in_the_response_header_only(self):
+        stats = protocol.Verification(expanded=True, alternative=True, completed=True)
+        flags = protocol.STOP_PROFILE | protocol.PREVIEW_STATE["preempt"] | stats.flags(range(20), [98])
+        self.assertEqual(flags, 0xF1)
+        metrics = protocol.FinalMetrics(response_flags=flags)
+        self.assertEqual(metrics.encode(), protocol.FinalMetrics().encode())
+        runtime = mock.Mock()
+        runtime.finish_tail.return_value = ("Ready", metrics)
+        state = server._ServerState(runtime)
+        client, worker = socket.socketpair()
+        state.register_conn(1, worker)
+        thread = threading.Thread(
+            target=server._handle_client,
+            args=(1, worker, False, state, threading.Event(), lambda: None),
+        )
+        thread.start()
+        try:
+            with client:
+                client.settimeout(2)
+                protocol.write_frame(client, protocol.Op.STOP_TAIL, 0, 17, struct.pack("<QI", 0, 0))
+                op, result_flags, sid, payload = protocol.read_frame(client)
+                self.assertEqual((op, result_flags, sid), (protocol.Op.FINAL_TEXT, 0xF1, 17))
+                self.assertEqual(bytes(payload), protocol.encode_final_text("Ready", protocol.FinalMetrics()))
+        finally:
+            thread.join(timeout=2)
+        self.assertFalse(thread.is_alive())
+
+    def test_verification_flags_report_exact_repair_and_partial_paths(self):
+        v = protocol.Verification()
+        self.assertEqual(v.flags([1], [1]), 1 << 2)
+        self.assertEqual(v.flags([1], [1, 2]), 2 << 2)
+        v.expanded = True
+        self.assertEqual(v.flags([1], [1]), 3 << 2)
+        self.assertEqual(v.flags([1, 2], [1, 3]), (6 << 2) | (1 << 5))
+        v.alternative = True
+        self.assertEqual(v.flags(range(5), [0, 9]), (5 << 2) | (2 << 5))
+
+
     def test_flag_clean_mode_constant_and_metrics_size_unchanged(self):
         self.assertEqual(protocol.MAGIC, b"NTM2")
         self.assertEqual(protocol.FLAG_WANT_DRAFT, 1 << 0)

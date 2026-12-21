@@ -38,7 +38,7 @@ from time import perf_counter
 import numpy as np
 
 from . import cohere_v2
-from .protocol import Decision, FinalMetrics, Reuse, crc32_bytes
+from .protocol import Decision, FinalMetrics, PREVIEW_STATE, Reuse, STOP_PROFILE, Verification, crc32_bytes
 from .room import Room
 
 SAMPLE_RATE = cohere_v2.SAMPLE_RATE
@@ -491,6 +491,8 @@ class DraftState:
     # Sounds from here on may be words that the model skipped. Like `words_since`, until a
     # second draft in the same pause has the same words.
     unwritten_since: int = 0
+    older: tuple[tuple[int, ...], ...] = ()
+    verification_flags: int = 0
 
 
 @dataclass
@@ -1392,7 +1394,9 @@ class CohereRuntime:
         def check(*pending, sync: bool = False):
             if sess.stop_event.is_set() or sess.clean_mode != clean_mode:
                 raise Interrupted
-            if sync:
+            # An adopted preview already has the final input. Keep the cancellation
+            # checks above, but let subsequent GPU submissions overlap on the same stream.
+            if sync and not sess.closed:
                 if pending:
                     # `mx.eval(*pending)` already synchronizes pending arrays; no extra sync needed.
                     mx.eval(*pending)
@@ -1438,12 +1442,27 @@ class CohereRuntime:
                 prev_tokens = prev_draft.tokens
 
             ran_gpu = True
-            mem, val = self._encode_pipelined(
-                active_audio, check=check, sync_stride=PREVIEW_SYNC_STRIDE
-            )
+            if isinstance(self.model, cohere_v2.CohereAsrV2Model):
+                mem, val = self.model.encode(
+                    active_audio, check=check, sync_stride=PREVIEW_SYNC_STRIDE, sync=False
+                )
+                # Keep the encoder/decoder barrier for ordinary previews. An adopted
+                # one can continue straight into verification on the same MLX stream.
+                if val is None:
+                    check(mem, sync=True)
+                else:
+                    check(mem, val, sync=True)
+            else:
+                mem, val = self._encode_pipelined(
+                    active_audio, check=check, sync_stride=PREVIEW_SYNC_STRIDE
+                )
+            verification = Verification() if prev_tokens else None
             if prev_tokens:
+                assert prev_draft is not None
                 toks = self.model.verify_and_continue(
-                    mem, val, prompt_ids, prev_tokens, check=check
+                    mem, val, prompt_ids, prev_tokens, check=check,
+                    older=prev_draft.older if sess.closed else (),
+                    verification=verification,
                 )
             else:
                 toks = self.model.decode_greedy(mem, val, prompt_ids, check=check)
@@ -1488,6 +1507,8 @@ class CohereRuntime:
                 settled=settled,
                 words_since=words_since,
                 unwritten_since=words_since,
+                older=((prev_tokens,) + prev_draft.older[:5] if prev_tokens and prev_draft else ()),
+                verification_flags=verification.flags(prev_tokens, toks) if verification else 0,
             )
             with self.lock:
                 if words and words_since == snap_samples:
@@ -1665,7 +1686,37 @@ class CohereRuntime:
             audio_view = sess.audio_view()
             rms_view = sess.rms_view()
             peak_all = sess.max_rms()
-            profile = _StopProfile.capture(sess) if self.profile_replay else None
+            profile = _StopProfile.capture(sess)
+
+            # Reuse the published result while an obsolete renewal unwinds. Only
+            # a simple single segment with a verified tail can skip the GPU owner.
+            if (
+                sess.in_flight and sess.stop_event.is_set()
+                and sess.room is not None and not sess.frozen_chunks
+                and total_samples <= cohere_v2.CHUNK_SECONDS * SAMPLE_RATE
+                and sess.draft is not None
+                and not is_whole_audio_silent(audio_view, max_rms=peak_all)
+                and can_fast_accept_draft(
+                    draft=sess.draft, audio=audio_view, active_start=0, clean_mode=clean_mode,
+                    language=self.language, full_rms=rms_view, room=sess.room,
+                )
+            ):
+                draft = sess.draft
+                self.sessions.pop(session_id)
+                text = cohere_v2.join_segment_texts([draft.text], language=self.language)
+                metrics = FinalMetrics(
+                    encode_ms=0.0, ctc_ms=0.0, score_ms=0.0, pending_ms=0.0,
+                    total_engine_ms=(perf_counter() - t_queued) * 1000.0,
+                    preview_work_ms=sess.preview_work_ms, phys_footprint_mb=phys_footprint_mb(),
+                    pulse_updates=sess.pulse_updates, commit_updates=sess.commit_updates,
+                    decision_code=int(Decision.SPEAKER), streamed=1, output_tokens=len(draft.tokens),
+                    total_samples_16k=total_samples, reuse_code=int(Reuse.REUSED), over_limit_db=0.0,
+                    response_flags=STOP_PROFILE | PREVIEW_STATE["bypass"],
+                )
+                if self.profile_replay:
+                    energy = _frame_rms_slice(audio_view, 0, total_samples, rms_view)
+                    profile.emit(metrics, total_samples, energy, draft.tokens, draft.tokens)
+                return text, metrics
 
         fut = self.executor.submit(
             self._finish_on_gpu,
@@ -1755,6 +1806,8 @@ class CohereRuntime:
         assert self.model is not None
         t_start = perf_counter()
         pending_ms = (t_start - t_queued) * 1000.0
+        preview = profile.preview_at_stop if profile is not None else "none"
+        response_flags = STOP_PROFILE | PREVIEW_STATE[preview]
 
         if force_whole:
             sess.draft = None
@@ -1842,6 +1895,8 @@ class CohereRuntime:
                 active_text = draft.text
                 active_tokens = len(draft.tokens)
                 seed = toks = draft.tokens
+                if preview == "adopt":
+                    response_flags |= draft.verification_flags
                 decision = Decision.SPEAKER
                 streamed = 1
             else:
@@ -1860,9 +1915,12 @@ class CohereRuntime:
                 if usable_draft:
                     assert draft is not None
                     seed = draft.tokens
+                    verification = Verification()
                     toks = self.model.verify_and_continue(
-                        mem, val, prompt_ids, seed, check=None
+                        mem, val, prompt_ids, seed, check=None,
+                        older=draft.older, verification=verification,
                     )
+                    response_flags |= verification.flags(seed, toks)
                     decision = Decision.SCORE
                     streamed = 1
                 else:
@@ -1905,7 +1963,8 @@ class CohereRuntime:
             total_samples_16k=len(audio),
             reuse_code=int(reuse),
             over_limit_db=over_limit_db,
+            response_flags=response_flags,
         )
-        if profile is not None:
+        if self.profile_replay and profile is not None:
             profile.emit(metrics, len(audio) - active_start, active_rms, seed, toks)
         return text, metrics

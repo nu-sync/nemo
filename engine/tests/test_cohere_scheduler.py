@@ -82,7 +82,7 @@ class _FakeModel:
         return [ord(ch) for ch in txt]
 
     def verify_and_continue(
-        self, mem, val, prompt_ids, draft_token_ids, *, max_tokens: int = 1024, check=None
+        self, mem, val, prompt_ids, draft_token_ids, *, max_tokens: int = 1024, check=None, older=(), verification=None
     ):
         if check is not None:
             check()
@@ -837,6 +837,58 @@ class SchedulerBehaviorTests(unittest.TestCase):
             rt.sync.assert_not_called()
         finally:
             rt.executor.shutdown(wait=True)
+
+    def test_reusable_draft_does_not_wait_for_worker_and_speech_still_invalidates_it(self):
+        for speaking in (False, True):
+            with self.subTest(speaking=speaking):
+                started, release = threading.Event(), threading.Event()
+                original = np.concatenate([_tone(1.8), _silence(0.34)])
+                renewal = _silence(1.54)
+                tail = _tone(0.12) if speaking else _silence(0.02)
+                audio = np.concatenate([original, renewal, tail])
+
+                class RenewalModel(_FakeModel):
+                    def encode(self, audio_16k, *, check=None, sync_stride=None):
+                        if check is not None and len(audio_16k) > len(original):
+                            started.set()
+                            release.wait(timeout=2)
+                            check()
+                        return audio_16k, len(audio_16k)
+
+                model = RenewalModel(text_fn=lambda a, _: "New word" if len(a) == len(audio) else "Ready.")
+                rt = _make_mock_runtime(model)
+                try:
+                    rt.push_audio(7, 0, memoryview(original.tobytes()), True, None)
+                    rt.executor.submit(lambda: None).result()
+                    rt.push_audio(7, len(original), memoryview(renewal.tobytes()), True, None)
+                    self.assertTrue(started.wait(timeout=1))
+                    session = rt.sessions[7]
+                    self.assertTrue(session.in_flight)
+                    self.assertTrue(session.draft.settled)
+                    if speaking:
+                        # Release the fake encoder only after finish_tail has made its decision.
+                        def release_after_stop():
+                            session.stop_event.wait(timeout=1)
+                            release.set()
+                        threading.Thread(target=release_after_stop, daemon=True).start()
+                    text, metrics = rt.finish_tail(
+                        7, len(audio), protocol.crc32_bytes(audio.tobytes()), memoryview(tail.tobytes())
+                    )
+                    self.assertNotIn(7, rt.sessions)
+                    self.assertTrue(session.stop_event.is_set())
+                    if speaking:
+                        self.assertEqual(text, "New word")
+                        self.assertEqual(metrics.decision_code, cs.Decision.SCORE)
+                    else:
+                        self.assertEqual(text, "Ready.")
+                        self.assertTrue(session.in_flight)
+                        self.assertEqual(metrics.pending_ms, 0)
+                        self.assertEqual(metrics.response_flags, 0x83)
+                        self.assertEqual(metrics.decision_code, cs.Decision.SPEAKER)
+                        self.assertEqual(metrics.reuse_code, cs.Reuse.REUSED)
+                finally:
+                    release.set()
+                    rt.executor.shutdown(wait=True)
 
     def test_adopt_inflight_settling_preview_with_silent_tail_avoids_reencode(self):
         started = threading.Event()

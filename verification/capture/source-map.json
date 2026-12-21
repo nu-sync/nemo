@@ -27,7 +27,7 @@
   "crates/nemo-daemon/src/engine_worker.rs": {
     "symbols": "EngineWorker::spawn/shutdown; build_engine_command; build_engine_command_with_python; resolve_direct_python_exec; spawn_engine; spawn_engine_attempt; reap_until; handle_stop_tail; EngineWorkerHandle::probe_sink",
     "mapping": "NonCaptureProcessesHaveNoMic. Both initial and replacement engines run with ENGINE_LOCAL_ONLY_PROFILE. FullAudio uses existing samples without another microphone permit. The optional diagnostic uses an in-process receiver without spawning an engine.",
-    "sha256": "44cb05ae05a93238225130c52807151c93e3ef6196816c1eef6da5fb7c1091f7"
+    "sha256": "ed6568738c4f651279ebd0d32dc5168a7ae4cfef14684ff90303b60e6517134d"
   },
   "crates/nemo-daemon/src/transcribe.rs": {
     "symbols": "build_transcribe_command; transcribe_wavs",

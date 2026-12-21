@@ -38,6 +38,15 @@ The automatic paste group is the field latency measure. The replay clock
 ends at formatted text. The test field gives separate evidence about insertion.
 Fallback to Copy Last Dictation is manual and never repeats a paste.
 
+### Experimental preview timing
+
+For builds with `preview_trial=parallel_v1`, use [the delivery fields](../.agents/skills/read-nemo-telemetry/references/events.md#experimental-preview-and-ending-verification)
+`preview_at_stop`, `verification_path` and `rewound_tokens_band` to separate
+preview interruptions, reuse and substantial corrections. Compare `pending_ms`,
+`score_ms` and `stop_to_dispatch_ms` within similar recording lengths. Work on
+an adopted preview can fall inside the wait. Always include deliveries without
+these fields in the overall timing and count failed attempts separately.
+
 ---
 
 ## Historical implementation and measurements

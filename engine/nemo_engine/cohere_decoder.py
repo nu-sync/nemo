@@ -24,6 +24,8 @@ Provides:
 
 from __future__ import annotations
 
+from .protocol import Verification
+
 from collections.abc import Callable, Sequence
 import os
 import re
@@ -618,7 +620,7 @@ def _fused_qkv_norm_rope_kernel(
         if (t >= T) return;
         const int h = int(simdgroup_index_in_threadgroup);
         const int lane = int(thread_index_in_simdgroup);
-        const int pos = offset_arr[0] + t;
+        const int pos = offset_arr[offset_arr_shape[0] == 1 ? 0 : t] + t;
         const int i0 = lane;
         const int i1 = lane + 32;
         const int base_in = t * {in_stride} + h * 128;
@@ -1637,7 +1639,7 @@ class OptimizedDecoderBackend(nn.Module):
         if self.use_fused_metal and b == 1 and t > 0:
             kern, tg = self._qkv_nr_kern, self._qkv_nr_tg
             off_arr = (
-                offset.reshape(1)
+                offset.reshape(-1)
                 if isinstance(offset, mx.array)
                 else mx.array([int(offset)], dtype=mx.int32)
             )
@@ -1746,6 +1748,7 @@ class OptimizedDecoderBackend(nn.Module):
         cache: list[dict],
         *,
         all_valid: bool | None = None,
+        tree: tuple[mx.array, mx.array] | None = None,
     ) -> mx.array:
         """Forward pass through the 8 decoder layers, returning pre-norm hidden states."""
         b, t = ids.shape
@@ -1770,6 +1773,10 @@ class OptimizedDecoderBackend(nn.Module):
                 shared_off_arr = mx.array([int(base_offset)], dtype=mx.int32)
         else:
             shared_off_arr = None
+
+        if tree is not None:
+            assert b == 1 and base_offset == 0 and self.use_fused_metal
+            mask, shared_off_arr = tree
 
         for ld, layer_cache in zip(self.layers, cache):
             kv = layer_cache["self"]
@@ -2222,6 +2229,79 @@ def decode_greedy_optimized(
     return accepted
 
 
+def ending_candidates(draft, older):
+    """Reuse a previous revision through a shared 3-token anchor, then keep the latest ending."""
+    d = tuple(draft)
+    seen = {d}
+    index = {d[j - 3 : j]: j for j in range(3, len(d) + 1)}
+    for previous in older:
+        old = tuple(previous)
+        for end in range(len(old), 2, -1):
+            j = index.get(old[end - 3 : end])
+            if j is not None and abs(j - end) <= 8:
+                cand = old[:end] + d[j:]
+                if cand not in seen:
+                    seen.add(cand)
+                    yield cand
+                break
+
+
+def _pack_tree(prompt_len, draft, alternatives, budget):
+    """Root is the last prompt token. Branches cannot attend to siblings."""
+    edges = {(j, token): j + 1 for j, token in enumerate(draft)}
+    parents = []
+    extra = []
+    for proposal in alternatives:
+        parent = 0
+        for token in proposal[:budget]:
+            node = edges.get((parent, token))
+            if node is None:
+                if len(extra) >= 96:
+                    break
+                extra.append(token)
+                node = len(draft) + len(extra)
+                edges[parent, token] = node
+                parents.append(prompt_len - 1 + parent)
+            parent = node
+    if not extra:
+        return None
+    length = prompt_len + len(draft) + len(extra)
+    allowed = np.tri(length, dtype=np.bool_)
+    offsets = np.zeros(length, dtype=np.int32)
+    for row, parent in enumerate(parents, prompt_len + len(draft)):
+        allowed[row] = allowed[parent]
+        allowed[row, row] = True
+        offsets[row] = offsets[parent] + parent + 1 - row
+    return extra, edges, (mx.array(allowed[None, None]), mx.array(offsets))
+
+
+def _verified_leaf(edges, preds, eos_id, budget, path=None):
+    """Only complete paths with an exact greedy continuation can exit early."""
+    output = []
+    node = 0
+    while len(output) < budget:
+        token = preds[node]
+        if token == eos_id:
+            return output
+        output.append(token)
+        node = edges.get((node, token))
+        if node is None:
+            return output if len(output) == budget else None
+        if path is not None:
+            path.append(node)
+    return output
+
+
+def _keep_path(cache, prompt_len, path):
+    """Compact only a partially verified alternative before standard greedy recovery."""
+    ids = mx.array([*range(prompt_len), *(prompt_len - 1 + i for i in path)], dtype=mx.int32)
+    for layer in cache:
+        kv = layer["self"]
+        kv.keys = mx.take(kv.keys, ids, axis=2)
+        kv.values = mx.take(kv.values, ids, axis=2)
+        kv.offset = len(ids)
+
+
 def verify_and_continue_optimized(
     model: Any,
     backend: OptimizedDecoderBackend,
@@ -2231,6 +2311,8 @@ def verify_and_continue_optimized(
     draft_token_ids: Sequence[int],
     *,
     max_tokens: int = 1024,
+    older: Sequence[Sequence[int]] = (),
+    verification: Verification | None = None,
     check: Callable[..., None] | None = None,
 ) -> list[int]:
     """1-pass parallel draft verification + exact speculative suffix repair.
@@ -2261,12 +2343,43 @@ def verify_and_continue_optimized(
 
     # Pass 1: Parallel verify `prompt + draft`, slicing LM head to `[prompt_len - 1 :]`.
     cache = make_cache(backend.n_layers)
-    full_ids = mx.array([prompt + draft], dtype=mx.int32)
-    h = backend.forward_hidden(full_ids, memory, valid, cache, all_valid=all_valid)
+    packed = None
+    if (older and backend.mode == "nax_i8" and backend.use_fused_metal
+            and prompt_len and prompt_len + draft_len <= 144 and memory.shape[0] == 1):
+        alternatives = list(ending_candidates(draft, older))
+        packed = _pack_tree(prompt_len, draft, alternatives, budget)
+    full_ids = mx.array([prompt + draft + (packed[0] if packed else [])], dtype=mx.int32)
+    if packed:
+        h = backend.forward_hidden(full_ids, memory, valid, cache, all_valid=all_valid, tree=packed[2])
+    else:
+        h = backend.forward_hidden(full_ids, memory, valid, cache, all_valid=all_valid)
     logits = backend.project_logits(h, tie, proj_out, start_pos=prompt_len - 1)
     preds = mx.argmax(logits[0], axis=-1).tolist()
     if check is not None:
         check()
+
+    compacted = False
+    if packed:
+        path = []
+        leaf = _verified_leaf(packed[1], preds, eos_id, budget, path)
+        if verification is not None:
+            verification.expanded = True
+            verification.alternative = bool(path and path[-1] > draft_len)
+            verification.completed = leaf is not None
+        if leaf is not None:
+            return leaf
+        if path and path[-1] > draft_len:
+            preds = [preds[i] for i in [0, *path]]
+            prefix = tuple(preds[:-1])
+            draft = list(next(a for a in alternatives if a[:len(prefix)] == prefix)[:budget])
+            if len(prefix) < len(draft) and draft[len(prefix)] == preds[-1]:
+                draft = draft[:len(prefix)]
+            draft_len = len(draft)
+            _keep_path(cache, prompt_len, path)
+            compacted = True
+        else:
+            _trim_self_cache(cache, len(packed[0]))
+            preds = preds[:draft_len + 1]
 
     matched = 0
     while (
@@ -2309,7 +2422,8 @@ def verify_and_continue_optimized(
     accepted.append(next_tok_id)
     if len(accepted) >= budget:
         return accepted
-    _trim_self_cache(cache, draft_len - matched)
+    if not compacted:
+        _trim_self_cache(cache, draft_len - matched)
 
     # Phase 2: Mathematically exact speculative suffix repair loop.
     cursor = matched

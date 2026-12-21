@@ -248,7 +248,7 @@ def main():
                             out = final_text
                             if os.environ.get("MOCK_ECHO_CLEAN") == "1":
                                 out = f"model={os.path.basename(args.model_dir)};audio={int(audio_clean)};stop={int(bool(flags & FLAG_CLEAN_MODE))}"
-                            write_frame(conn, OP_FINAL_TEXT, 0, sid, encode_final(out, total, streamed=1))
+                            write_frame(conn, OP_FINAL_TEXT, 0xF1, sid, encode_final(out, total, streamed=1))
                     elif op == OP_FULL_AUDIO:
                         if fault == "disconnect_twice" and sid == 1:
                             return
@@ -664,6 +664,10 @@ fn end_to_end_spsc_resample_uds_drafts_direct_worker_delivery_and_telemetry() {
         .find(|row: &serde_json::Value| row["event"] == "delivery")
         .unwrap();
     assert_eq!(delivery["draft_reuse"], "sound_after_draft");
+    assert_eq!(delivery["preview_trial"], "parallel_v1");
+    assert_eq!(delivery["preview_at_stop"], "preempt");
+    assert_eq!(delivery["verification_path"], "tree_alternative");
+    assert_eq!(delivery["rewound_tokens_band"], "16+");
     assert_eq!(delivery["sound_over_limit_db"], 6.5);
     for field in ["voice_dbfs", "room_dbfs", "quiet_before_stop_ms"] {
         assert!(delivery[field].is_i64(), "{field}: {}", delivery[field]);

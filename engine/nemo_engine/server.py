@@ -239,7 +239,7 @@ def _handle_client(
                                     write_frame(
                                         conn,
                                         Op.FINAL_TEXT,
-                                        0,
+                                        metrics.response_flags,
                                         sid,
                                         encode_final_text(text, metrics),
                                     )

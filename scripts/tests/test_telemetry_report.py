@@ -203,6 +203,8 @@ class TelemetryReportTests(unittest.TestCase):
                  room_dbfs=-51),
             dict(decision="score", draft_reuse="not_settled", quiet_before_stop_ms=20, voice_dbfs=-20, room_dbfs=-45),
             dict(decision="score", draft_reuse="sound_at_stop", sound_over_limit_db=4.5, quiet_before_stop_ms=400,
+                 preview_trial="parallel_v1", preview_at_stop="preempt", verification_path="tree_alternative",
+                 rewound_tokens_band="16+",
                  voice_dbfs=-25, room_dbfs=-60),
             dict(decision="score"),  # an older build
         ]
@@ -224,6 +226,11 @@ class TelemetryReportTests(unittest.TestCase):
         self.assertEqual(cohort["instant_finishes"], expected)
         rows = telemetry.dictation_rows(telemetry.stamped_events(log)[0])
         self.assertEqual(rows[3]["sound_over_limit_db"], 4.5)
+        self.assertNotIn("preview_trial", rows[0])
+        self.assertEqual(rows[3]["preview_trial"], "parallel_v1")
+        self.assertEqual(rows[3]["preview_at_stop"], "preempt")
+        self.assertEqual(rows[3]["verification_path"], "tree_alternative")
+        self.assertEqual(rows[3]["rewound_tokens_band"], "16+")
         self.assertIsNone(telemetry.instant_finishes([])["share"])
 
     def test_dispatch_budget_requires_successful_frontmost_pastes(self):
