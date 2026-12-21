@@ -61,9 +61,13 @@ microphone or a path.
 microphone that failed to open ends at `recording`. `dictation` on this event and on
 `delivery` repeats `session_id`.
 
-This event has no `error`. Only `capture_start`, `model_load` and `audio_stream_load_error`
-give a reason. An engine that could not start leaves one in `model_load`. An engine that
-failed after it started, or a failed `delivery`, leaves none in the log.
+The terminal event has no `error`. Check `capture_start`, `model_load` and
+`audio_stream_load_error` for setup errors. A failed final request emits
+`finalization_failure` even when recovery succeeds. Read `initial_failure`
+(disconnect, timeout, io or engine_or_protocol), `retry_count` (0 or 1),
+`finalization_stage` (initial, retire, restart or replay), `recovery_outcome`
+(recovered, canceled or a failure category), and `finalization_elapsed_ms`.
+Recovery means a final result arrived. Check delivery separately.
 
 ### Delivery
 

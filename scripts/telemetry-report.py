@@ -47,6 +47,8 @@ STEP_FIELDS = {
     "capture_start": ("microphone_start_ms", "input_discovery_ms", "input_config_ms", "stream_build_ms",
                       "input_capability_ms", "input_format_ms", "input_fast_path", "capture_backend",
                       "stream_play_ms", "input_cache_hit", "input_refreshed"),
+    "finalization_failure": ("initial_failure", "retry_count", "finalization_stage", "recovery_outcome",
+                             "finalization_elapsed_ms"),
     "native_input_ready": ("requested_frames", "prepared", "first_drain_frames", "first_drain_nonzero"),
     "capture_first_input": ("open_to_first_input_ms", "start_to_first_input_ms"),
     "ready_cue": ("start_to_cue_play_ms", "cue_play_call_ms"),

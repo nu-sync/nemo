@@ -12,6 +12,8 @@
 //! - Direct-from-worker clipboard + `CGEventPost(Cmd+V)` delivery on `FinalText`
 //!   (ZERO AppKit runloop bounce, ZERO ephemeral thread spawns).
 
+mod final_io;
+
 use crate::{
     audio_clip::AudioClip,
     delivery::{
@@ -835,6 +837,7 @@ enum LiveEngineChild {
 }
 
 struct LiveEngine {
+    python: ResolvedEnginePython,
     _run_dir: TempDir,
     sock_path: PathBuf,
     child: LiveEngineChild,
@@ -850,6 +853,24 @@ enum PollResult {
 
 fn poll_fd_or_cancel(
     target_fd: RawFd,
+    wake: &WakePipe,
+    canceled: &AtomicBool,
+    shutting_down: &AtomicBool,
+    deadline: Instant,
+) -> Result<PollResult> {
+    poll_io_or_cancel(
+        target_fd,
+        libc::POLLIN,
+        wake,
+        canceled,
+        shutting_down,
+        deadline,
+    )
+}
+
+fn poll_io_or_cancel(
+    target_fd: RawFd,
+    events: i16,
     wake: &WakePipe,
     canceled: &AtomicBool,
     shutting_down: &AtomicBool,
@@ -871,7 +892,7 @@ fn poll_fd_or_cancel(
         let mut fds = [
             libc::pollfd {
                 fd: target_fd,
-                events: libc::POLLIN,
+                events,
                 revents: 0,
             },
             libc::pollfd {
@@ -897,7 +918,7 @@ fn poll_fd_or_cancel(
                 return Ok(PollResult::Canceled);
             }
         }
-        if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+        if fds[0].revents & (events | libc::POLLHUP | libc::POLLERR) != 0 {
             return Ok(PollResult::Readable);
         }
     }
@@ -1138,7 +1159,7 @@ impl EngineSupervisor {
             self.cached_python = Some((key.clone(), py.clone()));
         }
 
-        match self.spawn_engine_attempt(canceled, &resolved) {
+        match self.spawn_engine_attempt(canceled, &resolved, None) {
             Ok(outcome) => Ok(outcome),
             Err(_err)
                 if resolved.from_cache
@@ -1156,7 +1177,7 @@ impl EngineSupervisor {
                 if let (Some(key), Some(py)) = (&fresh.lock_key, &fresh.path) {
                     self.cached_python = Some((key.clone(), py.clone()));
                 }
-                self.spawn_engine_attempt(canceled, &fresh)
+                self.spawn_engine_attempt(canceled, &fresh, None)
             }
             Err(err) => Err(err),
         }
@@ -1166,6 +1187,7 @@ impl EngineSupervisor {
         &mut self,
         canceled: &AtomicBool,
         resolved: &ResolvedEnginePython,
+        final_deadline: Option<Instant>,
     ) -> Result<SpawnOutcome> {
         // `Fast.tla` `NoOverlap`: never spawn while any helper slot is occupied.
         ensure!(
@@ -1185,6 +1207,10 @@ impl EngineSupervisor {
             .context("chmod 0700 engine run dir")?;
         let sock_path = run_dir.path().join("engine.sock");
 
+        if final_deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(io::Error::from(io::ErrorKind::TimedOut))
+                .context("finalization deadline expired before restart");
+        }
         let child_handle = if let Some(launcher) = self.launcher.as_mut() {
             let direct = resolve_direct_python_exec(&self.cfg.engine_cmd, resolved.path.as_deref());
             let env = build_engine_env(&self.cfg, resolved.path.as_deref(), direct.is_some());
@@ -1208,7 +1234,7 @@ impl EngineSupervisor {
                 )?;
             }
 
-            let deadline = Instant::now() + READY_TIMEOUT;
+            let deadline = final_deadline.unwrap_or_else(|| Instant::now() + READY_TIMEOUT);
             let mut spawned_counted = false;
             let ready_res: Result<bool> = loop {
                 if !launcher.has_buffered_line() {
@@ -1221,10 +1247,8 @@ impl EngineSupervisor {
                     ) {
                         Ok(PollResult::Canceled) => break Ok(false),
                         Ok(PollResult::TimedOut) => {
-                            break Err(anyhow!(
-                                "nemo-engine timed out waiting for READY after {} s",
-                                READY_TIMEOUT.as_secs()
-                            ));
+                            break Err(io::Error::from(io::ErrorKind::TimedOut))
+                                .context("nemo-engine timed out waiting for READY");
                         }
                         Ok(PollResult::Readable) => {}
                         Err(e) => break Err(e),
@@ -1306,7 +1330,7 @@ impl EngineSupervisor {
                 .take()
                 .ok_or_else(|| anyhow!("missing nemo-engine stdout pipe"))?;
             let stdout_fd = stdout.as_raw_fd();
-            let deadline = Instant::now() + READY_TIMEOUT;
+            let deadline = final_deadline.unwrap_or_else(|| Instant::now() + READY_TIMEOUT);
             let mut line_bytes = Vec::with_capacity(32);
 
             let ready_res: Result<bool> = loop {
@@ -1319,10 +1343,8 @@ impl EngineSupervisor {
                 ) {
                     Ok(PollResult::Canceled) => break Ok(false),
                     Ok(PollResult::TimedOut) => {
-                        break Err(anyhow!(
-                            "nemo-engine timed out waiting for READY after {} s",
-                            READY_TIMEOUT.as_secs()
-                        ));
+                        break Err(io::Error::from(io::ErrorKind::TimedOut))
+                            .context("nemo-engine timed out waiting for READY");
                     }
                     Ok(PollResult::Readable) => {
                         let mut buf = [0u8; 64];
@@ -1424,6 +1446,7 @@ impl EngineSupervisor {
 
         let load_ms = started.elapsed().as_secs_f64() * 1000.0 + resolved.resolve_ms;
         self.live = Some(LiveEngine {
+            python: resolved.clone(),
             _run_dir: run_dir,
             sock_path,
             child: child_handle,
@@ -1479,18 +1502,34 @@ impl EngineSupervisor {
 
     /// Immediate confirmed process-group kill + `wait()` reap (`Fast.tla`: `Reap`).
     fn force_reap(&mut self) -> bool {
+        self.reap_until(Instant::now() + FINAL_TIMEOUT)
+    }
+
+    fn reap_until(&mut self, deadline: Instant) -> bool {
         let Some(mut live) = self.live.take() else {
             return false;
         };
-        match &mut live.child {
+        let confirmed = match &mut live.child {
             LiveEngineChild::Direct(child) => {
-                let _ = reap_child(child);
-            }
-            LiveEngineChild::Launched => {
-                if let Some(launcher) = self.launcher.as_mut() {
-                    let _ = launcher.reap_child_sync();
+                let _ = unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => break true,
+                        Ok(None) if Instant::now() < deadline => {
+                            thread::sleep(Duration::from_millis(1))
+                        }
+                        _ => break false,
+                    }
                 }
             }
+            LiveEngineChild::Launched => self
+                .launcher
+                .as_mut()
+                .is_some_and(|l| l.reap_child_until(deadline).is_ok()),
+        };
+        // Leave the helper slot occupied on uncertain exit. Never start a second owner.
+        if !confirmed {
+            return false;
         }
         let _ = fs::remove_file(&live.sock_path);
         if let Some(ref shared) = self.cfg.shared_socket_path {
@@ -2608,18 +2647,85 @@ fn handle_stop_tail(
     let time_since_last_dictation_ms = last_dictation_end_at
         .map(|at| ipc_start.saturating_duration_since(at).as_secs_f64() * 1000.0);
 
-    let finish_res = execute_stop_tail(
-        sup,
-        session_id,
-        total_samples,
-        crc32,
-        coalesced_prefix,
-        tail,
-        full_16k,
-        send_full_directly,
-        clean_transcript,
-        &canceled,
-    );
+    let deadline = ipc_start + FINAL_TIMEOUT;
+    let attempt = |sup: &mut EngineSupervisor, full| {
+        execute_stop_tail(
+            sup,
+            session_id,
+            total_samples,
+            crc32,
+            coalesced_prefix,
+            tail,
+            full_16k,
+            full,
+            clean_transcript,
+            &canceled,
+            deadline,
+        )
+    };
+    let mut retried = false;
+    let mut finish_res = attempt(sup, send_full_directly);
+    if let Err(first) = &finish_res {
+        let cause = final_failure(first);
+        let mut stage = "initial";
+        if cause == "disconnect"
+            && !full_16k.is_empty()
+            && full_16k.len() as u64 == total_samples
+            && !canceled.load(Ordering::Acquire)
+            && !sup.shutting_down.load(Ordering::Acquire)
+            && Instant::now() < deadline
+        {
+            // Reuse the known launch configuration. No uv probe, cache repair or second
+            // readiness budget on this path. Delivery is outside the retry boundary.
+            let python = sup.live.as_ref().map(|live| live.python.clone());
+            stage = "retire";
+            finish_res = (|| -> Result<StopTailResult> {
+                let mut python = python.context("missing engine configuration")?;
+                ensure!(sup.reap_until(deadline), "could not confirm engine exit");
+                if canceled.load(Ordering::Acquire) || sup.shutting_down.load(Ordering::Acquire) {
+                    return Ok(StopTailResult::Canceled);
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::Error::from(io::ErrorKind::TimedOut))
+                        .context("finalization deadline expired");
+                }
+                stage = "restart";
+                retried = true;
+                python.resolve_ms = 0.0;
+                match sup.spawn_engine_attempt(&canceled, &python, Some(deadline))? {
+                    SpawnOutcome::Canceled => return Ok(StopTailResult::Canceled),
+                    SpawnOutcome::Ready(tel) => {
+                        emit_model_load(telemetry, Some(session_id), sup.cfg.sandbox, tel);
+                        on_event(EngineEvent::Loaded {
+                            load_ms: tel.load_ms,
+                        });
+                    }
+                }
+                stage = "replay";
+                attempt(sup, true)
+            })();
+        }
+        // Escape may race the initial disconnect or a failed restart.
+        if canceled.load(Ordering::Acquire) || sup.shutting_down.load(Ordering::Acquire) {
+            finish_res = Ok(StopTailResult::Canceled);
+        }
+        let outcome = match &finish_res {
+            Ok(StopTailResult::Canceled) => "canceled",
+            Ok(StopTailResult::Final { .. }) => "recovered",
+            Err(err) => final_failure(err),
+        };
+        telemetry.emit(
+            Some(session_id),
+            "finalization_failure",
+            serde_json::json!({
+                "initial_failure": cause,
+                "retry_count": u8::from(retried),
+                "finalization_stage": stage,
+                "recovery_outcome": outcome,
+                "finalization_elapsed_ms": ipc_start.elapsed().as_secs_f64() * 1000.0,
+            }),
+        );
+    }
 
     match finish_res {
         Ok(StopTailResult::Canceled) => {
@@ -2703,7 +2809,7 @@ fn handle_stop_tail(
                         "speech_profile": crate::model_store::PROFILE_NAME,
                         "clean_transcript": clean_transcript,
                         "success": delivered_ok,
-                        "reused_model": !freshly_spawned,
+                        "reused_model": !freshly_spawned && !retried,
                         "outcome": outcome.as_str(),
                         "delivery_target": outcome.target_str(),
                         "stop_to_dispatch_ms": stop_to_dispatch_ms,
@@ -2785,6 +2891,18 @@ fn handle_stop_tail(
     }
 }
 
+fn final_failure(err: &anyhow::Error) -> &'static str {
+    use io::ErrorKind::*;
+    match err.downcast_ref::<io::Error>().map(io::Error::kind) {
+        Some(BrokenPipe | ConnectionReset | ConnectionAborted | UnexpectedEof | NotConnected) => {
+            "disconnect"
+        }
+        Some(TimedOut) => "timeout",
+        Some(_) => "io",
+        None => "engine_or_protocol",
+    }
+}
+
 enum StopTailResult {
     Final {
         text: String,
@@ -2806,6 +2924,7 @@ fn execute_stop_tail(
     send_full_directly: bool,
     clean_transcript: bool,
     canceled: &AtomicBool,
+    deadline: Instant,
 ) -> Result<StopTailResult> {
     if canceled.load(Ordering::Acquire) {
         return Ok(StopTailResult::Canceled);
@@ -2814,124 +2933,131 @@ fn execute_stop_tail(
         .live
         .as_mut()
         .ok_or_else(|| anyhow!("engine not running during StopTail"))?;
-    let flags = if clean_transcript { FLAG_CLEAN_MODE } else { 0 };
+    live.stream.set_nonblocking(true)?;
+    let mut stream = final_io::FinalIo {
+        stream: &mut live.stream,
+        wake: &sup.wake,
+        canceled,
+        shutting_down: &sup.shutting_down,
+        deadline,
+    };
+    let result = (|| -> Result<StopTailResult> {
+        let flags = if clean_transcript { FLAG_CLEAN_MODE } else { 0 };
 
-    if send_full_directly {
-        write_stop_tail_slices_frame(
-            &mut live.stream,
-            Op::FullAudio,
-            flags,
-            session_id,
-            full_16k.len() as u64,
-            crc32,
-            &[full_16k],
-        )?;
-    } else if coalesced_prefix.is_empty() {
-        write_stop_tail_slices_frame(
-            &mut live.stream,
-            Op::StopTail,
-            flags,
-            session_id,
-            total_samples,
-            crc32,
-            &[tail],
-        )?;
-    } else if coalesced_prefix.len() <= 7 {
-        let mut stack_slices: [&[f32]; 8] = [&[]; 8];
-        let mut count = 0usize;
-        for chunk in coalesced_prefix {
-            stack_slices[count] = chunk.as_slice();
-            count += 1;
-        }
-        if !tail.is_empty() {
-            stack_slices[count] = tail;
-            count += 1;
-        }
-        write_stop_tail_slices_frame(
-            &mut live.stream,
-            Op::StopTail,
-            flags,
-            session_id,
-            total_samples,
-            crc32,
-            &stack_slices[..count],
-        )?;
-    } else {
-        let mut slices: Vec<&[f32]> = Vec::with_capacity(coalesced_prefix.len() + 1);
-        for chunk in coalesced_prefix {
-            slices.push(chunk.as_slice());
-        }
-        if !tail.is_empty() {
-            slices.push(tail);
-        }
-        write_stop_tail_slices_frame(
-            &mut live.stream,
-            Op::StopTail,
-            flags,
-            session_id,
-            total_samples,
-            crc32,
-            &slices,
-        )?;
-    }
-
-    let deadline = Instant::now() + FINAL_TIMEOUT;
-    let fd = live.stream.as_raw_fd();
-    let mut need_full_fallback = false;
-    loop {
-        let ready = if live.reader.has_buffered() {
-            PollResult::Readable
+        if send_full_directly {
+            write_stop_tail_slices_frame(
+                &mut stream,
+                Op::FullAudio,
+                flags,
+                session_id,
+                full_16k.len() as u64,
+                crc32,
+                &[full_16k],
+            )?;
+        } else if coalesced_prefix.is_empty() {
+            write_stop_tail_slices_frame(
+                &mut stream,
+                Op::StopTail,
+                flags,
+                session_id,
+                total_samples,
+                crc32,
+                &[tail],
+            )?;
+        } else if coalesced_prefix.len() <= 7 {
+            let mut stack_slices: [&[f32]; 8] = [&[]; 8];
+            let mut count = 0usize;
+            for chunk in coalesced_prefix {
+                stack_slices[count] = chunk.as_slice();
+                count += 1;
+            }
+            if !tail.is_empty() {
+                stack_slices[count] = tail;
+                count += 1;
+            }
+            write_stop_tail_slices_frame(
+                &mut stream,
+                Op::StopTail,
+                flags,
+                session_id,
+                total_samples,
+                crc32,
+                &stack_slices[..count],
+            )?;
         } else {
-            poll_fd_or_cancel(fd, &sup.wake, canceled, &sup.shutting_down, deadline)?
-        };
-        match ready {
-            PollResult::Canceled => return Ok(StopTailResult::Canceled),
-            PollResult::TimedOut => bail!("nemo-engine timed out waiting for FinalText"),
-            PollResult::Readable => {
-                let frame = live.reader.read_frame_ref(&mut live.stream)?;
-                if frame.session_id != session_id && frame.op != Op::Error {
-                    continue;
+            let mut slices: Vec<&[f32]> = Vec::with_capacity(coalesced_prefix.len() + 1);
+            for chunk in coalesced_prefix {
+                slices.push(chunk.as_slice());
+            }
+            if !tail.is_empty() {
+                slices.push(tail);
+            }
+            write_stop_tail_slices_frame(
+                &mut stream,
+                Op::StopTail,
+                flags,
+                session_id,
+                total_samples,
+                crc32,
+                &slices,
+            )?;
+        }
+
+        let mut need_full_fallback = false;
+        loop {
+            let frame = live.reader.read_frame_ref(&mut stream)?;
+            if frame.session_id != session_id && frame.op != Op::Error {
+                continue;
+            }
+            match frame.op {
+                // Unchecked drafts are NEVER delivered as final text.
+                Op::DraftEvent => continue,
+                Op::NeedFull => {
+                    if canceled.load(Ordering::Acquire) {
+                        return Ok(StopTailResult::Canceled);
+                    }
+                    need_full_fallback = true;
+                    write_stop_tail_slices_frame(
+                        &mut stream,
+                        Op::FullAudio,
+                        flags,
+                        session_id,
+                        full_16k.len() as u64,
+                        crc32,
+                        &[full_16k],
+                    )?;
                 }
-                match frame.op {
-                    // Unchecked drafts are NEVER delivered as final text.
-                    Op::DraftEvent => continue,
-                    Op::NeedFull => {
-                        if canceled.load(Ordering::Acquire) {
-                            return Ok(StopTailResult::Canceled);
-                        }
-                        need_full_fallback = true;
-                        write_stop_tail_slices_frame(
-                            &mut live.stream,
-                            Op::FullAudio,
-                            flags,
-                            session_id,
-                            full_16k.len() as u64,
-                            crc32,
-                            &[full_16k],
-                        )?;
+                Op::FinalText => {
+                    let (text, metrics) = decode_final_text(frame.payload)?;
+                    if canceled.load(Ordering::Acquire) {
+                        return Ok(StopTailResult::Canceled);
                     }
-                    Op::FinalText => {
-                        let (text, metrics) = decode_final_text(frame.payload)?;
-                        if canceled.load(Ordering::Acquire) {
-                            return Ok(StopTailResult::Canceled);
-                        }
-                        return Ok(StopTailResult::Final {
-                            text,
-                            metrics,
-                            need_full_fallback,
-                        });
-                    }
-                    Op::Error => {
-                        let msg = String::from_utf8_lossy(frame.payload);
-                        bail!("nemo-engine error: {msg}");
-                    }
-                    other => {
-                        bail!("unexpected op {other:?} while awaiting FinalText");
-                    }
+                    return Ok(StopTailResult::Final {
+                        text,
+                        metrics,
+                        need_full_fallback,
+                    });
+                }
+                Op::Error => {
+                    let msg = String::from_utf8_lossy(frame.payload);
+                    bail!("nemo-engine error: {msg}");
+                }
+                other => {
+                    bail!("unexpected op {other:?} while awaiting FinalText");
                 }
             }
         }
+    })();
+    let restored = live.stream.set_nonblocking(false);
+    if canceled.load(Ordering::Acquire) || sup.shutting_down.load(Ordering::Acquire) {
+        return Ok(StopTailResult::Canceled);
     }
+    restored?;
+    if Instant::now() >= deadline {
+        return Err(io::Error::from(io::ErrorKind::TimedOut))
+            .context("finalization deadline expired");
+    }
+    result
 }
 
 #[cfg(test)]

@@ -10,9 +10,9 @@
     "mapping": "HelperReady, CancelPublishedResult, DropDownloadHelper, ReapDownloadHelper, ParentWatchdog, HelperKilled; fixed pipe has no audio parameter"
   },
   "crates/nemo-daemon/src/engine_worker.rs": {
-    "sha256": "7d793b40530d96e3e033fd47a6686a735de363fe122da43ef3ae16f23f93f719",
-    "symbols": "EngineWorker::spawn/shutdown; build_engine_command; build_engine_command_with_python; resolve_direct_python_exec; spawn_engine",
-    "mapping": "Infer, InferenceExits; one confined inference owner. The isolated capture probe constructs a command sink without launching any process."
+    "sha256": "44cb05ae05a93238225130c52807151c93e3ef6196816c1eef6da5fb7c1091f7",
+    "symbols": "EngineWorker::spawn/shutdown; build_engine_command; build_engine_command_with_python; resolve_direct_python_exec; spawn_engine; spawn_engine_attempt; reap_until; handle_stop_tail; EngineWorkerHandle::probe_sink",
+    "mapping": "Infer, InferenceExits. One confined inference owner. A final disconnect may start one replacement through the same confined launch path after confirmed exit. The optional diagnostic uses an in-process receiver without spawning an engine."
   },
   "crates/nemo-daemon/src/sandbox.rs": {
     "sha256": "66655217eb1dfb5277514643a11541e2f7a7f5deb45906674bf2e85f9f4bb98d",
@@ -33,6 +33,16 @@
     "symbols": "Coordinator::start",
     "mapping": "Record hands a permit only to the local audio worker. Worker preparation passes only a session ID and cancellation flag to the confined inference owner.",
     "sha256": "8c7ce4255bb8dc69f7c00658c9af96ccb452a7ef74b58b239914901ca7099875"
+  },
+  "crates/nemo-daemon/src/engine_launcher.rs": {
+    "symbols": "EngineLauncher::spawn/start/send_spawn/send_spawn_with_args/send_spawn_with_shared_socket/reap_child_sync/reap_child_until/retire/wait_graceful_sync; retire_active; wait_for_parent_exit_kqueue; run_worker",
+    "mapping": "Pre-confined launcher denies network and microphone access. Parent watchdog and confirmed child exit before Reaped. Pending retirement blocks new spawns.",
+    "sha256": "015d8146e75b160dce86a69096dc11cad95f8ae6668176a0be218dc3df6c8217"
+  },
+  "crates/nemo-daemon/src/engine_worker/final_io.rs": {
+    "symbols": "FinalIo::transfer/read/write/write_vectored",
+    "mapping": "Finalization uses the existing confined engine socket and cancellation pipe. A shared deadline bounds partial transfers. No new process or input device.",
+    "sha256": "f8dc01942f248e9f7935d4b629b02ec22525e28eaaf708a9df318a2213993d67"
   },
   "crates/nemo-daemon/src/capture/probe.rs": {
     "symbols": "run",

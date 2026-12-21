@@ -138,28 +138,34 @@ On the managed Mac, test two distinct signed builds. Grant access once, verify t
 stateDiagram-v2
     [*] --> Waiting: Stop
     Waiting --> Delivery: Current result
-    Waiting --> Retiring: Cancel, deadline or engine error
+    Waiting --> Retiring: Disconnect, cancel, deadline or error
     Delivery --> Retiring: Cancel before dispatch
     Delivery --> Done: Dispatch committed
     Retiring --> Retiring: Discard late result
-    Retiring --> Done: Engine exit confirmed
+    Retiring --> Blocked: Cannot confirm exit
+    Retiring --> Restart: Exit confirmed and eligible for retry
+    Retiring --> Done: Exit confirmed and no retry
+    Restart --> Waiting: Resend full audio
+    Restart --> Retiring: Cancel, deadline or error
 ```
 
 One engine process serves previews and the final transcript. The [engine worker](../../crates/nemo-daemon/src/engine_worker.rs) bounds each wait.
 
 | Wait | Limit |
 | --- | --- |
-| Engine start and model load | 120 s |
-| Final transcript after Stop | 60 s |
+| Initial engine start and model load | 120 s |
+| Final request, including any restart and retry | 60 s total |
 | Engine acknowledges a cancel during recording | 500 ms |
 
-A timeout or engine error kills the engine, waits for it to exit and reports a failed dictation. There is no second engine and no automatic retry. The next recording starts a new engine. Canceling during transcription also stops the engine, and the canceled result cannot paste. Canceling during recording keeps the loaded engine if it acknowledges in time. Cancellation cannot retract an already dispatched keystroke.
+A lost connection during the final request can trigger one retry. The worker must first finish the old request and confirm that the engine exited. If time remains and the session is still active, it starts a replacement and resends the same audio from memory. Loss before the final request uses the existing initial load and full-audio path.
 
-[Fast.tla](Fast.tla) models this ordering. Its name and its optional retry come from an engine removed on December 7, 2026. Today's daemon is the `available = FALSE` case, which the model also covers. See [diagnostic events](../../docs/development.md#trace-a-slow-or-canceled-dictation).
+Timeouts, model errors and delivery failures never trigger a retry. Canceling during transcription also stops the engine, and the canceled result cannot paste. Canceling during recording keeps the loaded engine if it acknowledges in time. Cancellation cannot retract an already dispatched keystroke.
+
+[Fast.tla](Fast.tla) models one session. `Fail` distinguishes a disconnect from an error or timeout. `Expire` lets the deadline pass during retirement. `Resolve` checks eligibility once the request has finished and the supervisor has confirmed exit. `Dispatch` represents the single delivery commitment. The model treats cancellation during a recording conservatively as retirement. It assumes the worker recognizes failure causes correctly and checks its deadline. See [diagnostic events](../../docs/development.md#trace-a-slow-or-canceled-dictation).
 
 ## Model checks
 
-TLC explores 16 states and 41 transitions for [Upgrade](Upgrade.tla), and 60 states and 113 transitions for [Fast](Fast.tla). All configured invariants and deadlock checks passed on December 15, 2026. Each model covers one attempt, with at most one retry. A blocked outcome is terminal for that attempt. The models check ordering under their assumptions. They cannot establish bounded OS cleanup, actual grants, wall-clock responsiveness or correspondence with every implementation path.
+On December 20, 2026, TLC 1.7.4 found 16 distinct states for [Upgrade](Upgrade.tla) and 112 for [Fast](Fast.tla). All configured invariants and deadlock checks passed. A blocked outcome is terminal for that attempt. The models check ordering under their assumptions. They cannot establish bounded OS cleanup, actual grants, wall-clock responsiveness or correspondence with every implementation path.
 
 From the repository root, with the statechart skill installed, run
 
@@ -171,7 +177,15 @@ for m in Upgrade Fast; do
 done
 ```
 
-As negative controls, copy each cfg, change FALSE to TRUE and pass that file with --config and a fresh output directory. Launch alone permits a false grant in one step. Reuse on worker completion alone breaks `NoPrematureIdle` in three steps, or `NoOverlap` when a retry is available.
+As negative controls, copy each cfg, change FALSE to TRUE and pass that file with --config and a fresh output directory. Launch alone permits a false grant in one step. Reuse on worker completion alone breaks `NoPrematureIdle` in three steps. Remove that invariant from the modified config to expose `NoOverlap` on retry.
+
+For each retry control, start from fresh copies of Fast.tla and Fast.cfg. Change only the `retry` condition in `Resolve`.
+
+| Mutation | Expected violation |
+| --- | --- |
+| Allow `retries < 2` | `AtMostOneRetry` |
+| Drop the cancellation check | `NoCanceledRetry` |
+| Replace `"disconnect"` with `"timeout"` | `RetryAfterDisconnect` |
 
 ## Exercise the real worker without a microphone or model
 

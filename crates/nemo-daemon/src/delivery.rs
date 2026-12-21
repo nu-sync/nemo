@@ -21,7 +21,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeString};
-use objc2_foundation::{NSArray, NSString, NSURL};
+use objc2_foundation::{NSArray, NSData, NSString, NSURL, ns_string};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -164,7 +164,7 @@ pub trait DeliverySink: Send + Sync {
     /// Optional off-critical-path refresh of OS paste authorization (called at dictation Start).
     fn refresh_paste_trust(&self) {}
     fn copy_to_clipboard(&self, text: &str) -> Result<()>;
-    fn write_for_delivery(&self, text: &str) -> Result<ClipboardWrite> {
+    fn write_for_delivery(&self, text: &str, _automatic: bool) -> Result<ClipboardWrite> {
         self.copy_to_clipboard(text)?;
         Ok(ClipboardWrite(None))
     }
@@ -213,32 +213,61 @@ impl MacOsDeliverySink {
             return Ok(None);
         }
         // Offer only a file URL, so the receiving app sees an attachment.
-        let receipt = write_type(board, &string, unsafe { NSPasteboardTypeFileURL })?;
+        let receipt = write_type(board, &string, unsafe { NSPasteboardTypeFileURL }, None)?;
         // A pasted URL may be opened after this process has exited.
         file.disable_cleanup(true);
         Ok(Some(receipt))
     }
 }
 
-fn write_string(pasteboard: &NSPasteboard, text: &NSString) -> Result<ClipboardWrite> {
-    write_type(pasteboard, text, unsafe { NSPasteboardTypeString })
+fn transient_type() -> &'static NSString {
+    ns_string!("org.nspasteboard.TransientType")
+}
+
+fn mark_transient(board: &NSPasteboard) -> bool {
+    board.setData_forType(Some(&NSData::new()), transient_type())
+}
+
+fn write_string(
+    pasteboard: &NSPasteboard,
+    text: &NSString,
+    automatic: bool,
+) -> Result<ClipboardWrite> {
+    write_type(
+        pasteboard,
+        text,
+        unsafe { NSPasteboardTypeString },
+        automatic.then_some(mark_transient),
+    )
 }
 
 fn write_type(
     pasteboard: &NSPasteboard,
     text: &NSString,
     kind: &NSString,
+    marker: Option<fn(&NSPasteboard) -> bool>,
 ) -> Result<ClipboardWrite> {
-    // Claim this type explicitly so the returned generation belongs to this
+    // Claim all types together so the returned generation belongs to this
     // write even if another process replaces the clipboard before we can query
     // changeCount. Never read the user's clipboard.
-    let types = NSArray::from_slice(&[kind]);
+    let types = if marker.is_some() {
+        NSArray::from_slice(&[kind, transient_type()])
+    } else {
+        NSArray::from_slice(&[kind])
+    };
     // SAFETY: nil owner is valid when we provide the data immediately.
     let generation = unsafe { pasteboard.declareTypes_owner(&types, None) };
     ensure!(
         pasteboard.setString_forType(text, kind),
         "NSPasteboard setString_forType failed"
     );
+    // Clipboard managers can ignore this advisory marker. Never reclaim the
+    // board on marker failure: the text may still be usable for manual paste.
+    if let Some(mark) = marker
+        && pasteboard.changeCount() == generation
+    {
+        let _ = mark(pasteboard);
+    }
     Ok(ClipboardWrite(Some(generation)))
 }
 
@@ -252,7 +281,7 @@ impl DeliverySink for MacOsDeliverySink {
             // 2. Warm AppKit's pasteboard writer + UTType cache on an isolated throwaway
             //    private pasteboard so Dictation #1 avoids the ~1.5 ms first-write cold penalty.
             let scratch = NSPasteboard::pasteboardWithUniqueName();
-            let _ = write_string(&scratch, &NSString::from_str(""));
+            let _ = write_string(&scratch, &NSString::from_str(""), true);
             unsafe {
                 let _: () = objc2::msg_send![&*scratch, releaseGlobally];
             }
@@ -288,14 +317,15 @@ impl DeliverySink for MacOsDeliverySink {
     }
 
     fn copy_to_clipboard(&self, text: &str) -> Result<()> {
-        self.write_for_delivery(text).map(|_| ())
+        self.write_for_delivery(text, false).map(|_| ())
     }
 
-    fn write_for_delivery(&self, text: &str) -> Result<ClipboardWrite> {
+    fn write_for_delivery(&self, text: &str, automatic: bool) -> Result<ClipboardWrite> {
         objc2::rc::autoreleasepool(|_| {
             write_string(
                 &NSPasteboard::generalPasteboard(),
                 &NSString::from_str(text),
+                automatic,
             )
         })
     }
@@ -532,7 +562,7 @@ fn deliver(
 
     let mut report = DeliveryReport::new(DeliveryOutcome::CopiedOnly);
     let copy_started = report.formatted_at;
-    let receipt = match sink.write_for_delivery(formatted) {
+    let receipt = match sink.write_for_delivery(formatted, paste) {
         Ok(receipt) => receipt,
         Err(error) => {
             last_dictation.set(formatted);
@@ -939,6 +969,59 @@ mod tests {
     }
 
     #[test]
+    fn only_automatic_text_is_transient_and_a_new_copy_supersedes_it() {
+        objc2::rc::autoreleasepool(|_| {
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            let kind = unsafe { NSPasteboardTypeString };
+            let marker = ns_string!("org.nspasteboard.TransientType");
+            let text = ns_string!("Manual paste still works.");
+            let automatic = write_string(&board, text, true).unwrap();
+            assert_eq!(automatic.0, Some(board.changeCount()));
+            let types = board.types().unwrap();
+            assert!(types.containsObject(kind));
+            assert!(types.containsObject(marker));
+            assert_eq!(board.dataForType(marker).unwrap().length(), 0);
+            assert_eq!(board.stringForType(kind).as_deref(), Some(text));
+
+            let copy = ns_string!("Explicit copy");
+            let ordinary = write_string(&board, copy, false).unwrap();
+            assert_ne!(automatic.0, ordinary.0);
+            assert_eq!(ordinary.0, Some(board.changeCount()));
+            assert!(!board.types().unwrap().containsObject(marker));
+            assert_eq!(board.stringForType(kind).as_deref(), Some(copy));
+            unsafe {
+                let _: () = objc2::msg_send![&*board, releaseGlobally];
+            }
+        });
+    }
+
+    #[test]
+    fn failed_marker_never_reclaims_the_pasteboard() {
+        objc2::rc::autoreleasepool(|_| {
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            let kind = unsafe { NSPasteboardTypeString };
+            let text = ns_string!("Dictation");
+            let first = write_type(&board, text, kind, Some(|_| false)).unwrap();
+            assert_eq!(first.0, Some(board.changeCount()));
+            assert_eq!(board.stringForType(kind).as_deref(), Some(text));
+
+            fn competing_writer(board: &NSPasteboard) -> bool {
+                write_string(board, ns_string!("Newer copy"), false).unwrap();
+                false
+            }
+            let receipt = write_type(&board, text, kind, Some(competing_writer)).unwrap();
+            assert_ne!(receipt.0, Some(board.changeCount()));
+            assert_eq!(
+                board.stringForType(kind).as_deref(),
+                Some(ns_string!("Newer copy"))
+            );
+            unsafe {
+                let _: () = objc2::msg_send![&*board, releaseGlobally];
+            }
+        });
+    }
+
+    #[test]
     fn isolated_pasteboard_urls_survive_delivery_worker_shutdown() {
         objc2::rc::autoreleasepool(|_| {
             let board = NSPasteboard::pasteboardWithUniqueName();
@@ -952,6 +1035,7 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 assert_eq!(receipt.0, Some(board.changeCount()));
+                assert!(!board.types().unwrap().containsObject(transient_type()));
                 assert!(
                     board
                         .stringForType(unsafe { NSPasteboardTypeString })
