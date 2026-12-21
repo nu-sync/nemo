@@ -36,6 +36,7 @@ pub const ENGINE_FILES: &[&str] = &[
     "nemo_engine/protocol.py",
     "nemo_engine/room.py",
     "nemo_engine/server.py",
+    "nemo_engine/vocabulary.py",
 ];
 
 const MICROPHONE_USAGE_DESCRIPTION: &str =

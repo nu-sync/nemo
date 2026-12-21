@@ -2390,6 +2390,7 @@ fn create_empty_engine(dir: &Path) {
         "nemo_engine/protocol.py",
         "nemo_engine/room.py",
         "nemo_engine/server.py",
+        "nemo_engine/vocabulary.py",
     ] {
         fs::write(dir.join(name), "").unwrap();
     }
