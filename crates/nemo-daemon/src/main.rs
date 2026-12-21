@@ -346,6 +346,7 @@ impl EventUiImpact {
 /// skip menu-snapshot allocations, `last_dictation` lock probes, and prefs refreshes.
 fn classify_daemon_event_impact(ev: &DaemonEvent) -> EventUiImpact {
     match ev {
+        DaemonEvent::Hotkey(HotkeyAction::Prewarm, _) => EventUiImpact::NONE,
         DaemonEvent::Engine(EngineEvent::Draft { .. }) => EventUiImpact {
             hotkey: false,
             menu: false,
@@ -1147,7 +1148,20 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                     && settings_message.is_empty();
 
                 match daemon_ev {
-                    DaemonEvent::Hotkey(HotkeyAction::Toggle, at) => {
+                    DaemonEvent::Hotkey(HotkeyAction::Prewarm, at) => {
+                        if coordinator.state.activity() == Activity::Idle
+                            && !coordinator.state.is_paused(Instant::now(), pid_is_alive)
+                            && setup_guide.blocker(model_ready).is_none()
+                        {
+                            coordinator.prewarm(&workers, at);
+                        }
+                    }
+                    DaemonEvent::Hotkey(
+                        action @ (HotkeyAction::StartLatched
+                        | HotkeyAction::StartHold
+                        | HotkeyAction::Toggle),
+                        at,
+                    ) => {
                         if coordinator.state.activity() == Activity::Idle {
                             if coordinator.state.is_paused(Instant::now(), pid_is_alive) {
                                 if let Some(sp) = sound_player.as_ref() {
@@ -1171,9 +1185,12 @@ fn run_daemon(cli: Cli, exe: PathBuf, exe_sha256: String) -> Result<()> {
                                     coordinator.start(&workers, origin, at, dry_run, &settings);
                                 }
                             }
-                        } else {
+                        } else if action == HotkeyAction::Toggle {
                             coordinator.stop(&workers, at, Output::Text, settings.sound_pack);
                         }
+                    }
+                    DaemonEvent::Hotkey(HotkeyAction::Stop, at) => {
+                        coordinator.stop(&workers, at, Output::Text, settings.sound_pack);
                     }
                     DaemonEvent::Hotkey(HotkeyAction::StopWithAudio, at) => {
                         coordinator.stop(&workers, at, Output::Audio, settings.sound_pack);
@@ -3081,6 +3098,18 @@ mod tests {
 
         let toggle_ev = DaemonEvent::Hotkey(HotkeyAction::Toggle, Instant::now());
         assert_eq!(classify_daemon_event_impact(&toggle_ev), EventUiImpact::ALL);
+
+        let prewarm_ev = DaemonEvent::Hotkey(HotkeyAction::Prewarm, Instant::now());
+        assert_eq!(
+            classify_daemon_event_impact(&prewarm_ev),
+            EventUiImpact::NONE
+        );
+
+        let start_hold_ev = DaemonEvent::Hotkey(HotkeyAction::StartHold, Instant::now());
+        assert_eq!(
+            classify_daemon_event_impact(&start_hold_ev),
+            EventUiImpact::ALL
+        );
 
         let loaded_ev = DaemonEvent::Engine(EngineEvent::Loaded { load_ms: 1200.0 });
         assert_eq!(classify_daemon_event_impact(&loaded_ev), EventUiImpact::ALL);

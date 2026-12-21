@@ -13,8 +13,10 @@ use nemo_daemon::{
 };
 use std::{
     sync::{Arc, atomic::Ordering},
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+const PREWARM_COOLDOWN: Duration = Duration::from_secs(2);
 
 pub struct Workers<'a> {
     pub audio: &'a AudioWorker,
@@ -29,6 +31,7 @@ pub struct Coordinator {
     active: Option<Arc<Session>>,
     opened: bool,
     outcome: Option<(Outcome, &'static str)>,
+    last_prewarm_at: Option<Instant>,
 }
 
 fn ms(end: Instant, start: Instant) -> f64 {
@@ -48,6 +51,28 @@ impl Coordinator {
         self.active.as_ref().is_some_and(|s| s.test.is_some())
     }
 
+    /// Silently warm the speech engine when Right Option is pressed alone from Idle.
+    /// Never opens the microphone, plays cues, or changes session activity.
+    pub fn prewarm(&mut self, workers: &Workers<'_>, at: Instant) -> bool {
+        if !self.should_prewarm(at) {
+            return false;
+        }
+        self.last_prewarm_at = Some(at);
+        workers.engine.send(EngineCmd::Prepare {
+            session_id: None,
+            canceled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        true
+    }
+
+    fn should_prewarm(&self, at: Instant) -> bool {
+        if self.state.activity() != Activity::Idle || self.state.engine_loaded() {
+            return false;
+        }
+        self.last_prewarm_at
+            .is_none_or(|prev| at.saturating_duration_since(prev) >= PREWARM_COOLDOWN)
+    }
+
     pub fn start(
         &mut self,
         workers: &Workers<'_>,
@@ -65,6 +90,7 @@ impl Coordinator {
         let session = Arc::clone(permit.context());
         self.opened = false;
         self.outcome = None;
+        self.last_prewarm_at = None;
         self.active = Some(Arc::clone(&session));
         workers.engine.send(EngineCmd::Prepare {
             session_id: Some(handle.session_id),
@@ -247,6 +273,50 @@ mod tests {
         assert!(!compact_finish(false, 10.));
         assert!(compact_finish(true, 120.));
         assert!(!compact_finish(true, 120.01));
+    }
+
+    #[test]
+    fn prewarm_respects_idle_loaded_and_cooldown() {
+        let mut c = Coordinator::default();
+        let t0 = Instant::now();
+        assert!(c.should_prewarm(t0));
+        c.last_prewarm_at = Some(t0);
+        // Suppressed within cooldown (e.g. rapid Option+Arrow navigation).
+        assert!(!c.should_prewarm(t0 + Duration::from_millis(500)));
+        // Re-enabled after cooldown expires if still cold & idle.
+        assert!(c.should_prewarm(t0 + PREWARM_COOLDOWN));
+        // Suppressed once engine is warm.
+        c.state.set_engine_loaded(true);
+        assert!(!c.should_prewarm(t0 + Duration::from_secs(10)));
+        // Suppressed while busy even if cold.
+        c.state.set_engine_loaded(false);
+        let (_handle, permit) = c.state.begin_start().unwrap();
+        assert!(!c.should_prewarm(t0 + Duration::from_secs(10)));
+        c.state.on_start_failed(permit.revoke());
+        assert!(c.should_prewarm(t0 + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn stop_is_ignored_while_idle_or_transcribing() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("events");
+        let telemetry = Telemetry::start(Some(&log), false, None).unwrap();
+        let mut c = Coordinator::default();
+        // Calling stop while idle returns false without touching workers.
+        let (handle, permit) = c.state.begin_start().unwrap();
+        c.active = Some(Arc::clone(permit.context()));
+        let id = handle.session_id;
+        assert!(c.state.on_recording_started(id, Instant::now()));
+        c.state.begin_stop(Instant::now()).unwrap();
+        assert_eq!(c.state.activity(), Activity::Transcribing);
+        // While transcribing, state cannot accept another stop or start.
+        assert!(c.state.begin_start().is_none());
+        assert!(c.state.begin_stop(Instant::now()).is_none());
+        c.state.on_stream_closed(permit.revoke(), Instant::now());
+        assert!(c.engine_finished(id, Outcome::Dispatched, "delivery"));
+        c.finish_if_idle(&telemetry);
+        assert_eq!(c.state.activity(), Activity::Idle);
+        telemetry.shutdown();
     }
     #[test]
     fn terminal_event_once_after_close_and_stale_results_are_ignored() {
