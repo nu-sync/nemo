@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -695,17 +696,26 @@ class SchedulerBehaviorTests(unittest.TestCase):
     def test_active_frames_skip_noise_scan_only_between_draft_deadlines(self):
         rt = _make_mock_runtime(_FakeModel(text_fn=lambda a, m: "Ready."))
         self.addCleanup(rt.executor.shutdown)
-        for n in (0, 1, cs.FRAME_SAMPLES - 1):
-            # A complete active frame followed by a short quiet remainder.
-            samples = np.concatenate([_tone(1.0), np.zeros(n, dtype=np.float32)])
-            rt.push_audio(n + 1, 0, memoryview(samples.tobytes()), False, None)
-            rt.executor.submit(lambda: None).result()
-            sess = rt.sessions[n + 1]
-            with mock.patch.object(cs, "adaptive_silence_threshold", wraps=cs.adaptive_silence_threshold) as scan:
-                self.assertFalse(rt._eval_preview_schedule(sess, sess.last_draft_sched_ms + 10)[0])
-                scan.assert_not_called()
-                self.assertTrue(rt._eval_preview_schedule(sess, sess.last_draft_sched_ms + cs.DRAFT_STEP_MS)[0])
-                scan.assert_called_once()
+        for visible, step in ((True, cs.DRAFT_STEP_MS), (False, cs.HIDDEN_DRAFT_STEP_MS)):
+            for n in (0, 1, cs.FRAME_SAMPLES - 1):
+                with self.subTest(visible=visible, n=n):
+                    sid = n + 1 + (100 if visible else 0)
+                    # A complete active frame followed by a short quiet remainder.
+                    samples = np.concatenate([_tone(1.0), np.zeros(n, dtype=np.float32)])
+                    rt.push_audio(sid, 0, memoryview(samples.tobytes()), visible, lambda *_: None)
+                    rt.executor.submit(lambda: None).result()
+                    sess = rt.sessions[sid]
+                    with mock.patch.object(
+                        cs, "adaptive_silence_threshold", wraps=cs.adaptive_silence_threshold
+                    ) as scan:
+                        self.assertFalse(
+                            rt._eval_preview_schedule(sess, sess.last_draft_sched_ms + 10)[0]
+                        )
+                        scan.assert_not_called()
+                        self.assertTrue(
+                            rt._eval_preview_schedule(sess, sess.last_draft_sched_ms + step)[0]
+                        )
+                        scan.assert_called_once()
 
     def test_earlier_words_remain_correctable_across_a_punctuated_pause(self):
         early = "Claire on March 8 at 4."
@@ -1305,6 +1315,154 @@ class ServerGcAndProtocolZeroCopyTests(unittest.TestCase):
                 {"check": None, "sync_stride": 4, "sync": True},
             ],
         )
+
+
+@unittest.skipUnless(HAS_MLX_DEPS, "requires numpy nemo-engine environment")
+class HiddenDraftCadenceTests(unittest.TestCase):
+    """Meter-only sessions (`want_draft=False`) preview sparsely mid-speech, not at pauses."""
+
+    def _runtime(self):
+        rt = _make_mock_runtime(_FakeModel(text_fn=lambda a, m: f"spoken {len(a)}"))
+        self.addCleanup(rt.executor.shutdown)
+        return rt
+
+    @staticmethod
+    def _unsettled_session(rt, sid: int, want_draft: bool, silence_ms: int):
+        """One second of speech plus `silence_ms` of quiet, with an unsettled draft of the speech."""
+        sess = rt._get_or_create(sid, want_draft, False)
+        audio = np.concatenate([_tone(1.0, amp=0.18), _silence(silence_ms / 1000)])
+        sess.append_f32_bytes(memoryview(audio.tobytes()))
+        sess.draft = cs.DraftState(
+            chunk_start=0,
+            audio_samples=int(0.8 * cs.SAMPLE_RATE),
+            tokens=(1, 2),
+            text="Draft text",
+            clean_mode=False,
+            language="en",
+            peak_rms=0.12,
+            trailing_silence_ms=0,
+            settled=False,
+        )
+        return sess, (sess.sample_count * 1000) // cs.SAMPLE_RATE
+
+    def test_defaults_keep_visible_timing_and_relax_hidden_timing(self):
+        self.assertEqual(cs.DRAFT_STEP_MS, 200)
+        self.assertEqual(cs.PAUSE_DRAFT_STEP_MS, 150)
+        self.assertEqual(cs.HIDDEN_DRAFT_STEP_MS, 600)
+
+    def test_hidden_cadence_env_override_and_floor(self):
+        code = "from nemo_engine import cohere_scheduler as cs; print(cs.HIDDEN_DRAFT_STEP_MS)"
+        for raw, expected in (("900", "900"), ("50", str(cs.DRAFT_STEP_MS)), ("junk", "600")):
+            with self.subTest(raw=raw):
+                env = {**os.environ, "NEMO_COHERE_HIDDEN_DRAFT_MS": raw}
+                out = subprocess.run(
+                    [sys.executable, "-c", code],
+                    cwd=ENGINE_ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertEqual(out.stdout.strip(), expected)
+
+    def test_mid_speech_deadline_is_600_ms_hidden_and_200_ms_visible(self):
+        rt = self._runtime()
+        for visible, step in ((True, 200), (False, 600)):
+            sess, elapsed = self._unsettled_session(rt, 10 + visible, visible, silence_ms=0)
+            with self.subTest(visible=visible):
+                sess.last_draft_sched_ms = elapsed - (step - 10)
+                self.assertFalse(rt._should_schedule_preview(sess, elapsed))
+                sess.last_draft_sched_ms = elapsed - step
+                self.assertTrue(rt._should_schedule_preview(sess, elapsed))
+        # The 200 ms deadline is not enough once the text is hidden.
+        sess, elapsed = self._unsettled_session(rt, 20, False, silence_ms=0)
+        sess.last_draft_sched_ms = elapsed - 200
+        self.assertFalse(rt._should_schedule_preview(sess, elapsed))
+
+    def test_settling_a_pause_ignores_the_hidden_spacing(self):
+        rt = self._runtime()
+        for visible in (True, False):
+            # 200 ms of silence crosses `SETTLE_SILENCE_MS` after only 150 ms of spacing.
+            sess, elapsed = self._unsettled_session(rt, 30 + visible, visible, silence_ms=200)
+            with self.subTest(visible=visible):
+                sess.last_draft_sched_ms = elapsed - cs.PAUSE_DRAFT_STEP_MS
+                self.assertTrue(rt._should_schedule_preview(sess, elapsed))
+
+    def test_settled_draft_resumes_and_renews_at_the_regular_pause_spacing(self):
+        rt = self._runtime()
+        for visible in (True, False):
+            sess = rt._get_or_create(40 + visible, visible, False)
+            speech = _tone(1.0, amp=0.18)
+            sess.append_f32_bytes(memoryview(np.concatenate([speech, _silence(0.4)]).tobytes()))
+            sess.draft = cs.DraftState(
+                chunk_start=0,
+                audio_samples=sess.sample_count,
+                tokens=(1, 2),
+                text="Done",
+                clean_mode=False,
+                language="en",
+                peak_rms=0.18,
+                trailing_silence_ms=400,
+                settled=True,
+            )
+            with self.subTest(visible=visible):
+                # Speech resumes right after the settled draft: the next draft is due at once
+                # (after the 150 ms pause spacing), however slowly hidden drafts run mid-speech.
+                sess.append_f32_bytes(memoryview(_tone(0.05, amp=0.18).tobytes()))
+                elapsed = (sess.sample_count * 1000) // cs.SAMPLE_RATE
+                sess.last_draft_sched_ms = elapsed - cs.PAUSE_DRAFT_STEP_MS
+                self.assertTrue(rt._should_schedule_preview(sess, elapsed))
+                sess.last_draft_sched_ms = elapsed - (cs.PAUSE_DRAFT_STEP_MS - 20)
+                self.assertFalse(rt._should_schedule_preview(sess, elapsed))
+
+    def test_a_sentence_waiting_for_its_next_word_keeps_the_regular_spacing(self):
+        rt = self._runtime()
+        sess, elapsed = self._unsettled_session(rt, 50, False, silence_ms=0)
+        sess.last_draft_sched_ms = elapsed - 200
+        self.assertFalse(rt._should_schedule_preview(sess, elapsed))
+        sess.sentence = (sess.draft, int(0.5 * cs.SAMPLE_RATE))
+        self.assertTrue(rt._should_schedule_preview(sess, elapsed))
+
+    def test_toggling_the_text_on_mid_session_restores_the_200_ms_rhythm(self):
+        rt = self._runtime()
+        sess, elapsed = self._unsettled_session(rt, 60, False, silence_ms=0)
+        sess.last_draft_sched_ms = elapsed - 250
+        self.assertFalse(rt._should_schedule_preview(sess, elapsed))
+        # The next push carries the new setting and schedules the 250 ms old draft at once.
+        rt.push_audio(60, sess.sample_count, memoryview(b""), True, lambda *_: None)
+        rt.executor.submit(lambda: None).result()
+        self.assertTrue(sess.want_draft)
+        self.assertEqual(sess.last_draft_sched_ms, elapsed)
+
+    def test_continuous_speech_schedules_a_third_of_the_gpu_previews_when_hidden(self):
+        starts = {}
+        for visible in (True, False):
+            rt = self._runtime()
+            sid = 70 + visible
+            audio = np.ascontiguousarray(_tone(4.0, amp=0.18), dtype="<f4")
+            step = cs.SAMPLE_RATE // 20  # 50 ms
+            marks: list[int] = []
+            for pos in range(0, len(audio), step):
+                rt.push_audio(
+                    sid,
+                    pos,
+                    memoryview(audio[pos : pos + step].tobytes()),
+                    visible,
+                    lambda *_: None,
+                )
+                rt.executor.submit(lambda: None).result()
+                last = rt.sessions[sid].last_draft_sched_ms
+                if last and (not marks or marks[-1] != last):
+                    marks.append(last)
+            starts[visible] = marks
+        gaps_visible = [b - a for a, b in zip(starts[True], starts[True][1:])]
+        gaps_hidden = [b - a for a, b in zip(starts[False], starts[False][1:])]
+        self.assertTrue(gaps_visible and gaps_hidden)
+        self.assertGreaterEqual(min(gaps_visible), 200)
+        self.assertLessEqual(max(gaps_visible), 300)
+        self.assertGreaterEqual(min(gaps_hidden), 600)
+        self.assertLessEqual(max(gaps_hidden), 700)
+        self.assertGreaterEqual(len(starts[True]), 2 * len(starts[False]))
 
 
 if __name__ == "__main__":
