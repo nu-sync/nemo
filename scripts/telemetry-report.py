@@ -47,6 +47,8 @@ STEP_FIELDS = {
     "capture_start": ("microphone_start_ms", "input_discovery_ms", "input_config_ms", "stream_build_ms",
                       "input_capability_ms", "input_format_ms", "input_fast_path", "capture_backend",
                       "stream_play_ms", "input_cache_hit", "input_refreshed"),
+    "finalization_failure": ("initial_failure", "retry_count", "finalization_stage", "recovery_outcome",
+                             "finalization_elapsed_ms"),
     "native_input_ready": ("requested_frames", "prepared", "first_drain_frames", "first_drain_nonzero"),
     "capture_first_input": ("open_to_first_input_ms", "start_to_first_input_ms"),
     "ready_cue": ("start_to_cue_play_ms", "cue_play_call_ms"),
@@ -62,6 +64,8 @@ STEP_FIELDS = {
     "delivery": ("delivery_target", "audio_seconds", "reused_model", "decision", "stop_monotonic_ms",
                  "preview_work_ms", "pulse_updates", "commit_updates", "need_full_fallback", "dropped_frames",
                  "tail_samples_16k", "auto_submit", "auto_submitted", "submit_outcome", "draft_reuse",
+                 "preview_trial", "preview_at_stop", "verification_path", "rewound_tokens_band",
+                 "output_tokens", "phys_footprint_mb", "gap_since_last_draft_ms", "gap_since_last_chunk_ms",
                  "sound_over_limit_db", "quiet_before_stop_ms", *SOUND_LEVELS, *STREAM_TIMINGS),
 }
 TIMINGS = ("microphone_start_ms", "finalization_ms", "stop_to_inference_ms", "load_wait_ms", "request_ms",

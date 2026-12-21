@@ -47,11 +47,12 @@ sequenceDiagram
 
 | What I need | Expected behavior |
 | --- | --- |
-| Know when I can speak | Right Option starts capture. The red indicator and Start cue follow the first input accepted by the audio worker. Speech from that point counts, even while the model loads. If capture fails, explain how to recover. |
+| Know when I can speak | Tap Right Option to start hands-free capture, or hold it for 220 ms or longer to talk and release to stop. Pressing Right Option alone silently warms the engine without opening the microphone or showing the recorder. Any other key, modifier or mouse button before 220 ms cancels the press, so Option chords never record. Escape cancels while held. The red indicator and Start cue follow the first input accepted by the audio worker. Speech from that point counts, even while the model loads. If capture fails, explain how to recover. |
+| Spell my words | An optional local `vocabulary.txt` (`NEMO_VOCABULARY_PATH`, else `<data dir>/vocabulary.txt`, one term per line, `#` comments, up to 500 terms) gently favors those spellings in the engine, and edits apply to the next dictation. Terms never leave the engine and are never logged. With no file, decoding is unchanged. Hiding the draft makes mid-speech previews sparser (`NEMO_COHERE_HIDDEN_DRAFT_MS`, 600 ms) and keeps pause settling fast. |
 | Think between phrases | Silence leaves the recording open within its configured limit. A pause can give inference time to catch up. It never commits a sentence. |
 | Watch or hide the words | A visible draft may change anywhere. Hiding it keeps streaming active. Full-draft panels grow inward from the chosen screen edge and keep every line visible. The panel preserves editor focus and keeps Stop and Escape available as text grows. Drafts stay out of the clipboard and editor. |
 | Finish in one action | Right Option again or the Stop button ends capture. Freeze capture even while the microphone opens. Clear the draft immediately and indicate progress for longer waits. Deliver as soon as ready, without a confirmation, animation delay, or minimum spinner duration. |
-| Continue in my document | I keep the destination focused through delivery. Nemo formats and copies the text, then sends one paste if the same app remains active and no window or field change is detected. A hidden field alone permits an ordinary paste. Clipboard-only mode ends after copying. Clear the busy indicator on completion. |
+| Continue in my document | I keep the destination focused through delivery. Nemo formats and copies the text, then sends one paste if the same app remains active and no window or field change is detected. A hidden field alone permits an ordinary paste. Clipboard-only mode ends after copying. An automatic paste restores my previous clipboard about 150 ms after it, unless I copied something newer, or it holds concealed, transient or more than 16 MiB of data. It also fits spacing and the first letter's case to the text next to the cursor, using only content-free hints that are never stored or logged. Clear the busy indicator on completion. |
 | Share the sound | Right Command + Right Option stops an active recording and copies the complete audio as an M4A file. Keep streaming the draft until Stop. Paste only the file under the same destination and copy-only rules. Never press Return. Setup remains a text test. |
 | Hear completion | Keep Stop and finish cues separate by default. An optional compact setting skips finish for successful deliveries within 120 ms. |
 | Dictate again | Once ready, Start creates an independent recording. Repeated controls while busy cannot duplicate delivery. Late results from a previous recording cannot appear in the next one. |
@@ -129,14 +130,13 @@ and [recording panel behavior](live-preview.md).
 | Cold model, slow draft or failed preview | Keep captured speech available for finalization. Show progress while waiting and allow cancellation. A recording shorter than the first preview still works. |
 | Cancel during capture or finalization | Discard pending delivery, suppress retries and ignore late results. Preserve the previous clipboard if cancellation wins before copying. An already dispatched paste cannot be recalled. |
 | Silence or empty result | Return to ready without pasting, clearing the clipboard or presenting an older transcript as this result. |
-| Final inference fails | Bound the wait. Surface the failure and a recovery action. Never substitute an unchecked draft. |
+| Final inference fails | Retry one lost connection before delivery with the same audio in memory, only after confirmed engine exit and within the original 60-second finalization budget. Surface any remaining failure and a recovery action. Never substitute an unchecked draft. |
 | Paste fails or text does not appear | Distinguish known errors from dispatch. Even if the clipboard write fails, keep the latest ordinary result available through **Copy Last Dictation** until replaced or Nemo quits. Let me paste manually without risking an automatic duplicate. |
 
 After setup, dictation must work offline. Text dictation and cancellation write
 no recording file. Only the audio shortcut creates a [temporary attachment](local-only-audit.md#local-data).
 It leaves **Copy Last Dictation** unchanged.
-The daemon has no recording history. Use only explicitly selected private recordings for replay. The system clipboard can
-outlive Nemo. See [privacy](local-only-audit.md#local-data) and [recovery after Stop](../verification/reliability/README.md#recovery-after-stop).
+The daemon has no recording history. Use only explicitly selected private recordings for replay. Automatic text pastes ask clipboard managers to skip history. Explicit copies stay ordinary. The marker is advisory and the system clipboard can outlive Nemo. See [privacy](local-only-audit.md#local-data) and [recovery after Stop](../verification/reliability/README.md#recovery-after-stop).
 
 ## What counts as fast
 

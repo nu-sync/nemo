@@ -18,6 +18,8 @@ Supports:
 
 from __future__ import annotations
 
+from .protocol import Verification
+
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, fields
 import hashlib
@@ -35,7 +37,7 @@ from mlx.utils import tree_flatten
 import numpy as np
 from tokenizers import Tokenizer
 
-from . import cohere_kernels
+from . import cohere_kernels, vocabulary
 
 SAMPLE_RATE = 16_000
 DEFAULT_CACHE_LIMIT_MB = 512
@@ -1971,6 +1973,7 @@ class CohereAsrV2Model(nn.Module):
     ) -> list[int]:
         """Async-pipelined greedy decode starting from `seed_tok_id` (not yet in KV cache)."""
         decoder = self.model["decoder"]
+        bias = self._vocabulary_bias()
         if decoder._optimized is not None:
             accepted, _ = decoder._optimized.step_greedy_loop(
                 accepted,
@@ -1984,11 +1987,16 @@ class CohereAsrV2Model(nn.Module):
                 proj_out=None if self.config.tie_word_embeddings else self.proj_out,
                 all_valid=cohere_decoder._all_valid_fast(valid),
                 check=check,
+                bias=bias,
             )
             return accepted
         if remaining <= 0:
             return accepted
         eos_id = self.config.eos_token_id
+        if bias is not None:
+            return self._continue_greedy_biased(
+                accepted, seed_tok_id, remaining, memory, valid, cache, bias, check=check
+            )
         if check is not None:
             check()
         logits = self.decode(mx.array([[seed_tok_id]], dtype=mx.int32), memory, valid, cache)
@@ -2007,6 +2015,38 @@ class CohereAsrV2Model(nn.Module):
             accepted.append(tok)
             if step + 1 < remaining:
                 next_tok = after_tok
+        return accepted
+
+    def _vocabulary_bias(self) -> vocabulary.VocabularyBias | None:
+        """Personal-vocabulary bias, or `None` (one `os.stat`) when there is none."""
+        return vocabulary.get_bias(self._tokenizer)
+
+    def _continue_greedy_biased(
+        self,
+        accepted: list[int],
+        seed_tok_id: int,
+        remaining: int,
+        memory: mx.array,
+        valid: mx.array | None,
+        cache: list[dict],
+        bias: vocabulary.VocabularyBias,
+        *,
+        check: Callable[..., None] | None = None,
+    ) -> list[int]:
+        """Synchronous greedy continuation (unfused decoder) under personal-vocabulary bias."""
+        eos_id = self.config.eos_token_id
+        state = bias.state_after(accepted)
+        cur = seed_tok_id
+        for _ in range(remaining):
+            if check is not None:
+                check()
+            logits = self.decode(mx.array([[cur]], dtype=mx.int32), memory, valid, cache)
+            tok = bias.argmax_token(logits[:, -1], state)
+            if tok == eos_id:
+                break
+            accepted.append(tok)
+            state = bias.step(state, tok)
+            cur = tok
         return accepted
 
     def decode_greedy(
@@ -2041,6 +2081,17 @@ class CohereAsrV2Model(nn.Module):
         cache = self.make_cache()
         ids = mx.array([list(prompt_ids)], dtype=mx.int32)
         logits = self.decode(ids, memory, valid, cache, start_pos=-1)
+        bias = self._vocabulary_bias()
+        if bias is not None:
+            first_tok = bias.argmax_token(logits[:, -1], 0)
+            if first_tok == eos_id:
+                return []
+            accepted = [first_tok]
+            if budget <= 1:
+                return accepted
+            return self._continue_greedy_biased(
+                accepted, first_tok, budget - 1, memory, valid, cache, bias, check=check
+            )
         next_tok = mx.argmax(logits[:, -1], axis=-1)
         mx.async_eval(next_tok)
         tokens: list[int] = []
@@ -2067,6 +2118,8 @@ class CohereAsrV2Model(nn.Module):
         draft_token_ids: Sequence[int],
         *,
         max_tokens: int = 1024,
+        older: Sequence[Sequence[int]] = (),
+        verification: Verification | None = None,
         check: Callable[..., None] | None = None,
     ) -> list[int]:
         """1-pass parallel teacher-forced verification of `draft_token_ids` against `memory`.
@@ -2087,6 +2140,8 @@ class CohereAsrV2Model(nn.Module):
                 prompt_ids,
                 draft_token_ids,
                 max_tokens=max_tokens,
+                older=older,
+                verification=verification,
                 check=check,
             )
         if memory.shape[1] == 0:
@@ -2110,7 +2165,11 @@ class CohereAsrV2Model(nn.Module):
         cache = self.make_cache()
         full_ids = mx.array([prompt + draft], dtype=mx.int32)
         logits = self.decode(full_ids, memory, valid, cache, start_pos=prompt_len - 1)
-        preds = mx.argmax(logits[0], axis=-1).tolist()
+        bias = self._vocabulary_bias()
+        if bias is None:
+            preds = mx.argmax(logits[0], axis=-1).tolist()
+        else:
+            preds = bias.argmax_rows(logits[0], bias.states_along(draft))
         if check is not None:
             check()
 

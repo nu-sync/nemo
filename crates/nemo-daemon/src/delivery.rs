@@ -9,6 +9,11 @@
 //!   before `CGEventPostToPid(Cmd+V)` (`NoCanceledPaste`).
 //! - Unchecked drafts are never passed to this module.
 //! - Completed non-empty transcripts are retained in memory for `Copy Last Dictation`.
+//! - An automatic `Cmd+V` into an editor borrows the clipboard only briefly. The previous
+//!   contents are snapshotted off the Stop path and restored ~150 ms after the paste,
+//!   but only if nothing else has written to the clipboard in the meantime.
+//! - Cursor-aware spacing and casing use a content-free `CursorContext`. Neither the
+//!   surrounding text nor the clipboard contents are ever logged or persisted.
 
 mod clips;
 mod destination;
@@ -16,19 +21,26 @@ pub use destination::DeliveryTarget;
 
 use crate::{
     audio_clip::AudioClip,
-    format::format_transcript,
+    format::{format_transcript, format_transcript_with_context},
     session::{Output, Session},
 };
 use anyhow::{Context, Result, bail, ensure};
+use dispatch2::{DispatchQoS, DispatchQueue, DispatchTime, GlobalQueueIdentifier};
+use objc2::{
+    msg_send,
+    rc::Retained,
+    runtime::{AnyClass, AnyObject},
+};
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeString};
-use objc2_foundation::{NSArray, NSString, NSURL};
+use objc2_foundation::{NSArray, NSData, NSString, NSURL, ns_string};
 use std::{
+    fmt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -152,7 +164,150 @@ impl DeliveryOutcome {
 
 /// The macOS sink supplies its pasteboard generation so we can detect a
 /// concurrent writer without reading clipboard contents.
+#[derive(Clone, Copy, Debug)]
 pub struct ClipboardWrite(Option<isize>);
+
+/// Larger clipboards are never snapshotted, so a huge media copy cannot stall delivery.
+pub const SNAPSHOT_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+/// Time for the receiving app to read the dictation before the previous clipboard returns.
+const RESTORE_DELAY: Duration = Duration::from_millis(150);
+
+fn concealed_type() -> &'static NSString {
+    ns_string!("org.nspasteboard.ConcealedType")
+}
+
+/// Every item and type the user had on the clipboard before an automatic paste.
+///
+/// Held in memory only, for a few hundred milliseconds. It is never logged,
+/// persisted or sent anywhere, and `Debug` reveals only counts.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ClipboardSnapshot {
+    change_count: isize,
+    items: Vec<Vec<(String, Vec<u8>)>>,
+}
+
+impl fmt::Debug for ClipboardSnapshot {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt.debug_struct("ClipboardSnapshot")
+            .field("items", &self.items.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ClipboardSnapshot {
+    /// Copy every item. Runs on a background queue at Stop, never on the paste path.
+    ///
+    /// Returns `None` when the contents are too large, were changing while read,
+    /// or are marked concealed or transient. Concealed items (password managers)
+    /// are never copied, because restoring one would stop the manager from
+    /// clearing it on schedule.
+    pub(crate) fn capture(board: &NSPasteboard) -> Option<Self> {
+        Self::capture_with_limit(board, SNAPSHOT_LIMIT_BYTES)
+    }
+
+    fn capture_with_limit(board: &NSPasteboard, limit: usize) -> Option<Self> {
+        objc2::rc::autoreleasepool(|_| {
+            let change_count = board.changeCount();
+            // The typed `NSPasteboardItem` bindings are behind a Cargo feature this crate
+            // does not enable, so talk to the items through plain Objective-C messages.
+            // SAFETY: `pasteboardItems` returns an optional array of pasteboard items.
+            let items: Option<Retained<NSArray<AnyObject>>> =
+                unsafe { msg_send![board, pasteboardItems] };
+            let items = items?;
+            let mut total = 0usize;
+            let mut captured = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                let mut entries = Vec::new();
+                // SAFETY: `types` returns an array of type identifier strings.
+                let kinds: Option<Retained<NSArray<NSString>>> =
+                    unsafe { msg_send![&*item, types] };
+                let Some(kinds) = kinds else {
+                    continue;
+                };
+                for kind in kinds.iter() {
+                    if *kind == *concealed_type() || *kind == *transient_type() {
+                        return None;
+                    }
+                    // SAFETY: `dataForType:` takes a type string and returns optional data.
+                    let data: Option<Retained<NSData>> =
+                        unsafe { msg_send![&*item, dataForType: &*kind] };
+                    let Some(data) = data else {
+                        continue;
+                    };
+                    total = total.checked_add(data.length())?;
+                    if total > limit {
+                        return None;
+                    }
+                    entries.push((kind.to_string(), data.to_vec()));
+                }
+                if !entries.is_empty() {
+                    captured.push(entries);
+                }
+            }
+            // Contents that changed while we read them are not a coherent snapshot.
+            (board.changeCount() == change_count).then_some(Self {
+                change_count,
+                items: captured,
+            })
+        })
+    }
+
+    /// Our own write bumps the generation by exactly one. Anything else means
+    /// another writer got in between, and the snapshot is stale.
+    fn precedes(&self, generation: isize) -> bool {
+        self.change_count.checked_add(1) == Some(generation)
+    }
+
+    /// Put the items back, but only if `generation` (our dictation write) is still
+    /// the newest thing on the clipboard.
+    fn restore(&self, board: &NSPasteboard, generation: isize) -> Restored {
+        objc2::rc::autoreleasepool(|_| {
+            let Some(class) = AnyClass::get(c"NSPasteboardItem") else {
+                return Restored::Failed;
+            };
+            let items: Vec<Retained<AnyObject>> = self
+                .items
+                .iter()
+                .map(|entries| {
+                    // SAFETY: `new` returns an owned, empty NSPasteboardItem. Each
+                    // `setData:forType:` takes data and a type string.
+                    let item: Retained<AnyObject> = unsafe { msg_send![class, new] };
+                    for (kind, bytes) in entries {
+                        let _: bool = unsafe {
+                            msg_send![
+                                &*item,
+                                setData: &*NSData::with_bytes(bytes),
+                                forType: &*NSString::from_str(kind)
+                            ]
+                        };
+                    }
+                    item
+                })
+                .collect();
+            // Check last, after the slow object construction, to keep the window small.
+            if board.changeCount() != generation {
+                return Restored::Superseded;
+            }
+            board.clearContents();
+            let array = NSArray::from_retained_slice(&items);
+            // SAFETY: NSPasteboardItem implements NSPasteboardWriting.
+            let written: bool = unsafe { msg_send![board, writeObjects: &*array] };
+            if items.is_empty() || written {
+                Restored::Done
+            } else {
+                Restored::Failed
+            }
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Restored {
+    Done,
+    /// Something else wrote to the clipboard first. Leave it alone.
+    Superseded,
+    Failed,
+}
 
 /// Abstraction over macOS pasteboard + `CGEventPost` so `--dry-run-delivery` and
 /// integration tests can exercise the exact delivery path without touching the real
@@ -164,10 +319,13 @@ pub trait DeliverySink: Send + Sync {
     /// Optional off-critical-path refresh of OS paste authorization (called at dictation Start).
     fn refresh_paste_trust(&self) {}
     fn copy_to_clipboard(&self, text: &str) -> Result<()>;
-    fn write_for_delivery(&self, text: &str) -> Result<ClipboardWrite> {
+    fn write_for_delivery(&self, text: &str, _automatic: bool) -> Result<ClipboardWrite> {
         self.copy_to_clipboard(text)?;
         Ok(ClipboardWrite(None))
     }
+    /// After an automatic paste was dispatched, bring back the clipboard captured before
+    /// it, provided the clipboard still holds the dictation (`generation`). Must not block.
+    fn restore_clipboard(&self, _snapshot: ClipboardSnapshot, _generation: isize) {}
     fn can_paste(&self) -> bool;
     /// Post `Cmd+V` only if `!canceled.load(Ordering::Acquire)` right before commit.
     /// Returns `Ok(true)` if dispatched, `Ok(false)` if vetoed by `canceled`.
@@ -213,32 +371,62 @@ impl MacOsDeliverySink {
             return Ok(None);
         }
         // Offer only a file URL, so the receiving app sees an attachment.
-        let receipt = write_type(board, &string, unsafe { NSPasteboardTypeFileURL })?;
+        let receipt = write_type(board, &string, unsafe { NSPasteboardTypeFileURL }, None)?;
         // A pasted URL may be opened after this process has exited.
         file.disable_cleanup(true);
         Ok(Some(receipt))
     }
 }
 
-fn write_string(pasteboard: &NSPasteboard, text: &NSString) -> Result<ClipboardWrite> {
-    write_type(pasteboard, text, unsafe { NSPasteboardTypeString })
+fn transient_type() -> &'static NSString {
+    ns_string!("org.nspasteboard.TransientType")
+}
+
+fn mark_transient(board: &NSPasteboard) -> bool {
+    board.setData_forType(Some(&NSData::new()), transient_type())
+}
+
+fn write_string(
+    pasteboard: &NSPasteboard,
+    text: &NSString,
+    automatic: bool,
+) -> Result<ClipboardWrite> {
+    write_type(
+        pasteboard,
+        text,
+        unsafe { NSPasteboardTypeString },
+        automatic.then_some(mark_transient),
+    )
 }
 
 fn write_type(
     pasteboard: &NSPasteboard,
     text: &NSString,
     kind: &NSString,
+    marker: Option<fn(&NSPasteboard) -> bool>,
 ) -> Result<ClipboardWrite> {
-    // Claim this type explicitly so the returned generation belongs to this
+    // Claim all types together so the returned generation belongs to this
     // write even if another process replaces the clipboard before we can query
-    // changeCount. Never read the user's clipboard.
-    let types = NSArray::from_slice(&[kind]);
+    // changeCount. This write never reads the clipboard. The optional snapshot is
+    // taken earlier, off the paste path.
+    let types = if marker.is_some() {
+        NSArray::from_slice(&[kind, transient_type()])
+    } else {
+        NSArray::from_slice(&[kind])
+    };
     // SAFETY: nil owner is valid when we provide the data immediately.
     let generation = unsafe { pasteboard.declareTypes_owner(&types, None) };
     ensure!(
         pasteboard.setString_forType(text, kind),
         "NSPasteboard setString_forType failed"
     );
+    // Clipboard managers can ignore this advisory marker. Never reclaim the
+    // board on marker failure: the text may still be usable for manual paste.
+    if let Some(mark) = marker
+        && pasteboard.changeCount() == generation
+    {
+        let _ = mark(pasteboard);
+    }
     Ok(ClipboardWrite(Some(generation)))
 }
 
@@ -252,7 +440,7 @@ impl DeliverySink for MacOsDeliverySink {
             // 2. Warm AppKit's pasteboard writer + UTType cache on an isolated throwaway
             //    private pasteboard so Dictation #1 avoids the ~1.5 ms first-write cold penalty.
             let scratch = NSPasteboard::pasteboardWithUniqueName();
-            let _ = write_string(&scratch, &NSString::from_str(""));
+            let _ = write_string(&scratch, &NSString::from_str(""), true);
             unsafe {
                 let _: () = objc2::msg_send![&*scratch, releaseGlobally];
             }
@@ -288,14 +476,15 @@ impl DeliverySink for MacOsDeliverySink {
     }
 
     fn copy_to_clipboard(&self, text: &str) -> Result<()> {
-        self.write_for_delivery(text).map(|_| ())
+        self.write_for_delivery(text, false).map(|_| ())
     }
 
-    fn write_for_delivery(&self, text: &str) -> Result<ClipboardWrite> {
+    fn write_for_delivery(&self, text: &str, automatic: bool) -> Result<ClipboardWrite> {
         objc2::rc::autoreleasepool(|_| {
             write_string(
                 &NSPasteboard::generalPasteboard(),
                 &NSString::from_str(text),
+                automatic,
             )
         })
     }
@@ -308,6 +497,22 @@ impl DeliverySink for MacOsDeliverySink {
         objc2::rc::autoreleasepool(|_| {
             self.copy_clip(clip, canceled, &NSPasteboard::generalPasteboard())
         })
+    }
+
+    fn restore_clipboard(&self, snapshot: ClipboardSnapshot, generation: isize) {
+        // A timer on a background queue. No thread is spawned or kept waiting, and
+        // nothing here delays the report for the paste that was just dispatched.
+        let Ok(when) = DispatchTime::try_from(RESTORE_DELAY) else {
+            return;
+        };
+        let _ = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
+            DispatchQoS::Utility,
+        ))
+        .after(when, move || {
+            objc2::rc::autoreleasepool(|_| {
+                let _ = snapshot.restore(&NSPasteboard::generalPasteboard(), generation);
+            });
+        });
     }
 
     fn can_paste(&self) -> bool {
@@ -522,28 +727,55 @@ fn deliver(
     last_dictation: &LastDictation,
     intent: Option<&DeliveryTarget>,
 ) -> Result<DeliveryReport> {
-    let formatted = format_transcript(raw_text.trim(), remove_trailing_period);
-    if formatted.trim().is_empty() {
+    // `Copy Last Dictation` always remembers the plain transcript, never the
+    // spacing and casing adapted to one particular insertion point.
+    let plain = format_transcript(raw_text.trim(), remove_trailing_period);
+    if plain.trim().is_empty() {
         return Ok(DeliveryReport::new(DeliveryOutcome::Empty));
     }
     if canceled.load(Ordering::Acquire) || intent.is_some_and(|target| !target.valid()) {
         return Ok(DeliveryReport::new(DeliveryOutcome::CanceledBeforeCopy));
     }
 
+    // Both come from a snapshot taken at Stop on a background queue. Neither
+    // waits, so an unfinished snapshot simply means the old behavior.
+    let (formatted, previous_clipboard) = match intent {
+        Some(target) if paste => (
+            format_transcript_with_context(
+                raw_text.trim(),
+                remove_trailing_period,
+                target.cursor_context(),
+            ),
+            target.take_clipboard_snapshot(),
+        ),
+        _ => (std::borrow::Cow::Borrowed(plain), None),
+    };
+
     let mut report = DeliveryReport::new(DeliveryOutcome::CopiedOnly);
     let copy_started = report.formatted_at;
-    let receipt = match sink.write_for_delivery(formatted) {
+    let receipt = match sink.write_for_delivery(&formatted, paste) {
         Ok(receipt) => receipt,
         Err(error) => {
-            last_dictation.set(formatted);
+            last_dictation.set(plain);
             return Err(error).context("Couldn’t copy. Try Copy Last Dictation.");
         }
     };
     report.clipboard_ms = copy_started.elapsed().as_secs_f64() * 1000.0;
+    // Only a snapshot taken immediately before our write is still the user's clipboard.
+    let previous_clipboard = previous_clipboard
+        .filter(|snapshot| matches!(receipt, ClipboardWrite(Some(generation)) if snapshot.precedes(generation)));
     // Store recovery after dispatch so its allocation and lock stay off the
     // hot path. Do this even if the OS refuses to construct the event.
-    let result = dispatch(&mut report, receipt, paste, canceled, sink, intent);
-    last_dictation.set(formatted);
+    let result = dispatch(
+        &mut report,
+        receipt,
+        paste,
+        canceled,
+        sink,
+        intent,
+        previous_clipboard,
+    );
+    last_dictation.set(plain);
     result?;
     Ok(report)
 }
@@ -574,6 +806,7 @@ pub(crate) fn deliver_audio(
         &session.canceled,
         sink,
         Some(&stop.target),
+        None,
     )?;
     Ok(report)
 }
@@ -585,6 +818,7 @@ fn dispatch(
     canceled: &AtomicBool,
     sink: &dyn DeliverySink,
     intent: Option<&DeliveryTarget>,
+    previous_clipboard: Option<ClipboardSnapshot>,
 ) -> Result<()> {
     let result = if !paste {
         Ok(DeliveryOutcome::CopiedOnly)
@@ -620,6 +854,13 @@ fn dispatch(
     };
     report.completed_at = Instant::now();
     report.outcome = result?;
+    // After the dispatch is timestamped. Only a dispatched paste has consumed the
+    // dictation. In every other outcome it stays on the clipboard for manual recovery.
+    if report.outcome == DeliveryOutcome::Pasted
+        && let (Some(snapshot), ClipboardWrite(Some(generation))) = (previous_clipboard, receipt)
+    {
+        sink.restore_clipboard(snapshot, generation);
+    }
     Ok(())
 }
 
@@ -655,6 +896,7 @@ pub fn copy_last_dictation(last: &LastDictation, sink: &dyn DeliverySink) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::CursorContext;
 
     #[test]
     fn formats_copies_pastes_and_remembers_last_dictation() {
@@ -939,6 +1181,59 @@ mod tests {
     }
 
     #[test]
+    fn only_automatic_text_is_transient_and_a_new_copy_supersedes_it() {
+        objc2::rc::autoreleasepool(|_| {
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            let kind = unsafe { NSPasteboardTypeString };
+            let marker = ns_string!("org.nspasteboard.TransientType");
+            let text = ns_string!("Manual paste still works.");
+            let automatic = write_string(&board, text, true).unwrap();
+            assert_eq!(automatic.0, Some(board.changeCount()));
+            let types = board.types().unwrap();
+            assert!(types.containsObject(kind));
+            assert!(types.containsObject(marker));
+            assert_eq!(board.dataForType(marker).unwrap().length(), 0);
+            assert_eq!(board.stringForType(kind).as_deref(), Some(text));
+
+            let copy = ns_string!("Explicit copy");
+            let ordinary = write_string(&board, copy, false).unwrap();
+            assert_ne!(automatic.0, ordinary.0);
+            assert_eq!(ordinary.0, Some(board.changeCount()));
+            assert!(!board.types().unwrap().containsObject(marker));
+            assert_eq!(board.stringForType(kind).as_deref(), Some(copy));
+            unsafe {
+                let _: () = objc2::msg_send![&*board, releaseGlobally];
+            }
+        });
+    }
+
+    #[test]
+    fn failed_marker_never_reclaims_the_pasteboard() {
+        objc2::rc::autoreleasepool(|_| {
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            let kind = unsafe { NSPasteboardTypeString };
+            let text = ns_string!("Dictation");
+            let first = write_type(&board, text, kind, Some(|_| false)).unwrap();
+            assert_eq!(first.0, Some(board.changeCount()));
+            assert_eq!(board.stringForType(kind).as_deref(), Some(text));
+
+            fn competing_writer(board: &NSPasteboard) -> bool {
+                write_string(board, ns_string!("Newer copy"), false).unwrap();
+                false
+            }
+            let receipt = write_type(&board, text, kind, Some(competing_writer)).unwrap();
+            assert_ne!(receipt.0, Some(board.changeCount()));
+            assert_eq!(
+                board.stringForType(kind).as_deref(),
+                Some(ns_string!("Newer copy"))
+            );
+            unsafe {
+                let _: () = objc2::msg_send![&*board, releaseGlobally];
+            }
+        });
+    }
+
+    #[test]
     fn isolated_pasteboard_urls_survive_delivery_worker_shutdown() {
         objc2::rc::autoreleasepool(|_| {
             let board = NSPasteboard::pasteboardWithUniqueName();
@@ -952,6 +1247,7 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 assert_eq!(receipt.0, Some(board.changeCount()));
+                assert!(!board.types().unwrap().containsObject(transient_type()));
                 assert!(
                     board
                         .stringForType(unsafe { NSPasteboardTypeString })
@@ -1041,5 +1337,400 @@ mod tests {
                 && String::from_utf8_lossy(&info.stdout).contains("4096 valid frames"),
             "{info:?}"
         );
+    }
+
+    /// Seed an isolated board with items, bypassing the code under test.
+    fn seed(board: &NSPasteboard, items: &[&[(&str, &[u8])]]) {
+        let class = AnyClass::get(c"NSPasteboardItem").unwrap();
+        let objects: Vec<Retained<AnyObject>> = items
+            .iter()
+            .map(|entries| {
+                let item: Retained<AnyObject> = unsafe { msg_send![class, new] };
+                for (kind, bytes) in *entries {
+                    let ok: bool = unsafe {
+                        msg_send![
+                            &*item,
+                            setData: &*NSData::with_bytes(bytes),
+                            forType: &*NSString::from_str(kind)
+                        ]
+                    };
+                    assert!(ok);
+                }
+                item
+            })
+            .collect();
+        board.clearContents();
+        let array = NSArray::from_retained_slice(&objects);
+        let ok: bool = unsafe { msg_send![board, writeObjects: &*array] };
+        assert!(ok);
+    }
+
+    fn item_count(board: &NSPasteboard) -> usize {
+        let items: Option<Retained<NSArray<AnyObject>>> =
+            unsafe { msg_send![board, pasteboardItems] };
+        items.map_or(0, |items| items.len())
+    }
+
+    fn release(board: &NSPasteboard) {
+        unsafe {
+            let _: () = msg_send![board, releaseGlobally];
+        }
+    }
+
+    const URL: &str = "https://example.com/a?b=c";
+
+    #[test]
+    fn snapshot_restores_every_item_and_type_byte_for_byte() {
+        objc2::rc::autoreleasepool(|_| {
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            let binary: Vec<u8> = (0..=255).collect();
+            seed(
+                &board,
+                &[
+                    &[
+                        ("public.utf8-plain-text", URL.as_bytes()),
+                        ("public.url", URL.as_bytes()),
+                        ("com.example.blob", &binary),
+                    ],
+                    &[("public.utf8-plain-text", b"second item")],
+                ],
+            );
+            let snapshot = ClipboardSnapshot::capture(&board).unwrap();
+            assert_eq!(snapshot.items.len(), 2);
+
+            let dictation = write_string(&board, ns_string!("Dictated text"), true).unwrap();
+            let generation = dictation.0.unwrap();
+            assert!(snapshot.precedes(generation));
+            assert_eq!(item_count(&board), 1);
+
+            assert_eq!(snapshot.restore(&board, generation), Restored::Done);
+            assert_eq!(item_count(&board), 2);
+            let restored = ClipboardSnapshot::capture(&board).unwrap();
+            assert_eq!(restored.items, snapshot.items);
+            assert!(!board.types().unwrap().containsObject(transient_type()));
+            assert_eq!(
+                board
+                    .dataForType(ns_string!("com.example.blob"))
+                    .unwrap()
+                    .to_vec(),
+                binary
+            );
+            release(&board);
+        });
+    }
+
+    #[test]
+    fn restore_never_clobbers_a_copy_made_after_the_dictation_write() {
+        objc2::rc::autoreleasepool(|_| {
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            seed(&board, &[&[("public.utf8-plain-text", URL.as_bytes())]]);
+            let snapshot = ClipboardSnapshot::capture(&board).unwrap();
+            let generation = write_string(&board, ns_string!("Dictated"), true)
+                .unwrap()
+                .0
+                .unwrap();
+            // The user copies something new before the restore timer fires.
+            let newer = ns_string!("Newer copy");
+            write_string(&board, newer, false).unwrap();
+            let after = board.changeCount();
+
+            assert_eq!(snapshot.restore(&board, generation), Restored::Superseded);
+            assert_eq!(
+                board.changeCount(),
+                after,
+                "restore must not touch the board"
+            );
+            assert_eq!(
+                board
+                    .stringForType(unsafe { NSPasteboardTypeString })
+                    .as_deref(),
+                Some(newer)
+            );
+            release(&board);
+        });
+    }
+
+    #[test]
+    fn an_empty_clipboard_is_restored_as_empty_and_stale_snapshots_are_rejected() {
+        objc2::rc::autoreleasepool(|_| {
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            board.clearContents();
+            let snapshot = ClipboardSnapshot::capture(&board).unwrap();
+            assert!(snapshot.items.is_empty());
+            let generation = write_string(&board, ns_string!("Dictated"), true)
+                .unwrap()
+                .0
+                .unwrap();
+            assert_eq!(snapshot.restore(&board, generation), Restored::Done);
+            assert_eq!(item_count(&board), 0);
+
+            // Another process wrote between our snapshot and our dictation write.
+            assert!(snapshot.precedes(snapshot.change_count + 1));
+            assert!(!snapshot.precedes(snapshot.change_count + 2));
+            assert!(!snapshot.precedes(snapshot.change_count));
+            release(&board);
+        });
+    }
+
+    #[test]
+    fn clipboards_over_sixteen_mebibytes_are_never_snapshotted() {
+        assert_eq!(SNAPSHOT_LIMIT_BYTES, 16 * 1024 * 1024);
+        objc2::rc::autoreleasepool(|_| {
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            let exact = vec![7u8; SNAPSHOT_LIMIT_BYTES];
+            seed(&board, &[&[("com.example.blob", &exact)]]);
+            let at_limit = ClipboardSnapshot::capture(&board).unwrap();
+            assert_eq!(at_limit.items[0][0].1.len(), SNAPSHOT_LIMIT_BYTES);
+
+            let over = vec![7u8; SNAPSHOT_LIMIT_BYTES + 1];
+            seed(&board, &[&[("com.example.blob", &over)]]);
+            assert!(ClipboardSnapshot::capture(&board).is_none());
+
+            // The total across items and types counts, not each payload alone.
+            let half = vec![1u8; SNAPSHOT_LIMIT_BYTES / 2 + 1];
+            seed(
+                &board,
+                &[&[("com.example.a", &half)], &[("com.example.b", &half)]],
+            );
+            assert!(ClipboardSnapshot::capture(&board).is_none());
+            seed(
+                &board,
+                &[&[("com.example.a", b"abc"), ("com.example.b", b"de")]],
+            );
+            assert!(ClipboardSnapshot::capture_with_limit(&board, 4).is_none());
+            assert!(ClipboardSnapshot::capture_with_limit(&board, 5).is_some());
+            release(&board);
+        });
+    }
+
+    #[test]
+    fn concealed_and_transient_contents_are_never_copied() {
+        objc2::rc::autoreleasepool(|_| {
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            for marker in [
+                "org.nspasteboard.ConcealedType",
+                "org.nspasteboard.TransientType",
+            ] {
+                seed(
+                    &board,
+                    &[&[("public.utf8-plain-text", b"hunter2"), (marker, b"")]],
+                );
+                assert!(ClipboardSnapshot::capture(&board).is_none(), "{marker}");
+            }
+            release(&board);
+        });
+    }
+
+    #[test]
+    fn snapshot_debug_output_reveals_no_contents() {
+        let snapshot = ClipboardSnapshot {
+            change_count: 1,
+            items: vec![vec![("public.utf8-plain-text".into(), b"hunter2".to_vec())]],
+        };
+        let printed = format!("{snapshot:?}");
+        assert!(!printed.contains("hunter2") && !printed.contains("utf8"));
+    }
+
+    /// Records writes and restore requests without touching the system clipboard.
+    struct RestoreSink {
+        generation: isize,
+        written: Mutex<Vec<String>>,
+        restores: Mutex<Vec<(usize, isize)>>,
+        cancel_after_write: Option<Arc<AtomicBool>>,
+    }
+
+    impl RestoreSink {
+        fn new(generation: isize) -> Self {
+            Self {
+                generation,
+                written: Mutex::default(),
+                restores: Mutex::default(),
+                cancel_after_write: None,
+            }
+        }
+    }
+
+    impl DeliverySink for RestoreSink {
+        fn copy_to_clipboard(&self, text: &str) -> Result<()> {
+            self.written.lock().unwrap().push(text.to_owned());
+            Ok(())
+        }
+        fn write_for_delivery(&self, text: &str, _automatic: bool) -> Result<ClipboardWrite> {
+            self.copy_to_clipboard(text)?;
+            if let Some(flag) = &self.cancel_after_write {
+                flag.store(true, Ordering::Release);
+            }
+            Ok(ClipboardWrite(Some(self.generation)))
+        }
+        fn restore_clipboard(&self, snapshot: ClipboardSnapshot, generation: isize) {
+            self.restores
+                .lock()
+                .unwrap()
+                .push((snapshot.items.len(), generation));
+        }
+        fn can_paste(&self) -> bool {
+            true
+        }
+        fn post_paste(&self, _: &AtomicBool) -> Result<bool> {
+            Ok(true)
+        }
+    }
+
+    fn snapshot_before(generation: isize) -> ClipboardSnapshot {
+        ClipboardSnapshot {
+            change_count: generation - 1,
+            items: vec![vec![(
+                "public.utf8-plain-text".into(),
+                URL.as_bytes().to_vec(),
+            )]],
+        }
+    }
+
+    const MID: CursorContext = CursorContext::MidSentence {
+        needs_leading_space: true,
+        has_following_space_or_punct: true,
+    };
+
+    #[test]
+    fn automatic_editor_paste_adapts_to_the_cursor_and_restores_the_clipboard() {
+        let sink = RestoreSink::new(7);
+        let last = LastDictation::default();
+        let canceled = AtomicBool::new(false);
+        let target = DeliveryTarget::fixture(MID, Some(snapshot_before(7)));
+
+        let report = deliver_transcript_to(
+            "Whether it works.",
+            true,
+            true,
+            &canceled,
+            &sink,
+            &last,
+            &target,
+        )
+        .unwrap();
+        assert_eq!(report.outcome, DeliveryOutcome::Pasted);
+        assert_eq!(*sink.written.lock().unwrap(), [" whether it works"]);
+        assert_eq!(*sink.restores.lock().unwrap(), [(1, 7)]);
+        // Copy Last Dictation keeps the plain transcript, not this insertion point's form.
+        assert_eq!(last.get().as_deref(), Some("Whether it works"));
+        // The snapshot is single use.
+        assert!(target.take_clipboard_snapshot().is_none());
+    }
+
+    #[test]
+    fn restore_is_skipped_unless_the_snapshot_precedes_our_write_and_the_paste_happened() {
+        let canceled = AtomicBool::new(false);
+        let last = LastDictation::default();
+        let run = |sink: &RestoreSink, target: &DeliveryTarget, paste: bool, flag: &AtomicBool| {
+            deliver_transcript_to("Hello there.", true, paste, flag, sink, &last, target)
+                .unwrap()
+                .outcome
+        };
+
+        // Another writer got in between the snapshot and our write.
+        let sink = RestoreSink::new(9);
+        let target = DeliveryTarget::fixture(CursorContext::Unknown, Some(snapshot_before(7)));
+        assert_eq!(
+            run(&sink, &target, true, &canceled),
+            DeliveryOutcome::Pasted
+        );
+        assert!(sink.restores.lock().unwrap().is_empty());
+
+        // Clipboard-only mode never borrows the clipboard.
+        let sink = RestoreSink::new(7);
+        let target = DeliveryTarget::fixture(MID, Some(snapshot_before(7)));
+        assert_eq!(
+            run(&sink, &target, false, &canceled),
+            DeliveryOutcome::CopiedOnly
+        );
+        assert!(sink.restores.lock().unwrap().is_empty());
+        assert_eq!(*sink.written.lock().unwrap(), ["Hello there"]);
+        assert!(target.take_clipboard_snapshot().is_some());
+
+        // Canceled between the write and Cmd+V: the dictation stays for recovery.
+        let flag = Arc::new(AtomicBool::new(false));
+        let sink = RestoreSink {
+            cancel_after_write: Some(Arc::clone(&flag)),
+            ..RestoreSink::new(7)
+        };
+        let target = DeliveryTarget::fixture(MID, Some(snapshot_before(7)));
+        assert_eq!(
+            run(&sink, &target, true, &flag),
+            DeliveryOutcome::CanceledBeforePaste
+        );
+        assert!(sink.restores.lock().unwrap().is_empty());
+
+        // No snapshot finished in time, or a destination that is not an editor.
+        for target in [
+            DeliveryTarget::fixture(CursorContext::Unknown, None),
+            DeliveryTarget::default(),
+        ] {
+            let sink = RestoreSink::new(7);
+            run(&sink, &target, true, &canceled);
+            assert!(sink.restores.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn unknown_context_and_non_editor_targets_write_the_plain_transcript() {
+        let canceled = AtomicBool::new(false);
+        for target in [
+            DeliveryTarget::fixture(CursorContext::Unknown, None),
+            DeliveryTarget::default(),
+        ] {
+            let sink = RestoreSink::new(7);
+            deliver_transcript_to(
+                "Whether it works.",
+                true,
+                true,
+                &canceled,
+                &sink,
+                &LastDictation::default(),
+                &target,
+            )
+            .unwrap();
+            assert_eq!(*sink.written.lock().unwrap(), ["Whether it works"]);
+        }
+    }
+
+    #[test]
+    fn a_pasted_restore_fires_on_the_real_timer_without_delaying_dispatch() {
+        objc2::rc::autoreleasepool(|_| {
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            seed(&board, &[&[("public.utf8-plain-text", URL.as_bytes())]]);
+            let snapshot = ClipboardSnapshot::capture(&board).unwrap();
+            let generation = write_string(&board, ns_string!("Dictated"), true)
+                .unwrap()
+                .0
+                .unwrap();
+            let started = Instant::now();
+            // Same scheduling path as `MacOsDeliverySink::restore_clipboard`, on a private board.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let name = board.name().to_string();
+            let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
+                DispatchQoS::Utility,
+            ));
+            queue
+                .after(DispatchTime::try_from(RESTORE_DELAY).unwrap(), move || {
+                    objc2::rc::autoreleasepool(|_| {
+                        let board = NSPasteboard::pasteboardWithName(&NSString::from_str(&name));
+                        let _ = tx.send(snapshot.restore(&board, generation));
+                    });
+                })
+                .unwrap();
+            assert!(started.elapsed() < RESTORE_DELAY / 3, "scheduling blocked");
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Restored::Done
+            );
+            assert!(started.elapsed() >= RESTORE_DELAY);
+            assert_eq!(
+                board
+                    .stringForType(unsafe { NSPasteboardTypeString })
+                    .as_deref(),
+                Some(&*NSString::from_str(URL))
+            );
+            release(&board);
+        });
     }
 }

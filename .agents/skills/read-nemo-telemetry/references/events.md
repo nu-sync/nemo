@@ -61,9 +61,13 @@ microphone or a path.
 microphone that failed to open ends at `recording`. `dictation` on this event and on
 `delivery` repeats `session_id`.
 
-This event has no `error`. Only `capture_start`, `model_load` and `audio_stream_load_error`
-give a reason. An engine that could not start leaves one in `model_load`. An engine that
-failed after it started, or a failed `delivery`, leaves none in the log.
+The terminal event has no `error`. Check `capture_start`, `model_load` and
+`audio_stream_load_error` for setup errors. A failed final request emits
+`finalization_failure` even when recovery succeeds. Read `initial_failure`
+(disconnect, timeout, io or engine_or_protocol), `retry_count` (0 or 1),
+`finalization_stage` (initial, retire, restart or replay), `recovery_outcome`
+(recovered, canceled or a failure category), and `finalization_elapsed_ms`.
+Recovery means a final result arrived. Check delivery separately.
 
 ### Delivery
 
@@ -99,7 +103,8 @@ these boundaries can and cannot show.
 | `daemon_stopped` | The app quits normally | `relaunch` |
 | `model_load` | An engine load finishes or fails | `load_ms`, `python_cache_hit`, `python_resolve_ms`, `spawn_to_ready_ms`, `uds_connect_ms`, `sandbox`, `success`, `error`. If the engine stopped before it was ready, the error includes the last line it wrote to stderr |
 | `engine_check` | Nemo checked whether the engine can start: at launch, from Setup & Repair, and after a failed start | `ready`, `problem` (`app_incomplete`, `uv_missing`, `packages_missing`, `packages_broken`, or `start_failed` when the import hung), `error`, `check_ms` |
-| `model_unload` | The engine was unloaded | `reason`: `idle` (the idle timer), `model_change` or `manual` (the unload command) |
+| `model_unload` | The engine was unloaded | `reason`: `idle` (the idle timer), `model_change` or `manual` (the unload command), or `memory_pressure` (macOS reported low memory) |
+| `engine_memory_pressure` | macOS memory pressure changed while the engine was loaded, or a deferred unload was canceled | `level` (`normal`, `warn` or `critical`), `action` (`unloaded`, `deferred` while a dictation was active, or `deferral_canceled`). No content. The default 5-minute idle timeout stretches to 20 minutes while pressure is `normal`. Shorter explicit timeouts stay exact |
 | `audio_stream_load_error` | A load failed while audio was arriving. Stop tries again | `error` |
 | `overlay_presence` | WindowServer was not showing the recording panel, or shows it again | `repair` (`reorder`, `replace` or `restored`), `misses` (consecutive 50 to 100 ms checks off screen), `appkit_visible`, `appkit_on_active_space` (what AppKit claimed). Repeated reorders in one outage are not logged |
 | `audio_devices_changed` | macOS reported a device change | `device_count` |
@@ -122,6 +127,27 @@ A load stopped by a cancel writes no event. When a load fails at Stop, the dicta
 and to the terminal. `transcription` has `audio_seconds`, `stop_to_final_ms`, `success`,
 `error` and the engine fields of `delivery`. They have no `session_id`, `build` or
 `monotonic_ms`.
+
+### Experimental preview and ending verification
+
+When `preview_trial=parallel_v1`, the delivery event carries three optional fields.
+
+- `preview_at_stop` records scheduler state. `none` means no preview was running,
+  `preempt` requests interruption, `adopt` lets an eligible preview finish and
+  `bypass` returns a safe earlier result during a refresh. Read `pending_ms`
+  separately for time spent waiting. An adopted preview can still need a final pass.
+- `verification_path` describes the final check or the adopted draft's check.
+  `none` means no verification was reported. A single draft can match or need
+  repair (`linear_match`, `linear_repair`). With parallel verification the original
+  can win (`tree_primary`), another ending can finish (`tree_alternative`) or help
+  partway (`tree_partial`), or verification can require ordinary repair (`tree_miss`).
+- `rewound_tokens_band` counts draft tokens after the longest matching prefix
+  in bands of 0, 1–3, 4–15 and 16+. It is absent without a verification result.
+  An appended word alone can leave the band at zero. This measures model
+  revisions and cannot establish whether the final words were correct.
+
+Include the whole build in reliability comparisons. Older builds and full-audio
+fallbacks may lack these fields.
 
 ### Why a Stop was or was not instant
 

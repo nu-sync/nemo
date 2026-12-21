@@ -10,9 +10,9 @@
     "sha256": "3b618df3af1fe1431171b5e40614cec3667a1d603bcc70c1bb8923e2e7e85b23"
   },
   "crates/nemo-daemon/src/main.rs": {
-    "symbols": "HotkeyAction::Toggle; MenuAction::Toggle; PreferencesAction::StartTest; ControlCommand::Start; DaemonEvent::Audio/Engine; should_quit",
-    "mapping": "Explicit user actions invoke Coordinator::start. The optional confined probe uses explicit Start permits and Cancel without delivery.",
-    "sha256": "705ec8fa36b8e2db7b580735975271da86af507b7c624dfdbd72e1803191d754"
+    "symbols": "HotkeyAction::Toggle/StartLatched/StartHold/Stop/Prewarm; MenuAction::Toggle; PreferencesAction::StartTest; ControlCommand::Start; DaemonEvent::Audio/Engine; should_quit",
+    "mapping": "Explicit user actions invoke Coordinator::start: a Right Option tap latches, and a 220 ms hold starts push-to-talk. Prewarm only asks the confined engine to load and never reaches the audio worker. The optional confined probe uses explicit Start permits and Cancel without delivery.",
+    "sha256": "3f9533699743b9765c642be677f3dc43dd845a0a941141c9f61ef2bc967cfe03"
   },
   "crates/nemo-daemon/src/sandbox.rs": {
     "symbols": "ENGINE_LOCAL_ONLY_PROFILE; confine_engine_local_only; confine_download_only",
@@ -25,14 +25,14 @@
     "sha256": "56d5bfb99e9c9246d3ea7a4e6c13dca8ec07c8b18b41ca002d7e3af12c26602e"
   },
   "crates/nemo-daemon/src/engine_worker.rs": {
-    "symbols": "build_engine_command; build_engine_command_with_python; resolve_direct_python_exec",
-    "mapping": "Launches nemo-engine fail-closed under /usr/bin/sandbox-exec -p ENGINE_LOCAL_ONLY_PROFILE. The isolated capture probe constructs a command sink without launching any process.",
-    "sha256": "7d793b40530d96e3e033fd47a6686a735de363fe122da43ef3ae16f23f93f719"
+    "symbols": "EngineWorker::spawn/shutdown; build_engine_command; build_engine_command_with_python; resolve_direct_python_exec; spawn_engine; spawn_engine_attempt; reap_until; handle_stop_tail; EngineWorkerHandle::probe_sink",
+    "mapping": "NonCaptureProcessesHaveNoMic. Both initial and replacement engines run with ENGINE_LOCAL_ONLY_PROFILE. FullAudio uses existing samples without another microphone permit. The memory-pressure listener only unloads the idle engine and never starts one or opens a microphone. The optional diagnostic uses an in-process receiver without spawning an engine.",
+    "sha256": "871177e9cf11e0ce6d8c448a7e1e7dfb5f2fea5682eff65a8b3eebf160997350"
   },
   "crates/nemo-daemon/src/transcribe.rs": {
     "symbols": "build_transcribe_command; transcribe_wavs",
     "mapping": "Launches CLI nemo-engine fail-closed under /usr/bin/sandbox-exec -p ENGINE_LOCAL_ONLY_PROFILE. Optional voice cleanup reads decoded WAV samples through cleaned_speech without opening a microphone.",
-    "sha256": "a25536d8d011c613f10b259cbd4b23fd7187366d3b78b909747d733d3b9f81b8"
+    "sha256": "7a0dbfefa89f3451309c30aa176c8bbbb836cde09b3b0552954de4c5dc60d265"
   },
   "crates/nemo-daemon/src/audio_devices.rs": {
     "symbols": "Inputs::current/cached_or_current/capture_device; CaptureDevice::builtin_input_only/current_input_format; DeviceChangeListener::register",
@@ -40,19 +40,24 @@
     "sha256": "2f72c4529aff55b178b013396253d586f89a13f569e919b167ef86e282937ca8"
   },
   "crates/nemo-daemon/src/engine_launcher.rs": {
-    "symbols": "EngineLauncher::spawn/start/send_spawn/send_spawn_with_args/send_spawn_with_shared_socket/reap_child_sync/wait_graceful_sync; wait_for_parent_exit_kqueue; run_worker",
-    "mapping": "Pre-confined (deny network*)(deny device-microphone) launcher for live-daemon nemo-engine subprocesses; zero-wakeup kqueue parent watchdog + confirmed killpg/wait reaping",
-    "sha256": "de1ea95f570944b6752a5f0f9b37ff2e4938cff227878db2c6ce834d156dd0f7"
+    "symbols": "EngineLauncher::spawn/start/send_spawn/send_spawn_with_args/send_spawn_with_shared_socket/reap_child_sync/reap_child_until/retire/wait_graceful_sync; retire_active; wait_for_parent_exit_kqueue; run_worker",
+    "mapping": "Pre-confined launcher denies network and microphone access. Parent watchdog and confirmed child exit before Reaped. Pending retirement blocks new spawns.",
+    "sha256": "015d8146e75b160dce86a69096dc11cad95f8ae6668176a0be218dc3df6c8217"
   },
   "crates/nemo-daemon/src/coordinator.rs": {
-    "symbols": "Coordinator::start/opened/ready/stop/send_stop/limit/cancel/finish_if_idle",
-    "mapping": "UserStart transfers the unique permit to AudioWorker. UserQueueStopDuringStart, UserStop and UserCancel freeze capture synchronously. ControllerReceiveStarted drains any queued Stop. The cleanup mode travels with the permit to start_with_cleanup. Audio and text Stop both freeze the same active stream.",
-    "sha256": "8c7ce4255bb8dc69f7c00658c9af96ccb452a7ef74b58b239914901ca7099875"
+    "symbols": "Coordinator::start/prewarm/opened/ready/stop/send_stop/limit/cancel/finish_if_idle",
+    "mapping": "UserStart transfers the unique permit to AudioWorker. Prewarm sends only an engine Prepare with no permit, session or audio worker call. UserQueueStopDuringStart, UserStop and UserCancel freeze capture synchronously. ControllerReceiveStarted drains any queued Stop. The cleanup mode travels with the permit to start_with_cleanup. Audio and text Stop both freeze the same active stream.",
+    "sha256": "77dbcac1cb1969252fb0e48d5f79333cb13fd29b3273f796a6957351f481986a"
   },
   "crates/nemo-daemon/src/session.rs": {
     "symbols": "Session::new/stop; Stop; Output",
     "mapping": "Shared metadata holds the cancellation flag and a single Stop intent. No permit or stream can be reconstructed from this metadata. The first Stop fixes the destination and text or audio output. Setup always selects text.",
     "sha256": "1fbaf8e2383030ea2d7d2c77460ad970b63d9e0693c38497354ec20c6f05c57f"
+  },
+  "crates/nemo-daemon/src/engine_worker/final_io.rs": {
+    "symbols": "FinalIo::transfer/read/write/write_vectored",
+    "mapping": "Finalization uses the existing confined engine socket and cancellation pipe. A shared deadline bounds partial transfers. No new process or input device.",
+    "sha256": "f8dc01942f248e9f7935d4b629b02ec22525e28eaaf708a9df318a2213993d67"
   },
   "crates/nemo-daemon/src/capture/prepared.rs": {
     "symbols": "Native::prepare_idle/open; Pending::new; Target::allowed/push",

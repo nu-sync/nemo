@@ -11,6 +11,16 @@
 //!   for immediate cancellation wakeups without spinning or spawning extra threads.
 //! - Direct-from-worker clipboard + `CGEventPost(Cmd+V)` delivery on `FinalText`
 //!   (ZERO AppKit runloop bounce, ZERO ephemeral thread spawns).
+//! - macOS memory pressure (`memory_pressure.rs`): a zero-polling GCD source wakes the worker
+//!   only when the system level changes. `Warn`/`Critical` unload an idle warm engine at once
+//!   and defer (never interrupt) an unload while a dictation is in flight; calm `Normal`
+//!   pressure lets the default idle timeout stretch to 20 minutes.
+
+mod memory_pressure;
+
+pub use memory_pressure::MemoryPressureLevel;
+
+mod final_io;
 
 use crate::{
     audio_clip::AudioClip,
@@ -25,6 +35,7 @@ use crate::{
     telemetry::{SoundLevels, Telemetry},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use memory_pressure::{MemoryPressureSource, PressureAction, PressureState, effective_idle_unload};
 use nemo_protocol::{
     FLAG_CLEAN_MODE, FLAG_WANT_DRAFT, FinalMetrics, FrameReader, Op, decode_draft_event,
     decode_final_text, write_audio_chunk_frame, write_audio_chunk_slices_frame, write_frame,
@@ -58,6 +69,9 @@ const READY_TIMEOUT: Duration = Duration::from_secs(120);
 const FINAL_TIMEOUT: Duration = Duration::from_secs(60);
 const CANCEL_ACK_TIMEOUT: Duration = Duration::from_millis(500);
 const UNLOAD_GRACE: Duration = Duration::from_millis(500);
+/// A `Prepare` for a numbered session counts as "about to dictate" for this long, so a memory
+/// pressure unload never reaps an engine that was warmed for the recording that just started.
+const PREPARE_IN_FLIGHT_GRACE: Duration = Duration::from_secs(10);
 /// Fixed system PATH base for spawned engine helpers (never inherits caller's PATH or secrets).
 pub const HELPER_SYSTEM_PATH: &str = "/nix/var/nix/profiles/default/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
@@ -459,6 +473,8 @@ pub enum EngineCmd {
     SetModelDir(PathBuf),
     /// Explicitly unload engine and confirm reap.
     Unload,
+    /// macOS memory pressure changed level (sent by the GCD source, or by tests).
+    MemoryPressure(MemoryPressureLevel),
     /// Graceful shutdown + confirmed reap.
     Shutdown,
 }
@@ -697,6 +713,12 @@ impl EngineWorkerHandle {
         }
     }
 
+    /// Report a system memory pressure transition. The macOS listener calls this; tests and
+    /// diagnostics may inject any level.
+    pub fn notify_memory_pressure(&self, level: MemoryPressureLevel) {
+        self.send(EngineCmd::MemoryPressure(level));
+    }
+
     /// Wake the engine worker immediately if it is blocked inside `poll(2)` on READY or UDS.
     pub fn wake_cancel(&self) {
         self.wake.wake();
@@ -718,6 +740,18 @@ impl EngineWorkerHandle {
 pub struct EngineWorker {
     handle: EngineWorkerHandle,
     join: Option<JoinHandle<()>>,
+    /// Kernel memory-pressure source. Dropped first on shutdown so no event outlives the worker.
+    memory_pressure: Option<MemoryPressureSource>,
+}
+
+/// Where the worker's memory pressure levels come from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PressureFeed {
+    /// The real macOS dispatch source.
+    System,
+    /// Only levels sent through `EngineWorkerHandle::notify_memory_pressure` (tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    Injected,
 }
 
 impl EngineWorker {
@@ -766,6 +800,33 @@ impl EngineWorker {
         telemetry: Telemetry,
         on_event: Arc<dyn Fn(EngineEvent) + Send + Sync>,
     ) -> Result<Self> {
+        Self::spawn_with_pressure_feed(
+            cfg,
+            launcher,
+            python_cache_file,
+            delivery_sink,
+            last_dictation,
+            telemetry,
+            on_event,
+            PressureFeed::System,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_with_pressure_feed(
+        cfg: EngineWorkerConfig,
+        launcher: Option<EngineLauncher>,
+        python_cache_file: Option<PathBuf>,
+        delivery_sink: Arc<dyn DeliverySink>,
+        last_dictation: LastDictation,
+        telemetry: Telemetry,
+        on_event: Arc<dyn Fn(EngineEvent) + Send + Sync>,
+        feed: PressureFeed,
+    ) -> Result<Self> {
+        let initial_pressure = match feed {
+            PressureFeed::System => memory_pressure::current_level(),
+            PressureFeed::Injected => MemoryPressureLevel::Normal,
+        };
         let (tx, rx) = mpsc::channel();
         let (cmd_wake_tx, cmd_wake_rx) = create_cmd_wake_pair()?;
         let wake = Arc::new(WakePipe::new()?);
@@ -799,13 +860,25 @@ impl EngineWorker {
                     last_dictation,
                     telemetry,
                     on_event,
+                    initial_pressure,
                 );
             })
             .context("spawn nemo-engine-worker")?;
 
+        // Best effort: without the source the worker simply keeps its idle-timeout behavior.
+        let memory_pressure = (feed == PressureFeed::System)
+            .then(|| {
+                let pressure_handle = handle.clone();
+                MemoryPressureSource::start(Arc::new(move |level| {
+                    pressure_handle.notify_memory_pressure(level);
+                }))
+            })
+            .flatten();
+
         Ok(Self {
             handle,
             join: Some(join),
+            memory_pressure,
         })
     }
 
@@ -814,6 +887,8 @@ impl EngineWorker {
     }
 
     pub fn shutdown(&mut self) {
+        // Cancel the kernel source first so no pressure event races worker teardown.
+        self.memory_pressure.take();
         self.handle.shutting_down.store(true, Ordering::Release);
         self.handle.wake_cancel();
         self.handle.send(EngineCmd::Shutdown);
@@ -835,6 +910,7 @@ enum LiveEngineChild {
 }
 
 struct LiveEngine {
+    python: ResolvedEnginePython,
     _run_dir: TempDir,
     sock_path: PathBuf,
     child: LiveEngineChild,
@@ -850,6 +926,24 @@ enum PollResult {
 
 fn poll_fd_or_cancel(
     target_fd: RawFd,
+    wake: &WakePipe,
+    canceled: &AtomicBool,
+    shutting_down: &AtomicBool,
+    deadline: Instant,
+) -> Result<PollResult> {
+    poll_io_or_cancel(
+        target_fd,
+        libc::POLLIN,
+        wake,
+        canceled,
+        shutting_down,
+        deadline,
+    )
+}
+
+fn poll_io_or_cancel(
+    target_fd: RawFd,
+    events: i16,
     wake: &WakePipe,
     canceled: &AtomicBool,
     shutting_down: &AtomicBool,
@@ -871,7 +965,7 @@ fn poll_fd_or_cancel(
         let mut fds = [
             libc::pollfd {
                 fd: target_fd,
-                events: libc::POLLIN,
+                events,
                 revents: 0,
             },
             libc::pollfd {
@@ -897,7 +991,7 @@ fn poll_fd_or_cancel(
                 return Ok(PollResult::Canceled);
             }
         }
-        if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+        if fds[0].revents & (events | libc::POLLHUP | libc::POLLERR) != 0 {
             return Ok(PollResult::Readable);
         }
     }
@@ -979,6 +1073,9 @@ fn build_engine_env(
             ));
         }
     }
+    // The engine runs with a cleared environment: hand it the personal-vocabulary path
+    // (inside the data directory, never `$HOME`, when `NEMO_DATA_DIR` isolates a run).
+    env.extend(crate::paths::engine_vocabulary_env(&cfg.extra_env));
     for (k, v) in &cfg.extra_env {
         env.push((k.clone(), v.clone()));
     }
@@ -1138,7 +1235,7 @@ impl EngineSupervisor {
             self.cached_python = Some((key.clone(), py.clone()));
         }
 
-        match self.spawn_engine_attempt(canceled, &resolved) {
+        match self.spawn_engine_attempt(canceled, &resolved, None) {
             Ok(outcome) => Ok(outcome),
             Err(_err)
                 if resolved.from_cache
@@ -1156,7 +1253,7 @@ impl EngineSupervisor {
                 if let (Some(key), Some(py)) = (&fresh.lock_key, &fresh.path) {
                     self.cached_python = Some((key.clone(), py.clone()));
                 }
-                self.spawn_engine_attempt(canceled, &fresh)
+                self.spawn_engine_attempt(canceled, &fresh, None)
             }
             Err(err) => Err(err),
         }
@@ -1166,6 +1263,7 @@ impl EngineSupervisor {
         &mut self,
         canceled: &AtomicBool,
         resolved: &ResolvedEnginePython,
+        final_deadline: Option<Instant>,
     ) -> Result<SpawnOutcome> {
         // `Fast.tla` `NoOverlap`: never spawn while any helper slot is occupied.
         ensure!(
@@ -1185,6 +1283,10 @@ impl EngineSupervisor {
             .context("chmod 0700 engine run dir")?;
         let sock_path = run_dir.path().join("engine.sock");
 
+        if final_deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(io::Error::from(io::ErrorKind::TimedOut))
+                .context("finalization deadline expired before restart");
+        }
         let child_handle = if let Some(launcher) = self.launcher.as_mut() {
             let direct = resolve_direct_python_exec(&self.cfg.engine_cmd, resolved.path.as_deref());
             let env = build_engine_env(&self.cfg, resolved.path.as_deref(), direct.is_some());
@@ -1208,7 +1310,7 @@ impl EngineSupervisor {
                 )?;
             }
 
-            let deadline = Instant::now() + READY_TIMEOUT;
+            let deadline = final_deadline.unwrap_or_else(|| Instant::now() + READY_TIMEOUT);
             let mut spawned_counted = false;
             let ready_res: Result<bool> = loop {
                 if !launcher.has_buffered_line() {
@@ -1221,10 +1323,8 @@ impl EngineSupervisor {
                     ) {
                         Ok(PollResult::Canceled) => break Ok(false),
                         Ok(PollResult::TimedOut) => {
-                            break Err(anyhow!(
-                                "nemo-engine timed out waiting for READY after {} s",
-                                READY_TIMEOUT.as_secs()
-                            ));
+                            break Err(io::Error::from(io::ErrorKind::TimedOut))
+                                .context("nemo-engine timed out waiting for READY");
                         }
                         Ok(PollResult::Readable) => {}
                         Err(e) => break Err(e),
@@ -1306,7 +1406,7 @@ impl EngineSupervisor {
                 .take()
                 .ok_or_else(|| anyhow!("missing nemo-engine stdout pipe"))?;
             let stdout_fd = stdout.as_raw_fd();
-            let deadline = Instant::now() + READY_TIMEOUT;
+            let deadline = final_deadline.unwrap_or_else(|| Instant::now() + READY_TIMEOUT);
             let mut line_bytes = Vec::with_capacity(32);
 
             let ready_res: Result<bool> = loop {
@@ -1319,10 +1419,8 @@ impl EngineSupervisor {
                 ) {
                     Ok(PollResult::Canceled) => break Ok(false),
                     Ok(PollResult::TimedOut) => {
-                        break Err(anyhow!(
-                            "nemo-engine timed out waiting for READY after {} s",
-                            READY_TIMEOUT.as_secs()
-                        ));
+                        break Err(io::Error::from(io::ErrorKind::TimedOut))
+                            .context("nemo-engine timed out waiting for READY");
                     }
                     Ok(PollResult::Readable) => {
                         let mut buf = [0u8; 64];
@@ -1424,6 +1522,7 @@ impl EngineSupervisor {
 
         let load_ms = started.elapsed().as_secs_f64() * 1000.0 + resolved.resolve_ms;
         self.live = Some(LiveEngine {
+            python: resolved.clone(),
             _run_dir: run_dir,
             sock_path,
             child: child_handle,
@@ -1479,18 +1578,34 @@ impl EngineSupervisor {
 
     /// Immediate confirmed process-group kill + `wait()` reap (`Fast.tla`: `Reap`).
     fn force_reap(&mut self) -> bool {
+        self.reap_until(Instant::now() + FINAL_TIMEOUT)
+    }
+
+    fn reap_until(&mut self, deadline: Instant) -> bool {
         let Some(mut live) = self.live.take() else {
             return false;
         };
-        match &mut live.child {
+        let confirmed = match &mut live.child {
             LiveEngineChild::Direct(child) => {
-                let _ = reap_child(child);
-            }
-            LiveEngineChild::Launched => {
-                if let Some(launcher) = self.launcher.as_mut() {
-                    let _ = launcher.reap_child_sync();
+                let _ = unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => break true,
+                        Ok(None) if Instant::now() < deadline => {
+                            thread::sleep(Duration::from_millis(1))
+                        }
+                        _ => break false,
+                    }
                 }
             }
+            LiveEngineChild::Launched => self
+                .launcher
+                .as_mut()
+                .is_some_and(|l| l.reap_child_until(deadline).is_ok()),
+        };
+        // Leave the helper slot occupied on uncertain exit. Never start a second owner.
+        if !confirmed {
+            return false;
         }
         let _ = fs::remove_file(&live.sock_path);
         if let Some(ref shared) = self.cfg.shared_socket_path {
@@ -1866,6 +1981,7 @@ fn run_engine_worker(
     last_dictation: LastDictation,
     telemetry: Telemetry,
     on_event: Arc<dyn Fn(EngineEvent) + Send + Sync>,
+    initial_pressure: MemoryPressureLevel,
 ) {
     crate::set_thread_qos_user_interactive();
     // Warm NSPasteboard, CGEvent, and CGPreflightPostEventAccess once off the critical path
@@ -1892,20 +2008,47 @@ fn run_engine_worker(
     let mut last_chunk_at: Option<(u32, Instant)> = None;
     let mut last_dictation_end_at: Option<Instant> = None;
     let mut last_recycle_pool: Option<Arc<Mutex<Option<Vec<f32>>>>> = None;
+    let mut pressure = PressureState::new(initial_pressure);
+    // When a numbered session's `Prepare` arrived; cleared once audio, stop or cancel follows.
+    let mut prepared_at: Option<Instant> = None;
 
     loop {
+        // Deferred memory-pressure unload: runs the moment the dictation that blocked it has
+        // ended (and nothing else is queued to use the engine).
+        if pressure.take_due_unload(
+            sup.is_loaded(),
+            session_in_flight(active_session.as_ref(), prepared_at, &pending_cmds),
+        ) {
+            release_recycle_pool(&mut last_recycle_pool);
+            unload_for_memory_pressure(&mut sup, &telemetry, &on_event, pressure.level());
+        }
+
+        // `Normal` pressure stretches the default idle timeout. After a pressure-deferred
+        // request with only a fresh `Prepare` pending, wake exactly when that grace ends.
+        let wait_timeout = match prepared_at {
+            Some(at) if pressure.deferred() && active_session.is_none() => (at
+                + PREPARE_IN_FLIGHT_GRACE)
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1)),
+            _ => effective_idle_unload(idle_unload, pressure.level()),
+        };
         let cmd = match wait_next_cmd(
             &rx,
             &cmd_wake,
             &mut pending_cmds,
             &mut sup,
             active_session.as_ref(),
-            idle_unload,
+            wait_timeout,
             &mut last_draft_at,
             &on_event,
         ) {
             NextCmd::Cmd(cmd) => cmd,
             NextCmd::IdleTimeout => {
+                if pressure.deferred() {
+                    // Woke for the end of a `Prepare` grace window; the unload is handled at
+                    // the top of the loop, never as a plain idle unload.
+                    continue;
+                }
                 release_recycle_pool(&mut last_recycle_pool);
                 if sup.unload_graceful() {
                     telemetry.emit(None, "model_unload", serde_json::json!({"reason": "idle"}));
@@ -1917,10 +2060,30 @@ fn run_engine_worker(
         };
 
         match cmd {
+            EngineCmd::MemoryPressure(level) => {
+                let in_flight =
+                    session_in_flight(active_session.as_ref(), prepared_at, &pending_cmds);
+                match pressure.on_level(level, sup.is_loaded(), in_flight) {
+                    PressureAction::None => {}
+                    PressureAction::UnloadNow => {
+                        release_recycle_pool(&mut last_recycle_pool);
+                        unload_for_memory_pressure(&mut sup, &telemetry, &on_event, level);
+                    }
+                    PressureAction::Defer => {
+                        emit_engine_memory_pressure(&telemetry, level, "deferred");
+                    }
+                    PressureAction::CancelDeferral => {
+                        emit_engine_memory_pressure(&telemetry, level, "deferral_canceled");
+                    }
+                }
+            }
             EngineCmd::Prepare {
                 session_id,
                 canceled,
             } => {
+                if session_id.is_some() && !canceled.load(Ordering::Acquire) {
+                    prepared_at = Some(Instant::now());
+                }
                 // Refresh macOS paste authorization off the Stop-to-paste critical path.
                 delivery_sink.refresh_paste_trust();
                 if canceled.load(Ordering::Acquire) {
@@ -1967,6 +2130,7 @@ fn run_engine_worker(
                 want_draft,
                 canceled,
             } => {
+                prepared_at = None;
                 if canceled_sessions.contains(&session_id) || canceled.load(Ordering::Acquire) {
                     continue;
                 }
@@ -2259,6 +2423,7 @@ fn run_engine_worker(
                 audio_seconds,
                 dropped_frames,
             } => {
+                prepared_at = None;
                 handle_stop_tail(
                     &mut sup,
                     &mut active_session,
@@ -2304,6 +2469,7 @@ fn run_engine_worker(
                 audio_seconds,
                 dropped_frames,
             } => {
+                prepared_at = None;
                 let tail = &full_16k[tail_offset.min(full_16k.len())..];
                 handle_stop_tail(
                     &mut sup,
@@ -2343,6 +2509,7 @@ fn run_engine_worker(
                 audio_finalize_ms,
                 dropped_frames,
             } => {
+                prepared_at = None;
                 active_session = None;
                 let session_id = context.id;
                 // Escape and the final capture drain can enqueue in either order.
@@ -2421,6 +2588,7 @@ fn run_engine_worker(
                 }
             }
             EngineCmd::CancelSession { session_id } => {
+                prepared_at = None;
                 active_session = None;
                 // Avoid double-emitting if StopTail/Prepare already handled this session.
                 if canceled_sessions.remove(&session_id) {
@@ -2435,6 +2603,7 @@ fn run_engine_worker(
                 });
             }
             EngineCmd::DiscardSession { session_id } => {
+                prepared_at = None;
                 active_session = None;
                 // Discard has no completion event. A racing CancelSession still owes
                 // the controller an acknowledgement after the helper drains.
@@ -2484,6 +2653,48 @@ fn run_engine_worker(
                 break;
             }
         }
+    }
+}
+
+/// True while a dictation owns, or is about to use, the engine: an active recording, a fresh
+/// numbered `Prepare`, or queued commands. Finalization runs inline on the worker thread, so a
+/// pressure event can only be handled after it finishes.
+fn session_in_flight(
+    active_session: Option<&ActiveSession>,
+    prepared_at: Option<Instant>,
+    pending_cmds: &VecDeque<EngineCmd>,
+) -> bool {
+    active_session.is_some()
+        || !pending_cmds.is_empty()
+        || prepared_at.is_some_and(|at| at.elapsed() < PREPARE_IN_FLIGHT_GRACE)
+}
+
+/// Content-free `engine_memory_pressure` telemetry: only a level and the action taken.
+fn emit_engine_memory_pressure(telemetry: &Telemetry, level: MemoryPressureLevel, action: &str) {
+    telemetry.emit(
+        None,
+        "engine_memory_pressure",
+        serde_json::json!({"level": level.as_str(), "action": action}),
+    );
+}
+
+/// Unload and reap the idle warm engine because macOS is short on memory.
+fn unload_for_memory_pressure(
+    sup: &mut EngineSupervisor,
+    telemetry: &Telemetry,
+    on_event: &Arc<dyn Fn(EngineEvent) + Send + Sync>,
+    level: MemoryPressureLevel,
+) {
+    if sup.unload_graceful() {
+        emit_engine_memory_pressure(telemetry, level, "unloaded");
+        telemetry.emit(
+            None,
+            "model_unload",
+            serde_json::json!({"reason": "memory_pressure"}),
+        );
+        on_event(EngineEvent::Unloaded {
+            reason: "memory_pressure",
+        });
     }
 }
 
@@ -2608,18 +2819,85 @@ fn handle_stop_tail(
     let time_since_last_dictation_ms = last_dictation_end_at
         .map(|at| ipc_start.saturating_duration_since(at).as_secs_f64() * 1000.0);
 
-    let finish_res = execute_stop_tail(
-        sup,
-        session_id,
-        total_samples,
-        crc32,
-        coalesced_prefix,
-        tail,
-        full_16k,
-        send_full_directly,
-        clean_transcript,
-        &canceled,
-    );
+    let deadline = ipc_start + FINAL_TIMEOUT;
+    let attempt = |sup: &mut EngineSupervisor, full| {
+        execute_stop_tail(
+            sup,
+            session_id,
+            total_samples,
+            crc32,
+            coalesced_prefix,
+            tail,
+            full_16k,
+            full,
+            clean_transcript,
+            &canceled,
+            deadline,
+        )
+    };
+    let mut retried = false;
+    let mut finish_res = attempt(sup, send_full_directly);
+    if let Err(first) = &finish_res {
+        let cause = final_failure(first);
+        let mut stage = "initial";
+        if cause == "disconnect"
+            && !full_16k.is_empty()
+            && full_16k.len() as u64 == total_samples
+            && !canceled.load(Ordering::Acquire)
+            && !sup.shutting_down.load(Ordering::Acquire)
+            && Instant::now() < deadline
+        {
+            // Reuse the known launch configuration. No uv probe, cache repair or second
+            // readiness budget on this path. Delivery is outside the retry boundary.
+            let python = sup.live.as_ref().map(|live| live.python.clone());
+            stage = "retire";
+            finish_res = (|| -> Result<StopTailResult> {
+                let mut python = python.context("missing engine configuration")?;
+                ensure!(sup.reap_until(deadline), "could not confirm engine exit");
+                if canceled.load(Ordering::Acquire) || sup.shutting_down.load(Ordering::Acquire) {
+                    return Ok(StopTailResult::Canceled);
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::Error::from(io::ErrorKind::TimedOut))
+                        .context("finalization deadline expired");
+                }
+                stage = "restart";
+                retried = true;
+                python.resolve_ms = 0.0;
+                match sup.spawn_engine_attempt(&canceled, &python, Some(deadline))? {
+                    SpawnOutcome::Canceled => return Ok(StopTailResult::Canceled),
+                    SpawnOutcome::Ready(tel) => {
+                        emit_model_load(telemetry, Some(session_id), sup.cfg.sandbox, tel);
+                        on_event(EngineEvent::Loaded {
+                            load_ms: tel.load_ms,
+                        });
+                    }
+                }
+                stage = "replay";
+                attempt(sup, true)
+            })();
+        }
+        // Escape may race the initial disconnect or a failed restart.
+        if canceled.load(Ordering::Acquire) || sup.shutting_down.load(Ordering::Acquire) {
+            finish_res = Ok(StopTailResult::Canceled);
+        }
+        let outcome = match &finish_res {
+            Ok(StopTailResult::Canceled) => "canceled",
+            Ok(StopTailResult::Final { .. }) => "recovered",
+            Err(err) => final_failure(err),
+        };
+        telemetry.emit(
+            Some(session_id),
+            "finalization_failure",
+            serde_json::json!({
+                "initial_failure": cause,
+                "retry_count": u8::from(retried),
+                "finalization_stage": stage,
+                "recovery_outcome": outcome,
+                "finalization_elapsed_ms": ipc_start.elapsed().as_secs_f64() * 1000.0,
+            }),
+        );
+    }
 
     match finish_res {
         Ok(StopTailResult::Canceled) => {
@@ -2635,6 +2913,7 @@ fn handle_stop_tail(
         Ok(StopTailResult::Final {
             text,
             metrics,
+            response_flags,
             need_full_fallback,
         }) => {
             let ipc_and_engine_ms = ipc_start.elapsed().as_secs_f64() * 1000.0;
@@ -2703,7 +2982,7 @@ fn handle_stop_tail(
                         "speech_profile": crate::model_store::PROFILE_NAME,
                         "clean_transcript": clean_transcript,
                         "success": delivered_ok,
-                        "reused_model": !freshly_spawned,
+                        "reused_model": !freshly_spawned && !retried,
                         "outcome": outcome.as_str(),
                         "delivery_target": outcome.target_str(),
                         "stop_to_dispatch_ms": stop_to_dispatch_ms,
@@ -2738,6 +3017,7 @@ fn handle_stop_tail(
                         "session_kind": context.map_or("dry_run", Session::kind),
                     });
                     if let Some(obj) = fields.as_object_mut() {
+                        add_preview_telemetry(obj, response_flags);
                         if let Some(gap) = gap_since_last_draft_ms {
                             obj.insert("gap_since_last_draft_ms".into(), gap.into());
                         }
@@ -2785,10 +3065,49 @@ fn handle_stop_tail(
     }
 }
 
+fn final_failure(err: &anyhow::Error) -> &'static str {
+    use io::ErrorKind::*;
+    match err.downcast_ref::<io::Error>().map(io::Error::kind) {
+        Some(BrokenPipe | ConnectionReset | ConnectionAborted | UnexpectedEof | NotConnected) => {
+            "disconnect"
+        }
+        Some(TimedOut) => "timeout",
+        Some(_) => "io",
+        None => "engine_or_protocol",
+    }
+}
+
+/// Decode only content-free FINAL_TEXT response flags. Legacy engines send zero.
+/// The request flags and the fixed 48-byte metrics payload are unchanged.
+fn add_preview_telemetry(fields: &mut serde_json::Map<String, serde_json::Value>, flags: u8) {
+    if flags & 0x80 == 0 {
+        return;
+    }
+    let preview = ["none", "preempt", "adopt", "bypass"][usize::from(flags & 3)];
+    let verification = [
+        "none",
+        "linear_match",
+        "linear_repair",
+        "tree_primary",
+        "tree_alternative",
+        "tree_partial",
+        "tree_miss",
+        "unknown",
+    ][usize::from((flags >> 2) & 7)];
+    fields.insert("preview_trial".into(), "parallel_v1".into());
+    fields.insert("preview_at_stop".into(), preview.into());
+    fields.insert("verification_path".into(), verification.into());
+    if !matches!(verification, "none" | "unknown") {
+        let rewind = ["0", "1-3", "4-15", "16+"][usize::from((flags >> 5) & 3)];
+        fields.insert("rewound_tokens_band".into(), rewind.into());
+    }
+}
+
 enum StopTailResult {
     Final {
         text: String,
         metrics: FinalMetrics,
+        response_flags: u8,
         need_full_fallback: bool,
     },
     Canceled,
@@ -2806,6 +3125,7 @@ fn execute_stop_tail(
     send_full_directly: bool,
     clean_transcript: bool,
     canceled: &AtomicBool,
+    deadline: Instant,
 ) -> Result<StopTailResult> {
     if canceled.load(Ordering::Acquire) {
         return Ok(StopTailResult::Canceled);
@@ -2814,129 +3134,152 @@ fn execute_stop_tail(
         .live
         .as_mut()
         .ok_or_else(|| anyhow!("engine not running during StopTail"))?;
-    let flags = if clean_transcript { FLAG_CLEAN_MODE } else { 0 };
+    live.stream.set_nonblocking(true)?;
+    let mut stream = final_io::FinalIo {
+        stream: &mut live.stream,
+        wake: &sup.wake,
+        canceled,
+        shutting_down: &sup.shutting_down,
+        deadline,
+    };
+    let result = (|| -> Result<StopTailResult> {
+        let flags = if clean_transcript { FLAG_CLEAN_MODE } else { 0 };
 
-    if send_full_directly {
-        write_stop_tail_slices_frame(
-            &mut live.stream,
-            Op::FullAudio,
-            flags,
-            session_id,
-            full_16k.len() as u64,
-            crc32,
-            &[full_16k],
-        )?;
-    } else if coalesced_prefix.is_empty() {
-        write_stop_tail_slices_frame(
-            &mut live.stream,
-            Op::StopTail,
-            flags,
-            session_id,
-            total_samples,
-            crc32,
-            &[tail],
-        )?;
-    } else if coalesced_prefix.len() <= 7 {
-        let mut stack_slices: [&[f32]; 8] = [&[]; 8];
-        let mut count = 0usize;
-        for chunk in coalesced_prefix {
-            stack_slices[count] = chunk.as_slice();
-            count += 1;
-        }
-        if !tail.is_empty() {
-            stack_slices[count] = tail;
-            count += 1;
-        }
-        write_stop_tail_slices_frame(
-            &mut live.stream,
-            Op::StopTail,
-            flags,
-            session_id,
-            total_samples,
-            crc32,
-            &stack_slices[..count],
-        )?;
-    } else {
-        let mut slices: Vec<&[f32]> = Vec::with_capacity(coalesced_prefix.len() + 1);
-        for chunk in coalesced_prefix {
-            slices.push(chunk.as_slice());
-        }
-        if !tail.is_empty() {
-            slices.push(tail);
-        }
-        write_stop_tail_slices_frame(
-            &mut live.stream,
-            Op::StopTail,
-            flags,
-            session_id,
-            total_samples,
-            crc32,
-            &slices,
-        )?;
-    }
-
-    let deadline = Instant::now() + FINAL_TIMEOUT;
-    let fd = live.stream.as_raw_fd();
-    let mut need_full_fallback = false;
-    loop {
-        let ready = if live.reader.has_buffered() {
-            PollResult::Readable
+        if send_full_directly {
+            write_stop_tail_slices_frame(
+                &mut stream,
+                Op::FullAudio,
+                flags,
+                session_id,
+                full_16k.len() as u64,
+                crc32,
+                &[full_16k],
+            )?;
+        } else if coalesced_prefix.is_empty() {
+            write_stop_tail_slices_frame(
+                &mut stream,
+                Op::StopTail,
+                flags,
+                session_id,
+                total_samples,
+                crc32,
+                &[tail],
+            )?;
+        } else if coalesced_prefix.len() <= 7 {
+            let mut stack_slices: [&[f32]; 8] = [&[]; 8];
+            let mut count = 0usize;
+            for chunk in coalesced_prefix {
+                stack_slices[count] = chunk.as_slice();
+                count += 1;
+            }
+            if !tail.is_empty() {
+                stack_slices[count] = tail;
+                count += 1;
+            }
+            write_stop_tail_slices_frame(
+                &mut stream,
+                Op::StopTail,
+                flags,
+                session_id,
+                total_samples,
+                crc32,
+                &stack_slices[..count],
+            )?;
         } else {
-            poll_fd_or_cancel(fd, &sup.wake, canceled, &sup.shutting_down, deadline)?
-        };
-        match ready {
-            PollResult::Canceled => return Ok(StopTailResult::Canceled),
-            PollResult::TimedOut => bail!("nemo-engine timed out waiting for FinalText"),
-            PollResult::Readable => {
-                let frame = live.reader.read_frame_ref(&mut live.stream)?;
-                if frame.session_id != session_id && frame.op != Op::Error {
-                    continue;
+            let mut slices: Vec<&[f32]> = Vec::with_capacity(coalesced_prefix.len() + 1);
+            for chunk in coalesced_prefix {
+                slices.push(chunk.as_slice());
+            }
+            if !tail.is_empty() {
+                slices.push(tail);
+            }
+            write_stop_tail_slices_frame(
+                &mut stream,
+                Op::StopTail,
+                flags,
+                session_id,
+                total_samples,
+                crc32,
+                &slices,
+            )?;
+        }
+
+        let mut need_full_fallback = false;
+        loop {
+            let frame = live.reader.read_frame_ref(&mut stream)?;
+            if frame.session_id != session_id && frame.op != Op::Error {
+                continue;
+            }
+            match frame.op {
+                // Unchecked drafts are NEVER delivered as final text.
+                Op::DraftEvent => continue,
+                Op::NeedFull => {
+                    if canceled.load(Ordering::Acquire) {
+                        return Ok(StopTailResult::Canceled);
+                    }
+                    need_full_fallback = true;
+                    write_stop_tail_slices_frame(
+                        &mut stream,
+                        Op::FullAudio,
+                        flags,
+                        session_id,
+                        full_16k.len() as u64,
+                        crc32,
+                        &[full_16k],
+                    )?;
                 }
-                match frame.op {
-                    // Unchecked drafts are NEVER delivered as final text.
-                    Op::DraftEvent => continue,
-                    Op::NeedFull => {
-                        if canceled.load(Ordering::Acquire) {
-                            return Ok(StopTailResult::Canceled);
-                        }
-                        need_full_fallback = true;
-                        write_stop_tail_slices_frame(
-                            &mut live.stream,
-                            Op::FullAudio,
-                            flags,
-                            session_id,
-                            full_16k.len() as u64,
-                            crc32,
-                            &[full_16k],
-                        )?;
+                Op::FinalText => {
+                    let (text, metrics) = decode_final_text(frame.payload)?;
+                    if canceled.load(Ordering::Acquire) {
+                        return Ok(StopTailResult::Canceled);
                     }
-                    Op::FinalText => {
-                        let (text, metrics) = decode_final_text(frame.payload)?;
-                        if canceled.load(Ordering::Acquire) {
-                            return Ok(StopTailResult::Canceled);
-                        }
-                        return Ok(StopTailResult::Final {
-                            text,
-                            metrics,
-                            need_full_fallback,
-                        });
-                    }
-                    Op::Error => {
-                        let msg = String::from_utf8_lossy(frame.payload);
-                        bail!("nemo-engine error: {msg}");
-                    }
-                    other => {
-                        bail!("unexpected op {other:?} while awaiting FinalText");
-                    }
+                    return Ok(StopTailResult::Final {
+                        text,
+                        metrics,
+                        response_flags: frame.flags,
+                        need_full_fallback,
+                    });
+                }
+                Op::Error => {
+                    let msg = String::from_utf8_lossy(frame.payload);
+                    bail!("nemo-engine error: {msg}");
+                }
+                other => {
+                    bail!("unexpected op {other:?} while awaiting FinalText");
                 }
             }
         }
+    })();
+    let restored = live.stream.set_nonblocking(false);
+    if canceled.load(Ordering::Acquire) || sup.shutting_down.load(Ordering::Acquire) {
+        return Ok(StopTailResult::Canceled);
     }
+    restored?;
+    if Instant::now() >= deadline {
+        return Err(io::Error::from(io::ErrorKind::TimedOut))
+            .context("finalization deadline expired");
+    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_flags_distinguish_old_engines_reuse_and_partial_recovery() {
+        let mut fields = serde_json::Map::new();
+        add_preview_telemetry(&mut fields, 0);
+        assert!(fields.is_empty());
+        add_preview_telemetry(&mut fields, 0x83);
+        assert_eq!(fields["preview_at_stop"], "bypass");
+        assert_eq!(fields["verification_path"], "none");
+        assert!(!fields.contains_key("rewound_tokens_band"));
+        add_preview_telemetry(&mut fields, 0xd6);
+        assert_eq!(fields["preview_at_stop"], "adopt");
+        assert_eq!(fields["verification_path"], "tree_partial");
+        assert_eq!(fields["rewound_tokens_band"], "4-15");
+    }
 
     #[test]
     fn audio_stop_racing_cancel_completes_once_then_a_short_clip_needs_no_draft() {
@@ -3071,7 +3414,14 @@ mod tests {
             assert!(
                 matches!(
                     k.as_str(),
-                    "PATH" | "HOME" | "UV_CACHE_DIR" | "NEMO_PYTHON" | "NEMO_COHERE_DECODER_Q8"
+                    "PATH"
+                        | "HOME"
+                        | "UV_CACHE_DIR"
+                        | "NEMO_PYTHON"
+                        | "NEMO_COHERE_DECODER_Q8"
+                        | "NEMO_VOCABULARY_PATH"
+                        | "NEMO_VOCABULARY_BIAS"
+                        | "NEMO_COHERE_HIDDEN_DRAFT_MS"
                 ),
                 "unexpected env key leaked into helper command: {k}"
             );
@@ -3274,6 +3624,368 @@ mod tests {
         let huge = Vec::with_capacity(MAX_RECYCLED_FULL_16K_CAP + 1024);
         recycle_full_16k(huge, Some(Arc::clone(&pool)), &mut last_pool);
         assert!(pool.lock().unwrap().is_none());
+    }
+
+    // ---- Memory pressure lifecycle (`memory_pressure.rs` policy wired into the worker) ----
+
+    const PRESSURE_MOCK_ENGINE_PY: &str = r#"#!/usr/bin/env python3
+import argparse, os, socket, struct, sys
+
+MAGIC = b"NTM2"
+HEADER = struct.Struct("<4sBBHII")
+METRICS = struct.Struct("<7fIIBBBBII")
+
+
+def recv_exact(conn, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return buf
+
+
+def send(conn, op, sid, payload=b""):
+    conn.sendall(HEADER.pack(MAGIC, op, 0, 0, sid, len(payload)) + payload)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model-dir", required=True)
+    ap.add_argument("--socket", required=True)
+    args = ap.parse_args()
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(args.socket)
+    srv.listen(4)
+    sys.stdout.write("READY\n")
+    sys.stdout.flush()
+    conn, _ = srv.accept()
+    while True:
+        hdr = recv_exact(conn, HEADER.size)
+        if hdr is None:
+            break
+        _magic, op, _flags, _res, sid, plen = HEADER.unpack(hdr)
+        payload = recv_exact(conn, plen) if plen else b""
+        if op == 0x02 or op == 0x07:  # STOP_TAIL / FULL_AUDIO
+            raw = b"pressure ok"
+            metrics = METRICS.pack(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
+            send(conn, 0x05, sid, struct.pack("<I", len(raw)) + raw + metrics)
+        elif op == 0x03 or op == 0x0B:  # CANCEL / PING
+            send(conn, 0x08, sid)
+        elif op == 0x0A:  # UNLOAD
+            send(conn, 0x08, sid)
+            break
+
+
+main()
+"#;
+
+    struct PressureRig {
+        _dir: tempfile::TempDir,
+        worker: EngineWorker,
+        handle: EngineWorkerHandle,
+        events: mpsc::Receiver<EngineEvent>,
+        sink: Arc<crate::delivery::DryRunDeliverySink>,
+        telemetry: Telemetry,
+        log: PathBuf,
+    }
+
+    impl PressureRig {
+        fn start(idle_unload: Duration) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let script = dir.path().join("pressure-mock-engine.py");
+            fs::write(&script, PRESSURE_MOCK_ENGINE_PY).unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            let log = dir.path().join("daemon.log");
+            let telemetry = Telemetry::start(Some(&log), false, None).unwrap();
+            let sink = Arc::new(crate::delivery::DryRunDeliverySink::new(true));
+            let (tx, events) = mpsc::channel();
+            let worker = EngineWorker::spawn_with_pressure_feed(
+                EngineWorkerConfig {
+                    engine_cmd: script,
+                    model_dir: dir.path().join("model"),
+                    shared_socket_path: None,
+                    sandbox: false,
+                    extra_env: vec![],
+                    idle_unload,
+                    remove_trailing_period: true,
+                    paste_enabled: true,
+                    clean_transcript: true,
+                },
+                None,
+                None,
+                sink.clone(),
+                LastDictation::default(),
+                telemetry.clone(),
+                Arc::new(move |ev| {
+                    let _ = tx.send(ev);
+                }),
+                PressureFeed::Injected,
+            )
+            .unwrap();
+            let handle = worker.handle();
+            Self {
+                _dir: dir,
+                worker,
+                handle,
+                events,
+                sink,
+                telemetry,
+                log,
+            }
+        }
+
+        fn next(&self) -> EngineEvent {
+            self.events.recv_timeout(Duration::from_secs(10)).unwrap()
+        }
+
+        fn expect_quiet(&self, window: Duration) {
+            if let Ok(ev) = self.events.recv_timeout(window) {
+                panic!("unexpected engine event: {ev:?}");
+            }
+        }
+
+        fn warm(&self) -> u32 {
+            self.handle.send(EngineCmd::Prepare {
+                session_id: None,
+                canceled: Arc::new(AtomicBool::new(false)),
+            });
+            assert!(matches!(self.next(), EngineEvent::Loaded { .. }));
+            assert_eq!(self.handle.active_helpers(), 1);
+            self.handle.engine_pid().unwrap()
+        }
+
+        fn chunk(&self, session_id: u32, samples: &[f32], offset: u64) {
+            self.handle.send(EngineCmd::AudioChunk {
+                session_id,
+                sample_offset: offset,
+                samples: samples.to_vec(),
+                want_draft: false,
+                canceled: Arc::new(AtomicBool::new(false)),
+            });
+        }
+
+        fn stop(&self, session_id: u32, pcm: &[f32]) {
+            let mut crc = nemo_protocol::Crc32::new();
+            crc.update_f32(pcm);
+            self.handle.send(EngineCmd::StopTail {
+                session_id,
+                total_samples: pcm.len() as u64,
+                crc32: crc.finalize(),
+                tail: Vec::new(),
+                full_16k: pcm.to_vec(),
+                canceled: Arc::new(AtomicBool::new(false)),
+                stopped_at: Instant::now(),
+                audio_finalize_ms: 0.1,
+                audio_seconds: 0.2,
+                dropped_frames: 0,
+            });
+        }
+
+        /// `(level, action)` pairs of every `engine_memory_pressure` event logged so far.
+        fn pressure_events(&self) -> Vec<(String, String)> {
+            self.telemetry.flush();
+            fs::read_to_string(&self.log)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|v| v["event"] == "engine_memory_pressure")
+                .map(|v| {
+                    (
+                        v["level"].as_str().unwrap().to_owned(),
+                        v["action"].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect()
+        }
+
+        fn finish(mut self) {
+            self.worker.shutdown();
+            self.telemetry.shutdown();
+        }
+    }
+
+    fn pid_is_gone(pid: u32) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+            if rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    #[test]
+    fn warn_and_critical_unload_an_idle_warm_engine_immediately() {
+        for level in [MemoryPressureLevel::Warn, MemoryPressureLevel::Critical] {
+            let rig = PressureRig::start(Duration::from_secs(300));
+            let pid = rig.warm();
+
+            rig.handle.notify_memory_pressure(level);
+            assert!(matches!(
+                rig.next(),
+                EngineEvent::Unloaded {
+                    reason: "memory_pressure"
+                }
+            ));
+            assert_eq!(rig.handle.active_helpers(), 0);
+            assert!(pid_is_gone(pid), "pressure-unloaded helper not reaped");
+            assert_eq!(
+                rig.pressure_events(),
+                [(level.as_str().to_owned(), "unloaded".to_owned())]
+            );
+            rig.finish();
+        }
+    }
+
+    #[test]
+    fn pressure_with_no_loaded_engine_does_nothing() {
+        let rig = PressureRig::start(Duration::from_secs(300));
+        rig.handle
+            .notify_memory_pressure(MemoryPressureLevel::Critical);
+        rig.handle
+            .notify_memory_pressure(MemoryPressureLevel::Normal);
+        rig.expect_quiet(Duration::from_millis(300));
+        assert_eq!(rig.handle.active_helpers(), 0);
+        assert!(rig.pressure_events().is_empty());
+        rig.finish();
+    }
+
+    #[test]
+    fn active_recording_is_never_interrupted_and_unloads_when_it_finishes() {
+        let rig = PressureRig::start(Duration::from_secs(300));
+        let pid = rig.warm();
+        let pcm = vec![0.2f32; 3_200];
+        rig.chunk(1, &pcm, 0);
+        rig.handle.notify_memory_pressure(MemoryPressureLevel::Warn);
+
+        // Mid-session: the engine stays up and nothing is unloaded.
+        rig.expect_quiet(Duration::from_millis(400));
+        assert_eq!(rig.handle.active_helpers(), 1);
+        assert_eq!(rig.handle.engine_pid(), Some(pid));
+        assert_eq!(
+            rig.pressure_events(),
+            [("warn".to_owned(), "deferred".to_owned())]
+        );
+
+        // Stop: the dictation is delivered first, then the deferred unload runs.
+        rig.stop(1, &pcm);
+        assert!(matches!(
+            rig.next(),
+            EngineEvent::Delivered {
+                session_id: 1,
+                outcome: DeliveryOutcome::Pasted,
+                ..
+            }
+        ));
+        assert_eq!(rig.sink.pasted(), ["pressure ok"]);
+        assert!(matches!(
+            rig.next(),
+            EngineEvent::Unloaded {
+                reason: "memory_pressure"
+            }
+        ));
+        assert_eq!(rig.handle.active_helpers(), 0);
+        assert!(pid_is_gone(pid));
+        assert_eq!(
+            rig.pressure_events(),
+            [
+                ("warn".to_owned(), "deferred".to_owned()),
+                ("warn".to_owned(), "unloaded".to_owned()),
+            ]
+        );
+        rig.finish();
+    }
+
+    #[test]
+    fn normal_pressure_mid_session_cancels_the_deferred_unload() {
+        let rig = PressureRig::start(Duration::from_secs(300));
+        let pid = rig.warm();
+        let pcm = vec![0.2f32; 3_200];
+        rig.chunk(1, &pcm, 0);
+        rig.handle
+            .notify_memory_pressure(MemoryPressureLevel::Critical);
+        rig.handle
+            .notify_memory_pressure(MemoryPressureLevel::Normal);
+        rig.stop(1, &pcm);
+
+        assert!(matches!(
+            rig.next(),
+            EngineEvent::Delivered { session_id: 1, .. }
+        ));
+        // Pressure recovered before the stop, so the warm engine stays for the next dictation.
+        rig.expect_quiet(Duration::from_millis(500));
+        assert_eq!(rig.handle.active_helpers(), 1);
+        assert_eq!(rig.handle.engine_pid(), Some(pid));
+        assert_eq!(
+            rig.pressure_events(),
+            [
+                ("critical".to_owned(), "deferred".to_owned()),
+                ("normal".to_owned(), "deferral_canceled".to_owned()),
+            ]
+        );
+        rig.finish();
+    }
+
+    #[test]
+    fn canceling_a_prepared_session_releases_the_deferred_pressure_unload() {
+        let rig = PressureRig::start(Duration::from_secs(300));
+        let pid = rig.warm();
+        // A numbered `Prepare` means the user just pressed Start: do not reap the engine yet.
+        rig.handle.send(EngineCmd::Prepare {
+            session_id: Some(7),
+            canceled: Arc::new(AtomicBool::new(false)),
+        });
+        rig.handle.notify_memory_pressure(MemoryPressureLevel::Warn);
+        rig.expect_quiet(Duration::from_millis(300));
+        assert_eq!(rig.handle.engine_pid(), Some(pid));
+
+        rig.handle.send(EngineCmd::CancelSession { session_id: 7 });
+        assert!(matches!(
+            rig.next(),
+            EngineEvent::SessionCanceled {
+                session_id: 7,
+                engine_reaped: false
+            }
+        ));
+        assert!(matches!(
+            rig.next(),
+            EngineEvent::Unloaded {
+                reason: "memory_pressure"
+            }
+        ));
+        assert_eq!(rig.handle.active_helpers(), 0);
+        rig.finish();
+    }
+
+    #[test]
+    fn short_explicit_idle_timeouts_stay_exact_at_every_pressure_level() {
+        for level in [
+            MemoryPressureLevel::Normal,
+            MemoryPressureLevel::Warn,
+            MemoryPressureLevel::Critical,
+        ] {
+            let rig = PressureRig::start(Duration::from_millis(250));
+            // The level is set before the engine loads. A transition cannot unload an engine
+            // that does not exist yet, so the exact explicit timeout governs at every level.
+            rig.handle.notify_memory_pressure(level);
+            rig.warm();
+            let started = Instant::now();
+            assert!(matches!(
+                rig.next(),
+                EngineEvent::Unloaded { reason: "idle" }
+            ));
+            let waited = started.elapsed();
+            assert!(
+                waited >= Duration::from_millis(200) && waited < Duration::from_secs(3),
+                "{level:?}: idle unload ran after {waited:?}, not the exact 250 ms timeout"
+            );
+            assert_eq!(rig.handle.active_helpers(), 0);
+            rig.finish();
+        }
     }
 
     #[test]

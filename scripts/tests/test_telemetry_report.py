@@ -150,6 +150,20 @@ class TelemetryReportTests(unittest.TestCase):
         self.assertEqual((row["capture_backend"], row["requested_frames"], row["first_drain_frames"]),
                          ("native_hal", 32, 512))
 
+    def test_finalization_recovery_and_input_probes(self):
+        events = [
+            event("capture_start", at(0), 1, input_capability_ms=0.1, input_format_ms=0.2, input_fast_path=False),
+            event("finalization_failure", at(2000), 1, initial_failure="disconnect", retry_count=1,
+                  finalization_stage="replay", recovery_outcome="recovered", finalization_elapsed_ms=900),
+            event("dictation", at(2001), 1, outcome="delivered", phase="delivery"),
+        ]
+        row, = telemetry.dictation_rows(telemetry.stamped_events(events)[0])
+        self.assertEqual((row["input_capability_ms"], row["input_format_ms"], row["input_fast_path"]),
+                         (0.1, 0.2, False))
+        self.assertEqual((row["initial_failure"], row["retry_count"], row["finalization_stage"],
+                          row["recovery_outcome"], row["finalization_elapsed_ms"], row["outcome"]),
+                         ("disconnect", 1, "replay", "recovered", 900, "delivered"))
+
     def test_modern_streaming_clocks_and_non_live_exclusion(self):
         def record(kind, sid, **fields):
             return event(kind, at(5000), session_id=sid, process_pid=7, **fields)
@@ -189,6 +203,8 @@ class TelemetryReportTests(unittest.TestCase):
                  room_dbfs=-51),
             dict(decision="score", draft_reuse="not_settled", quiet_before_stop_ms=20, voice_dbfs=-20, room_dbfs=-45),
             dict(decision="score", draft_reuse="sound_at_stop", sound_over_limit_db=4.5, quiet_before_stop_ms=400,
+                 preview_trial="parallel_v1", preview_at_stop="preempt", verification_path="tree_alternative",
+                 rewound_tokens_band="16+",
                  voice_dbfs=-25, room_dbfs=-60),
             dict(decision="score"),  # an older build
         ]
@@ -210,6 +226,11 @@ class TelemetryReportTests(unittest.TestCase):
         self.assertEqual(cohort["instant_finishes"], expected)
         rows = telemetry.dictation_rows(telemetry.stamped_events(log)[0])
         self.assertEqual(rows[3]["sound_over_limit_db"], 4.5)
+        self.assertNotIn("preview_trial", rows[0])
+        self.assertEqual(rows[3]["preview_trial"], "parallel_v1")
+        self.assertEqual(rows[3]["preview_at_stop"], "preempt")
+        self.assertEqual(rows[3]["verification_path"], "tree_alternative")
+        self.assertEqual(rows[3]["rewound_tokens_band"], "16+")
         self.assertIsNone(telemetry.instant_finishes([])["share"])
 
     def test_dispatch_budget_requires_successful_frontmost_pastes(self):

@@ -24,6 +24,8 @@ Provides:
 
 from __future__ import annotations
 
+from .protocol import Verification
+
 from collections.abc import Callable, Sequence
 import os
 import re
@@ -32,6 +34,8 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+
+from . import vocabulary
 
 _DECODER_MODE_VALUES = ("auto", "nax_i8", "bf16", "q8")
 _STATIC_KV_CAP = 256
@@ -618,7 +622,7 @@ def _fused_qkv_norm_rope_kernel(
         if (t >= T) return;
         const int h = int(simdgroup_index_in_threadgroup);
         const int lane = int(thread_index_in_simdgroup);
-        const int pos = offset_arr[0] + t;
+        const int pos = offset_arr[offset_arr_shape[0] == 1 ? 0 : t] + t;
         const int i0 = lane;
         const int i1 = lane + 32;
         const int base_in = t * {in_stride} + h * 128;
@@ -1637,7 +1641,7 @@ class OptimizedDecoderBackend(nn.Module):
         if self.use_fused_metal and b == 1 and t > 0:
             kern, tg = self._qkv_nr_kern, self._qkv_nr_tg
             off_arr = (
-                offset.reshape(1)
+                offset.reshape(-1)
                 if isinstance(offset, mx.array)
                 else mx.array([int(offset)], dtype=mx.int32)
             )
@@ -1746,6 +1750,7 @@ class OptimizedDecoderBackend(nn.Module):
         cache: list[dict],
         *,
         all_valid: bool | None = None,
+        tree: tuple[mx.array, mx.array] | None = None,
     ) -> mx.array:
         """Forward pass through the 8 decoder layers, returning pre-norm hidden states."""
         b, t = ids.shape
@@ -1770,6 +1775,10 @@ class OptimizedDecoderBackend(nn.Module):
                 shared_off_arr = mx.array([int(base_offset)], dtype=mx.int32)
         else:
             shared_off_arr = None
+
+        if tree is not None:
+            assert b == 1 and base_offset == 0 and self.use_fused_metal
+            mask, shared_off_arr = tree
 
         for ld, layer_cache in zip(self.layers, cache):
             kv = layer_cache["self"]
@@ -2000,15 +2009,38 @@ class OptimizedDecoderBackend(nn.Module):
         draft_cursor: int = 0,
         repair_budget: int = 0,
         check: Callable[..., None] | None = None,
+        bias: vocabulary.VocabularyBias | None = None,
     ) -> tuple[list[int], tuple[int, int] | None]:
         """Async-pipelined greedy decode with optional zero-trim 2-gram anchor resync.
 
         Returns `(accepted, resync_target)` where `resync_target` is `(seed_tok_for_repair, suffix_start_idx)`
         if a confirmed 2-gram draft anchor was hit (with `cache` positioned right BEFORE `seed_tok_for_repair`),
         or `None` if decoding finished (EOS or budget exhausted).
+
+        With a personal vocabulary (`bias`) each step's bonus depends on the token just chosen, so
+        the loop runs one synchronized step at a time (`_step_greedy_loop_biased`). Without one,
+        nothing below changes.
         """
         if remaining <= 0:
             return accepted, None
+        if bias is not None:
+            return self._step_greedy_loop_biased(
+                accepted,
+                seed_tok_id,
+                remaining,
+                memory,
+                valid,
+                cache,
+                eos_id=eos_id,
+                tie_word_embeddings=tie_word_embeddings,
+                proj_out=proj_out,
+                all_valid=all_valid,
+                draft=draft,
+                draft_cursor=draft_cursor,
+                repair_budget=repair_budget,
+                check=check,
+                bias=bias,
+            )
         if check is not None:
             check()
 
@@ -2161,6 +2193,76 @@ class OptimizedDecoderBackend(nn.Module):
         return accepted, None
 
 
+    def _step_greedy_loop_biased(
+        self,
+        accepted: list[int],
+        seed_tok_id: int,
+        remaining: int,
+        memory: mx.array,
+        valid: mx.array | None,
+        cache: list[dict],
+        *,
+        eos_id: int,
+        tie_word_embeddings: bool,
+        proj_out: nn.Module | None,
+        all_valid: bool,
+        draft: Sequence[int] | None,
+        draft_cursor: int,
+        repair_budget: int,
+        check: Callable[..., None] | None,
+        bias: vocabulary.VocabularyBias,
+    ) -> tuple[list[int], tuple[int, int] | None]:
+        """Synchronous greedy loop with personal-vocabulary logit bias.
+
+        Same contract as `step_greedy_loop`: `accepted` already ends with `seed_tok_id`, whose
+        key/value rows are not yet in `cache`. The trie state is the state after `accepted`.
+        The 2-gram anchor resync is kept: a token that equals a draft token starts a probe; if
+        the following token also equals the next draft token we hand back `(tok, suffix_start)`
+        with `cache` positioned right before `tok` (the caller re-verifies the suffix in
+        parallel under the same bias, so correctness never depends on the anchor).
+        """
+        if check is not None:
+            check()
+        state = bias.state_after(accepted)
+        draft_len = len(draft) if draft is not None else 0
+        cursor = draft_cursor
+        cur = seed_tok_id
+        step = 0
+        hit_j = -1
+        while step < remaining:
+            if check is not None:
+                check()
+            h = self.forward_hidden(
+                mx.array([[cur]], dtype=mx.int32), memory, valid, cache, all_valid=all_valid
+            )
+            logits = self.project_logits(h, tie_word_embeddings, proj_out)
+            tok = bias.argmax_token(logits[:, -1], state)
+            if tok == eos_id:
+                break
+            accepted.append(tok)
+            step += 1
+            state = bias.step(state, tok)
+            if hit_j >= 0:
+                if draft[hit_j + 1] == tok and step < remaining:
+                    return accepted, (tok, hit_j + 2)
+                hit_j = -1
+            elif (
+                draft is not None
+                and repair_budget > 0
+                and step < remaining
+                and draft_len - cursor >= _MIN_REPAIR_SUFFIX + 2
+            ):
+                hi = min(draft_len - _MIN_REPAIR_SUFFIX - 1, cursor + _ANCHOR_WINDOW)
+                for j in range(cursor, hi):
+                    if draft[j] == tok:
+                        hit_j = j
+                        break
+            if draft is not None:
+                cursor = min(draft_len, cursor + 1)
+            cur = tok
+        return accepted, None
+
+
 def make_cache(num_layers: int) -> list[dict]:
     return [{"self": FastKVCache(), "cross": None} for _ in range(num_layers)]
 
@@ -2196,11 +2298,15 @@ def decode_greedy_optimized(
     proj_out = None if tie else model.proj_out
     all_valid = _all_valid_fast(valid)
 
+    bias = vocabulary.get_bias(getattr(model, "_tokenizer", None))
     cache = make_cache(backend.n_layers)
     ids = mx.array([list(prompt_ids)], dtype=mx.int32)
     h = backend.forward_hidden(ids, memory, valid, cache, all_valid=all_valid)
     logits = backend.project_logits(h, tie, proj_out, start_pos=-1)
-    first_tok = int(mx.argmax(logits[:, -1], axis=-1).item())
+    if bias is None:
+        first_tok = int(mx.argmax(logits[:, -1], axis=-1).item())
+    else:
+        first_tok = bias.argmax_token(logits[:, -1], 0)
     if first_tok == eos_id:
         return []
     accepted = [first_tok]
@@ -2218,8 +2324,94 @@ def decode_greedy_optimized(
         proj_out=proj_out,
         all_valid=all_valid,
         check=check,
+        bias=bias,
     )
     return accepted
+
+
+def ending_candidates(draft, older):
+    """Reuse a previous revision through a shared 3-token anchor, then keep the latest ending."""
+    d = tuple(draft)
+    seen = {d}
+    index = {d[j - 3 : j]: j for j in range(3, len(d) + 1)}
+    for previous in older:
+        old = tuple(previous)
+        for end in range(len(old), 2, -1):
+            j = index.get(old[end - 3 : end])
+            if j is not None and abs(j - end) <= 8:
+                cand = old[:end] + d[j:]
+                if cand not in seen:
+                    seen.add(cand)
+                    yield cand
+                break
+
+
+def _pack_tree(prompt_len, draft, alternatives, budget):
+    """Root is the last prompt token. Branches cannot attend to siblings."""
+    edges = {(j, token): j + 1 for j, token in enumerate(draft)}
+    parents = []
+    extra = []
+    for proposal in alternatives:
+        parent = 0
+        for token in proposal[:budget]:
+            node = edges.get((parent, token))
+            if node is None:
+                if len(extra) >= 96:
+                    break
+                extra.append(token)
+                node = len(draft) + len(extra)
+                edges[parent, token] = node
+                parents.append(prompt_len - 1 + parent)
+            parent = node
+    if not extra:
+        return None
+    length = prompt_len + len(draft) + len(extra)
+    allowed = np.tri(length, dtype=np.bool_)
+    offsets = np.zeros(length, dtype=np.int32)
+    for row, parent in enumerate(parents, prompt_len + len(draft)):
+        allowed[row] = allowed[parent]
+        allowed[row, row] = True
+        offsets[row] = offsets[parent] + parent + 1 - row
+    return extra, edges, (mx.array(allowed[None, None]), mx.array(offsets))
+
+
+def _tree_states(bias, edges, rows):
+    """Trie state before predicting each tree row (`0` is the root, after the prompt only).
+
+    A node's state follows from its parent's state and the token on the edge between them.
+    Parents always have smaller ids than their children, so one ordered pass is exact.
+    """
+    states = [0] * rows
+    for (parent, token), node in sorted(edges.items(), key=lambda item: item[1]):
+        states[node] = bias.step(states[parent], token)
+    return states
+
+
+def _verified_leaf(edges, preds, eos_id, budget, path=None):
+    """Only complete paths with an exact greedy continuation can exit early."""
+    output = []
+    node = 0
+    while len(output) < budget:
+        token = preds[node]
+        if token == eos_id:
+            return output
+        output.append(token)
+        node = edges.get((node, token))
+        if node is None:
+            return output if len(output) == budget else None
+        if path is not None:
+            path.append(node)
+    return output
+
+
+def _keep_path(cache, prompt_len, path):
+    """Compact only a partially verified alternative before standard greedy recovery."""
+    ids = mx.array([*range(prompt_len), *(prompt_len - 1 + i for i in path)], dtype=mx.int32)
+    for layer in cache:
+        kv = layer["self"]
+        kv.keys = mx.take(kv.keys, ids, axis=2)
+        kv.values = mx.take(kv.values, ids, axis=2)
+        kv.offset = len(ids)
 
 
 def verify_and_continue_optimized(
@@ -2231,6 +2423,8 @@ def verify_and_continue_optimized(
     draft_token_ids: Sequence[int],
     *,
     max_tokens: int = 1024,
+    older: Sequence[Sequence[int]] = (),
+    verification: Verification | None = None,
     check: Callable[..., None] | None = None,
 ) -> list[int]:
     """1-pass parallel draft verification + exact speculative suffix repair.
@@ -2258,15 +2452,58 @@ def verify_and_continue_optimized(
     tie = model.config.tie_word_embeddings
     proj_out = None if tie else model.proj_out
     all_valid = _all_valid_fast(valid)
+    bias = vocabulary.get_bias(getattr(model, "_tokenizer", None))
 
     # Pass 1: Parallel verify `prompt + draft`, slicing LM head to `[prompt_len - 1 :]`.
     cache = make_cache(backend.n_layers)
-    full_ids = mx.array([prompt + draft], dtype=mx.int32)
-    h = backend.forward_hidden(full_ids, memory, valid, cache, all_valid=all_valid)
+    packed = None
+    if (older and backend.mode == "nax_i8" and backend.use_fused_metal
+            and prompt_len and prompt_len + draft_len <= 144 and memory.shape[0] == 1):
+        alternatives = list(ending_candidates(draft, older))
+        packed = _pack_tree(prompt_len, draft, alternatives, budget)
+    full_ids = mx.array([prompt + draft + (packed[0] if packed else [])], dtype=mx.int32)
+    if packed:
+        h = backend.forward_hidden(full_ids, memory, valid, cache, all_valid=all_valid, tree=packed[2])
+    else:
+        h = backend.forward_hidden(full_ids, memory, valid, cache, all_valid=all_valid)
     logits = backend.project_logits(h, tie, proj_out, start_pos=prompt_len - 1)
-    preds = mx.argmax(logits[0], axis=-1).tolist()
+    if bias is None:
+        preds = mx.argmax(logits[0], axis=-1).tolist()
+    elif packed:
+        # Every tree row predicts the token after its own root-to-node path, so its trie state
+        # is fixed by that path. Draft rows and ending-tree branches share one batched scatter.
+        preds = bias.argmax_rows(
+            logits[0], _tree_states(bias, packed[1], int(logits.shape[1]))
+        )
+    else:
+        # Row `i` predicts draft position `i` after `prompt + draft[:i]`; its trie state is
+        # fixed by `draft[:i]`, so all `L + 1` biased rows come from one batched scatter.
+        preds = bias.argmax_rows(logits[0], bias.states_along(draft))
     if check is not None:
         check()
+
+    compacted = False
+    if packed:
+        path = []
+        leaf = _verified_leaf(packed[1], preds, eos_id, budget, path)
+        if verification is not None:
+            verification.expanded = True
+            verification.alternative = bool(path and path[-1] > draft_len)
+            verification.completed = leaf is not None
+        if leaf is not None:
+            return leaf
+        if path and path[-1] > draft_len:
+            preds = [preds[i] for i in [0, *path]]
+            prefix = tuple(preds[:-1])
+            draft = list(next(a for a in alternatives if a[:len(prefix)] == prefix)[:budget])
+            if len(prefix) < len(draft) and draft[len(prefix)] == preds[-1]:
+                draft = draft[:len(prefix)]
+            draft_len = len(draft)
+            _keep_path(cache, prompt_len, path)
+            compacted = True
+        else:
+            _trim_self_cache(cache, len(packed[0]))
+            preds = preds[:draft_len + 1]
 
     matched = 0
     while (
@@ -2298,6 +2535,7 @@ def verify_and_continue_optimized(
             proj_out=proj_out,
             all_valid=all_valid,
             check=check,
+            bias=bias,
         )
         return accepted
 
@@ -2309,7 +2547,8 @@ def verify_and_continue_optimized(
     accepted.append(next_tok_id)
     if len(accepted) >= budget:
         return accepted
-    _trim_self_cache(cache, draft_len - matched)
+    if not compacted:
+        _trim_self_cache(cache, draft_len - matched)
 
     # Phase 2: Mathematically exact speculative suffix repair loop.
     cursor = matched
@@ -2324,7 +2563,13 @@ def verify_and_continue_optimized(
         seq_ids = mx.array([seq], dtype=mx.int32)
         h_rep = backend.forward_hidden(seq_ids, memory, valid, cache, all_valid=all_valid)
         logits_rep = backend.project_logits(h_rep, tie, proj_out)
-        rep_preds = mx.argmax(logits_rep[0], axis=-1).tolist()
+        if bias is None:
+            rep_preds = mx.argmax(logits_rep[0], axis=-1).tolist()
+        else:
+            # `accepted` ends with `seed_tok`; row `j` follows `accepted + suf[:j]`.
+            rep_preds = bias.argmax_rows(
+                logits_rep[0], bias.states_along(suf, bias.state_after(accepted))
+            )
         if check is not None:
             check()
         m2 = 0
@@ -2377,6 +2622,7 @@ def verify_and_continue_optimized(
                         proj_out=proj_out,
                         all_valid=all_valid,
                         check=check,
+                        bias=bias,
                     )
                     return accepted
                 if m2 > 0:
@@ -2400,6 +2646,7 @@ def verify_and_continue_optimized(
             draft_cursor=cursor,
             repair_budget=repairs_left,
             check=check,
+            bias=bias,
         )
         if resync is None or len(accepted) >= budget:
             return accepted
@@ -2435,6 +2682,7 @@ def verify_and_continue_optimized(
                 proj_out=proj_out,
                 all_valid=all_valid,
                 check=check,
+                bias=bias,
             )
             return accepted
 
