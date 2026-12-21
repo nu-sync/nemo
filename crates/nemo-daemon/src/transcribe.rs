@@ -259,6 +259,9 @@ fn build_transcribe_command_with_python(
     {
         cmd.env("NEMO_PYTHON", py);
     }
+    for (k, v) in crate::paths::engine_vocabulary_env(&cfg.extra_env) {
+        cmd.env(k, v);
+    }
     for (k, v) in &cfg.extra_env {
         cmd.env(k, v);
     }
@@ -866,7 +869,14 @@ srv.close()
             assert!(
                 matches!(
                     k.as_str(),
-                    "PATH" | "HOME" | "UV_CACHE_DIR" | "NEMO_PYTHON" | "NEMO_COHERE_DECODER_Q8"
+                    "PATH"
+                        | "HOME"
+                        | "UV_CACHE_DIR"
+                        | "NEMO_PYTHON"
+                        | "NEMO_COHERE_DECODER_Q8"
+                        | "NEMO_VOCABULARY_PATH"
+                        | "NEMO_VOCABULARY_BIAS"
+                        | "NEMO_COHERE_HIDDEN_DRAFT_MS"
                 ),
                 "unexpected env var leaked: {k}"
             );

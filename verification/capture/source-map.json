@@ -27,12 +27,12 @@
   "crates/nemo-daemon/src/engine_worker.rs": {
     "symbols": "build_engine_command; build_engine_command_with_python; resolve_direct_python_exec",
     "mapping": "Launches nemo-engine fail-closed under /usr/bin/sandbox-exec -p ENGINE_LOCAL_ONLY_PROFILE. The isolated capture probe constructs a command sink without launching any process. The memory-pressure listener only unloads the idle engine and never starts one or opens a microphone.",
-    "sha256": "f5249888f6d17c51bfbb8fc0ca98b795940802add18536c1cb897d1a04e9ce13"
+    "sha256": "115ad1cac5bac1ff6a6806b4373584431bb9de8a8f5644eed9472a98b484df90"
   },
   "crates/nemo-daemon/src/transcribe.rs": {
     "symbols": "build_transcribe_command; transcribe_wavs",
     "mapping": "Launches CLI nemo-engine fail-closed under /usr/bin/sandbox-exec -p ENGINE_LOCAL_ONLY_PROFILE. Optional voice cleanup reads decoded WAV samples through cleaned_speech without opening a microphone.",
-    "sha256": "a25536d8d011c613f10b259cbd4b23fd7187366d3b78b909747d733d3b9f81b8"
+    "sha256": "7a0dbfefa89f3451309c30aa176c8bbbb836cde09b3b0552954de4c5dc60d265"
   },
   "crates/nemo-daemon/src/audio_devices.rs": {
     "symbols": "Inputs::current/cached_or_current/capture_device; CaptureDevice::builtin_input_only/current_input_format; DeviceChangeListener::register",

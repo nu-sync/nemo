@@ -10,7 +10,7 @@
     "mapping": "HelperReady, CancelPublishedResult, DropDownloadHelper, ReapDownloadHelper, ParentWatchdog, HelperKilled; fixed pipe has no audio parameter"
   },
   "crates/nemo-daemon/src/engine_worker.rs": {
-    "sha256": "f5249888f6d17c51bfbb8fc0ca98b795940802add18536c1cb897d1a04e9ce13",
+    "sha256": "115ad1cac5bac1ff6a6806b4373584431bb9de8a8f5644eed9472a98b484df90",
     "symbols": "EngineWorker::spawn/shutdown; build_engine_command; build_engine_command_with_python; resolve_direct_python_exec; spawn_engine",
     "mapping": "Infer, InferenceExits; one confined inference owner. The isolated capture probe constructs a command sink without launching any process. The macOS memory-pressure listener (engine_worker/memory_pressure.rs) is an in-process dispatch source that only unloads the same owner through the existing graceful unload and reap; it starts no process, opens no socket and reads no audio."
   },

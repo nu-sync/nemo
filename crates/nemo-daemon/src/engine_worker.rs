@@ -1052,6 +1052,9 @@ fn build_engine_env(
             ));
         }
     }
+    // The engine runs with a cleared environment: hand it the personal-vocabulary path
+    // (inside the data directory, never `$HOME`, when `NEMO_DATA_DIR` isolates a run).
+    env.extend(crate::paths::engine_vocabulary_env(&cfg.extra_env));
     for (k, v) in &cfg.extra_env {
         env.push((k.clone(), v.clone()));
     }
@@ -3240,7 +3243,14 @@ mod tests {
             assert!(
                 matches!(
                     k.as_str(),
-                    "PATH" | "HOME" | "UV_CACHE_DIR" | "NEMO_PYTHON" | "NEMO_COHERE_DECODER_Q8"
+                    "PATH"
+                        | "HOME"
+                        | "UV_CACHE_DIR"
+                        | "NEMO_PYTHON"
+                        | "NEMO_COHERE_DECODER_Q8"
+                        | "NEMO_VOCABULARY_PATH"
+                        | "NEMO_VOCABULARY_BIAS"
+                        | "NEMO_COHERE_HIDDEN_DRAFT_MS"
                 ),
                 "unexpected env key leaked into helper command: {k}"
             );
