@@ -114,6 +114,20 @@ def main():
     ap.add_argument("--socket", required=True)
     args = ap.parse_args()
 
+    fault = os.environ.get("MOCK_FINAL_FAULT")
+    if fault:
+        trace = os.path.join(args.model_dir, "attempts")
+        with open(trace, "a+") as log:
+            log.seek(0)
+            previous = log.readlines()
+            print(os.getpid(), file=log)
+        if len(previous) == 1:
+            if fault == "cancel_restart":
+                time.sleep(60)
+                return
+            if fault == "failed_restart":
+                sys.exit(1)
+
     if os.environ.get("MOCK_HANG_READY") == "1":
         # Stay blocked before READY so parent cancel must killpg + reap.
         time.sleep(60)
@@ -200,7 +214,24 @@ def main():
                                 sid,
                                 struct.pack("<I", rev) + draft.encode("utf-8"),
                             )
+                            if fault == "send_disconnect" and sid == 1:
+                                # Drop the connection partway through the oversized tail.
+                                # Reading the header prevents a race with draft polling.
+                                hdr = recv_exact(conn, HEADER.size)
+                                assert HEADER.unpack(hdr)[1] == OP_STOP_TAIL
+                                conn.close()
+                                time.sleep(60)
+                                return
                     elif op == OP_STOP_TAIL:
+                        if fault and sid == 1:
+                            if fault == "model_error":
+                                write_frame(conn, OP_ERROR, 0, sid, b"model rejected audio")
+                                continue
+                            # Drop only the connection. The worker must retire this still-live
+                            # process before sending the full recording to its replacement.
+                            conn.close()
+                            time.sleep(60)
+                            return
                         total, expected_crc = struct.unpack_from("<QI", payload, 0)
                         tail_bytes = payload[12:]
                         buf = sessions.get(sid, bytearray())
@@ -217,8 +248,10 @@ def main():
                             out = final_text
                             if os.environ.get("MOCK_ECHO_CLEAN") == "1":
                                 out = f"model={os.path.basename(args.model_dir)};audio={int(audio_clean)};stop={int(bool(flags & FLAG_CLEAN_MODE))}"
-                            write_frame(conn, OP_FINAL_TEXT, 0, sid, encode_final(out, total, streamed=1))
+                            write_frame(conn, OP_FINAL_TEXT, 0xF1, sid, encode_final(out, total, streamed=1))
                     elif op == OP_FULL_AUDIO:
+                        if fault == "disconnect_twice" and sid == 1:
+                            return
                         total, expected_crc = struct.unpack_from("<QI", payload, 0)
                         full_bytes = payload[12:]
                         actual_crc = zlib.crc32(full_bytes) & 0xFFFFFFFF
@@ -631,6 +664,10 @@ fn end_to_end_spsc_resample_uds_drafts_direct_worker_delivery_and_telemetry() {
         .find(|row: &serde_json::Value| row["event"] == "delivery")
         .unwrap();
     assert_eq!(delivery["draft_reuse"], "sound_after_draft");
+    assert_eq!(delivery["preview_trial"], "parallel_v1");
+    assert_eq!(delivery["preview_at_stop"], "preempt");
+    assert_eq!(delivery["verification_path"], "tree_alternative");
+    assert_eq!(delivery["rewound_tokens_band"], "16+");
     assert_eq!(delivery["sound_over_limit_db"], 6.5);
     for field in ["voice_dbfs", "room_dbfs", "quiet_before_stop_ms"] {
         assert!(delivery[field].is_i64(), "{field}: {}", delivery[field]);
@@ -1354,6 +1391,181 @@ fn cancel_during_cold_load_kills_and_reaps_child_immediately() {
     engine.shutdown();
 }
 
+fn test_launcher() -> EngineLauncher {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nemo-daemon"));
+    command
+        .args(["engine-launcher", "--parent-pid"])
+        .arg(std::process::id().to_string())
+        .env_clear();
+    EngineLauncher::start(&mut command).unwrap()
+}
+
+fn exercise_final_fault(fault: &str, through_launcher: bool) {
+    let (tmp, script, model_dir) = create_mock_fixture();
+    let log_path = tmp.path().join("daemon.log");
+    let telemetry = Telemetry::start(Some(&log_path), false, None).unwrap();
+    let attempts = model_dir.join("attempts");
+    let pids = || {
+        fs::read_to_string(&attempts)
+            .unwrap()
+            .lines()
+            .map(|pid| pid.parse::<u32>().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let cfg = base_cfg(
+        &script,
+        &model_dir,
+        false,
+        vec![
+            ("MOCK_FINAL_FAULT".into(), fault.into()),
+            ("MOCK_ECHO_CLEAN".into(), "1".into()),
+        ],
+        Duration::from_secs(60),
+    );
+    let sink = Arc::new(DryRunDeliverySink::new(true));
+    let (tx, events) = mpsc::channel();
+    let mut worker = EngineWorker::spawn_with_launcher(
+        cfg,
+        through_launcher.then(test_launcher),
+        sink.clone(),
+        LastDictation::default(),
+        telemetry.clone(),
+        Arc::new(move |event| {
+            let _ = tx.send(event);
+        }),
+    )
+    .unwrap();
+    let engine = worker.handle();
+    let next = || loop {
+        let event = events.recv_timeout(Duration::from_secs(5)).unwrap();
+        if !matches!(event, EngineEvent::Loaded { .. }) {
+            break event;
+        }
+    };
+    let mut expected = vec![];
+    for session_id in [1, 2] {
+        let canceled = Arc::new(AtomicBool::new(false));
+        // Wait for the draft so the prefix cannot be coalesced into the StopTail.
+        let samples = if fault == "send_disconnect" && session_id == 1 {
+            1_600_000
+        } else {
+            1600
+        };
+        let mut pcm = vec![0.25f32; samples];
+        pcm[800..].fill(-0.125);
+        engine.send(EngineCmd::AudioChunk {
+            session_id,
+            sample_offset: 0,
+            samples: pcm[..800].to_vec(),
+            want_draft: true,
+            canceled: canceled.clone(),
+        });
+        assert!(matches!(next(), EngineEvent::Draft { session_id: id, .. } if id == session_id));
+        let mut crc = nemo_protocol::Crc32::new();
+        crc.update_f32(&pcm);
+        engine.send(EngineCmd::StopTail {
+            session_id,
+            total_samples: pcm.len() as u64,
+            crc32: crc.finalize(),
+            tail: pcm[800..].to_vec(),
+            full_16k: pcm,
+            canceled: canceled.clone(),
+            stopped_at: Instant::now(),
+            audio_finalize_ms: 0.1,
+            audio_seconds: samples as f64 / 16_000.,
+            dropped_frames: 0,
+        });
+        if session_id == 1 && fault == "cancel_restart" {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while pids().len() < 2 {
+                assert!(Instant::now() < deadline, "replacement never started");
+                thread::sleep(Duration::from_millis(5));
+            }
+            canceled.store(true, Ordering::Release);
+            engine.wake_cancel();
+        }
+        let outcome = next();
+        match (session_id, fault, &outcome) {
+            (
+                1,
+                "disconnect" | "send_disconnect",
+                EngineEvent::Delivered {
+                    session_id: 1,
+                    metrics,
+                    ..
+                },
+            ) => {
+                assert_eq!(metrics.streamed, 0);
+                assert_eq!(metrics.total_samples_16k as usize, samples);
+                expected.push("model=model;full=1");
+            }
+            (1, "cancel_restart", EngineEvent::SessionCanceled { session_id: 1, .. }) => {}
+            (
+                1,
+                "model_error" | "failed_restart" | "disconnect_twice",
+                EngineEvent::SessionFailed {
+                    session_id: 1,
+                    delivery: false,
+                    ..
+                },
+            ) => {}
+            (2, _, EngineEvent::Delivered { session_id: 2, .. }) => {
+                expected.push("model=model;audio=1;stop=1")
+            }
+            _ => panic!("{fault}: unexpected outcome {outcome:?}"),
+        }
+        if session_id == 1 {
+            let attempts = pids();
+            assert_eq!(
+                attempts.len(),
+                if fault == "model_error" { 1 } else { 2 },
+                "{fault}"
+            );
+            assert!(wait_until_dead(attempts[0]));
+        }
+        assert_eq!(sink.pasted(), expected, "{fault}");
+        assert_eq!(sink.copied(), expected, "{fault}");
+    }
+    worker.shutdown();
+    assert_eq!(engine.active_helpers(), 0);
+    assert!(pids().into_iter().all(wait_until_dead));
+    telemetry.shutdown();
+    let log = fs::read_to_string(log_path).unwrap();
+    assert!(!log.contains("model=model") && !log.contains("model rejected audio"));
+    let failures: Vec<serde_json::Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|row: &serde_json::Value| row["event"] == "finalization_failure")
+        .collect();
+    assert_eq!(failures.len(), 1);
+    let failure = &failures[0];
+    assert_eq!(failure["retry_count"], u8::from(fault != "model_error"));
+    if fault == "disconnect" || fault == "send_disconnect" {
+        assert_eq!(failure["recovery_outcome"], "recovered");
+        assert_eq!(failure["initial_failure"], "disconnect");
+    }
+}
+
+#[test]
+fn final_disconnect_replays_full_audio_once_direct_and_through_launcher() {
+    for launcher in [false, true] {
+        exercise_final_fault("disconnect", launcher);
+    }
+    exercise_final_fault("send_disconnect", false);
+}
+
+#[test]
+fn final_disconnect_has_one_retry_and_model_errors_have_none() {
+    for fault in ["disconnect_twice", "failed_restart", "model_error"] {
+        exercise_final_fault(fault, false);
+    }
+}
+
+#[test]
+fn final_disconnect_cancel_during_restart_never_delivers() {
+    exercise_final_fault("cancel_restart", true);
+}
+
 fn assert_a_failed_start_is_explained(through_launcher: bool) {
     let (tmp, script, model_dir) = create_mock_fixture();
     // How a Python engine fails before it is ready.
@@ -1363,14 +1575,7 @@ fn assert_a_failed_start_is_explained(through_launcher: bool) {
     )
     .unwrap();
     // The app starts its engine through this helper, the command line without it.
-    let launcher = through_launcher.then(|| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_nemo-daemon"));
-        command
-            .args(["engine-launcher", "--parent-pid"])
-            .arg(std::process::id().to_string())
-            .env_clear();
-        EngineLauncher::start(&mut command).unwrap()
-    });
+    let launcher = through_launcher.then(test_launcher);
     let log_path = tmp.path().join("daemon.log");
     let telemetry = Telemetry::start(Some(&log_path), false, None).unwrap();
     let sink = Arc::new(DryRunDeliverySink::new(true));

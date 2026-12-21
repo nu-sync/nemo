@@ -130,14 +130,13 @@ and [recording panel behavior](live-preview.md).
 | Cold model, slow draft or failed preview | Keep captured speech available for finalization. Show progress while waiting and allow cancellation. A recording shorter than the first preview still works. |
 | Cancel during capture or finalization | Discard pending delivery, suppress retries and ignore late results. Preserve the previous clipboard if cancellation wins before copying. An already dispatched paste cannot be recalled. |
 | Silence or empty result | Return to ready without pasting, clearing the clipboard or presenting an older transcript as this result. |
-| Final inference fails | Bound the wait. Surface the failure and a recovery action. Never substitute an unchecked draft. |
+| Final inference fails | Retry one lost connection before delivery with the same audio in memory, only after confirmed engine exit and within the original 60-second finalization budget. Surface any remaining failure and a recovery action. Never substitute an unchecked draft. |
 | Paste fails or text does not appear | Distinguish known errors from dispatch. Even if the clipboard write fails, keep the latest ordinary result available through **Copy Last Dictation** until replaced or Nemo quits. Let me paste manually without risking an automatic duplicate. |
 
 After setup, dictation must work offline. Text dictation and cancellation write
 no recording file. Only the audio shortcut creates a [temporary attachment](local-only-audit.md#local-data).
 It leaves **Copy Last Dictation** unchanged.
-The daemon has no recording history. Use only explicitly selected private recordings for replay. The system clipboard can
-outlive Nemo. See [privacy](local-only-audit.md#local-data) and [recovery after Stop](../verification/reliability/README.md#recovery-after-stop).
+The daemon has no recording history. Use only explicitly selected private recordings for replay. Automatic text pastes ask clipboard managers to skip history. Explicit copies stay ordinary. The marker is advisory and the system clipboard can outlive Nemo. See [privacy](local-only-audit.md#local-data) and [recovery after Stop](../verification/reliability/README.md#recovery-after-stop).
 
 ## What counts as fast
 

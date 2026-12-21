@@ -18,6 +18,8 @@ Supports:
 
 from __future__ import annotations
 
+from .protocol import Verification
+
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, fields
 import hashlib
@@ -2116,6 +2118,8 @@ class CohereAsrV2Model(nn.Module):
         draft_token_ids: Sequence[int],
         *,
         max_tokens: int = 1024,
+        older: Sequence[Sequence[int]] = (),
+        verification: Verification | None = None,
         check: Callable[..., None] | None = None,
     ) -> list[int]:
         """1-pass parallel teacher-forced verification of `draft_token_ids` against `memory`.
@@ -2136,6 +2140,8 @@ class CohereAsrV2Model(nn.Module):
                 prompt_ids,
                 draft_token_ids,
                 max_tokens=max_tokens,
+                older=older,
+                verification=verification,
                 check=check,
             )
         if memory.shape[1] == 0:

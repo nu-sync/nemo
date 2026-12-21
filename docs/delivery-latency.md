@@ -9,10 +9,11 @@ map](performance-mapping.md) links each step to its implementation.
 | Event | Meaning |
 | --- | --- |
 | `dictation_requested` | Origin and session kind. Setup and dry-run sessions stay out of live aggregates. |
-| `capture_start` | Stream open duration and device discovery, configuration, build and play times when available. |
+| `capture_start` | Device discovery, configuration, build and play times. Configuration splits into `input_capability_ms` and `input_format_ms`. `input_fast_path` indicates the experimental built-in input check. |
 | `capture_first_input` | Audio worker first observed accepted input. This includes time to the drain tick. |
 | `capture_ready`, `ready_cue` | UI readiness, optional Start sound request and the worker call to the player. Neither a pixel presentation timestamp nor audible speaker onset is available. |
 | `stop_requested` | Original Stop clock and enqueue cost, including Stops while opening. |
+| `finalization_failure` | `initial_failure`, `retry_count`, `finalization_stage`, `recovery_outcome` and `finalization_elapsed_ms` cover the original request through recovery. A recovered result still needs a delivery event. |
 | `delivery` | Finalization, queue, IPC and engine, format, clipboard and dispatch. Check success, target and outcome. Also [why Stop was or was not instant](../.agents/skills/read-nemo-telemetry/references/events.md#why-a-stop-was-or-was-not-instant), and the voice level, room level and quiet time, which are measured after dispatch. |
 | `audio_clip` | Audio Stop through file creation, clipboard and paste dispatch. Recorded separately from text delivery. |
 | `stream_closed` | Controller received the close receipt for a finalized stream. This can follow dispatch. |
@@ -23,6 +24,10 @@ Text and audio paste require the original process to remain frontmost and no
 detected field or window change. An editor can hide field identity. Nemo checks
 the clipboard generation and cancellation immediately before posting ⌘V.
 macOS cannot make a focus check and subsequent event delivery atomic.
+Automatic text paste declares `org.nspasteboard.TransientType` with the text.
+Clipboard managers may ignore this request. A changed destination still leaves
+the text available for manual paste unless another writer replaced it.
+Clipboard-only mode and Copy Last Dictation write ordinary text.
 The receiving app controls attachment handling. Nemo never sends Return.
 
 ```sh
@@ -32,6 +37,15 @@ uv run --no-project scripts/telemetry-report.py --comparison --by build
 The automatic paste group is the field latency measure. The replay clock
 ends at formatted text. The test field gives separate evidence about insertion.
 Fallback to Copy Last Dictation is manual and never repeats a paste.
+
+### Experimental preview timing
+
+For builds with `preview_trial=parallel_v1`, use [the delivery fields](../.agents/skills/read-nemo-telemetry/references/events.md#experimental-preview-and-ending-verification)
+`preview_at_stop`, `verification_path` and `rewound_tokens_band` to separate
+preview interruptions, reuse and substantial corrections. Compare `pending_ms`,
+`score_ms` and `stop_to_dispatch_ms` within similar recording lengths. Work on
+an adopted preview can fall inside the wait. Always include deliveries without
+these fields in the overall timing and count failed attempts separately.
 
 ---
 

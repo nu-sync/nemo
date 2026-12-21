@@ -72,6 +72,7 @@ pub struct EngineLauncher {
     stdin: ChildStdin,
     stdout: ChildStdout,
     read_buf: Vec<u8>,
+    awaiting_reap: bool,
 }
 
 impl EngineLauncher {
@@ -108,6 +109,7 @@ impl EngineLauncher {
             stdin,
             stdout,
             read_buf: Vec::with_capacity(256),
+            awaiting_reap: false,
         };
         let deadline = Instant::now() + STARTUP_TIMEOUT;
         let greeting = launcher
@@ -164,6 +166,7 @@ impl EngineLauncher {
         shared_socket: Option<&Path>,
         env: &[(String, String)],
     ) -> Result<()> {
+        ensure!(!self.awaiting_reap, "previous engine exit is unconfirmed");
         self.send(&LauncherRequest::Spawn {
             engine_cmd: engine_cmd.to_string_lossy().into_owned(),
             args: args.to_vec(),
@@ -177,31 +180,44 @@ impl EngineLauncher {
     /// Ask the launcher to immediately `killpg(SIGKILL)` + `wait()` the active engine
     /// and wait for confirmed `"reaped"` acknowledgement (`Fast.tla`).
     pub fn reap_child_sync(&mut self) -> Result<()> {
-        self.send(&LauncherRequest::Reap)?;
-        let deadline = Instant::now() + CONTROL_TIMEOUT;
-        loop {
-            match self.read_event_until(deadline)? {
-                LauncherEvent::Reaped => return Ok(()),
-                LauncherEvent::Ready
-                | LauncherEvent::Failed { .. }
-                | LauncherEvent::Spawned { .. } => {
-                    // Drain any in-flight startup event before the `Reaped` reply.
-                    continue;
-                }
-            }
-        }
+        self.reap_child_until(Instant::now() + CONTROL_TIMEOUT)
+    }
+
+    pub fn reap_child_until(&mut self, deadline: Instant) -> Result<()> {
+        self.retire(
+            &LauncherRequest::Reap,
+            deadline.min(Instant::now() + CONTROL_TIMEOUT),
+        )
     }
 
     /// Ask the launcher to wait up to `grace` for graceful exit (after `Op::Unload`),
     /// then `killpg(SIGKILL)` + `wait()` and confirm `"reaped"`.
     pub fn wait_graceful_sync(&mut self, grace: Duration) -> Result<()> {
-        self.send(&LauncherRequest::WaitGraceful {
-            grace_ms: grace.as_millis().clamp(1, u64::MAX as u128) as u64,
-        })?;
-        let deadline = Instant::now() + grace + CONTROL_TIMEOUT;
+        self.retire(
+            &LauncherRequest::WaitGraceful {
+                grace_ms: grace.as_millis().clamp(1, u64::MAX as u128) as u64,
+            },
+            Instant::now() + grace + CONTROL_TIMEOUT,
+        )
+    }
+
+    fn retire(&mut self, request: &LauncherRequest, deadline: Instant) -> Result<()> {
+        // Never queue two retirements. A late acknowledgement must not be mistaken
+        // for proof that a subsequent engine has exited.
+        if !self.awaiting_reap {
+            self.awaiting_reap = true;
+            self.send(request)?;
+        }
         loop {
+            ensure!(
+                Instant::now() < deadline,
+                "timed out waiting for engine exit"
+            );
             match self.read_event_until(deadline)? {
-                LauncherEvent::Reaped => return Ok(()),
+                LauncherEvent::Reaped => {
+                    self.awaiting_reap = false;
+                    return Ok(());
+                }
                 LauncherEvent::Ready
                 | LauncherEvent::Failed { .. }
                 | LauncherEvent::Spawned { .. } => {
@@ -342,6 +358,33 @@ fn kill_and_wait(child: &mut Child) -> Option<std::process::ExitStatus> {
         }
     }
     child.wait().ok()
+}
+
+/// An error terminates the launcher without sending Reaped. Only an observed
+/// exit (or a slot that was already empty) permits another Spawn.
+fn retire_active(
+    active: &Mutex<Option<Child>>,
+    grace: Option<Instant>,
+) -> Result<Option<std::process::ExitStatus>> {
+    let mut slot = active.lock().ok().context("launcher child lock poisoned")?;
+    let Some(child) = slot.as_mut() else {
+        return Ok(None);
+    };
+    let status = loop {
+        if grace.is_some_and(|until| Instant::now() < until) {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(_) => {}
+            }
+        }
+        break kill_and_wait(child).context("cannot confirm engine exit")?;
+    };
+    *slot = None;
+    Ok(Some(status))
 }
 
 fn emit_event(out: &mut impl Write, ev: &LauncherEvent) -> Result<()> {
@@ -592,11 +635,7 @@ pub fn run_worker(parent_pid: u32) -> Result<()> {
                 env,
             } => {
                 // Enforce `Fast.tla` `helpers <= 1` defensively before spawning.
-                if let Ok(mut guard) = active_child.lock()
-                    && let Some(mut prev) = guard.take()
-                {
-                    let _ = kill_and_wait(&mut prev);
-                }
+                retire_active(&active_child, None)?;
 
                 let mut cmd = Command::new(&engine_cmd);
                 cmd.args(&args)
@@ -632,7 +671,7 @@ pub fn run_worker(parent_pid: u32) -> Result<()> {
                 let mut child_stdout = match child.stdout.take() {
                     Some(s) => s,
                     None => {
-                        let _ = kill_and_wait(&mut child);
+                        kill_and_wait(&mut child).context("cannot confirm engine exit")?;
                         emit_event(
                             &mut out,
                             &LauncherEvent::Failed {
@@ -642,9 +681,7 @@ pub fn run_worker(parent_pid: u32) -> Result<()> {
                         continue;
                     }
                 };
-                if let Ok(mut guard) = active_child.lock() {
-                    *guard = Some(child);
-                }
+                *active_child.lock().expect("launcher child lock poisoned") = Some(child);
                 emit_event(&mut out, &LauncherEvent::Spawned { pid })?;
 
                 // Poll child stdout AND parent stdin concurrently so a `Reap` cancel
@@ -724,11 +761,7 @@ pub fn run_worker(parent_pid: u32) -> Result<()> {
                         // immediately read and handle `Reap`/`Shutdown`.
                     }
                     Err(err) => {
-                        let status = active_child
-                            .lock()
-                            .ok()
-                            .and_then(|mut g| g.take())
-                            .and_then(|mut c| kill_and_wait(&mut c));
+                        let status = retire_active(&active_child, None)?;
                         let mut error = format!("{err} (exit={status:?})");
                         if let Some(reason) = errors.and_then(|errors| errors.last_line()) {
                             error = format!("{reason}: {error}");
@@ -738,31 +771,14 @@ pub fn run_worker(parent_pid: u32) -> Result<()> {
                 }
             }
             LauncherRequest::Reap => {
-                if let Ok(mut guard) = active_child.lock()
-                    && let Some(mut child) = guard.take()
-                {
-                    let _ = kill_and_wait(&mut child);
-                }
+                retire_active(&active_child, None)?;
                 emit_event(&mut out, &LauncherEvent::Reaped)?;
             }
             LauncherRequest::WaitGraceful { grace_ms } => {
-                if let Ok(mut guard) = active_child.lock()
-                    && let Some(mut child) = guard.take()
-                {
-                    let deadline = Instant::now() + Duration::from_millis(grace_ms);
-                    loop {
-                        match child.try_wait() {
-                            Ok(Some(_)) => break,
-                            Ok(None) if Instant::now() < deadline => {
-                                thread::sleep(Duration::from_millis(10));
-                            }
-                            _ => {
-                                let _ = kill_and_wait(&mut child);
-                                break;
-                            }
-                        }
-                    }
-                }
+                retire_active(
+                    &active_child,
+                    Some(Instant::now() + Duration::from_millis(grace_ms)),
+                )?;
                 emit_event(&mut out, &LauncherEvent::Reaped)?;
             }
             LauncherRequest::Shutdown => {
@@ -789,6 +805,52 @@ pub fn run_worker(parent_pid: u32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retirement_waits_for_exit_before_clearing_slot() {
+        let child = Command::new("/bin/sleep")
+            .arg("10")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let active = Mutex::new(Some(child));
+        let status = retire_active(&active, None).unwrap().unwrap();
+        assert!(!status.success());
+        assert!(active.lock().unwrap().is_none());
+        assert!(retire_active(&active, None).unwrap().is_none());
+    }
+
+    #[test]
+    fn reap_obeys_deadline_and_blocks_spawn_until_late_ack() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            r#"echo ready
+            read -r request
+            echo '{"event":"ready"}'
+            sleep 0.1
+            echo '{"event":"reaped"}'
+            read -r request"#,
+        ]);
+        let mut launcher = EngineLauncher::start(&mut cmd).unwrap();
+        assert!(
+            launcher
+                .reap_child_until(Instant::now() + Duration::from_millis(10))
+                .is_err()
+        );
+        let path = Path::new("/unused");
+        assert!(launcher.send_spawn(path, path, path, &[]).is_err());
+        launcher.reap_child_sync().unwrap();
+        assert!(!launcher.awaiting_reap);
+    }
+
+    #[test]
+    fn launcher_exit_without_reaped_is_not_success() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "echo ready; read -r request; exit 1"]);
+        let mut launcher = EngineLauncher::start(&mut cmd).unwrap();
+        assert!(launcher.reap_child_sync().is_err());
+    }
 
     #[test]
     fn launcher_rejects_invalid_greeting_and_reaps_child() {

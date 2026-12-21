@@ -25,9 +25,9 @@
     "sha256": "56d5bfb99e9c9246d3ea7a4e6c13dca8ec07c8b18b41ca002d7e3af12c26602e"
   },
   "crates/nemo-daemon/src/engine_worker.rs": {
-    "symbols": "build_engine_command; build_engine_command_with_python; resolve_direct_python_exec",
-    "mapping": "Launches nemo-engine fail-closed under /usr/bin/sandbox-exec -p ENGINE_LOCAL_ONLY_PROFILE. The isolated capture probe constructs a command sink without launching any process. The memory-pressure listener only unloads the idle engine and never starts one or opens a microphone.",
-    "sha256": "115ad1cac5bac1ff6a6806b4373584431bb9de8a8f5644eed9472a98b484df90"
+    "symbols": "EngineWorker::spawn/shutdown; build_engine_command; build_engine_command_with_python; resolve_direct_python_exec; spawn_engine; spawn_engine_attempt; reap_until; handle_stop_tail; EngineWorkerHandle::probe_sink",
+    "mapping": "NonCaptureProcessesHaveNoMic. Both initial and replacement engines run with ENGINE_LOCAL_ONLY_PROFILE. FullAudio uses existing samples without another microphone permit. The memory-pressure listener only unloads the idle engine and never starts one or opens a microphone. The optional diagnostic uses an in-process receiver without spawning an engine.",
+    "sha256": "871177e9cf11e0ce6d8c448a7e1e7dfb5f2fea5682eff65a8b3eebf160997350"
   },
   "crates/nemo-daemon/src/transcribe.rs": {
     "symbols": "build_transcribe_command; transcribe_wavs",
@@ -40,9 +40,9 @@
     "sha256": "2f72c4529aff55b178b013396253d586f89a13f569e919b167ef86e282937ca8"
   },
   "crates/nemo-daemon/src/engine_launcher.rs": {
-    "symbols": "EngineLauncher::spawn/start/send_spawn/send_spawn_with_args/send_spawn_with_shared_socket/reap_child_sync/wait_graceful_sync; wait_for_parent_exit_kqueue; run_worker",
-    "mapping": "Pre-confined (deny network*)(deny device-microphone) launcher for live-daemon nemo-engine subprocesses; zero-wakeup kqueue parent watchdog + confirmed killpg/wait reaping",
-    "sha256": "de1ea95f570944b6752a5f0f9b37ff2e4938cff227878db2c6ce834d156dd0f7"
+    "symbols": "EngineLauncher::spawn/start/send_spawn/send_spawn_with_args/send_spawn_with_shared_socket/reap_child_sync/reap_child_until/retire/wait_graceful_sync; retire_active; wait_for_parent_exit_kqueue; run_worker",
+    "mapping": "Pre-confined launcher denies network and microphone access. Parent watchdog and confirmed child exit before Reaped. Pending retirement blocks new spawns.",
+    "sha256": "015d8146e75b160dce86a69096dc11cad95f8ae6668176a0be218dc3df6c8217"
   },
   "crates/nemo-daemon/src/coordinator.rs": {
     "symbols": "Coordinator::start/prewarm/opened/ready/stop/send_stop/limit/cancel/finish_if_idle",
@@ -53,6 +53,11 @@
     "symbols": "Session::new/stop; Stop; Output",
     "mapping": "Shared metadata holds the cancellation flag and a single Stop intent. No permit or stream can be reconstructed from this metadata. The first Stop fixes the destination and text or audio output. Setup always selects text.",
     "sha256": "1fbaf8e2383030ea2d7d2c77460ad970b63d9e0693c38497354ec20c6f05c57f"
+  },
+  "crates/nemo-daemon/src/engine_worker/final_io.rs": {
+    "symbols": "FinalIo::transfer/read/write/write_vectored",
+    "mapping": "Finalization uses the existing confined engine socket and cancellation pipe. A shared deadline bounds partial transfers. No new process or input device.",
+    "sha256": "f8dc01942f248e9f7935d4b629b02ec22525e28eaaf708a9df318a2213993d67"
   },
   "crates/nemo-daemon/src/capture/prepared.rs": {
     "symbols": "Native::prepare_idle/open; Pending::new; Target::allowed/push",

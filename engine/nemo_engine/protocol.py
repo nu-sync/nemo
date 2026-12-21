@@ -36,6 +36,12 @@ class Decision(IntEnum):
     SCORE = 3
 
 
+# FINAL_TEXT response flags, independent of the request flags. Preserve the
+# existing 48-byte metrics payload. A zero flag from older engines is unknown.
+STOP_PROFILE = 0x80
+PREVIEW_STATE = {"none": 0, "preempt": 1, "adopt": 2, "bypass": 3}
+
+
 class Reuse(IntEnum):
     """Why the last draft was or was not the final text. Older engines send 0."""
 
@@ -58,6 +64,31 @@ class Reuse(IntEnum):
 
 
 @dataclass
+class Verification:
+    expanded: bool = False
+    alternative: bool = False
+    completed: bool = False
+
+    def flags(self, draft, result) -> int:
+        """Bits 2–4 describe verification, 5–6 bucket the original draft rewind."""
+        common = 0
+        for a, b in zip(draft, result):
+            if a != b:
+                break
+            common += 1
+        rewound = len(draft) - common
+        bucket = 0 if not rewound else 1 if rewound <= 3 else 2 if rewound <= 15 else 3
+        exact = common == len(draft) == len(result)
+        if not self.expanded:
+            outcome = 1 if exact else 2
+        elif self.alternative:
+            outcome = 4 if self.completed else 5
+        else:
+            outcome = 3 if exact else 6
+        return (outcome << 2) | (bucket << 5)
+
+
+@dataclass
 class FinalMetrics:
     encode_ms: float = 0.0
     ctc_ms: float = 0.0
@@ -74,6 +105,7 @@ class FinalMetrics:
     total_samples_16k: int = 0
     reuse_code: int = 0
     over_limit_db: float = 0.0
+    response_flags: int = 0  # Header only, never part of encode().
 
     def encode(self) -> bytes:
         return METRICS.pack(
