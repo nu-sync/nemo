@@ -274,7 +274,8 @@ class RoomTests(unittest.TestCase):
                 audio = over(background, voice(2, -20), silence(60), voice(1, -20))
                 for start in range(0, len(audio), 800):
                     block = memoryview(audio[start : start + 800].tobytes())
-                    rt.push_audio(1, start, block, False, None)
+                    # Shown drafts keep the regular 200 ms rhythm this test counts.
+                    rt.push_audio(1, start, block, True, lambda *_: None)
                     rt.executor.submit(lambda: None).result()
                     runs.append(len(model.encode_calls))
                 self.assertLessEqual(runs[62 * 20 - 1] - runs[13 * 20], 49 / 1.5 + 2)

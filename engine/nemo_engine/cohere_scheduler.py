@@ -7,7 +7,9 @@ Provides the UDS runtime interface (`warm`, `push_audio`,
 - Zero-copy growable audio backing store and incremental 20 ms frame RMS tracking
 - Bounded Apple Silicon wired memory residency (`mx.set_wired_limit`) and warm-cache retention
 - DVFS-aware rolling background drafts (`200 ms` active cadence, `350 ms` first draft) that stay
-  inside Apple Silicon CLPC's peak-clock window during speech while using zero idle power
+  inside Apple Silicon CLPC's peak-clock window during speech while using zero idle power.
+  Meter-only sessions (`want_draft=False`, the text is hidden) space mid-speech drafts `600 ms`
+  apart (`NEMO_COHERE_HIDDEN_DRAFT_MS`) and keep the `150 ms` pause spacing
 - Immediate pause settling (`180 ms` silence), bounded pause-coalescing deferral (`120..179 ms`,
   <=60 ms) to prevent late-pause preemption stalls, quiet-resumption waking, and stationary room
   noise-floor adaptation for real MacBook microphones
@@ -90,6 +92,12 @@ def _env_float(
 FIRST_DRAFT_MS = _env_int("NEMO_COHERE_FIRST_DRAFT_MS", 350, minimum=200)
 DRAFT_STEP_MS = _env_int("NEMO_COHERE_DRAFT_STEP_MS", 200, minimum=100)
 PAUSE_DRAFT_STEP_MS = _env_int("NEMO_COHERE_PAUSE_DRAFT_STEP_MS", 150, minimum=100)
+# Meter-only sessions (`want_draft=False`) never show a draft, and nearly every Stop re-encodes
+# anyway, so mid-speech previews can be sparser. A pause still settles at `PAUSE_DRAFT_STEP_MS`,
+# which keeps `Decision.SPEAKER` reuse and the seed tokens for `verify_and_continue` fresh.
+HIDDEN_DRAFT_STEP_MS = max(
+    DRAFT_STEP_MS, _env_int("NEMO_COHERE_HIDDEN_DRAFT_MS", 600, minimum=100)
+)
 PREVIEW_SYNC_STRIDE = _env_int("NEMO_COHERE_PREVIEW_SYNC_STRIDE", 8, minimum=1)
 
 # Pause-coalescing: when a due preview falls close to settling (120..179 ms silent), defer up to
@@ -1113,6 +1121,14 @@ class CohereRuntime:
         active_samples = sess.sample_count - active_start
         active_elapsed_ms = (active_samples * 1000) // SAMPLE_RATE
         gap_ms = elapsed_ms - sess.last_draft_sched_ms
+        # Spacing between mid-speech drafts: 200 ms when the text is shown, sparser when hidden.
+        # A finished sentence waiting for the next draft to prove that speech went on is part of
+        # pause handling, so it keeps the regular spacing and freezes as early as before.
+        step_ms = (
+            DRAFT_STEP_MS
+            if sess.want_draft or sess.sentence is not None
+            else HIDDEN_DRAFT_STEP_MS
+        )
         if sess.draft is not None and sess.draft.settled and gap_ms < PAUSE_DRAFT_STEP_MS:
             return False, active_start, 0
 
@@ -1123,7 +1139,7 @@ class CohereRuntime:
         # trigger an unsettled draft. A loud last complete frame rules that
         # out even with the maximum noise floor and up to 319 quiet samples.
         if (
-            gap_ms < DRAFT_STEP_MS
+            gap_ms < step_ms
             and sess.draft is not None
             and not sess.draft.settled
             and active_start % FRAME_SAMPLES == 0
@@ -1140,9 +1156,9 @@ class CohereRuntime:
             if active_rms.peak < WHOLE_SILENCE_RMS:
                 return False, active_start, 0
             if sess.frozen_chunks:
-                due = active_elapsed_ms >= DRAFT_STEP_MS
+                due = active_elapsed_ms >= step_ms
             else:
-                due = gap_ms >= DRAFT_STEP_MS or sess.last_draft_sched_ms == 0
+                due = gap_ms >= step_ms or sess.last_draft_sched_ms == 0
             if not due:
                 return False, active_start, 0
             threshold = adaptive_silence_threshold(active_rms.peak, active_rms.complete)
@@ -1188,13 +1204,13 @@ class CohereRuntime:
                 return True, active_start, snap_tsil
             return False, active_start, 0
 
-        if gap_ms >= DRAFT_STEP_MS:
+        if gap_ms >= step_ms:
             # Pause coalescing: if speaker is close to settling (120..179 ms), defer up to 60 ms
             # so we settle in one shot at SETTLE_SILENCE_MS without stalling short inter-word gaps.
             if (
                 PAUSE_COALESCE_MAX_DEFER_MS > 0
                 and PAUSE_COALESCE_MIN_SILENCE_MS <= tsil_now < SETTLE_SILENCE_MS
-                and gap_ms < DRAFT_STEP_MS + PAUSE_COALESCE_MAX_DEFER_MS
+                and gap_ms < step_ms + PAUSE_COALESCE_MAX_DEFER_MS
             ):
                 return False, active_start, 0
             return True, active_start, snap_tsil
