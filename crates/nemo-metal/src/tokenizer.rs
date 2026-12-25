@@ -58,6 +58,7 @@ pub struct TokenizerEditTables {
     pub sent_end_ids: HashSet<u32>,
     pub punct_ids: HashSet<u32>,
     pub word_start_ids: HashSet<u32>,
+    pub nontrivial_ids: HashSet<u32>,
     pub lower_to_cap: HashMap<u32, u32>,
     pub cap_to_lower: HashMap<u32, u32>,
 }
@@ -67,11 +68,14 @@ impl TokenizerEditTables {
         let mut sent_end_ids = HashSet::new();
         let mut punct_ids = HashSet::new();
         let mut word_start_ids = HashSet::new();
+        let mut nontrivial_ids = HashSet::new();
         let mut lower_to_cap = HashMap::new();
         let mut cap_to_lower = HashMap::new();
 
         for (piece, &tid) in piece_to_id {
-            if piece.starts_with("<|") && piece.ends_with("|>") {
+            if (piece.starts_with("<|") && piece.ends_with("|>"))
+                || (piece.len() == 6 && piece.starts_with("<0x") && piece.ends_with('>'))
+            {
                 continue;
             }
             let clean = piece.replace('\u{2581}', "");
@@ -85,6 +89,9 @@ impl TokenizerEditTables {
                     sent_end_ids.insert(tid);
                 }
                 continue;
+            }
+            if clean.chars().count() >= 3 {
+                nontrivial_ids.insert(tid);
             }
             let has_prefix = piece.starts_with('\u{2581}');
             if has_prefix {
@@ -122,6 +129,7 @@ impl TokenizerEditTables {
             sent_end_ids,
             punct_ids,
             word_start_ids,
+            nontrivial_ids,
             lower_to_cap,
             cap_to_lower,
         }
@@ -236,6 +244,70 @@ impl TokenizerEditTables {
             let anchor_hi = n.min(cursor + 1 + ANCHOR_WINDOW);
             if aligned && !draft[cursor + 1..anchor_hi].contains(&next_tok_id) {
                 return Some((draft[cursor + 1..].to_vec(), cursor + 1));
+            }
+        }
+
+        None
+    }
+
+    /// Propose a speculative suffix by anchoring `next_tok_id` (or the 2-token bigram
+    /// `[prev_tok_id, next_tok_id]`) inside `draft[cursor..]`.
+    ///
+    /// - When `allow_at_cursor` is `false` (immediate mismatch where `next_tok_id != draft[cursor]`),
+    ///   searches `draft[cursor + 1 .. min(draft.len(), cursor + 16)]`.
+    /// - When `allow_at_cursor` is `true` (inside the M=1 loop after emitting divergent tokens),
+    ///   searches `draft[cursor .. min(draft.len(), cursor + 20)]`, preferring a 2-token bigram
+    ///   match over a single non-trivial token match.
+    ///
+    /// Only triggers when at least 3 draft tokens remain after the matched anchor.
+    pub fn propose_anchor_suffix(
+        &self,
+        prev_tok_id: Option<u32>,
+        next_tok_id: u32,
+        draft: &[u32],
+        cursor: usize,
+        allow_at_cursor: bool,
+    ) -> Option<(Vec<u32>, usize)> {
+        const MIN_ANCHOR_SUFFIX: usize = 3;
+        const MISMATCH_ANCHOR_WINDOW: usize = 16;
+        const M1_ANCHOR_WINDOW: usize = 20;
+
+        let n = draft.len();
+        if cursor >= n {
+            return None;
+        }
+        let start = if allow_at_cursor { cursor } else { cursor + 1 };
+        let window = if allow_at_cursor {
+            M1_ANCHOR_WINDOW
+        } else {
+            MISMATCH_ANCHOR_WINDOW
+        };
+        let hi = n.min(cursor + window);
+        if start >= hi {
+            return None;
+        }
+
+        // Priority 1: 2-token bigram [prev_tok, next_tok] (works even for punctuation/short words)
+        if let Some(prev) = prev_tok_id {
+            for anchor in start.max(1)..hi {
+                if draft[anchor - 1] == prev && draft[anchor] == next_tok_id {
+                    let base = anchor + 1;
+                    if n - base >= MIN_ANCHOR_SUFFIX {
+                        return Some((draft[base..].to_vec(), base));
+                    }
+                }
+            }
+        }
+
+        // Priority 2: single non-trivial token match
+        if self.nontrivial_ids.contains(&next_tok_id) {
+            for (anchor, &tok) in draft.iter().enumerate().take(hi).skip(start) {
+                if tok == next_tok_id {
+                    let base = anchor + 1;
+                    if n - base >= MIN_ANCHOR_SUFFIX {
+                        return Some((draft[base..].to_vec(), base));
+                    }
+                }
             }
         }
 
@@ -556,5 +628,436 @@ mod tests {
             assert!(!ids.is_empty(), "empty encoding for {sample}");
             assert_eq!(tok.decode(&ids), sample, "roundtrip mismatch for {sample}");
         }
+    }
+
+    /// Deterministic simulator of `engine.rs`'s speculative verify + anchor resync + M=1 loop.
+    /// Returns `(emitted_tokens, verify_passes, m1_steps)` and asserts monotonic `cursor`
+    /// and bounded verify passes on every step.
+    fn simulate_speculative_decode(
+        tables: &TokenizerEditTables,
+        draft: &[u32],
+        target: &[u32],
+    ) -> (Vec<u32>, usize, usize) {
+        const MAX_VERIFY_PASSES: usize = 6;
+
+        let oracle_next = |pos: usize| -> u32 { target.get(pos).copied().unwrap_or(EOS_TOKEN_ID) };
+
+        let mut tokens: Vec<u32> = Vec::new();
+        let mut next_tok = oracle_next(0);
+        let mut matched = 0usize;
+        while matched < draft.len() && next_tok != EOS_TOKEN_ID {
+            if next_tok == draft[matched] {
+                tokens.push(next_tok);
+                matched += 1;
+                next_tok = oracle_next(tokens.len());
+            } else {
+                break;
+            }
+        }
+
+        let mut cursor = matched;
+        let mut aligned = true;
+        let mut verify_passes = 0usize;
+        let mut m1_steps = 0usize;
+        let max_gen = target.len() + 16;
+
+        while next_tok != EOS_TOKEN_ID && tokens.len() < max_gen {
+            if verify_passes < MAX_VERIFY_PASSES && cursor < draft.len() {
+                let proposal = if aligned {
+                    tables
+                        .propose_suffix(next_tok, draft, cursor, true)
+                        .or_else(|| {
+                            tables.propose_anchor_suffix(
+                                tokens.last().copied(),
+                                next_tok,
+                                draft,
+                                cursor,
+                                false,
+                            )
+                        })
+                } else {
+                    tables.propose_anchor_suffix(
+                        tokens.last().copied(),
+                        next_tok,
+                        draft,
+                        cursor,
+                        true,
+                    )
+                };
+
+                if let Some((suffix, base_cursor)) = proposal {
+                    let take = suffix.len().min(max_gen.saturating_sub(tokens.len() + 1));
+                    if take > 0 {
+                        let mut spec = Vec::with_capacity(1 + take);
+                        spec.push(next_tok);
+                        spec.extend_from_slice(&suffix[..take]);
+                        verify_passes += 1;
+
+                        // Oracle teacher-forced verify of `spec`
+                        tokens.push(next_tok);
+                        next_tok = oracle_next(tokens.len());
+                        let mut k = 1usize;
+                        while k < spec.len() && next_tok != EOS_TOKEN_ID && tokens.len() < max_gen {
+                            if next_tok == spec[k] {
+                                tokens.push(next_tok);
+                                next_tok = oracle_next(tokens.len());
+                                k += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if k > 1 {
+                            let new_cursor = base_cursor + (k - 1);
+                            assert!(
+                                new_cursor > cursor,
+                                "cursor must advance strictly on accepted suffix: {cursor} -> {new_cursor}"
+                            );
+                            cursor = new_cursor;
+                            aligned = true;
+                        } else {
+                            aligned = false;
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            // M=1 step
+            tokens.push(next_tok);
+            next_tok = oracle_next(tokens.len());
+            m1_steps += 1;
+            aligned = false;
+        }
+
+        assert!(verify_passes <= MAX_VERIFY_PASSES);
+        (tokens, verify_passes, m1_steps)
+    }
+
+    fn build_anchor_test_tables() -> (TokenizerEditTables, HashMap<&'static str, u32>) {
+        let words: &[(&str, u32)] = &[
+            ("\u{2581}we", 10),
+            ("\u{2581}went", 11),
+            ("\u{2581}to", 12),
+            ("\u{2581}the", 13),
+            ("\u{2581}quick", 14),
+            ("\u{2581}brown", 15),
+            ("\u{2581}fox", 16),
+            ("\u{2581}jumps", 17),
+            ("\u{2581}over", 18),
+            ("\u{2581}lazy", 19),
+            ("\u{2581}dog", 20),
+            ("\u{2581}today", 21),
+            ("\u{2581}and", 22),
+            ("\u{2581}tomorrow", 23),
+            ("\u{2581}morning", 24),
+            ("\u{2581}before", 25),
+            ("\u{2581}lunch", 26),
+            ("\u{2581}after", 27),
+            ("\u{2581}work", 28),
+            ("\u{2581}home", 29),
+            // Substituted / inserted words
+            ("\u{2581}kit", 30),
+            ("ten", 31),
+            ("\u{2581}fast", 32),
+            ("\u{2581}silver", 33),
+            ("\u{2581}wolf", 34),
+            ("\u{2581}really", 35),
+            ("\u{2581}honestly", 36),
+            ("\u{2581}truly", 37),
+            ("\u{2581}actually", 38),
+            ("\u{2581}very", 39),
+            ("\u{2581}small", 40),
+            ("\u{2581}blue", 41),
+            ("\u{2581}truck", 42),
+            ("\u{2581}a", 43),
+            (",", 44),
+            (".", 45),
+            ("\u{2581}that", 46),
+            ("\u{2581}That", 47),
+            ("\u{2581}never", 48),
+            ("\u{2581}ever", 49),
+            ("\u{2581}stop", 50),
+        ];
+        let mut piece_to_id = HashMap::new();
+        let mut by_name = HashMap::new();
+        for &(p, id) in words {
+            piece_to_id.insert(p.to_owned(), id);
+            by_name.insert(p, id);
+        }
+        (TokenizerEditTables::build(&piece_to_id), by_name)
+    }
+
+    #[test]
+    fn anchor_resync_recovers_substitutions_1_2_and_3_words() {
+        let (tables, w) = build_anchor_test_tables();
+        let ids = |names: &[&str]| -> Vec<u32> { names.iter().map(|n| w[n]).collect() };
+
+        let draft = ids(&[
+            "\u{2581}we",
+            "\u{2581}went",
+            "\u{2581}to",
+            "\u{2581}the",
+            "\u{2581}quick",
+            "\u{2581}brown",
+            "\u{2581}fox",
+            "\u{2581}jumps",
+            "\u{2581}over",
+            "\u{2581}the",
+            "\u{2581}lazy",
+            "\u{2581}dog",
+            "\u{2581}today",
+            "\u{2581}and",
+            "\u{2581}tomorrow",
+            "\u{2581}morning",
+        ]);
+
+        // 1-word substitution (multi-token replacement: "▁fox" -> "▁kit" "ten")
+        let sub1 = ids(&[
+            "\u{2581}we",
+            "\u{2581}went",
+            "\u{2581}to",
+            "\u{2581}the",
+            "\u{2581}quick",
+            "\u{2581}brown",
+            "\u{2581}kit",
+            "ten",
+            "\u{2581}jumps",
+            "\u{2581}over",
+            "\u{2581}the",
+            "\u{2581}lazy",
+            "\u{2581}dog",
+            "\u{2581}today",
+            "\u{2581}and",
+            "\u{2581}tomorrow",
+            "\u{2581}morning",
+        ]);
+        let (out1, passes1, m1_1) = simulate_speculative_decode(&tables, &draft, &sub1);
+        assert_eq!(out1, sub1);
+        assert!(passes1 <= 2, "expected <=2 verify passes, got {passes1}");
+        assert!(m1_1 <= 1, "expected <=1 M=1 step, got {m1_1}");
+
+        // 2-word substitution: "▁quick ▁brown" -> "▁fast ▁silver"
+        let sub2 = ids(&[
+            "\u{2581}we",
+            "\u{2581}went",
+            "\u{2581}to",
+            "\u{2581}the",
+            "\u{2581}fast",
+            "\u{2581}silver",
+            "\u{2581}fox",
+            "\u{2581}jumps",
+            "\u{2581}over",
+            "\u{2581}the",
+            "\u{2581}lazy",
+            "\u{2581}dog",
+            "\u{2581}today",
+            "\u{2581}and",
+            "\u{2581}tomorrow",
+            "\u{2581}morning",
+        ]);
+        let (out2, passes2, m1_2) = simulate_speculative_decode(&tables, &draft, &sub2);
+        assert_eq!(out2, sub2);
+        assert!(passes2 <= 2, "expected <=2 verify passes, got {passes2}");
+        assert!(m1_2 <= 1, "expected <=1 M=1 step, got {m1_2}");
+
+        // 3-word substitution: "▁quick ▁brown ▁fox" -> "▁small ▁blue ▁truck"
+        let sub3 = ids(&[
+            "\u{2581}we",
+            "\u{2581}went",
+            "\u{2581}to",
+            "\u{2581}the",
+            "\u{2581}small",
+            "\u{2581}blue",
+            "\u{2581}truck",
+            "\u{2581}jumps",
+            "\u{2581}over",
+            "\u{2581}the",
+            "\u{2581}lazy",
+            "\u{2581}dog",
+            "\u{2581}today",
+            "\u{2581}and",
+            "\u{2581}tomorrow",
+            "\u{2581}morning",
+        ]);
+        let (out3, passes3, m1_3) = simulate_speculative_decode(&tables, &draft, &sub3);
+        assert_eq!(out3, sub3);
+        assert!(passes3 <= 2, "expected <=2 verify passes, got {passes3}");
+        assert!(m1_3 <= 2, "expected <=2 M=1 steps, got {m1_3}");
+    }
+
+    #[test]
+    fn anchor_resync_recovers_insertions_and_deletions_1_2_and_3_words() {
+        let (tables, w) = build_anchor_test_tables();
+        let ids = |names: &[&str]| -> Vec<u32> { names.iter().map(|n| w[n]).collect() };
+
+        let draft = ids(&[
+            "\u{2581}we",
+            "\u{2581}went",
+            "\u{2581}to",
+            "\u{2581}the",
+            "\u{2581}quick",
+            "\u{2581}brown",
+            "\u{2581}fox",
+            "\u{2581}jumps",
+            "\u{2581}over",
+            "\u{2581}lazy",
+            "\u{2581}dog",
+            "\u{2581}today",
+            "\u{2581}and",
+            "\u{2581}tomorrow",
+            "\u{2581}morning",
+        ]);
+
+        // 1-word insertion
+        let ins1 = ids(&[
+            "\u{2581}we",
+            "\u{2581}really",
+            "\u{2581}went",
+            "\u{2581}to",
+            "\u{2581}the",
+            "\u{2581}quick",
+            "\u{2581}brown",
+            "\u{2581}fox",
+            "\u{2581}jumps",
+            "\u{2581}over",
+            "\u{2581}lazy",
+            "\u{2581}dog",
+            "\u{2581}today",
+            "\u{2581}and",
+            "\u{2581}tomorrow",
+            "\u{2581}morning",
+        ]);
+        let (out_i1, passes_i1, m1_i1) = simulate_speculative_decode(&tables, &draft, &ins1);
+        assert_eq!(out_i1, ins1);
+        assert!(passes_i1 <= 2);
+        assert_eq!(m1_i1, 0, "1-word insert should resync with 0 M=1 steps");
+
+        // 2-word insertion
+        let ins2 = ids(&[
+            "\u{2581}we",
+            "\u{2581}really",
+            "\u{2581}honestly",
+            "\u{2581}went",
+            "\u{2581}to",
+            "\u{2581}the",
+            "\u{2581}quick",
+            "\u{2581}brown",
+            "\u{2581}fox",
+            "\u{2581}jumps",
+            "\u{2581}over",
+            "\u{2581}lazy",
+            "\u{2581}dog",
+            "\u{2581}today",
+            "\u{2581}and",
+            "\u{2581}tomorrow",
+            "\u{2581}morning",
+        ]);
+        let (out_i2, passes_i2, m1_i2) = simulate_speculative_decode(&tables, &draft, &ins2);
+        assert_eq!(out_i2, ins2);
+        assert!(passes_i2 <= 2);
+        assert!(m1_i2 <= 1);
+
+        // 3-word insertion
+        let ins3 = ids(&[
+            "\u{2581}we",
+            "\u{2581}really",
+            "\u{2581}honestly",
+            "\u{2581}truly",
+            "\u{2581}went",
+            "\u{2581}to",
+            "\u{2581}the",
+            "\u{2581}quick",
+            "\u{2581}brown",
+            "\u{2581}fox",
+            "\u{2581}jumps",
+            "\u{2581}over",
+            "\u{2581}lazy",
+            "\u{2581}dog",
+            "\u{2581}today",
+            "\u{2581}and",
+            "\u{2581}tomorrow",
+            "\u{2581}morning",
+        ]);
+        let (out_i3, passes_i3, m1_i3) = simulate_speculative_decode(&tables, &draft, &ins3);
+        assert_eq!(out_i3, ins3);
+        assert!(passes_i3 <= 2);
+        assert!(m1_i3 <= 2);
+
+        // 6-token deletion (beyond propose_suffix's DELETION_LOOKAHEAD = 4)
+        let del6 = ids(&[
+            "\u{2581}we",
+            "\u{2581}jumps",
+            "\u{2581}over",
+            "\u{2581}lazy",
+            "\u{2581}dog",
+            "\u{2581}today",
+            "\u{2581}and",
+            "\u{2581}tomorrow",
+            "\u{2581}morning",
+        ]);
+        let (out_d6, passes_d6, m1_d6) = simulate_speculative_decode(&tables, &draft, &del6);
+        assert_eq!(out_d6, del6);
+        assert_eq!(passes_d6, 1, "6-token deletion should resync in 1 pass");
+        assert_eq!(m1_d6, 0, "6-token deletion should need 0 M=1 steps");
+    }
+
+    #[test]
+    fn anchor_resync_bigram_trivial_boundary_and_no_infinite_loop() {
+        let (tables, w) = build_anchor_test_tables();
+        let ids = |names: &[&str]| -> Vec<u32> { names.iter().map(|n| w[n]).collect() };
+
+        // Trivial token "▁to" is NOT a single-token anchor, but bigram ("▁to", ",") is!
+        let draft = ids(&[
+            "\u{2581}we",
+            "\u{2581}quick",
+            "\u{2581}brown",
+            "\u{2581}to",
+            ",",
+            "\u{2581}fox",
+            "\u{2581}jumps",
+            "\u{2581}over",
+            "\u{2581}lazy",
+            "\u{2581}dog",
+        ]);
+        assert_eq!(
+            tables.propose_anchor_suffix(
+                Some(w["\u{2581}small"]),
+                w["\u{2581}to"],
+                &draft,
+                1,
+                true
+            ),
+            None
+        );
+        let bigram = tables.propose_anchor_suffix(Some(w["\u{2581}to"]), w[","], &draft, 1, true);
+        assert_eq!(bigram, Some((draft[5..].to_vec(), 5)));
+
+        // Fewer than 3 remaining tokens after anchor must return None
+        assert_eq!(
+            tables.propose_anchor_suffix(None, w["\u{2581}over"], &draft, 1, true),
+            None
+        );
+
+        // Adversarial repetitive / unrelated target: must terminate with exact equality
+        // and never exceed MAX_VERIFY_PASSES
+        let adversarial = ids(&[
+            "\u{2581}fox",
+            "\u{2581}never",
+            "\u{2581}fox",
+            "\u{2581}ever",
+            "\u{2581}fox",
+            "\u{2581}stop",
+            "\u{2581}fox",
+            "\u{2581}small",
+            "\u{2581}fox",
+            "\u{2581}blue",
+            "\u{2581}fox",
+            "\u{2581}truck",
+            "\u{2581}fox",
+            "\u{2581}wolf",
+        ]);
+        let (out_adv, passes_adv, _) = simulate_speculative_decode(&tables, &draft, &adversarial);
+        assert_eq!(out_adv, adversarial);
+        assert!(passes_adv <= 6);
     }
 }

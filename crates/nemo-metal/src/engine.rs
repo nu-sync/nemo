@@ -713,72 +713,17 @@ impl CohereMetalEngine {
         // Track Aho-Corasick vocabulary state across accepted tokens
         let mut vocab_state = vocab_bias.as_ref().map_or(0, |b| b.state_after(&tokens, 0));
 
-        // Speculative 1-pass suffix recovery (up to 3 edit-repairs per clip):
-        // handles `, that` <-> `. That`, punct insert/delete + case flip, and word substitutions
-        // in ONE parallel pass instead of falling back to ~40 serial M=1 steps!
+        // Speculative 1-pass suffix recovery + anchor-based resync inside the greedy loop
+        // (up to MAX_VERIFY_PASSES parallel verify passes per clip):
+        // handles `, that` <-> `. That`, punct insert/delete + case flip, 1-to-1 substitutions,
+        // and multi-word substitutions/insertions/deletions via anchor resync in ONE parallel pass
+        // instead of falling back to ~50 serial M=1 steps, while remaining 100% mathematically
+        // identical to greedy M=1 from scratch.
+        const MAX_VERIFY_PASSES: usize = 6;
         let mut cursor = matched;
-        for _repair in 0..3 {
-            if next_tok == EOS_TOKEN_ID || tokens.len() >= max_gen {
-                break;
-            }
-            let Some((suffix, base_cursor)) = self.tokenizer.edit_tables.propose_suffix(
-                next_tok,
-                &draft[..draft_use],
-                cursor,
-                true,
-            ) else {
-                break;
-            };
-            let take = suffix.len().min(max_gen.saturating_sub(tokens.len() + 1));
-            if take == 0 {
-                break;
-            }
-            let mut spec = Vec::with_capacity(1 + take);
-            spec.push(next_tok);
-            spec.extend_from_slice(&suffix[..take]);
-            let spec_states = vocab_bias.as_ref().map(|b| {
-                let mut st = vocab_state;
-                let mut states = Vec::with_capacity(spec.len());
-                for &tid in &spec {
-                    st = b.step(st, tid);
-                    states.push(st);
-                }
-                states
-            });
-            let spec_preds = self.decode_verify_suffix(
-                &spec,
-                kv_len,
-                enc_t,
-                vocab_bias.as_deref(),
-                spec_states.as_deref(),
-            )?;
-            tokens.push(next_tok);
-            if let Some(b) = vocab_bias.as_deref() {
-                vocab_state = b.step(vocab_state, next_tok);
-            }
-            kv_len += 1;
-            next_tok = spec_preds[0];
-            let mut k = 1usize;
-            while k < spec.len() && next_tok != EOS_TOKEN_ID && tokens.len() < max_gen {
-                if next_tok == spec[k] {
-                    tokens.push(next_tok);
-                    if let Some(b) = vocab_bias.as_deref() {
-                        vocab_state = b.step(vocab_state, next_tok);
-                    }
-                    kv_len += 1;
-                    next_tok = spec_preds[k];
-                    k += 1;
-                } else {
-                    break;
-                }
-            }
-            cursor = base_cursor + (k - 1);
-            if k <= 1 {
-                break; // speculative suffix didn't match at all; fall through to M=1 greedy
-            }
-        }
+        let mut aligned = true;
+        let mut verify_passes = 0usize;
 
-        // Continue greedily with M=1 vectorized GEMV single-CB loop
         while next_tok != EOS_TOKEN_ID && tokens.len() < max_gen {
             if let Some(flag) = cancel
                 && flag.load(Ordering::Relaxed)
@@ -792,6 +737,86 @@ impl CohereMetalEngine {
                     cancelled: true,
                 });
             }
+
+            if verify_passes < MAX_VERIFY_PASSES && cursor < draft_use {
+                let proposal = if aligned {
+                    self.tokenizer
+                        .edit_tables
+                        .propose_suffix(next_tok, &draft[..draft_use], cursor, true)
+                        .or_else(|| {
+                            self.tokenizer.edit_tables.propose_anchor_suffix(
+                                tokens.last().copied(),
+                                next_tok,
+                                &draft[..draft_use],
+                                cursor,
+                                false,
+                            )
+                        })
+                } else {
+                    self.tokenizer.edit_tables.propose_anchor_suffix(
+                        tokens.last().copied(),
+                        next_tok,
+                        &draft[..draft_use],
+                        cursor,
+                        true,
+                    )
+                };
+
+                if let Some((suffix, base_cursor)) = proposal {
+                    let take = suffix.len().min(max_gen.saturating_sub(tokens.len() + 1));
+                    if take > 0 {
+                        let mut spec = Vec::with_capacity(1 + take);
+                        spec.push(next_tok);
+                        spec.extend_from_slice(&suffix[..take]);
+                        let spec_states = vocab_bias.as_ref().map(|b| {
+                            let mut st = vocab_state;
+                            let mut states = Vec::with_capacity(spec.len());
+                            for &tid in &spec {
+                                st = b.step(st, tid);
+                                states.push(st);
+                            }
+                            states
+                        });
+                        let spec_preds = self.decode_verify_suffix(
+                            &spec,
+                            kv_len,
+                            enc_t,
+                            vocab_bias.as_deref(),
+                            spec_states.as_deref(),
+                        )?;
+                        verify_passes += 1;
+                        tokens.push(next_tok);
+                        if let Some(b) = vocab_bias.as_deref() {
+                            vocab_state = b.step(vocab_state, next_tok);
+                        }
+                        kv_len += 1;
+                        next_tok = spec_preds[0];
+                        let mut k = 1usize;
+                        while k < spec.len() && next_tok != EOS_TOKEN_ID && tokens.len() < max_gen {
+                            if next_tok == spec[k] {
+                                tokens.push(next_tok);
+                                if let Some(b) = vocab_bias.as_deref() {
+                                    vocab_state = b.step(vocab_state, next_tok);
+                                }
+                                kv_len += 1;
+                                next_tok = spec_preds[k];
+                                k += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if k > 1 {
+                            cursor = base_cursor + (k - 1);
+                            aligned = true;
+                        } else {
+                            aligned = false;
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            // Continue greedily with M=1 vectorized GEMV single-CB step
             tokens.push(next_tok);
             if let Some(b) = vocab_bias.as_deref() {
                 vocab_state = b.step(vocab_state, next_tok);
@@ -799,6 +824,7 @@ impl CohereMetalEngine {
             next_tok =
                 self.decode_step_m1(next_tok, kv_len, enc_t, vocab_bias.as_deref(), vocab_state)?;
             kv_len += 1;
+            aligned = false;
         }
 
         let decode_ms = t_dec0.elapsed().as_secs_f32() * 1000.0;
