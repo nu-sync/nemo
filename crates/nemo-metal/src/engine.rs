@@ -9,6 +9,7 @@ use crate::frontend::{MelFrontend, N_MELS};
 use crate::metal::{Buf, CmdEncoder, Gpu, Library, Pipe, ResidencySet};
 use crate::safetensors::PackedWeights;
 use crate::tokenizer::{CohereTokenizer, EOS_TOKEN_ID};
+use crate::vocabulary::{VocabularyBias, VocabularyLoader};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +17,8 @@ use std::time::Instant;
 
 const ENCODER_MSL: &str = include_str!("shaders/encoder.metal");
 const DECODER_MSL: &str = include_str!("shaders/decoder.metal");
+const ENCODER_M32_MSL: &str = include_str!("shaders/encoder_m32.metal");
+const DECODER_M32_MSL: &str = include_str!("shaders/decoder_m32.metal");
 
 const DEC_LAYERS: usize = 8;
 const DEC_HIDDEN: usize = 1024;
@@ -204,6 +207,7 @@ pub struct CohereMetalEngine {
     pipes: AllPipes,
     frontend: MelFrontend,
     pub tokenizer: CohereTokenizer,
+    vocab_loader: VocabularyLoader,
 
     sub_off: SubOff,
     enc_layers: Vec<EncLayerOff>,
@@ -257,14 +261,32 @@ pub struct CohereMetalEngine {
 
 impl CohereMetalEngine {
     pub fn open(model_dir: &Path, w8a8_cache_path: Option<&Path>) -> Result<Self> {
-        let cache_path = match w8a8_cache_path {
-            Some(p) => p.to_path_buf(),
-            None => find_w8a8_cache()?,
-        };
         let gpu = Gpu::open()?;
-        let weights = PackedWeights::load(&gpu, &cache_path)?;
-        let enc_lib = gpu.compile_library(ENCODER_MSL, true)?;
-        let dec_lib = gpu.compile_library(DECODER_MSL, true)?;
+        let weights = match w8a8_cache_path {
+            Some(p) => PackedWeights::load(&gpu, p)?,
+            None => match PackedWeights::load_from_raw_model(&gpu, model_dir) {
+                Ok(w) => w,
+                Err(_) => PackedWeights::load(&gpu, &find_w8a8_cache()?)?,
+            },
+        };
+        let force_m32 = std::env::var("NEMO_METAL_FORCE_M32").as_deref() == Ok("1");
+        let (enc_lib, dec_lib) = if !force_m32 {
+            match (
+                gpu.compile_library(ENCODER_MSL, true),
+                gpu.compile_library(DECODER_MSL, true),
+            ) {
+                (Ok(el), Ok(dl)) => (el, dl),
+                _ => (
+                    gpu.compile_library(ENCODER_M32_MSL, false)?,
+                    gpu.compile_library(DECODER_M32_MSL, false)?,
+                ),
+            }
+        } else {
+            (
+                gpu.compile_library(ENCODER_M32_MSL, false)?,
+                gpu.compile_library(DECODER_M32_MSL, false)?,
+            )
+        };
 
         let pipes = AllPipes {
             f32_to_bf16: enc_lib.pipeline("f32_to_bf16", &[])?,
@@ -502,6 +524,7 @@ impl CohereMetalEngine {
             pipes,
             frontend,
             tokenizer,
+            vocab_loader: VocabularyLoader::new(),
             sub_off,
             enc_layers,
             enc_out_norm_w,
@@ -637,6 +660,7 @@ impl CohereMetalEngine {
 
         // 3) 8L GQA Decoder (1-pass verify_and_continue or prompt prefill + M=1 greedy loop)
         let t_dec0 = Instant::now();
+        let vocab_bias = self.vocab_loader.get(&self.tokenizer);
         let prompt = self.tokenizer.prompt_tokens(language, clean_mode)?;
         let max_gen = 512usize.min(MAX_KV - prompt.len() - 2);
         let mut tokens: Vec<u32> = Vec::with_capacity(64);
@@ -647,8 +671,18 @@ impl CohereMetalEngine {
         let draft_use = draft.len().min(max_gen);
         init_ids.extend_from_slice(&draft[..draft_use]);
 
-        let preds = self.decode_prefill_multi(&init_ids, enc_t)?;
         let p_len = prompt.len();
+        let init_bias_states = vocab_bias.as_ref().map(|b| {
+            let mut s = vec![0usize; p_len.saturating_sub(1)];
+            s.extend(b.states_along(&draft[..draft_use], 0));
+            s
+        });
+        let preds = self.decode_prefill_multi(
+            &init_ids,
+            enc_t,
+            vocab_bias.as_deref(),
+            init_bias_states.as_deref(),
+        )?;
         let mut next_tok = preds[p_len - 1];
         let mut kv_len = p_len;
 
@@ -667,6 +701,9 @@ impl CohereMetalEngine {
                 break;
             }
         }
+
+        // Track Aho-Corasick vocabulary state across accepted tokens
+        let mut vocab_state = vocab_bias.as_ref().map_or(0, |b| b.state_after(&tokens, 0));
 
         // Speculative 1-pass suffix recovery (up to 3 edit-repairs per clip):
         // handles `, that` <-> `. That`, punct insert/delete + case flip, and word substitutions
@@ -691,14 +728,35 @@ impl CohereMetalEngine {
             let mut spec = Vec::with_capacity(1 + take);
             spec.push(next_tok);
             spec.extend_from_slice(&suffix[..take]);
-            let spec_preds = self.decode_verify_suffix(&spec, kv_len, enc_t)?;
+            let spec_states = vocab_bias.as_ref().map(|b| {
+                let mut st = vocab_state;
+                let mut states = Vec::with_capacity(spec.len());
+                for &tid in &spec {
+                    st = b.step(st, tid);
+                    states.push(st);
+                }
+                states
+            });
+            let spec_preds = self.decode_verify_suffix(
+                &spec,
+                kv_len,
+                enc_t,
+                vocab_bias.as_deref(),
+                spec_states.as_deref(),
+            )?;
             tokens.push(next_tok);
+            if let Some(b) = vocab_bias.as_deref() {
+                vocab_state = b.step(vocab_state, next_tok);
+            }
             kv_len += 1;
             next_tok = spec_preds[0];
             let mut k = 1usize;
             while k < spec.len() && next_tok != EOS_TOKEN_ID && tokens.len() < max_gen {
                 if next_tok == spec[k] {
                     tokens.push(next_tok);
+                    if let Some(b) = vocab_bias.as_deref() {
+                        vocab_state = b.step(vocab_state, next_tok);
+                    }
                     kv_len += 1;
                     next_tok = spec_preds[k];
                     k += 1;
@@ -727,7 +785,11 @@ impl CohereMetalEngine {
                 });
             }
             tokens.push(next_tok);
-            next_tok = self.decode_step_m1(next_tok, kv_len, enc_t)?;
+            if let Some(b) = vocab_bias.as_deref() {
+                vocab_state = b.step(vocab_state, next_tok);
+            }
+            next_tok =
+                self.decode_step_m1(next_tok, kv_len, enc_t, vocab_bias.as_deref(), vocab_state)?;
             kv_len += 1;
         }
 
@@ -1220,8 +1282,14 @@ impl CohereMetalEngine {
     }
 
     /// 1-pass parallel teacher-forced prefill/verification of `ids` from position 0.
-    fn decode_prefill_multi(&mut self, ids: &[u32], enc_t: usize) -> Result<Vec<u32>> {
-        self.decode_verify_suffix(ids, 0, enc_t)
+    fn decode_prefill_multi(
+        &mut self,
+        ids: &[u32],
+        enc_t: usize,
+        vocab_bias: Option<&VocabularyBias>,
+        bias_states: Option<&[usize]>,
+    ) -> Result<Vec<u32>> {
+        self.decode_verify_suffix(ids, 0, enc_t, vocab_bias, bias_states)
     }
 
     /// 1-pass parallel teacher-forced verification of `ids` starting at KV cache `offset`.
@@ -1230,10 +1298,12 @@ impl CohereMetalEngine {
         ids: &[u32],
         offset: usize,
         enc_t: usize,
+        vocab_bias: Option<&VocabularyBias>,
+        bias_states: Option<&[usize]>,
     ) -> Result<Vec<u32>> {
         let m = ids.len();
         self.dec_ids.as_mut_slice::<u32>(m).copy_from_slice(ids);
-        self.decode_prefill_multi_pingpong(m, offset, enc_t)
+        self.decode_prefill_multi_pingpong(m, offset, enc_t, vocab_bias, bias_states)
     }
 
     fn decode_prefill_multi_pingpong(
@@ -1241,6 +1311,8 @@ impl CohereMetalEngine {
         m: usize,
         offset: usize,
         enc_t: usize,
+        vocab_bias: Option<&VocabularyBias>,
+        bias_states: Option<&[usize]>,
     ) -> Result<Vec<u32>> {
         let w = &self.weights.buf;
         let m_i32 = m as i32;
@@ -1450,11 +1522,28 @@ impl CohereMetalEngine {
         cb.dispatch((m as u32, 1, 1), (256, 1, 1));
 
         cb.commit()?.wait()?;
-        Ok(self.dec_out_ids.as_slice::<u32>(m).to_vec())
+        if let (Some(bias), Some(states)) = (vocab_bias, bias_states) {
+            let logits = self.dec_logits.as_slice::<u16>(m * VOCAB_SIZE);
+            let mut out = Vec::with_capacity(m);
+            for (row_idx, &st) in states.iter().take(m).enumerate() {
+                let row = &logits[row_idx * VOCAB_SIZE..(row_idx + 1) * VOCAB_SIZE];
+                out.push(biased_argmax_bf16(row, bias, st));
+            }
+            Ok(out)
+        } else {
+            Ok(self.dec_out_ids.as_slice::<u32>(m).to_vec())
+        }
     }
 
     /// Ultra-fast M=1 single-token decode step (all 8 layers + LM head + argmax in ONE CB).
-    fn decode_step_m1(&mut self, tok_id: u32, offset: usize, enc_t: usize) -> Result<u32> {
+    fn decode_step_m1(
+        &mut self,
+        tok_id: u32,
+        offset: usize,
+        enc_t: usize,
+        vocab_bias: Option<&VocabularyBias>,
+        vocab_state: usize,
+    ) -> Result<u32> {
         self.dec_ids.as_mut_slice::<u32>(1)[0] = tok_id;
         let w = &self.weights.buf;
         let layer_ckv_bytes = (DEC_HEADS * enc_t * DEC_HEAD_DIM * 2) as u64;
@@ -1608,8 +1697,45 @@ impl CohereMetalEngine {
         cb.dispatch((1, 1, 1), (256, 1, 1));
 
         cb.commit()?.wait()?;
-        Ok(self.dec_out_ids.as_slice::<u32>(1)[0])
+        if let Some(bias) = vocab_bias {
+            let row = self.dec_logits.as_slice::<u16>(VOCAB_SIZE);
+            Ok(biased_argmax_bf16(row, bias, vocab_state))
+        } else {
+            Ok(self.dec_out_ids.as_slice::<u32>(1)[0])
+        }
     }
+}
+
+#[inline]
+fn bf16_bits_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
+/// Fast CPU argmax over a single BF16 logit row with additive Aho-Corasick vocabulary bonus.
+/// Only invoked when `vocabulary.txt` is non-empty (`vocab_bias.is_some()`).
+fn biased_argmax_bf16(row: &[u16], bias: &VocabularyBias, state: usize) -> u32 {
+    // Find base argmax first (single linear scan, ~10 µs for 16384 u16s)
+    let mut best_id = 0u32;
+    let mut best_val = f32::NEG_INFINITY;
+    for (i, &b) in row.iter().enumerate() {
+        let v = bf16_bits_to_f32(b);
+        if v > best_val {
+            best_val = v;
+            best_id = i as u32;
+        }
+    }
+    let w = bias.weight();
+    for &tid in bias.reward_ids(state) {
+        let idx = tid as usize;
+        if idx < row.len() {
+            let v = bf16_bits_to_f32(row[idx]) + w;
+            if v > best_val || (v == best_val && tid < best_id) {
+                best_val = v;
+                best_id = tid;
+            }
+        }
+    }
+    best_id
 }
 
 fn find_w8a8_cache() -> Result<PathBuf> {

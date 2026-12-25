@@ -5,6 +5,7 @@ pub mod metal;
 pub mod room;
 pub mod safetensors;
 pub mod tokenizer;
+pub mod vocabulary;
 
 #[cfg(test)]
 mod tests {
@@ -38,5 +39,25 @@ mod tests {
         let _ = dec_lib
             .pipeline("dec_gemv_rmsnorm_v16", &[])
             .expect("create decoder GEMV pipeline");
+    }
+
+    #[test]
+    fn metal32_fallback_shaders_compile() {
+        let gpu = metal::Gpu::open().expect("open Metal device");
+        let enc_lib = gpu
+            .compile_library(include_str!("shaders/encoder_m32.metal"), false)
+            .expect("compile encoder Metal 3.2 fallback library");
+        let _ = enc_lib
+            .pipeline("nax_w8a8_64x64_bi", &[])
+            .expect("create m32 linear pipeline");
+        let _ = enc_lib
+            .pipeline("nax_flash_d160_q32_k128", &[])
+            .expect("create m32 flash pipeline");
+        let dec_lib = gpu
+            .compile_library(include_str!("shaders/decoder_m32.metal"), false)
+            .expect("compile decoder Metal 3.2 fallback library");
+        let _ = dec_lib
+            .pipeline("dec_nax_i8_32x32", &[])
+            .expect("create m32 decoder pipeline");
     }
 }

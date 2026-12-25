@@ -27,8 +27,31 @@ struct AddedToken {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum RawMerge {
+    Pair(String, String),
+    Line(String),
+}
+
+impl RawMerge {
+    fn into_pair(self) -> Option<(String, String)> {
+        match self {
+            RawMerge::Pair(a, b) => Some((a, b)),
+            RawMerge::Line(s) => {
+                let (a, b) = s.split_once(' ')?;
+                Some((a.to_owned(), b.to_owned()))
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct RawModel {
     vocab: HashMap<String, u32>,
+    #[serde(default)]
+    merges: Vec<RawMerge>,
+    #[serde(default)]
+    unk_token: Option<String>,
 }
 
 pub struct TokenizerEditTables {
@@ -224,6 +247,11 @@ pub struct CohereTokenizer {
     id_to_piece: Vec<String>,
     piece_to_id: HashMap<String, u32>,
     special_ids: HashSet<u32>,
+    /// BPE merge table: `(left_id, right_id) -> (rank, merged_id)`.
+    merges: HashMap<(u32, u32), (usize, u32)>,
+    /// Byte fallback token IDs for `<0x00>`..`<0xFF>`, if present in vocab.
+    byte_fallback_ids: [Option<u32>; 256],
+    unk_id: Option<u32>,
     pub edit_tables: TokenizerEditTables,
 }
 
@@ -259,13 +287,145 @@ impl CohereTokenizer {
             }
         }
 
+        let mut merges = HashMap::with_capacity(raw.model.merges.len());
+        for (rank, m) in raw.model.merges.into_iter().enumerate() {
+            if let Some((a, b)) = m.into_pair()
+                && let (Some(&a_id), Some(&b_id)) = (piece_to_id.get(&a), piece_to_id.get(&b))
+            {
+                let mut combined = String::with_capacity(a.len() + b.len());
+                combined.push_str(&a);
+                combined.push_str(&b);
+                if let Some(&merged_id) = piece_to_id.get(&combined) {
+                    merges.entry((a_id, b_id)).or_insert((rank, merged_id));
+                }
+            }
+        }
+
+        let mut byte_fallback_ids = [None; 256];
+        for (b, slot) in byte_fallback_ids.iter_mut().enumerate() {
+            let key = format!("<0x{b:02X}>");
+            *slot = piece_to_id.get(&key).copied();
+        }
+        let unk_id = raw
+            .model
+            .unk_token
+            .as_deref()
+            .and_then(|u| piece_to_id.get(u).copied());
+
         let edit_tables = TokenizerEditTables::build(&piece_to_id);
         Ok(Self {
             id_to_piece,
             piece_to_id,
             special_ids,
+            merges,
+            byte_fallback_ids,
+            unk_id,
             edit_tables,
         })
+    }
+
+    /// Construct a tokenizer from in-memory vocab + merges (for unit tests).
+    #[cfg(test)]
+    pub(crate) fn from_test_vocab(vocab: &[(&str, u32)], merge_pairs: &[(&str, &str)]) -> Self {
+        let max_id = vocab.iter().map(|&(_, id)| id).max().unwrap_or(0);
+        let mut id_to_piece = vec![String::new(); (max_id as usize) + 1];
+        let mut piece_to_id = HashMap::with_capacity(vocab.len());
+        for &(piece, id) in vocab {
+            id_to_piece[id as usize] = piece.to_owned();
+            piece_to_id.insert(piece.to_owned(), id);
+        }
+        let mut merges = HashMap::with_capacity(merge_pairs.len());
+        for (rank, &(a, b)) in merge_pairs.iter().enumerate() {
+            if let (Some(&a_id), Some(&b_id)) = (piece_to_id.get(a), piece_to_id.get(b)) {
+                let combined = format!("{a}{b}");
+                if let Some(&merged_id) = piece_to_id.get(&combined) {
+                    merges.entry((a_id, b_id)).or_insert((rank, merged_id));
+                }
+            }
+        }
+        let mut byte_fallback_ids = [None; 256];
+        for (b, slot) in byte_fallback_ids.iter_mut().enumerate() {
+            let key = format!("<0x{b:02X}>");
+            *slot = piece_to_id.get(&key).copied();
+        }
+        let unk_id = piece_to_id.get("<unk>").copied();
+        let edit_tables = TokenizerEditTables::build(&piece_to_id);
+        Self {
+            id_to_piece,
+            piece_to_id,
+            special_ids: HashSet::new(),
+            merges,
+            byte_fallback_ids,
+            unk_id,
+            edit_tables,
+        }
+    }
+
+    /// Encode plain text using SentencePiece BPE (`Prepend('▁')`, `Replace(' ', '▁')`,
+    /// greedy rank-ordered BPE merges, and `<0xXX>` byte fallback).
+    pub fn encode(&self, text: &str) -> Vec<u32> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+
+        // Normalize: Prepend '▁' and replace ASCII spaces ' ' with '▁'.
+        let mut normalized = String::with_capacity(text.len() + 3);
+        normalized.push('\u{2581}');
+        for ch in text.chars() {
+            if ch == ' ' {
+                normalized.push('\u{2581}');
+            } else {
+                normalized.push(ch);
+            }
+        }
+
+        // Map each character to its initial token ID (or UTF-8 byte fallback tokens).
+        let mut tokens: Vec<u32> = Vec::with_capacity(normalized.len());
+        let mut char_buf = [0u8; 4];
+        for ch in normalized.chars() {
+            let s = ch.encode_utf8(&mut char_buf);
+            if let Some(&id) = self.piece_to_id.get(s) {
+                tokens.push(id);
+            } else {
+                for &b in s.as_bytes() {
+                    if let Some(bid) = self.byte_fallback_ids[b as usize] {
+                        tokens.push(bid);
+                    } else if let Some(uid) = self.unk_id {
+                        tokens.push(uid);
+                    }
+                }
+            }
+        }
+
+        // Iteratively apply the highest-priority (lowest rank) BPE merge.
+        while tokens.len() >= 2 {
+            let mut best: Option<(usize, u32, u32, u32)> = None; // (rank, left, right, merged)
+            for w in tokens.windows(2) {
+                if let Some(&(rank, merged)) = self.merges.get(&(w[0], w[1]))
+                    && best.is_none_or(|(best_rank, _, _, _)| rank < best_rank)
+                {
+                    best = Some((rank, w[0], w[1], merged));
+                }
+            }
+            let Some((_, best_l, best_r, merged_id)) = best else {
+                break;
+            };
+
+            let mut next = Vec::with_capacity(tokens.len());
+            let mut i = 0;
+            while i < tokens.len() {
+                if i + 1 < tokens.len() && tokens[i] == best_l && tokens[i + 1] == best_r {
+                    next.push(merged_id);
+                    i += 2;
+                } else {
+                    next.push(tokens[i]);
+                    i += 1;
+                }
+            }
+            tokens = next;
+        }
+
+        tokens
     }
 
     fn require_id(&self, piece: &str) -> Result<u32> {
@@ -335,5 +495,66 @@ impl CohereTokenizer {
         let s = String::from_utf8_lossy(&bytes);
         let stripped = s.strip_prefix(' ').unwrap_or(&s);
         stripped.trim().to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn bpe_encode_merges_and_byte_fallback() {
+        let tok = CohereTokenizer::from_test_vocab(
+            &[
+                ("<unk>", 0),
+                ("\u{2581}", 1),
+                ("a", 2),
+                ("b", 3),
+                ("c", 4),
+                ("\u{2581}a", 5),
+                ("ab", 6),
+                ("\u{2581}ab", 7),
+                ("<0xE2>", 8),
+                ("<0x80>", 9),
+                ("<0x94>", 10),
+            ],
+            &[("\u{2581}", "a"), ("\u{2581}a", "b")],
+        );
+
+        assert_eq!(tok.encode(""), Vec::<u32>::new());
+        // "abc" -> "▁abc" -> merge("▁","a") -> "▁a","b","c" -> merge("▁a","b") -> "▁ab","c"
+        assert_eq!(tok.encode("abc"), vec![7, 4]);
+        assert_eq!(tok.decode(&tok.encode("abc")), "abc");
+
+        // Em-dash '—' (U+2014 -> UTF-8 E2 80 94) falls back to <0xE2><0x80><0x94>
+        assert_eq!(tok.encode("\u{2014}"), vec![1, 8, 9, 10]);
+        assert_eq!(tok.decode(&tok.encode("\u{2014}")), "\u{2014}");
+    }
+
+    #[test]
+    fn real_tokenizer_encode_decode_roundtrip_if_present() {
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let model_dir = PathBuf::from(home).join(
+            "Library/Application Support/Nemo/models/48365bd792a8542f8a833ee468c261106a9dc80d",
+        );
+        if !model_dir.join("tokenizer.json").is_file() {
+            return;
+        }
+        let tok = CohereTokenizer::load(&model_dir).expect("load real tokenizer.json");
+        for sample in [
+            "FastKVCache",
+            "NTM2",
+            "SwiGLU",
+            "mbx",
+            "Hello, world!",
+            "x.FastKVCache",
+        ] {
+            let ids = tok.encode(sample);
+            assert!(!ids.is_empty(), "empty encoding for {sample}");
+            assert_eq!(tok.decode(&ids), sample, "roundtrip mismatch for {sample}");
+        }
     }
 }

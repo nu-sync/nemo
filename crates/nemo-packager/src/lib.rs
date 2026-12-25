@@ -442,17 +442,20 @@ pub fn build_bundle(options: &PackageOptions) -> Result<PathBuf> {
         metal_dest = Some(dest);
     }
 
-    // 2. Copy engine files and Seatbelt sandbox profiles.
-    for &name in ENGINE_FILES {
-        let source = options.repo_root.join("engine").join(name);
-        let destination = engine_dir.join(name);
-        if let Some(dest_parent) = destination.parent() {
-            fs::create_dir_all(dest_parent)?;
-        }
-        fs::copy(&source, &destination)
-            .with_context(|| format!("Cannot bundle engine file {}", source.display()))?;
-        if name.ends_with(".sh") {
-            fs::set_permissions(&destination, fs::Permissions::from_mode(0o755))?;
+    // 2. Copy Seatbelt sandbox profiles (and legacy Python engine files only when no
+    // native `nemo-metal-engine` binary was provided, keeping Nemo.app 100% Python-free).
+    if metal_dest.is_none() {
+        for &name in ENGINE_FILES {
+            let source = options.repo_root.join("engine").join(name);
+            let destination = engine_dir.join(name);
+            if let Some(dest_parent) = destination.parent() {
+                fs::create_dir_all(dest_parent)?;
+            }
+            fs::copy(&source, &destination)
+                .with_context(|| format!("Cannot bundle engine file {}", source.display()))?;
+            if name.ends_with(".sh") {
+                fs::set_permissions(&destination, fs::Permissions::from_mode(0o755))?;
+            }
         }
     }
     for &profile in SANDBOX_PROFILES {
@@ -461,7 +464,25 @@ pub fn build_bundle(options: &PackageOptions) -> Result<PathBuf> {
             format!("Cannot bundle sandbox profile {}", sandbox_source.display())
         })?;
     }
-    let engine_hash = engine_sha256(&options.repo_root)?;
+    let engine_hash = if let Some(ref metal_bin) = metal_dest {
+        let mut digest = Sha256::new();
+        let bytes = fs::read(metal_bin)?;
+        digest.update(METAL_ENGINE_NAME.as_bytes());
+        digest.update([0]);
+        digest.update((bytes.len() as u64).to_le_bytes());
+        digest.update(&bytes);
+        for &profile in SANDBOX_PROFILES {
+            let sandbox_path = options.repo_root.join("sandbox").join(profile);
+            let sandbox_bytes = fs::read(&sandbox_path)?;
+            digest.update(profile.as_bytes());
+            digest.update([0]);
+            digest.update((sandbox_bytes.len() as u64).to_le_bytes());
+            digest.update(&sandbox_bytes);
+        }
+        format!("{:x}", digest.finalize())
+    } else {
+        engine_sha256(&options.repo_root)?
+    };
 
     // 3. Copy bundled licenses and model manifest.
     for (source_rel, dest_name) in [
@@ -586,16 +607,23 @@ pub fn verify_bundle(app: &Path) -> Result<()> {
         executable.display()
     );
 
-    let runner = app.join("Contents/Resources/engine/run-engine.sh");
+    let metal_engine = app.join("Contents/MacOS").join(METAL_ENGINE_NAME);
+    let legacy_runner = app.join("Contents/Resources/engine/run-engine.sh");
+    let active_engine = if metal_engine.is_file() {
+        metal_engine
+    } else if legacy_runner.is_file() {
+        legacy_runner
+    } else {
+        anyhow::bail!(
+            "Bundled speech engine is missing (expected {} or {})",
+            metal_engine.display(),
+            legacy_runner.display()
+        );
+    };
     ensure!(
-        runner.is_file(),
-        "Bundled engine launcher is missing: {}",
-        runner.display()
-    );
-    ensure!(
-        fs::metadata(&runner)?.permissions().mode() & 0o111 != 0,
-        "Bundled engine launcher is not executable: {}",
-        runner.display()
+        fs::metadata(&active_engine)?.permissions().mode() & 0o111 != 0,
+        "Bundled speech engine is not executable: {}",
+        active_engine.display()
     );
 
     run(Command::new("/usr/bin/codesign")

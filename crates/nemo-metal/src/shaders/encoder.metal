@@ -552,20 +552,50 @@ kernel void nax_lin_dynk_splitk_impl(
         }
     }
 
-    threadgroup D_T partials[(KS - 1) * TSM * TSN];
-    if (sg_active && k_grp > 0) {
-        tg_d_t tP(partials + (k_grp - 1) * (TSM * TSN), extents_t(TSN, TSM), strides_t{1, TSN});
-        Dacc.store(tP);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (k_grp != 0 || !sg_active) return;
-
-    for (int g = 0; g < KS - 1; ++g) {
-        tg_d_t tP(partials + g * (TSM * TSN), extents_t(TSN, TSM), strides_t{1, TSN});
-        auto part = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), D_T>();
-        part.load(tP);
-        #pragma unroll
-        for (uint16_t i = 0; i < Dacc.get_capacity(); i++) Dacc[i] += part[i];
+    // Parallel 2-step tree reduction for KS=4 (halves static_tg_mem 12KB->8KB for 4 TGs/core),
+    // or 1-step reduction for KS=2 (4KB).
+    constexpr int TG_SLOTS = (KS == 4) ? 2 : (KS - 1);
+    threadgroup D_T partials[TG_SLOTS * TSM * TSN];
+    if constexpr (KS == 4) {
+        if (sg_active && k_grp >= 2) {
+            tg_d_t tP(partials + (k_grp - 2) * (TSM * TSN), extents_t(TSN, TSM), strides_t{1, TSN});
+            Dacc.store(tP);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_active && k_grp < 2) {
+            tg_d_t tP(partials + k_grp * (TSM * TSN), extents_t(TSN, TSM), strides_t{1, TSN});
+            auto part = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), D_T>();
+            part.load(tP);
+            #pragma unroll
+            for (uint16_t i = 0; i < Dacc.get_capacity(); i++) Dacc[i] += part[i];
+            if (k_grp == 1) {
+                tg_d_t tP0(partials, extents_t(TSN, TSM), strides_t{1, TSN});
+                Dacc.store(tP0);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (k_grp != 0 || !sg_active) return;
+        {
+            tg_d_t tP0(partials, extents_t(TSN, TSM), strides_t{1, TSN});
+            auto part = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), D_T>();
+            part.load(tP0);
+            #pragma unroll
+            for (uint16_t i = 0; i < Dacc.get_capacity(); i++) Dacc[i] += part[i];
+        }
+    } else {
+        if (sg_active && k_grp > 0) {
+            tg_d_t tP(partials + (k_grp - 1) * (TSM * TSN), extents_t(TSN, TSM), strides_t{1, TSN});
+            Dacc.store(tP);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (k_grp != 0 || !sg_active) return;
+        for (int g = 0; g < KS - 1; ++g) {
+            tg_d_t tP(partials + g * (TSM * TSN), extents_t(TSN, TSM), strides_t{1, TSN});
+            auto part = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), D_T>();
+            part.load(tP);
+            #pragma unroll
+            for (uint16_t i = 0; i < Dacc.get_capacity(); i++) Dacc[i] += part[i];
+        }
     }
 
     auto Dout = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), bfloat>();

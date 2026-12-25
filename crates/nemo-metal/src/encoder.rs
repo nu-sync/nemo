@@ -16,6 +16,7 @@ pub const HEADS: usize = 8;
 pub const HEAD_DIM: usize = 160;
 
 const ENCODER_MSL: &str = include_str!("shaders/encoder.metal");
+const ENCODER_M32_MSL: &str = include_str!("shaders/encoder_m32.metal");
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -159,7 +160,15 @@ impl MetalEncoder {
     pub fn open(w8a8_safetensors: &Path, max_t: usize) -> Result<Self> {
         let gpu = Gpu::open()?;
         let weights = PackedWeights::load(&gpu, w8a8_safetensors)?;
-        let lib = gpu.compile_library(ENCODER_MSL, true)?;
+        let force_m32 = std::env::var("NEMO_METAL_FORCE_M32").as_deref() == Ok("1");
+        let lib = if !force_m32 {
+            match gpu.compile_library(ENCODER_MSL, true) {
+                Ok(lib) => lib,
+                Err(_) => gpu.compile_library(ENCODER_M32_MSL, false)?,
+            }
+        } else {
+            gpu.compile_library(ENCODER_M32_MSL, false)?
+        };
         let pipes = EncoderPipes::compile(&lib)?;
 
         let mut layers = Vec::with_capacity(NUM_LAYERS);
@@ -712,6 +721,309 @@ impl MetalEncoder {
             &self.x_a,
         )?;
 
+        Ok(())
+    }
+
+    /// Print pipeline occupancy stats and cold-SLC per-stage GPU breakdown across all 48 layers.
+    pub fn profile_stages(&self, t_len: usize) -> Result<()> {
+        let pipes_info: &[(&str, &Pipe)] = &[
+            ("rmsnorm_quant_i8", &self.pipes.rmsnorm_quant_i8),
+            ("fused_swiglu_quant_i8", &self.pipes.fused_swiglu_quant_i8),
+            ("w8a8_64x64_bi", &self.pipes.w8a8_64x64_bi),
+            ("w8a8_dksk_32x32_k2_bi", &self.pipes.w8a8_dksk_32x32_k2_bi),
+            ("w8a8_64x32_bi_rh", &self.pipes.w8a8_64x32_bi_rh),
+            (
+                "w8a8_dksk_32x32_k4_bi_rh",
+                &self.pipes.w8a8_dksk_32x32_k4_bi_rh,
+            ),
+            ("w8a8_64x64", &self.pipes.w8a8_64x64),
+            ("w8a8_dksk_32x32_k2", &self.pipes.w8a8_dksk_32x32_k2),
+            ("w8a8_64x32_bi", &self.pipes.w8a8_64x32_bi),
+            ("w8a8_dksk_32x32_k4_bi", &self.pipes.w8a8_dksk_32x32_k4_bi),
+            ("w8a16_64x32_bi_r1", &self.pipes.w8a16_64x32_bi_r1),
+            (
+                "w8a16_dksk_32x32_k4_bi_r1",
+                &self.pipes.w8a16_dksk_32x32_k4_bi_r1,
+            ),
+            ("qkv_norm_rope", &self.pipes.qkv_norm_rope),
+            ("flash_q16_k64", &self.pipes.flash_q16_k64),
+            ("flash_q32_k128", &self.pipes.flash_q32_k128),
+            ("flash_q16_k256", &self.pipes.flash_q16_k256),
+            ("flash_tiled", &self.pipes.flash_tiled),
+            ("oproj_sk_16x32_k8", &self.pipes.oproj_sk_16x32_k8),
+            ("oproj_sk_32x32_k4", &self.pipes.oproj_sk_32x32_k4),
+            ("oproj_coop_64x32", &self.pipes.oproj_coop_64x32),
+            ("glu_dwconv", &self.pipes.glu_dwconv),
+        ];
+        eprintln!("=== Pipeline Occupancy Stats ===");
+        for (name, p) in pipes_info {
+            eprintln!(
+                "  {name:<26} max_tg_threads={:<4} static_tg_mem={}B",
+                p.max_threads_per_tg(),
+                p.static_tg_mem()
+            );
+        }
+
+        let m = t_len as i32;
+        let w = &self.weights.buf;
+        let time_stage = |f: &dyn Fn(&mut CmdEncoder, &LayerOffsets) -> Result<()>| -> Result<f64> {
+            // Warmup + 3 cold-SLC medians
+            let mut samples = Vec::with_capacity(3);
+            for r in 0..4 {
+                self.evict_slc()?;
+                let mut enc = self.gpu.begin_cb(false)?;
+                for l in &self.layers {
+                    f(&mut enc, l)?;
+                }
+                let ms = enc.commit()?.wait()?;
+                if r > 0 {
+                    samples.push(ms);
+                }
+            }
+            samples.sort_by(|a, b| a.total_cmp(b));
+            Ok(samples[1])
+        };
+
+        let rms = time_stage(&|enc, l| {
+            enc.set_pipeline(&self.pipes.rmsnorm_quant_i8);
+            enc.set_buf(0, &self.x_a, 0)?;
+            enc.set_buf(1, w, l.norm_ff1_w)?;
+            enc.set_buf(2, &self.h_q, 0)?;
+            enc.set_buf(3, &self.h_s, 0)?;
+            enc.dispatch((t_len as u32, 1, 1), (160, 1, 1));
+            Ok(())
+        })?;
+        let gu = time_stage(&|enc, l| {
+            let p_gu = LinParams {
+                m,
+                k: HIDDEN as i32,
+                n: (2 * INTER) as i32,
+                _pad: 0,
+            };
+            if t_len > 96 {
+                enc.set_pipeline(&self.pipes.w8a8_64x64_bi);
+                enc.set_buf(0, &self.h_q, 0)?;
+                enc.set_buf(1, w, l.ff1_gu_w)?;
+                enc.set_buf(2, w, l.ff1_gu_s)?;
+                enc.set_buf(3, &self.h_s, 0)?;
+                enc.set_buf(4, w, l.ff1_gu_b)?;
+                enc.set_buf(5, &self.dummy, 0)?;
+                enc.set_buf(6, &self.gu_buf, 0)?;
+                enc.set_bytes(7, &p_gu)?;
+                enc.dispatch(
+                    ((t_len as u32).div_ceil(64) * (2 * INTER as u32) / 64, 1, 1),
+                    (128, 1, 1),
+                );
+            } else {
+                enc.set_pipeline(&self.pipes.w8a8_dksk_32x32_k2_bi);
+                enc.set_buf(0, &self.h_q, 0)?;
+                enc.set_buf(1, w, l.ff1_gu_w)?;
+                enc.set_buf(2, w, l.ff1_gu_s)?;
+                enc.set_buf(3, &self.h_s, 0)?;
+                enc.set_buf(4, w, l.ff1_gu_b)?;
+                enc.set_buf(5, &self.dummy, 0)?;
+                enc.set_buf(6, &self.gu_buf, 0)?;
+                enc.set_bytes(7, &p_gu)?;
+                enc.dispatch(
+                    ((t_len as u32).div_ceil(32) * (2 * INTER as u32) / 32, 1, 1),
+                    (64, 1, 1),
+                );
+            }
+            Ok(())
+        })?;
+        let swiglu = time_stage(&|enc, _l| {
+            enc.set_pipeline(&self.pipes.fused_swiglu_quant_i8);
+            enc.set_buf(0, &self.gu_buf, 0)?;
+            enc.set_buf(1, &self.h_q, 0)?;
+            enc.set_buf(2, &self.h_s, 0)?;
+            enc.dispatch((t_len as u32, 1, 1), (192, 1, 1));
+            Ok(())
+        })?;
+        let dn = time_stage(&|enc, l| {
+            let p_dn = LinParams {
+                m,
+                k: INTER as i32,
+                n: HIDDEN as i32,
+                _pad: 0,
+            };
+            enc.set_pipeline(&self.pipes.w8a8_dksk_32x32_k4_bi_rh);
+            enc.set_buf(0, &self.h_q, 0)?;
+            enc.set_buf(1, w, l.ff1_dn_w)?;
+            enc.set_buf(2, w, l.ff1_dn_s)?;
+            enc.set_buf(3, &self.h_s, 0)?;
+            enc.set_buf(4, w, l.ff1_dn_b)?;
+            enc.set_buf(5, &self.x_a, 0)?;
+            enc.set_buf(6, &self.x_b, 0)?;
+            enc.set_bytes(7, &p_dn)?;
+            enc.dispatch(
+                ((t_len as u32).div_ceil(32) * (HIDDEN as u32) / 32, 1, 1),
+                (128, 1, 1),
+            );
+            Ok(())
+        })?;
+        let qkv = time_stage(&|enc, l| {
+            let p_qkv = LinParams {
+                m,
+                k: HIDDEN as i32,
+                n: (3 * HIDDEN) as i32,
+                _pad: 0,
+            };
+            enc.set_pipeline(&self.pipes.w8a8_dksk_32x32_k2);
+            enc.set_buf(0, &self.h_q, 0)?;
+            enc.set_buf(1, w, l.qkv_w)?;
+            enc.set_buf(2, w, l.qkv_s)?;
+            enc.set_buf(3, &self.h_s, 0)?;
+            enc.set_buf(4, &self.dummy, 0)?;
+            enc.set_buf(5, &self.dummy, 0)?;
+            enc.set_buf(6, &self.gu_buf, 0)?;
+            enc.set_bytes(7, &p_qkv)?;
+            enc.dispatch(
+                ((t_len as u32).div_ceil(32) * (3 * HIDDEN as u32) / 32, 1, 1),
+                (64, 1, 1),
+            );
+            Ok(())
+        })?;
+        let rope = time_stage(&|enc, l| {
+            enc.set_pipeline(&self.pipes.qkv_norm_rope);
+            enc.set_buf(0, &self.gu_buf, 0)?;
+            enc.set_buf(1, w, l.q_norm_w)?;
+            enc.set_buf(2, w, l.k_norm_w)?;
+            enc.set_buf(3, w, l.rope_inv_freq)?;
+            enc.set_buf(4, &self.q_buf, 0)?;
+            enc.set_buf(5, &self.k_buf, 0)?;
+            enc.set_buf(6, &self.v_buf, 0)?;
+            enc.set_bytes(7, &m)?;
+            enc.dispatch((t_len as u32, 1, 1), (256, 1, 1));
+            Ok(())
+        })?;
+        let flash = time_stage(&|enc, _l| {
+            let (flash_pipe, bq, n_sgs) = if t_len <= 64 {
+                (&self.pipes.flash_q16_k64, 16u32, 2u32)
+            } else if t_len <= 128 {
+                (&self.pipes.flash_q32_k128, 32u32, 4u32)
+            } else if t_len <= 256 {
+                (&self.pipes.flash_q16_k256, 16u32, 4u32)
+            } else {
+                (&self.pipes.flash_tiled, 32u32, 4u32)
+            };
+            enc.set_pipeline(flash_pipe);
+            enc.set_buf(0, &self.q_buf, 0)?;
+            enc.set_buf(1, &self.k_buf, 0)?;
+            enc.set_buf(2, &self.v_buf, 0)?;
+            enc.set_buf(3, &self.o_buf, 0)?;
+            enc.set_bytes(4, &m)?;
+            enc.dispatch(
+                ((t_len as u32).div_ceil(bq), HEADS as u32, 1),
+                (n_sgs * 32, 1, 1),
+            );
+            Ok(())
+        })?;
+        let oproj = time_stage(&|enc, l| {
+            enc.set_pipeline(&self.pipes.oproj_sk_32x32_k4);
+            enc.set_buf(0, &self.o_buf, 0)?;
+            enc.set_buf(1, w, l.o_w)?;
+            enc.set_buf(2, w, l.o_s)?;
+            enc.set_buf(3, w, l.o_b)?;
+            enc.set_buf(4, &self.x_b, 0)?;
+            enc.set_buf(5, &self.x_a, 0)?;
+            enc.set_bytes(6, &m)?;
+            enc.dispatch(
+                ((t_len as u32).div_ceil(32) * (HIDDEN as u32) / 32, 1, 1),
+                (128, 1, 1),
+            );
+            Ok(())
+        })?;
+        let pw1 = time_stage(&|enc, l| {
+            let p_pw1 = LinParams {
+                m,
+                k: HIDDEN as i32,
+                n: (2 * HIDDEN) as i32,
+                _pad: 0,
+            };
+            enc.set_pipeline(&self.pipes.w8a8_dksk_32x32_k4_bi);
+            enc.set_buf(0, &self.h_q, 0)?;
+            enc.set_buf(1, w, l.pw1_w)?;
+            enc.set_buf(2, w, l.pw1_s)?;
+            enc.set_buf(3, &self.h_s, 0)?;
+            enc.set_buf(4, w, l.pw1_b)?;
+            enc.set_buf(5, &self.dummy, 0)?;
+            enc.set_buf(6, &self.gu_buf, 0)?;
+            enc.set_bytes(7, &p_pw1)?;
+            enc.dispatch(
+                ((t_len as u32).div_ceil(32) * (2 * HIDDEN as u32) / 32, 1, 1),
+                (128, 1, 1),
+            );
+            Ok(())
+        })?;
+        let dwconv = time_stage(&|enc, l| {
+            enc.set_pipeline(&self.pipes.glu_dwconv);
+            enc.set_buf(0, &self.gu_buf, 0)?;
+            enc.set_buf(1, w, l.dw_w_kd)?;
+            enc.set_buf(2, w, l.bn_scale)?;
+            enc.set_buf(3, w, l.bn_bias)?;
+            enc.set_buf(4, &self.o_buf, 0)?;
+            enc.set_bytes(5, &m)?;
+            enc.dispatch(
+                ((HIDDEN as u32) / 32, (t_len as u32).div_ceil(32), 1),
+                (32, 4, 1),
+            );
+            Ok(())
+        })?;
+        let pw2 = time_stage(&|enc, l| {
+            let p_pw2 = LinParams {
+                m,
+                k: HIDDEN as i32,
+                n: HIDDEN as i32,
+                _pad: 0,
+            };
+            enc.set_pipeline(&self.pipes.w8a16_dksk_32x32_k4_bi_r1);
+            enc.set_buf(0, &self.o_buf, 0)?;
+            enc.set_buf(1, w, l.pw2_w)?;
+            enc.set_buf(2, w, l.pw2_s)?;
+            enc.set_buf(3, &self.dummy, 0)?;
+            enc.set_buf(4, w, l.pw2_b)?;
+            enc.set_buf(5, &self.x_a, 0)?;
+            enc.set_buf(6, &self.x_b, 0)?;
+            enc.set_bytes(7, &p_pw2)?;
+            enc.dispatch(
+                ((t_len as u32).div_ceil(32) * (HIDDEN as u32) / 32, 1, 1),
+                (128, 1, 1),
+            );
+            Ok(())
+        })?;
+
+        let sum = 4.0 * rms
+            + 2.0 * gu
+            + 2.0 * swiglu
+            + 2.0 * dn
+            + qkv
+            + rope
+            + flash
+            + oproj
+            + pw1
+            + dwconv
+            + pw2;
+        eprintln!("\n=== Cold-SLC 48-Layer Per-Stage GPU Breakdown (T={t_len}) ===");
+        let row = |name: &str, ms: f64, mb: f64| {
+            let bw = if mb > 0.0 { mb / ms } else { 0.0 };
+            eprintln!(
+                "  {name:<24} {ms:6.2} ms ({:4.1}%)  weights={mb:6.1} MB  eff_bw={bw:5.1} GB/s",
+                100.0 * ms / sum
+            );
+        };
+        row("4x rmsnorm_quant_i8", 4.0 * rms, 0.5);
+        row("2x ffn_gate_up (96L)", 2.0 * gu, 943.7);
+        row("2x fused_swiglu_quant", 2.0 * swiglu, 0.0);
+        row("2x ffn_down (96L)", 2.0 * dn, 471.9);
+        row("1x attn_qkv (48L)", qkv, 235.9);
+        row("1x qkv_norm_rope", rope, 0.1);
+        row("1x nax_flash_attn", flash, 0.0);
+        row("1x attn_oproj (48L)", oproj, 78.6);
+        row("1x conv_pw1 (48L)", pw1, 157.3);
+        row("1x glu_dwconv1d", dwconv, 1.1);
+        row("1x conv_pw2 (48L)", pw2, 78.6);
+        eprintln!("  {:-<70}", "");
+        eprintln!("  Sum of isolated stages:  {sum:6.2} ms (total weights 1967 MB)");
         Ok(())
     }
 }
