@@ -4,7 +4,7 @@
 //! - Background preview worker thread with 4-layer CB `AtomicBool` preemption so
 //!   rolling drafts never block `StopTail` (`pending_ms < 1.5 ms`).
 //! - 8-band `room.rs` pause detector with `<1 ms` `Decision.SPEAKER` fast-accept.
-//! - Sentence-prefix freezing (reuses completed sentences after 4.5 s + 600 ms quiet
+//! - Sentence-prefix freezing (reuses completed sentences after 3.5 s + 350 ms quiet
 //!   pause so long recordings only re-encode the trailing active sentence).
 
 use anyhow::{Context, Result, bail};
@@ -25,11 +25,12 @@ use std::time::Instant;
 
 const FIRST_DRAFT_SAMPLES: usize = 5_600; // 350 ms
 const DRAFT_CADENCE_SAMPLES: usize = 3_200; // 200 ms
-const FREEZE_MIN_SAMPLES: usize = 72_000; // 4.5 s
-const FREEZE_PAUSE_SAMPLES: usize = 9_600; // 600 ms
-const FREEZE_MARGIN_SAMPLES: usize = 2_880; // 180 ms
-const SPEAKER_PAUSE_MS: f32 = 180.0;
-const SPEAKER_TOTAL_PAUSE_MS: f32 = 200.0;
+const TRAILING_EDGE_CADENCE_SAMPLES: usize = 1_600; // 100 ms
+const FREEZE_MIN_SAMPLES: usize = 56_000; // 3.5 s
+const FREEZE_PAUSE_SAMPLES: usize = 5_600; // 350 ms
+const FREEZE_MARGIN_SAMPLES: usize = 2_400; // 150 ms
+const SPEAKER_PAUSE_MS: f32 = 120.0;
+const SPEAKER_TOTAL_PAUSE_MS: f32 = 140.0;
 
 #[derive(Parser)]
 struct Args {
@@ -250,6 +251,64 @@ impl SessionState {
         self.freeze_cand_text.clear();
         self.preview_requested = false;
     }
+
+    fn find_freeze_cut(&self) -> Option<usize> {
+        if self.freeze_cand_sample.is_some()
+            || self.draft_sample_len <= self.freeze_sample
+            || !self.room.known()
+            || !ends_sentence(&self.draft_text)
+        {
+            return None;
+        }
+        let covered = self.draft_sample_len;
+        let pause_start = covered.saturating_sub((self.draft_quiet_ms * 16.0) as usize);
+        let new_sound = self.room.first_sound(covered, false)?;
+        if new_sound.saturating_sub(pause_start) < FREEZE_PAUSE_SAMPLES {
+            return None;
+        }
+        let cut = (pause_start + FREEZE_MARGIN_SAMPLES)
+            .max(new_sound.saturating_sub(FREEZE_MARGIN_SAMPLES))
+            .min(new_sound.saturating_sub(320));
+        let cut = cut - (cut % 320);
+        if cut.saturating_sub(self.freeze_sample) >= FREEZE_MIN_SAMPLES
+            && (cut >= covered || self.room.first_sound(cut, false) == Some(new_sound))
+        {
+            Some(cut)
+        } else {
+            None
+        }
+    }
+
+    fn should_request_preview(&self) -> bool {
+        let active_len = self.audio.len().saturating_sub(self.freeze_sample);
+        if active_len < FIRST_DRAFT_SAMPLES || self.preview_running {
+            return false;
+        }
+        let since_last = self.audio.len().saturating_sub(self.draft_sample_len);
+        let regular = since_last >= DRAFT_CADENCE_SAMPLES
+            && (!self.room.known()
+                || self.draft_sample_len <= self.freeze_sample
+                || self
+                    .room
+                    .has_sound_after(&self.audio, self.draft_sample_len, false)
+                || since_last >= 24_000);
+        let trailing_edge = self.room.known()
+            && self.room.quiet_ms() >= SPEAKER_PAUSE_MS
+            && self.draft_sample_len < self.audio.len()
+            && self.draft_quiet_ms < SPEAKER_PAUSE_MS
+            && since_last >= TRAILING_EDGE_CADENCE_SAMPLES;
+        regular || trailing_edge
+    }
+
+    fn can_fast_accept(&self, clean_mode: bool) -> bool {
+        self.draft_clean_mode == clean_mode
+            && self.draft_sample_len > self.freeze_sample
+            && self.draft_quiet_ms >= SPEAKER_PAUSE_MS
+            && self.room.quiet_ms() >= SPEAKER_TOTAL_PAUSE_MS
+            && !self
+                .room
+                .has_sound_after(&self.audio, self.draft_sample_len, true)
+    }
 }
 
 fn handle_client(
@@ -347,6 +406,7 @@ fn handle_client(
                                 st.draft_tokens.clear();
                                 st.draft_text.clear();
                                 st.draft_sample_len = cand_sample;
+                                st.draft_quiet_ms = 0.0;
                                 None
                             } else {
                                 st.draft_tokens = r.tokens;
@@ -446,44 +506,13 @@ fn handle_client(
                         let slice = unsafe { std::slice::from_raw_parts(audio_ptr, audio_len) };
                         st.room.push(slice);
                     }
-                    // Check sentence-prefix freeze trigger when new speech arrives after >= 600 ms pause
+                    // Check sentence-prefix freeze trigger when new speech arrives after >= 350 ms pause
                     // (matching `_finished_sentence` in `cohere_scheduler.py`).
-                    if st.freeze_cand_sample.is_none()
-                        && st.draft_sample_len > st.freeze_sample
-                        && st.room.known()
-                        && ends_sentence(&st.draft_text)
-                    {
-                        let covered = st.draft_sample_len;
-                        let pause_start =
-                            covered.saturating_sub((st.draft_quiet_ms * 16.0) as usize);
-                        if let Some(new_sound) = st.room.first_sound(covered, false)
-                            && new_sound.saturating_sub(pause_start) >= FREEZE_PAUSE_SAMPLES
-                        {
-                            let cut = (pause_start + FREEZE_MARGIN_SAMPLES)
-                                .max(new_sound.saturating_sub(FREEZE_MARGIN_SAMPLES))
-                                .min(new_sound.saturating_sub(320));
-                            let cut = cut - (cut % 320);
-                            if cut.saturating_sub(st.freeze_sample) >= FREEZE_MIN_SAMPLES
-                                && (cut >= covered
-                                    || st.room.first_sound(cut, false) == Some(new_sound))
-                            {
-                                st.freeze_cand_sample = Some(cut);
-                                st.freeze_cand_text = st.draft_text.clone();
-                            }
-                        }
+                    if let Some(cut) = st.find_freeze_cut() {
+                        st.freeze_cand_sample = Some(cut);
+                        st.freeze_cand_text = st.draft_text.clone();
                     }
-                    let active_len = st.audio.len().saturating_sub(st.freeze_sample);
-                    let since_last = st.audio.len().saturating_sub(st.draft_sample_len);
-                    let need_preview = active_len >= FIRST_DRAFT_SAMPLES
-                        && since_last >= DRAFT_CADENCE_SAMPLES
-                        && !st.preview_running
-                        && (!st.room.known()
-                            || st.draft_sample_len == 0
-                            || st
-                                .room
-                                .has_sound_after(&st.audio, st.draft_sample_len, false)
-                            || since_last >= 24_000);
-                    if need_preview {
+                    if st.should_request_preview() {
                         st.preview_requested = true;
                         cv.notify_one();
                     }
@@ -537,13 +566,7 @@ fn handle_client(
                 }
 
                 // Check Decision.SPEAKER fast-accept (<1 ms!)
-                let can_fast_accept = st.draft_clean_mode == clean_mode
-                    && st.draft_sample_len > st.freeze_sample
-                    && st.draft_quiet_ms >= SPEAKER_PAUSE_MS
-                    && st.room.quiet_ms() >= SPEAKER_TOTAL_PAUSE_MS
-                    && !st
-                        .room
-                        .has_sound_after(&st.audio, st.draft_sample_len, true);
+                let can_fast_accept = st.can_fast_accept(clean_mode);
 
                 let (final_text, metrics) = if can_fast_accept {
                     let text = join_prefix(&st.frozen_prefix, &st.draft_text);
@@ -696,4 +719,211 @@ fn main() -> Result<()> {
     }
     let _ = fs::remove_file(&sock_path);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deterministic low-amplitude broadband room floor (~-60 dBFS) so `Room::known()`
+    /// calibrates after 200 ms without depending on external files or randomness.
+    fn push_room_noise(buf: &mut Vec<f32>, samples: usize) {
+        let mut s: u32 = 0x1234_5678 ^ (buf.len() as u32);
+        for _ in 0..samples {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            let n = ((s >> 8) as f32 / ((1u32 << 24) as f32) - 0.5) * 2.0;
+            buf.push(n * 0.0005);
+        }
+    }
+
+    /// Speech-like 440 Hz + 880 Hz tone well above room floor.
+    fn push_speech(buf: &mut Vec<f32>, samples: usize) {
+        let start = buf.len();
+        for i in 0..samples {
+            let t = (start + i) as f32 / 16_000.0;
+            let sig = 0.15 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+                + 0.08 * (2.0 * std::f32::consts::PI * 880.0 * t).sin();
+            buf.push(sig);
+        }
+    }
+
+    fn feed_state(st: &mut SessionState, audio: Vec<f32>) {
+        st.audio = audio;
+        let ptr = st.audio.as_ptr();
+        let len = st.audio.len();
+        let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+        st.room.push(slice);
+    }
+
+    #[test]
+    fn freeze_cut_fires_on_350ms_pause_after_3_5s() {
+        let mut st = SessionState::new();
+        let mut audio = Vec::new();
+        // 300 ms room floor to calibrate Room::known(), then 3.5 s speech (total 3.8 s = 60_800).
+        push_room_noise(&mut audio, 4_800);
+        push_speech(&mut audio, 56_000);
+        // 400 ms quiet pause (comfortably >= 350 ms FREEZE_PAUSE_SAMPLES = 5_600).
+        push_room_noise(&mut audio, 6_400);
+        let draft_end = audio.len() - 1_600; // draft ran 300 ms into the pause
+        // New speech arrives after the pause.
+        push_speech(&mut audio, 3_200);
+        feed_state(&mut st, audio);
+
+        assert!(st.room.known(), "room floor should be calibrated");
+        st.draft_sample_len = draft_end;
+        st.draft_quiet_ms = 280.0;
+        st.draft_text = "This is the first sentence.".to_string();
+
+        let cut = st
+            .find_freeze_cut()
+            .expect("should find freeze cut after 3.5s + >=350ms pause");
+        assert_eq!(cut % 320, 0, "cut must be 20 ms frame aligned");
+        assert!(
+            cut >= FREEZE_MIN_SAMPLES,
+            "cut {cut} should be >= FREEZE_MIN_SAMPLES ({FREEZE_MIN_SAMPLES})"
+        );
+        assert!(
+            cut < st.audio.len() - 3_200,
+            "cut {cut} should land inside the quiet pause before new speech"
+        );
+    }
+
+    #[test]
+    fn freeze_cut_rejects_short_audio_and_short_pause_and_incomplete_sentence() {
+        // 1. Audio shorter than 3.5 s (FREEZE_MIN_SAMPLES = 56_000) must not freeze.
+        let mut st = SessionState::new();
+        let mut audio = Vec::new();
+        push_room_noise(&mut audio, 4_800);
+        push_speech(&mut audio, 32_000); // 2.0 s speech -> total 2.3 s
+        push_room_noise(&mut audio, 8_000); // 500 ms pause
+        let draft_end = audio.len() - 1_600;
+        push_speech(&mut audio, 3_200);
+        feed_state(&mut st, audio);
+        st.draft_sample_len = draft_end;
+        st.draft_quiet_ms = 380.0;
+        st.draft_text = "Short sentence.".to_string();
+        assert!(
+            st.find_freeze_cut().is_none(),
+            "must not freeze when cut < 3.5 s"
+        );
+
+        // 2. Pause shorter than 350 ms must not freeze.
+        let mut st = SessionState::new();
+        let mut audio = Vec::new();
+        push_room_noise(&mut audio, 4_800);
+        push_speech(&mut audio, 56_000);
+        push_room_noise(&mut audio, 3_200); // only 200 ms pause
+        let draft_end = audio.len() - 800;
+        push_speech(&mut audio, 3_200);
+        feed_state(&mut st, audio);
+        st.draft_sample_len = draft_end;
+        st.draft_quiet_ms = 140.0;
+        st.draft_text = "Long enough sentence.".to_string();
+        assert!(
+            st.find_freeze_cut().is_none(),
+            "must not freeze on a 200 ms pause (< 350 ms)"
+        );
+
+        // 3. Draft without terminal punctuation must not freeze.
+        let mut st = SessionState::new();
+        let mut audio = Vec::new();
+        push_room_noise(&mut audio, 4_800);
+        push_speech(&mut audio, 56_000);
+        push_room_noise(&mut audio, 6_400);
+        let draft_end = audio.len() - 1_600;
+        push_speech(&mut audio, 3_200);
+        feed_state(&mut st, audio);
+        st.draft_sample_len = draft_end;
+        st.draft_quiet_ms = 280.0;
+        st.draft_text = "Incomplete clause without punctuation".to_string();
+        assert!(
+            st.find_freeze_cut().is_none(),
+            "must not freeze mid-sentence"
+        );
+    }
+
+    #[test]
+    fn trailing_edge_preview_and_speaker_fast_accept() {
+        let mut st = SessionState::new();
+        let mut audio = Vec::new();
+        // 300 ms room floor + 1.0 s speech.
+        push_room_noise(&mut audio, 4_800);
+        push_speech(&mut audio, 16_000);
+        let speech_end = audio.len();
+        // Add 170 ms of quiet tail after speech (2_720 samples < 3_200 regular cadence).
+        // Room's 5-hop (50 ms) long-window detector reports ~125 ms quiet here.
+        push_room_noise(&mut audio, 2_720);
+        feed_state(&mut st, audio);
+
+        assert!(st.room.known());
+        assert!(
+            st.room.quiet_ms() >= SPEAKER_PAUSE_MS,
+            "expected quiet_ms >= {SPEAKER_PAUSE_MS}, got {}",
+            st.room.quiet_ms()
+        );
+
+        // Simulate last draft taken right at end of speech (draft_quiet_ms = 0).
+        // since_last = 2_720 >= 1_600 (100 ms) but < 3_200 (200 ms regular cadence),
+        // and no sound arrived after draft -> trailing-edge preview MUST fire once!
+        st.draft_sample_len = speech_end;
+        st.draft_quiet_ms = 0.0;
+        st.draft_text = "Hello world.".to_string();
+        assert!(
+            st.should_request_preview(),
+            "trailing-edge preview should fire once when speaker goes quiet"
+        );
+
+        // After the trailing-edge preview completes, draft covers audio and records quiet_ms.
+        st.draft_sample_len = st.audio.len();
+        st.draft_quiet_ms = st.room.quiet_ms();
+
+        // Add another 40 ms of quiet before Stop (total quiet >= 140 ms).
+        let mut more = st.audio.clone();
+        push_room_noise(&mut more, 640);
+        feed_state(&mut st, more);
+
+        assert!(
+            !st.should_request_preview(),
+            "must not fire a second trailing-edge preview while still quiet"
+        );
+        assert!(
+            st.can_fast_accept(true),
+            "Decision.SPEAKER fast-accept should fire on settled quiet tail"
+        );
+        assert!(
+            !st.can_fast_accept(false),
+            "must not fast-accept when clean_mode mismatches draft"
+        );
+    }
+
+    #[test]
+    fn speaker_fast_accept_rejects_speech_after_draft() {
+        let mut st = SessionState::new();
+        let mut audio = Vec::new();
+        // 300 ms room floor + 1.0 s speech + 200 ms quiet.
+        push_room_noise(&mut audio, 4_800);
+        push_speech(&mut audio, 16_000);
+        push_room_noise(&mut audio, 3_200);
+        let draft_end = audio.len();
+        feed_state(&mut st, audio.clone());
+
+        st.draft_sample_len = draft_end;
+        st.draft_quiet_ms = st.room.quiet_ms();
+        st.draft_text = "First part.".to_string();
+        assert!(st.can_fast_accept(true));
+
+        // Now new speech arrives AFTER the draft, followed by another 200 ms quiet!
+        push_speech(&mut audio, 3_200);
+        push_room_noise(&mut audio, 3_200);
+        feed_state(&mut st, audio);
+
+        assert!(
+            st.room.quiet_ms() >= SPEAKER_TOTAL_PAUSE_MS,
+            "room is quiet again at Stop"
+        );
+        assert!(
+            !st.can_fast_accept(true),
+            "Decision.SPEAKER MUST reject when any speech arrived after draft_sample_len"
+        );
+    }
 }
