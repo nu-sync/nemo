@@ -21,6 +21,7 @@ use std::{
 pub const BUNDLE_NAME: &str = "Nemo.app";
 pub const DISPLAY_NAME: &str = "Nemo";
 pub const EXECUTABLE_NAME: &str = "nemo";
+pub const METAL_ENGINE_NAME: &str = "nemo-metal-engine";
 pub const BUNDLE_ID: &str = "computer.nemo.dictate";
 
 /// Python engine launcher, scripts, and lockfile bundled into `Contents/Resources/engine/`.
@@ -51,6 +52,7 @@ const SANDBOX_PROFILES: &[&str] = &["local-only.sb", "engine-local-only.sb"];
 pub struct PackageOptions {
     pub repo_root: PathBuf,
     pub binary: PathBuf,
+    pub metal_engine: Option<PathBuf>,
     pub output: PathBuf,
     pub version: String,
     pub sign_identity: Option<String>,
@@ -420,6 +422,26 @@ pub fn build_bundle(options: &PackageOptions) -> Result<PathBuf> {
     fs::set_permissions(&binary_dest, fs::Permissions::from_mode(0o755))?;
     let source_sha256 = sha256(&binary_dest)?;
 
+    // 1b. Optionally bundle native Rust + Metal 4 NAX engine binary (chmod 0755).
+    let mut metal_dest: Option<PathBuf> = None;
+    if let Some(ref metal_src) = options.metal_engine {
+        ensure!(
+            metal_src.is_file(),
+            "Metal engine binary is missing or not a file: {}",
+            metal_src.display()
+        );
+        let dest = macos_dir.join(METAL_ENGINE_NAME);
+        fs::copy(metal_src, &dest).with_context(|| {
+            format!(
+                "Cannot copy metal engine {} to {}",
+                metal_src.display(),
+                dest.display()
+            )
+        })?;
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))?;
+        metal_dest = Some(dest);
+    }
+
     // 2. Copy engine files and Seatbelt sandbox profiles.
     for &name in ENGINE_FILES {
         let source = options.repo_root.join("engine").join(name);
@@ -501,7 +523,10 @@ pub fn build_bundle(options: &PackageOptions) -> Result<PathBuf> {
         ensure_no_home_paths(&app, Path::new(&home))?;
     }
 
-    // 6. Code sign with entitlements and verify strictly before publishing.
+    // 6. Code sign nested executables first, then outer bundle with entitlements, and verify strictly.
+    if let Some(ref metal_bin) = metal_dest {
+        sign(metal_bin, &identity, None)?;
+    }
     let entitlements = options.repo_root.join("scripts/entitlements.plist");
     sign(&app, &identity, Some(&entitlements))?;
     verify_bundle(&app)?;
@@ -687,6 +712,7 @@ mod tests {
         let output = build_bundle(&PackageOptions {
             repo_root: fx.repo_root.clone(),
             binary: fx.binary.clone(),
+            metal_engine: None,
             output: fx.out("Nemo.app"),
             version: "2.0.0".into(),
             sign_identity: Some("-".into()),
@@ -1066,6 +1092,7 @@ mod tests {
         let err = build_bundle(&PackageOptions {
             repo_root: fx.repo_root.clone(),
             binary: fx.binary.clone(),
+            metal_engine: None,
             output: fx.out("Nemo"),
             version: "0.1.0".into(),
             sign_identity: Some("-".into()),
@@ -1082,6 +1109,7 @@ mod tests {
         let err = build_bundle(&PackageOptions {
             repo_root: fx.repo_root.clone(),
             binary: fx.binary.clone(),
+            metal_engine: None,
             output: link,
             version: "0.1.0".into(),
             sign_identity: Some("-".into()),
@@ -1113,6 +1141,7 @@ mod tests {
         build_bundle(&PackageOptions {
             repo_root: fx.repo_root.clone(),
             binary: fx.binary.clone(),
+            metal_engine: None,
             output: dest.clone(),
             version: "0.1.0".into(),
             sign_identity: Some("-".into()),
@@ -1122,6 +1151,7 @@ mod tests {
         let second = build_bundle(&PackageOptions {
             repo_root: fx.repo_root.clone(),
             binary: fx.binary.clone(),
+            metal_engine: None,
             output: dest.clone(),
             version: "0.2.0".into(),
             sign_identity: Some("-".into()),
@@ -1142,6 +1172,7 @@ mod tests {
         let output = build_bundle(&PackageOptions {
             repo_root: fx.repo_root.clone(),
             binary: fx.binary.clone(),
+            metal_engine: None,
             output: fx.out("Nemo.app"),
             version: "0.1.0".into(),
             sign_identity: Some("-".into()),

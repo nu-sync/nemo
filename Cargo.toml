@@ -3,6 +3,7 @@ members = [
     "crates/nemo-build",
     "crates/nemo-protocol",
     "crates/nemo-audio",
+    "crates/nemo-metal",
     "crates/nemo-daemon",
     "crates/nemo-packager",
     "crates/nemo-replay",

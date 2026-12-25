@@ -13,6 +13,10 @@ struct Cli {
     #[arg(long)]
     binary: PathBuf,
 
+    /// Optional path to the compiled native Metal engine binary (Contents/MacOS/nemo-metal-engine).
+    #[arg(long)]
+    metal_engine: Option<PathBuf>,
+
     /// Output `.app` bundle path (defaults to `<repo-root>/dist/Nemo.app`).
     #[arg(long)]
     output: Option<PathBuf>,
@@ -50,6 +54,7 @@ fn run() -> Result<()> {
     let packaged = build_bundle(&PackageOptions {
         repo_root,
         binary: cli.binary,
+        metal_engine: cli.metal_engine,
         output,
         version: cli.version,
         sign_identity: cli.sign_identity,

@@ -1,0 +1,1642 @@
+//! Complete end-to-end Cohere Transcribe 2 (2B) inference engine on Rust + Apple Metal 4 NAX.
+//!
+//! Pipeline: 16 kHz PCM -> Log-Mel FFT (CPU) -> Conv2D Subsampler (Metal) ->
+//! 48L FastConformer `w8a8` Encoder (Metal 4 NAX) -> Encoder Bridge + Cross-KV Mega ->
+//! 8L GQA `nax_i8` Decoder (1-pass `verify_and_continue` + single-CB `M=1` GEMV) -> Text.
+
+use crate::encoder::{HEAD_DIM, HEADS, HIDDEN, INTER, NUM_LAYERS};
+use crate::frontend::{MelFrontend, N_MELS};
+use crate::metal::{Buf, CmdEncoder, Gpu, Library, Pipe, ResidencySet};
+use crate::safetensors::PackedWeights;
+use crate::tokenizer::{CohereTokenizer, EOS_TOKEN_ID};
+use anyhow::{Context, Result, bail};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+const ENCODER_MSL: &str = include_str!("shaders/encoder.metal");
+const DECODER_MSL: &str = include_str!("shaders/decoder.metal");
+
+const DEC_LAYERS: usize = 8;
+const DEC_HIDDEN: usize = 1024;
+const DEC_INTER: usize = 3072;
+const DEC_HEADS: usize = 8;
+const DEC_KV_HEADS: usize = 4;
+const DEC_HEAD_DIM: usize = 128;
+const VOCAB_SIZE: usize = 16384;
+const MAX_KV: usize = 1024;
+const MAX_MEL_T: usize = 3600; // 36 s @ 100 Hz
+const MAX_ENC_T: usize = 460; // 36 s @ 12.5 Hz
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LinParams {
+    m: i32,
+    k: i32,
+    n: i32,
+    _pad: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SubConvParams {
+    h_in: i32,
+    w_in: i32,
+    h_out: i32,
+    w_out: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DecQkvParams {
+    m: i32,
+    offset: i32,
+    max_kv: i32,
+    _pad: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DecAttnParams {
+    m: i32,
+    kv_len: i32,
+    offset: i32,
+    kv_stride: i32,
+}
+
+struct EncLayerOff {
+    norm_ff1_w: u64,
+    ff1_gu_w: u64,
+    ff1_gu_s: u64,
+    ff1_gu_b: u64,
+    ff1_dn_w: u64,
+    ff1_dn_s: u64,
+    ff1_dn_b: u64,
+    norm_attn_w: u64,
+    qkv_w: u64,
+    qkv_s: u64,
+    q_norm_w: u64,
+    k_norm_w: u64,
+    rope_inv_freq: u64,
+    o_w: u64,
+    o_s: u64,
+    o_b: u64,
+    norm_conv_w: u64,
+    pw1_w: u64,
+    pw1_s: u64,
+    pw1_b: u64,
+    dw_w_kd: u64,
+    bn_scale: u64,
+    bn_bias: u64,
+    pw2_w: u64,
+    pw2_s: u64,
+    pw2_b: u64,
+    norm_ff2_w: u64,
+    ff2_gu_w: u64,
+    ff2_gu_s: u64,
+    ff2_gu_b: u64,
+    ff2_dn_w: u64,
+    ff2_dn_s: u64,
+    ff2_dn_b: u64,
+}
+
+struct SubOff {
+    c0_w: u64,
+    c0_b: u64,
+    c2_w: u64,
+    c2_b: u64,
+    c3_w: u64,
+    c3_b: u64,
+    c5_w: u64,
+    c5_b: u64,
+    c6_w: u64,
+    c6_b: u64,
+    lin_w: u64,
+    lin_b: u64,
+}
+
+struct DecLayerOff {
+    in_norm_w: u64,
+    qkv_wq: u64,
+    qkv_s: u64,
+    sq_norm_w: u64,
+    sk_norm_w: u64,
+    so_wq: u64,
+    so_s: u64,
+    post_norm_w: u64,
+    cq_wq: u64,
+    cq_s: u64,
+    cq_norm_w: u64,
+    co_wq: u64,
+    co_s: u64,
+    fin_norm_w: u64,
+    gu_wq: u64,
+    gu_s: u64,
+    dn_wq: u64,
+    dn_s: u64,
+}
+
+struct AllPipes {
+    // Encoder
+    f32_to_bf16: Pipe,
+    rmsnorm_quant_i8: Pipe,
+    rmsnorm_bf16: Pipe,
+    fused_swiglu_quant_i8: Pipe,
+    w8a8_64x64_bi: Pipe,
+    w8a8_dksk_32x32_k2_bi: Pipe,
+    w8a8_64x32_bi_rh: Pipe,
+    w8a8_dksk_32x32_k4_bi_rh: Pipe,
+    w8a8_64x64: Pipe,
+    w8a8_dksk_32x32_k2: Pipe,
+    w8a8_64x32_bi: Pipe,
+    w8a8_dksk_32x32_k4_bi: Pipe,
+    w8a16_64x32_bi_r1: Pipe,
+    w8a16_dksk_32x32_k4_bi_r1: Pipe,
+    qkv_norm_rope: Pipe,
+    flash_q16_k64: Pipe,
+    flash_q32_k128: Pipe,
+    flash_q16_k256: Pipe,
+    flash_tiled: Pipe,
+    oproj_sk_16x32_k8: Pipe,
+    oproj_sk_32x32_k4: Pipe,
+    oproj_coop_64x32: Pipe,
+    glu_dwconv: Pipe,
+
+    // Subsampler + Bridge + Decoder
+    sub_conv0_silu: Pipe,
+    sub_dwconv2d: Pipe,
+    sub_pwconv2d_silu: Pipe,
+    sub_transpose_flatten: Pipe,
+    sub_linear_nax: Pipe,
+    enc_bridge_bf16: Pipe,
+
+    dec_nax_32x32: Pipe,
+    dec_nax_32x32_res: Pipe,
+    dec_nax_32x64: Pipe,
+    dec_embed_i8: Pipe,
+    dec_rmsnorm_1024: Pipe,
+    dec_cross_kv_split: Pipe,
+    dec_qkv_norm_rope_cache: Pipe,
+    dec_cq_norm_transpose: Pipe,
+    dec_swiglu_3072: Pipe,
+    dec_attention_flat: Pipe,
+    dec_gemv_rmsnorm_v16: Pipe,
+    dec_gemv_rmsnorm_swiglu_v16: Pipe,
+    dec_gemv_res_v16: Pipe,
+    dec_argmax_16384: Pipe,
+}
+
+pub struct TranscribeResult {
+    pub text: String,
+    pub tokens: Vec<u32>,
+    pub encode_ms: f32,
+    pub decode_ms: f32,
+    pub total_ms: f32,
+    pub cancelled: bool,
+}
+
+pub struct CohereMetalEngine {
+    gpu: Gpu,
+    weights: PackedWeights,
+    _residency: ResidencySet,
+    _enc_lib: Library,
+    _dec_lib: Library,
+    pipes: AllPipes,
+    frontend: MelFrontend,
+    pub tokenizer: CohereTokenizer,
+
+    sub_off: SubOff,
+    enc_layers: Vec<EncLayerOff>,
+    enc_out_norm_w: u64,
+    enc_bridge_w: u64,
+
+    dec_layers: Vec<DecLayerOff>,
+    dec_ck_norm_w_all: u64,
+    dec_cross_kv_wq: u64,
+    dec_cross_kv_s: u64,
+    dec_embed_wq: u64,
+    dec_embed_s: u64,
+    dec_norm_w: u64,
+    dec_rope_inv_freq: u64,
+
+    // Static activation arenas (zero per-call Metal allocations)
+    mel_f32: Buf,
+    mel_bf16: Buf,
+    sub_a: Buf,
+    sub_b: Buf,
+    x_a: Buf,
+    x_b: Buf,
+    h_q: Buf,
+    h_s: Buf,
+    gu_buf: Buf,
+    q_buf: Buf,
+    k_buf: Buf,
+    v_buf: Buf,
+    o_buf: Buf,
+    dummy: Buf,
+
+    // Decoder static buffers
+    mem_buf: Buf,      // [MAX_ENC_T, 1024] bf16
+    ckv_raw: Buf,      // [MAX_ENC_T, 16384] bf16
+    ck_buf: Buf,       // [8, 8, MAX_ENC_T, 128] bf16
+    cv_buf: Buf,       // [8, 8, MAX_ENC_T, 128] bf16
+    sk_bufs: Vec<Buf>, // 8 x [4, MAX_KV, 128] bf16
+    sv_bufs: Vec<Buf>, // 8 x [4, MAX_KV, 128] bf16
+    dec_ids: Buf,      // [MAX_KV] u32
+    dec_x_a: Buf,      // [MAX_KV, 1024] bf16
+    dec_x_b: Buf,      // [MAX_KV, 1024] bf16
+    dec_h: Buf,        // [MAX_KV, 1024] bf16
+    dec_qkv: Buf,      // [MAX_KV, 2048] bf16
+    dec_q: Buf,        // [8, MAX_KV, 128] bf16
+    dec_att: Buf,      // [MAX_KV, 1024] bf16
+    dec_gu: Buf,       // [MAX_KV, 6144] bf16
+    dec_mid: Buf,      // [MAX_KV, 3072] bf16
+    dec_logits: Buf,   // [MAX_KV, 16384] bf16
+    dec_out_ids: Buf,  // [MAX_KV] u32
+}
+
+impl CohereMetalEngine {
+    pub fn open(model_dir: &Path, w8a8_cache_path: Option<&Path>) -> Result<Self> {
+        let cache_path = match w8a8_cache_path {
+            Some(p) => p.to_path_buf(),
+            None => find_w8a8_cache()?,
+        };
+        let gpu = Gpu::open()?;
+        let weights = PackedWeights::load(&gpu, &cache_path)?;
+        let enc_lib = gpu.compile_library(ENCODER_MSL, true)?;
+        let dec_lib = gpu.compile_library(DECODER_MSL, true)?;
+
+        let pipes = AllPipes {
+            f32_to_bf16: enc_lib.pipeline("f32_to_bf16", &[])?,
+            rmsnorm_quant_i8: enc_lib.pipeline("rmsnorm_quant_i8_d1280", &[])?,
+            rmsnorm_bf16: enc_lib.pipeline("rmsnorm_bf16_d1280", &[])?,
+            fused_swiglu_quant_i8: enc_lib.pipeline("fused_swiglu_quant_i8_3840", &[])?,
+            w8a8_64x64_bi: enc_lib.pipeline("nax_w8a8_64x64_bi", &[])?,
+            w8a8_dksk_32x32_k2_bi: enc_lib.pipeline("nax_w8a8_dksk_32x32_k2_bi", &[])?,
+            w8a8_64x32_bi_rh: enc_lib.pipeline("nax_w8a8_64x32_bi_rh", &[])?,
+            w8a8_dksk_32x32_k4_bi_rh: enc_lib.pipeline("nax_w8a8_dksk_32x32_k4_bi_rh", &[])?,
+            w8a8_64x64: enc_lib.pipeline("nax_w8a8_64x64", &[])?,
+            w8a8_dksk_32x32_k2: enc_lib.pipeline("nax_w8a8_dksk_32x32_k2", &[])?,
+            w8a8_64x32_bi: enc_lib.pipeline("nax_w8a8_64x32_bi", &[])?,
+            w8a8_dksk_32x32_k4_bi: enc_lib.pipeline("nax_w8a8_dksk_32x32_k4_bi", &[])?,
+            w8a16_64x32_bi_r1: enc_lib.pipeline("nax_w8a16_64x32_bi_r1", &[])?,
+            w8a16_dksk_32x32_k4_bi_r1: enc_lib.pipeline("nax_w8a16_dksk_32x32_k4_bi_r1", &[])?,
+            qkv_norm_rope: enc_lib.pipeline("qkv_norm_rope_h8_d160", &[])?,
+            flash_q16_k64: enc_lib.pipeline("nax_flash_d160_q16_k64", &[])?,
+            flash_q32_k128: enc_lib.pipeline("nax_flash_d160_q32_k128", &[])?,
+            flash_q16_k256: enc_lib.pipeline("nax_flash_d160_q16_k256", &[])?,
+            flash_tiled: enc_lib.pipeline("nax_flash_d160_tiled", &[])?,
+            oproj_sk_16x32_k8: enc_lib.pipeline("nax_oproj_sk_16x32_k8", &[])?,
+            oproj_sk_32x32_k4: enc_lib.pipeline("nax_oproj_sk_32x32_k4", &[])?,
+            oproj_coop_64x32: enc_lib.pipeline("nax_oproj_coop_64x32", &[])?,
+            glu_dwconv: enc_lib.pipeline("glu_dwconv1d_k9_bn_silu", &[])?,
+
+            sub_conv0_silu: dec_lib.pipeline("sub_conv0_silu", &[])?,
+            sub_dwconv2d: dec_lib.pipeline("sub_dwconv2d", &[])?,
+            sub_pwconv2d_silu: dec_lib.pipeline("sub_pwconv2d_silu", &[])?,
+            sub_transpose_flatten: dec_lib.pipeline("sub_transpose_flatten", &[])?,
+            sub_linear_nax: dec_lib.pipeline("sub_linear_nax", &[])?,
+            enc_bridge_bf16: dec_lib.pipeline("enc_bridge_bf16", &[])?,
+
+            dec_nax_32x32: dec_lib.pipeline("dec_nax_i8_32x32", &[])?,
+            dec_nax_32x32_res: dec_lib.pipeline("dec_nax_i8_32x32_res", &[])?,
+            dec_nax_32x64: dec_lib.pipeline("dec_nax_i8_32x64", &[])?,
+            dec_embed_i8: dec_lib.pipeline("dec_embed_i8", &[])?,
+            dec_rmsnorm_1024: dec_lib.pipeline("dec_rmsnorm_1024", &[])?,
+            dec_cross_kv_split: dec_lib.pipeline("dec_cross_kv_split", &[])?,
+            dec_qkv_norm_rope_cache: dec_lib.pipeline("dec_qkv_norm_rope_cache", &[])?,
+            dec_cq_norm_transpose: dec_lib.pipeline("dec_cq_norm_transpose", &[])?,
+            dec_swiglu_3072: dec_lib.pipeline("dec_swiglu_3072", &[])?,
+            dec_attention_flat: dec_lib.pipeline("dec_attention_flat", &[])?,
+            dec_gemv_rmsnorm_v16: dec_lib.pipeline("dec_gemv_rmsnorm_v16", &[])?,
+            dec_gemv_rmsnorm_swiglu_v16: dec_lib.pipeline("dec_gemv_rmsnorm_swiglu_v16", &[])?,
+            dec_gemv_res_v16: dec_lib.pipeline("dec_gemv_res_v16", &[])?,
+            dec_argmax_16384: dec_lib.pipeline("dec_argmax_16384", &[])?,
+        };
+
+        let sub_off = SubOff {
+            c0_w: weights.offset("p.model.encoder.subsampler.layers.0.weight")?,
+            c0_b: weights.offset("p.model.encoder.subsampler.layers.0.bias")?,
+            c2_w: weights.offset("p.model.encoder.subsampler.layers.2.weight")?,
+            c2_b: weights.offset("p.model.encoder.subsampler.layers.2.bias")?,
+            c3_w: weights.offset("p.model.encoder.subsampler.layers.3.weight")?,
+            c3_b: weights.offset("p.model.encoder.subsampler.layers.3.bias")?,
+            c5_w: weights.offset("p.model.encoder.subsampler.layers.5.weight")?,
+            c5_b: weights.offset("p.model.encoder.subsampler.layers.5.bias")?,
+            c6_w: weights.offset("p.model.encoder.subsampler.layers.6.weight")?,
+            c6_b: weights.offset("p.model.encoder.subsampler.layers.6.bias")?,
+            lin_w: weights.offset("p.model.encoder.subsampler.linear.weight")?,
+            lin_b: weights.offset("p.model.encoder.subsampler.linear.bias")?,
+        };
+
+        let mut enc_layers = Vec::with_capacity(NUM_LAYERS);
+        for i in 0..NUM_LAYERS {
+            enc_layers.push(EncLayerOff {
+                norm_ff1_w: weights.offset(&format!(
+                    "p.model.encoder.layers.{i}.norm_feed_forward1.weight"
+                ))?,
+                ff1_gu_w: weights.offset(&format!("e.{i}.ff1._q_gu_w"))?,
+                ff1_gu_s: weights.offset(&format!("e.{i}.ff1._q_gu_s"))?,
+                ff1_gu_b: weights.offset(&format!("e.{i}.ff1._gate_up_b"))?,
+                ff1_dn_w: weights.offset(&format!("e.{i}.ff1._q_dn_w"))?,
+                ff1_dn_s: weights.offset(&format!("e.{i}.ff1._q_dn_s"))?,
+                ff1_dn_b: weights.offset(&format!("e.{i}.ff1._q_dn_b"))?,
+                norm_attn_w: weights
+                    .offset(&format!("p.model.encoder.layers.{i}.norm_self_att.weight"))?,
+                qkv_w: weights.offset(&format!("e.{i}.attn._q_qkv_w"))?,
+                qkv_s: weights.offset(&format!("e.{i}.attn._q_qkv_s"))?,
+                q_norm_w: weights.offset(&format!(
+                    "p.model.encoder.layers.{i}.self_attn.q_norm.weight"
+                ))?,
+                k_norm_w: weights.offset(&format!(
+                    "p.model.encoder.layers.{i}.self_attn.k_norm.weight"
+                ))?,
+                rope_inv_freq: weights.offset(&format!("e.{i}.attn._rope_inv_freq"))?,
+                o_w: weights.offset(&format!("e.{i}.attn._q_o_w"))?,
+                o_s: weights.offset(&format!("e.{i}.attn._q_o_s"))?,
+                o_b: weights.offset(&format!("e.{i}.attn._q_o_b"))?,
+                norm_conv_w: weights
+                    .offset(&format!("p.model.encoder.layers.{i}.norm_conv.weight"))?,
+                pw1_w: weights.offset(&format!("e.{i}.conv._q_pw1_w"))?,
+                pw1_s: weights.offset(&format!("e.{i}.conv._q_pw1_s"))?,
+                pw1_b: weights.offset(&format!("e.{i}.conv._pw1_b"))?,
+                dw_w_kd: weights.offset(&format!("e.{i}.conv._dw_w_kd"))?,
+                bn_scale: weights.offset(&format!("e.{i}.conv._bn_scale"))?,
+                bn_bias: weights.offset(&format!("e.{i}.conv._bn_bias"))?,
+                pw2_w: weights.offset(&format!("e.{i}.conv._q_pw2_w"))?,
+                pw2_s: weights.offset(&format!("e.{i}.conv._q_pw2_s"))?,
+                pw2_b: weights.offset(&format!("e.{i}.conv._pw2_b"))?,
+                norm_ff2_w: weights.offset(&format!(
+                    "p.model.encoder.layers.{i}.norm_feed_forward2.weight"
+                ))?,
+                ff2_gu_w: weights.offset(&format!("e.{i}.ff2._q_gu_w"))?,
+                ff2_gu_s: weights.offset(&format!("e.{i}.ff2._q_gu_s"))?,
+                ff2_gu_b: weights.offset(&format!("e.{i}.ff2._gate_up_b"))?,
+                ff2_dn_w: weights.offset(&format!("e.{i}.ff2._q_dn_w"))?,
+                ff2_dn_s: weights.offset(&format!("e.{i}.ff2._q_dn_s"))?,
+                ff2_dn_b: weights.offset(&format!("e.{i}.ff2._q_dn_b"))?,
+            });
+        }
+
+        let mut dec_layers = Vec::with_capacity(DEC_LAYERS);
+        for i in 0..DEC_LAYERS {
+            dec_layers.push(DecLayerOff {
+                in_norm_w: weights.offset(&format!("d.layers.{i}.in_norm_w"))?,
+                qkv_wq: weights.offset(&format!("d.layers.{i}.qkv_proj.wq"))?,
+                qkv_s: weights.offset(&format!("d.layers.{i}.qkv_proj.scales"))?,
+                sq_norm_w: weights.offset(&format!("d.layers.{i}.sq_norm_w"))?,
+                sk_norm_w: weights.offset(&format!("d.layers.{i}.sk_norm_w"))?,
+                so_wq: weights.offset(&format!("d.layers.{i}.so_proj.wq"))?,
+                so_s: weights.offset(&format!("d.layers.{i}.so_proj.scales"))?,
+                post_norm_w: weights.offset(&format!("d.layers.{i}.post_norm_w"))?,
+                cq_wq: weights.offset(&format!("d.layers.{i}.cq_proj.wq"))?,
+                cq_s: weights.offset(&format!("d.layers.{i}.cq_proj.scales"))?,
+                cq_norm_w: weights.offset(&format!("d.layers.{i}.cq_norm_w"))?,
+                co_wq: weights.offset(&format!("d.layers.{i}.co_proj.wq"))?,
+                co_s: weights.offset(&format!("d.layers.{i}.co_proj.scales"))?,
+                fin_norm_w: weights.offset(&format!("d.layers.{i}.fin_norm_w"))?,
+                gu_wq: weights.offset(&format!("d.layers.{i}.gate_up.wq"))?,
+                gu_s: weights.offset(&format!("d.layers.{i}.gate_up.scales"))?,
+                dn_wq: weights.offset(&format!("d.layers.{i}.down_proj.wq"))?,
+                dn_s: weights.offset(&format!("d.layers.{i}.down_proj.scales"))?,
+            });
+        }
+
+        let enc_out_norm_w = weights.offset("p.model.encoder.out_norm.weight")?;
+        let enc_bridge_w = weights.offset("p.model.decoder.proj.weight")?;
+        let dec_ck_norm_w_all = weights.offset("d.ck_norm_w_all")?;
+        let dec_cross_kv_wq = weights.offset("d.cross_kv_mega.wq")?;
+        let dec_cross_kv_s = weights.offset("d.cross_kv_mega.scales")?;
+        let dec_embed_wq = weights.offset("d.embed_tokens.linear.wq")?;
+        let dec_embed_s = weights.offset("d.embed_tokens.linear.scales")?;
+        let dec_norm_w = weights.offset("d.norm_w")?;
+        let dec_rope_inv_freq = weights.offset("d.rope_inv_freq")?;
+
+        // Allocate static arenas
+        let mel_f32 = gpu.buffer((MAX_MEL_T * N_MELS * 4) as u64)?;
+        let mel_bf16 = gpu.buffer((MAX_MEL_T * N_MELS * 2) as u64)?;
+        let sub_a = gpu.buffer(((MAX_MEL_T / 2 + 1) * 64 * 256 * 2) as u64)?;
+        let sub_b = gpu.buffer(((MAX_MEL_T / 2 + 1) * 64 * 256 * 2) as u64)?;
+        let x_a = gpu.buffer((MAX_ENC_T * HIDDEN * 2) as u64)?;
+        let x_b = gpu.buffer((MAX_ENC_T * HIDDEN * 2) as u64)?;
+        let h_q = gpu.buffer((MAX_ENC_T * INTER) as u64)?;
+        let h_s = gpu.buffer((MAX_ENC_T * 4) as u64)?;
+        let gu_buf = gpu.buffer((MAX_ENC_T * 2 * INTER * 2) as u64)?;
+        let q_buf = gpu.buffer((HEADS * MAX_ENC_T * HEAD_DIM * 2) as u64)?;
+        let k_buf = gpu.buffer((HEADS * MAX_ENC_T * HEAD_DIM * 2) as u64)?;
+        let v_buf = gpu.buffer((HEADS * MAX_ENC_T * HEAD_DIM * 2) as u64)?;
+        let o_buf = gpu.buffer((HEADS * MAX_ENC_T * HEAD_DIM * 2) as u64)?;
+        let dummy = gpu.buffer(64)?;
+
+        let mem_buf = gpu.buffer((MAX_ENC_T * DEC_HIDDEN * 2) as u64)?;
+        let ckv_raw = gpu.buffer((MAX_ENC_T * 16384 * 2) as u64)?;
+        let ck_buf = gpu.buffer((DEC_LAYERS * DEC_HEADS * MAX_ENC_T * DEC_HEAD_DIM * 2) as u64)?;
+        let cv_buf = gpu.buffer((DEC_LAYERS * DEC_HEADS * MAX_ENC_T * DEC_HEAD_DIM * 2) as u64)?;
+        let mut sk_bufs = Vec::with_capacity(DEC_LAYERS);
+        let mut sv_bufs = Vec::with_capacity(DEC_LAYERS);
+        for _ in 0..DEC_LAYERS {
+            sk_bufs.push(gpu.buffer((DEC_KV_HEADS * MAX_KV * DEC_HEAD_DIM * 2) as u64)?);
+            sv_bufs.push(gpu.buffer((DEC_KV_HEADS * MAX_KV * DEC_HEAD_DIM * 2) as u64)?);
+        }
+        let dec_ids = gpu.buffer((MAX_KV * 4) as u64)?;
+        let dec_x_a = gpu.buffer((MAX_KV * DEC_HIDDEN * 2) as u64)?;
+        let dec_x_b = gpu.buffer((MAX_KV * DEC_HIDDEN * 2) as u64)?;
+        let dec_h = gpu.buffer((MAX_KV * DEC_HIDDEN * 2) as u64)?;
+        let dec_qkv = gpu.buffer((MAX_KV * 2048 * 2) as u64)?;
+        let dec_q = gpu.buffer((DEC_HEADS * MAX_KV * DEC_HEAD_DIM * 2) as u64)?;
+        let dec_att = gpu.buffer((MAX_KV * DEC_HIDDEN * 2) as u64)?;
+        let dec_gu = gpu.buffer((MAX_KV * 6144 * 2) as u64)?;
+        let dec_mid = gpu.buffer((MAX_KV * DEC_INTER * 2) as u64)?;
+        let dec_logits = gpu.buffer((MAX_KV * VOCAB_SIZE * 2) as u64)?;
+        let dec_out_ids = gpu.buffer((MAX_KV * 4) as u64)?;
+
+        let mut res_bufs: Vec<&Buf> = vec![
+            &weights.buf,
+            &mel_f32,
+            &mel_bf16,
+            &sub_a,
+            &sub_b,
+            &x_a,
+            &x_b,
+            &h_q,
+            &h_s,
+            &gu_buf,
+            &q_buf,
+            &k_buf,
+            &v_buf,
+            &o_buf,
+            &dummy,
+            &mem_buf,
+            &ckv_raw,
+            &ck_buf,
+            &cv_buf,
+            &dec_ids,
+            &dec_x_a,
+            &dec_x_b,
+            &dec_h,
+            &dec_qkv,
+            &dec_q,
+            &dec_att,
+            &dec_gu,
+            &dec_mid,
+            &dec_logits,
+            &dec_out_ids,
+        ];
+        for b in &sk_bufs {
+            res_bufs.push(b);
+        }
+        for b in &sv_bufs {
+            res_bufs.push(b);
+        }
+        let residency = gpu.residency_set(&res_bufs)?;
+
+        let tokenizer = CohereTokenizer::load(model_dir)?;
+        let frontend = MelFrontend::new();
+
+        Ok(Self {
+            gpu,
+            weights,
+            _residency: residency,
+            _enc_lib: enc_lib,
+            _dec_lib: dec_lib,
+            pipes,
+            frontend,
+            tokenizer,
+            sub_off,
+            enc_layers,
+            enc_out_norm_w,
+            enc_bridge_w,
+            dec_layers,
+            dec_ck_norm_w_all,
+            dec_cross_kv_wq,
+            dec_cross_kv_s,
+            dec_embed_wq,
+            dec_embed_s,
+            dec_norm_w,
+            dec_rope_inv_freq,
+            mel_f32,
+            mel_bf16,
+            sub_a,
+            sub_b,
+            x_a,
+            x_b,
+            h_q,
+            h_s,
+            gu_buf,
+            q_buf,
+            k_buf,
+            v_buf,
+            o_buf,
+            dummy,
+            mem_buf,
+            ckv_raw,
+            ck_buf,
+            cv_buf,
+            sk_bufs,
+            sv_bufs,
+            dec_ids,
+            dec_x_a,
+            dec_x_b,
+            dec_h,
+            dec_qkv,
+            dec_q,
+            dec_att,
+            dec_gu,
+            dec_mid,
+            dec_logits,
+            dec_out_ids,
+        })
+    }
+
+    /// Transcribe 16 kHz mono audio, optionally verifying/continuing from `draft_tokens`.
+    /// When `chunk_layers > 0` and `cancel` is set, aborts between 4-layer CB chunks.
+    pub fn transcribe(
+        &mut self,
+        audio_16k: &[f32],
+        language: &str,
+        clean_mode: bool,
+        draft_tokens: Option<&[u32]>,
+        chunk_layers: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<TranscribeResult> {
+        let t_total0 = Instant::now();
+        if audio_16k.is_empty() {
+            return Ok(TranscribeResult {
+                text: String::new(),
+                tokens: Vec::new(),
+                encode_ms: 0.0,
+                decode_ms: 0.0,
+                total_ms: 0.0,
+                cancelled: false,
+            });
+        }
+
+        // 1) Log-Mel Frontend on CPU (<0.2 ms)
+        let (mel, mel_t) = self.frontend.extract(audio_16k);
+        if mel_t == 0 {
+            return Ok(TranscribeResult {
+                text: String::new(),
+                tokens: Vec::new(),
+                encode_ms: 0.0,
+                decode_ms: 0.0,
+                total_ms: 0.0,
+                cancelled: false,
+            });
+        }
+        let mel_t = mel_t.min(MAX_MEL_T);
+        let mel_count = mel_t * N_MELS;
+        self.mel_f32
+            .as_mut_slice::<f32>(mel_count)
+            .copy_from_slice(&mel[..mel_count]);
+
+        // 2) Subsampler + 48L Encoder + Bridge + Cross-KV Mega
+        let t_enc0 = Instant::now();
+        let h1 = (mel_t - 1) / 2 + 1;
+        let h2 = (h1 - 1) / 2 + 1;
+        let enc_t = (h2 - 1) / 2 + 1;
+        anyhow::ensure!(
+            enc_t <= MAX_ENC_T,
+            "clip too long: enc_t={enc_t} > {MAX_ENC_T}"
+        );
+
+        let chunk = if chunk_layers == 0 {
+            NUM_LAYERS
+        } else {
+            chunk_layers
+        };
+        let mut cur_layer = 0;
+
+        while cur_layer < NUM_LAYERS {
+            if let Some(flag) = cancel
+                && flag.load(Ordering::Relaxed)
+            {
+                return Ok(TranscribeResult {
+                    text: String::new(),
+                    tokens: Vec::new(),
+                    encode_ms: t_enc0.elapsed().as_secs_f32() * 1000.0,
+                    decode_ms: 0.0,
+                    total_ms: t_total0.elapsed().as_secs_f32() * 1000.0,
+                    cancelled: true,
+                });
+            }
+            let end_layer = (cur_layer + chunk).min(NUM_LAYERS);
+            let mut cb = self.gpu.begin_cb(false)?;
+            if cur_layer == 0 {
+                self.encode_subsampler(&mut cb, mel_t, h1, h2, enc_t)?;
+            }
+            for l in cur_layer..end_layer {
+                self.encode_enc_layer(&mut cb, &self.enc_layers[l], enc_t)?;
+            }
+            if end_layer == NUM_LAYERS {
+                self.encode_post_encoder(&mut cb, enc_t)?;
+            }
+            cb.commit()?.wait()?;
+            cur_layer = end_layer;
+        }
+        let encode_ms = t_enc0.elapsed().as_secs_f32() * 1000.0;
+
+        // 3) 8L GQA Decoder (1-pass verify_and_continue or prompt prefill + M=1 greedy loop)
+        let t_dec0 = Instant::now();
+        let prompt = self.tokenizer.prompt_tokens(language, clean_mode)?;
+        let max_gen = 512usize.min(MAX_KV - prompt.len() - 2);
+        let mut tokens: Vec<u32> = Vec::with_capacity(64);
+
+        // Build initial teacher-forced sequence: prompt + optional draft tokens
+        let mut init_ids = prompt.clone();
+        let draft = draft_tokens.unwrap_or(&[]);
+        let draft_use = draft.len().min(max_gen);
+        init_ids.extend_from_slice(&draft[..draft_use]);
+
+        let preds = self.decode_prefill_multi(&init_ids, enc_t)?;
+        let p_len = prompt.len();
+        let mut next_tok = preds[p_len - 1];
+        let mut kv_len = p_len;
+
+        // Exact prefix match against draft tokens (mathematically identical to greedy from scratch)
+        let mut matched = 0usize;
+        while matched < draft_use {
+            if next_tok == EOS_TOKEN_ID {
+                break;
+            }
+            if next_tok == draft[matched] {
+                tokens.push(next_tok);
+                kv_len = p_len + matched + 1;
+                next_tok = preds[p_len + matched];
+                matched += 1;
+            } else {
+                break;
+            }
+        }
+
+        // Speculative 1-pass suffix recovery (up to 3 edit-repairs per clip):
+        // handles `, that` <-> `. That`, punct insert/delete + case flip, and word substitutions
+        // in ONE parallel pass instead of falling back to ~40 serial M=1 steps!
+        let mut cursor = matched;
+        for _repair in 0..3 {
+            if next_tok == EOS_TOKEN_ID || tokens.len() >= max_gen {
+                break;
+            }
+            let Some((suffix, base_cursor)) = self.tokenizer.edit_tables.propose_suffix(
+                next_tok,
+                &draft[..draft_use],
+                cursor,
+                true,
+            ) else {
+                break;
+            };
+            let take = suffix.len().min(max_gen.saturating_sub(tokens.len() + 1));
+            if take == 0 {
+                break;
+            }
+            let mut spec = Vec::with_capacity(1 + take);
+            spec.push(next_tok);
+            spec.extend_from_slice(&suffix[..take]);
+            let spec_preds = self.decode_verify_suffix(&spec, kv_len, enc_t)?;
+            tokens.push(next_tok);
+            kv_len += 1;
+            next_tok = spec_preds[0];
+            let mut k = 1usize;
+            while k < spec.len() && next_tok != EOS_TOKEN_ID && tokens.len() < max_gen {
+                if next_tok == spec[k] {
+                    tokens.push(next_tok);
+                    kv_len += 1;
+                    next_tok = spec_preds[k];
+                    k += 1;
+                } else {
+                    break;
+                }
+            }
+            cursor = base_cursor + (k - 1);
+            if k <= 1 {
+                break; // speculative suffix didn't match at all; fall through to M=1 greedy
+            }
+        }
+
+        // Continue greedily with M=1 vectorized GEMV single-CB loop
+        while next_tok != EOS_TOKEN_ID && tokens.len() < max_gen {
+            if let Some(flag) = cancel
+                && flag.load(Ordering::Relaxed)
+            {
+                return Ok(TranscribeResult {
+                    text: String::new(),
+                    tokens: Vec::new(),
+                    encode_ms,
+                    decode_ms: t_dec0.elapsed().as_secs_f32() * 1000.0,
+                    total_ms: t_total0.elapsed().as_secs_f32() * 1000.0,
+                    cancelled: true,
+                });
+            }
+            tokens.push(next_tok);
+            next_tok = self.decode_step_m1(next_tok, kv_len, enc_t)?;
+            kv_len += 1;
+        }
+
+        let decode_ms = t_dec0.elapsed().as_secs_f32() * 1000.0;
+        let text = self.tokenizer.decode(&tokens);
+        let total_ms = t_total0.elapsed().as_secs_f32() * 1000.0;
+
+        Ok(TranscribeResult {
+            text,
+            tokens,
+            encode_ms,
+            decode_ms,
+            total_ms,
+            cancelled: false,
+        })
+    }
+
+    fn encode_subsampler(
+        &self,
+        cb: &mut CmdEncoder,
+        mel_t: usize,
+        h1: usize,
+        h2: usize,
+        enc_t: usize,
+    ) -> Result<()> {
+        let w = &self.weights.buf;
+        let count = (mel_t * N_MELS) as u32;
+        cb.set_pipeline(&self.pipes.f32_to_bf16);
+        cb.set_buf(0, &self.mel_f32, 0)?;
+        cb.set_buf(1, &self.mel_bf16, 0)?;
+        cb.set_bytes(2, &count)?;
+        cb.dispatch((count.div_ceil(256), 1, 1), (256, 1, 1));
+
+        // Conv0: [mel_t, 128] -> [h1, 64, 256]
+        let p0 = SubConvParams {
+            h_in: mel_t as i32,
+            w_in: 128,
+            h_out: h1 as i32,
+            w_out: 64,
+        };
+        cb.set_pipeline(&self.pipes.sub_conv0_silu);
+        cb.set_buf(0, &self.mel_bf16, 0)?;
+        cb.set_buf(1, w, self.sub_off.c0_w)?;
+        cb.set_buf(2, w, self.sub_off.c0_b)?;
+        cb.set_buf(3, &self.sub_a, 0)?;
+        cb.set_bytes(4, &p0)?;
+        cb.dispatch((32, 8, h1 as u32), (8, 8, 1));
+
+        // DWConv2: [h1, 64, 256] -> [h2, 32, 256]
+        let p2 = SubConvParams {
+            h_in: h1 as i32,
+            w_in: 64,
+            h_out: h2 as i32,
+            w_out: 32,
+        };
+        cb.set_pipeline(&self.pipes.sub_dwconv2d);
+        cb.set_buf(0, &self.sub_a, 0)?;
+        cb.set_buf(1, w, self.sub_off.c2_w)?;
+        cb.set_buf(2, w, self.sub_off.c2_b)?;
+        cb.set_buf(3, &self.sub_b, 0)?;
+        cb.set_bytes(4, &p2)?;
+        cb.dispatch((32, 4, h2 as u32), (8, 8, 1));
+
+        // PWConv3 + SiLU: [h2 * 32, 256] -> [h2 * 32, 256]
+        let n_pos2 = (h2 * 32) as i32;
+        cb.set_pipeline(&self.pipes.sub_pwconv2d_silu);
+        cb.set_buf(0, &self.sub_b, 0)?;
+        cb.set_buf(1, w, self.sub_off.c3_w)?;
+        cb.set_buf(2, w, self.sub_off.c3_b)?;
+        cb.set_buf(3, &self.sub_a, 0)?;
+        cb.set_bytes(4, &n_pos2)?;
+        cb.dispatch((32, (n_pos2 as u32).div_ceil(8), 1), (8, 8, 1));
+
+        // DWConv5: [h2, 32, 256] -> [enc_t, 16, 256]
+        let p5 = SubConvParams {
+            h_in: h2 as i32,
+            w_in: 32,
+            h_out: enc_t as i32,
+            w_out: 16,
+        };
+        cb.set_pipeline(&self.pipes.sub_dwconv2d);
+        cb.set_buf(0, &self.sub_a, 0)?;
+        cb.set_buf(1, w, self.sub_off.c5_w)?;
+        cb.set_buf(2, w, self.sub_off.c5_b)?;
+        cb.set_buf(3, &self.sub_b, 0)?;
+        cb.set_bytes(4, &p5)?;
+        cb.dispatch((32, 2, enc_t as u32), (8, 8, 1));
+
+        // PWConv6 + SiLU: [enc_t * 16, 256] -> [enc_t * 16, 256]
+        let n_pos3 = (enc_t * 16) as i32;
+        cb.set_pipeline(&self.pipes.sub_pwconv2d_silu);
+        cb.set_buf(0, &self.sub_b, 0)?;
+        cb.set_buf(1, w, self.sub_off.c6_w)?;
+        cb.set_buf(2, w, self.sub_off.c6_b)?;
+        cb.set_buf(3, &self.sub_a, 0)?;
+        cb.set_bytes(4, &n_pos3)?;
+        cb.dispatch((32, (n_pos3 as u32).div_ceil(8), 1), (8, 8, 1));
+
+        // Coalesced channel-major transpose [enc_t, 16, 256] -> [enc_t, 256, 16] (in sub_b)
+        let t_i32 = enc_t as i32;
+        cb.set_pipeline(&self.pipes.sub_transpose_flatten);
+        cb.set_buf(0, &self.sub_a, 0)?;
+        cb.set_buf(1, &self.sub_b, 0)?;
+        cb.set_bytes(2, &t_i32)?;
+        cb.dispatch((256 / 16, (enc_t as u32 * 16).div_ceil(16), 1), (16, 16, 1));
+
+        // Metal 4 NAX Subsampler Linear [enc_t, 4096] -> [enc_t, 1280] -> x_a
+        let tiles_m = (enc_t as u32).div_ceil(32);
+        cb.set_pipeline(&self.pipes.sub_linear_nax);
+        cb.set_buf(0, &self.sub_b, 0)?;
+        cb.set_buf(1, w, self.sub_off.lin_w)?;
+        cb.set_buf(2, w, self.sub_off.lin_b)?;
+        cb.set_buf(3, &self.x_a, 0)?;
+        cb.set_bytes(4, &t_i32)?;
+        cb.dispatch((tiles_m * (HIDDEN as u32 / 32), 1, 1), (128, 1, 1));
+        Ok(())
+    }
+
+    fn encode_post_encoder(&self, cb: &mut CmdEncoder, enc_t: usize) -> Result<()> {
+        let w = &self.weights.buf;
+        let t_i32 = enc_t as i32;
+
+        // 1) Final encoder out_norm: x_a -> x_b
+        cb.set_pipeline(&self.pipes.rmsnorm_bf16);
+        cb.set_buf(0, &self.x_a, 0)?;
+        cb.set_buf(1, w, self.enc_out_norm_w)?;
+        cb.set_buf(2, &self.x_b, 0)?;
+        cb.dispatch((enc_t as u32, 1, 1), (160, 1, 1));
+
+        // 2) Encoder bridge [enc_t, 1280] -> mem_buf [enc_t, 1024]
+        let tiles_m = (enc_t as u32).div_ceil(32);
+        let tiles_n = (DEC_HIDDEN as u32) / 32;
+        cb.set_pipeline(&self.pipes.enc_bridge_bf16);
+        cb.set_buf(0, &self.x_b, 0)?;
+        cb.set_buf(1, w, self.enc_bridge_w)?;
+        cb.set_buf(2, &self.mem_buf, 0)?;
+        cb.set_bytes(3, &t_i32)?;
+        cb.dispatch((tiles_m * tiles_n, 1, 1), (128, 1, 1));
+
+        // 3) cross_kv_mega: mem_buf [enc_t, 1024] -> ckv_raw [enc_t, 16384]
+        let p_ckv = LinParams {
+            m: t_i32,
+            k: DEC_HIDDEN as i32,
+            n: 16384,
+            _pad: 0,
+        };
+        cb.set_pipeline(&self.pipes.dec_nax_32x64);
+        cb.set_buf(0, &self.mem_buf, 0)?;
+        cb.set_buf(1, w, self.dec_cross_kv_wq)?;
+        cb.set_buf(2, w, self.dec_cross_kv_s)?;
+        cb.set_buf(3, &self.dummy, 0)?;
+        cb.set_buf(4, &self.ckv_raw, 0)?;
+        cb.set_bytes(5, &p_ckv)?;
+        cb.dispatch((tiles_m * (16384 / 64), 1, 1), (128, 1, 1));
+
+        // 4) Split + RMSNorm cross KV -> ck_buf, cv_buf
+        cb.set_pipeline(&self.pipes.dec_cross_kv_split);
+        cb.set_buf(0, &self.ckv_raw, 0)?;
+        cb.set_buf(1, w, self.dec_ck_norm_w_all)?;
+        cb.set_buf(2, &self.ck_buf, 0)?;
+        cb.set_buf(3, &self.cv_buf, 0)?;
+        cb.set_bytes(4, &t_i32)?;
+        cb.dispatch((enc_t as u32, DEC_LAYERS as u32, 1), (256, 1, 1));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_ffn(
+        &self,
+        enc: &mut CmdEncoder,
+        t_len: usize,
+        norm_w: u64,
+        gu_w: u64,
+        gu_s: u64,
+        gu_b: u64,
+        dn_w: u64,
+        dn_s: u64,
+        dn_b: u64,
+        x_in: &Buf,
+        x_out: &Buf,
+    ) -> Result<()> {
+        let m = t_len as i32;
+        let w = &self.weights.buf;
+
+        enc.set_pipeline(&self.pipes.rmsnorm_quant_i8);
+        enc.set_buf(0, x_in, 0)?;
+        enc.set_buf(1, w, norm_w)?;
+        enc.set_buf(2, &self.h_q, 0)?;
+        enc.set_buf(3, &self.h_s, 0)?;
+        enc.dispatch((t_len as u32, 1, 1), (160, 1, 1));
+
+        let p_gu = LinParams {
+            m,
+            k: HIDDEN as i32,
+            n: (2 * INTER) as i32,
+            _pad: 0,
+        };
+        if t_len > 96 {
+            enc.set_pipeline(&self.pipes.w8a8_64x64_bi);
+            let tiles_m = (t_len as u32).div_ceil(64);
+            let tiles_n = (2 * INTER as u32) / 64;
+            enc.set_buf(0, &self.h_q, 0)?;
+            enc.set_buf(1, w, gu_w)?;
+            enc.set_buf(2, w, gu_s)?;
+            enc.set_buf(3, &self.h_s, 0)?;
+            enc.set_buf(4, w, gu_b)?;
+            enc.set_buf(5, &self.dummy, 0)?;
+            enc.set_buf(6, &self.gu_buf, 0)?;
+            enc.set_bytes(7, &p_gu)?;
+            enc.dispatch((tiles_m * tiles_n, 1, 1), (128, 1, 1));
+        } else {
+            enc.set_pipeline(&self.pipes.w8a8_dksk_32x32_k2_bi);
+            let tiles_m = (t_len as u32).div_ceil(32);
+            let tiles_n = (2 * INTER as u32) / 32;
+            enc.set_buf(0, &self.h_q, 0)?;
+            enc.set_buf(1, w, gu_w)?;
+            enc.set_buf(2, w, gu_s)?;
+            enc.set_buf(3, &self.h_s, 0)?;
+            enc.set_buf(4, w, gu_b)?;
+            enc.set_buf(5, &self.dummy, 0)?;
+            enc.set_buf(6, &self.gu_buf, 0)?;
+            enc.set_bytes(7, &p_gu)?;
+            enc.dispatch((tiles_m * tiles_n, 1, 1), (64, 1, 1));
+        }
+
+        enc.set_pipeline(&self.pipes.fused_swiglu_quant_i8);
+        enc.set_buf(0, &self.gu_buf, 0)?;
+        enc.set_buf(1, &self.h_q, 0)?;
+        enc.set_buf(2, &self.h_s, 0)?;
+        enc.dispatch((t_len as u32, 1, 1), (192, 1, 1));
+
+        let p_dn = LinParams {
+            m,
+            k: INTER as i32,
+            n: HIDDEN as i32,
+            _pad: 0,
+        };
+        if t_len > 256 {
+            enc.set_pipeline(&self.pipes.w8a8_64x32_bi_rh);
+            let tiles_m = (t_len as u32).div_ceil(64);
+            let tiles_n = (HIDDEN as u32) / 32;
+            enc.set_buf(0, &self.h_q, 0)?;
+            enc.set_buf(1, w, dn_w)?;
+            enc.set_buf(2, w, dn_s)?;
+            enc.set_buf(3, &self.h_s, 0)?;
+            enc.set_buf(4, w, dn_b)?;
+            enc.set_buf(5, x_in, 0)?;
+            enc.set_buf(6, x_out, 0)?;
+            enc.set_bytes(7, &p_dn)?;
+            enc.dispatch((tiles_m * tiles_n, 1, 1), (128, 1, 1));
+        } else {
+            enc.set_pipeline(&self.pipes.w8a8_dksk_32x32_k4_bi_rh);
+            let tiles_m = (t_len as u32).div_ceil(32);
+            let tiles_n = (HIDDEN as u32) / 32;
+            enc.set_buf(0, &self.h_q, 0)?;
+            enc.set_buf(1, w, dn_w)?;
+            enc.set_buf(2, w, dn_s)?;
+            enc.set_buf(3, &self.h_s, 0)?;
+            enc.set_buf(4, w, dn_b)?;
+            enc.set_buf(5, x_in, 0)?;
+            enc.set_buf(6, x_out, 0)?;
+            enc.set_bytes(7, &p_dn)?;
+            enc.dispatch((tiles_m * tiles_n, 1, 1), (128, 1, 1));
+        }
+        Ok(())
+    }
+
+    fn encode_enc_layer(&self, enc: &mut CmdEncoder, l: &EncLayerOff, t_len: usize) -> Result<()> {
+        let m = t_len as i32;
+        let w = &self.weights.buf;
+
+        self.encode_ffn(
+            enc,
+            t_len,
+            l.norm_ff1_w,
+            l.ff1_gu_w,
+            l.ff1_gu_s,
+            l.ff1_gu_b,
+            l.ff1_dn_w,
+            l.ff1_dn_s,
+            l.ff1_dn_b,
+            &self.x_a,
+            &self.x_b,
+        )?;
+
+        enc.set_pipeline(&self.pipes.rmsnorm_quant_i8);
+        enc.set_buf(0, &self.x_b, 0)?;
+        enc.set_buf(1, w, l.norm_attn_w)?;
+        enc.set_buf(2, &self.h_q, 0)?;
+        enc.set_buf(3, &self.h_s, 0)?;
+        enc.dispatch((t_len as u32, 1, 1), (160, 1, 1));
+
+        let p_qkv = LinParams {
+            m,
+            k: HIDDEN as i32,
+            n: (3 * HIDDEN) as i32,
+            _pad: 0,
+        };
+        if t_len >= 193 {
+            enc.set_pipeline(&self.pipes.w8a8_64x64);
+            let tiles_m = (t_len as u32).div_ceil(64);
+            let tiles_n = (3 * HIDDEN as u32) / 64;
+            enc.set_buf(0, &self.h_q, 0)?;
+            enc.set_buf(1, w, l.qkv_w)?;
+            enc.set_buf(2, w, l.qkv_s)?;
+            enc.set_buf(3, &self.h_s, 0)?;
+            enc.set_buf(4, &self.dummy, 0)?;
+            enc.set_buf(5, &self.dummy, 0)?;
+            enc.set_buf(6, &self.gu_buf, 0)?;
+            enc.set_bytes(7, &p_qkv)?;
+            enc.dispatch((tiles_m * tiles_n, 1, 1), (128, 1, 1));
+        } else {
+            enc.set_pipeline(&self.pipes.w8a8_dksk_32x32_k2);
+            let tiles_m = (t_len as u32).div_ceil(32);
+            let tiles_n = (3 * HIDDEN as u32) / 32;
+            enc.set_buf(0, &self.h_q, 0)?;
+            enc.set_buf(1, w, l.qkv_w)?;
+            enc.set_buf(2, w, l.qkv_s)?;
+            enc.set_buf(3, &self.h_s, 0)?;
+            enc.set_buf(4, &self.dummy, 0)?;
+            enc.set_buf(5, &self.dummy, 0)?;
+            enc.set_buf(6, &self.gu_buf, 0)?;
+            enc.set_bytes(7, &p_qkv)?;
+            enc.dispatch((tiles_m * tiles_n, 1, 1), (64, 1, 1));
+        }
+
+        enc.set_pipeline(&self.pipes.qkv_norm_rope);
+        enc.set_buf(0, &self.gu_buf, 0)?;
+        enc.set_buf(1, w, l.q_norm_w)?;
+        enc.set_buf(2, w, l.k_norm_w)?;
+        enc.set_buf(3, w, l.rope_inv_freq)?;
+        enc.set_buf(4, &self.q_buf, 0)?;
+        enc.set_buf(5, &self.k_buf, 0)?;
+        enc.set_buf(6, &self.v_buf, 0)?;
+        enc.set_bytes(7, &m)?;
+        enc.dispatch((t_len as u32, 1, 1), (256, 1, 1));
+
+        let (flash_pipe, bq, n_sgs) = if t_len <= 64 {
+            (&self.pipes.flash_q16_k64, 16u32, 2u32)
+        } else if t_len <= 128 {
+            (&self.pipes.flash_q32_k128, 32u32, 4u32)
+        } else if t_len <= 256 {
+            (&self.pipes.flash_q16_k256, 16u32, 4u32)
+        } else {
+            (&self.pipes.flash_tiled, 32u32, 4u32)
+        };
+        enc.set_pipeline(flash_pipe);
+        enc.set_buf(0, &self.q_buf, 0)?;
+        enc.set_buf(1, &self.k_buf, 0)?;
+        enc.set_buf(2, &self.v_buf, 0)?;
+        enc.set_buf(3, &self.o_buf, 0)?;
+        enc.set_bytes(4, &m)?;
+        enc.dispatch(
+            ((t_len as u32).div_ceil(bq), HEADS as u32, 1),
+            (n_sgs * 32, 1, 1),
+        );
+
+        if t_len <= 96 {
+            enc.set_pipeline(&self.pipes.oproj_sk_16x32_k8);
+            let tiles_m = (t_len as u32).div_ceil(16);
+            enc.set_buf(0, &self.o_buf, 0)?;
+            enc.set_buf(1, w, l.o_w)?;
+            enc.set_buf(2, w, l.o_s)?;
+            enc.set_buf(3, w, l.o_b)?;
+            enc.set_buf(4, &self.x_b, 0)?;
+            enc.set_buf(5, &self.x_a, 0)?;
+            enc.set_bytes(6, &m)?;
+            enc.dispatch((tiles_m * (HIDDEN as u32 / 32), 1, 1), (256, 1, 1));
+        } else if t_len <= 256 {
+            enc.set_pipeline(&self.pipes.oproj_sk_32x32_k4);
+            let tiles_m = (t_len as u32).div_ceil(32);
+            enc.set_buf(0, &self.o_buf, 0)?;
+            enc.set_buf(1, w, l.o_w)?;
+            enc.set_buf(2, w, l.o_s)?;
+            enc.set_buf(3, w, l.o_b)?;
+            enc.set_buf(4, &self.x_b, 0)?;
+            enc.set_buf(5, &self.x_a, 0)?;
+            enc.set_bytes(6, &m)?;
+            enc.dispatch((tiles_m * (HIDDEN as u32 / 32), 1, 1), (128, 1, 1));
+        } else {
+            enc.set_pipeline(&self.pipes.oproj_coop_64x32);
+            let tiles_m = (t_len as u32).div_ceil(64);
+            enc.set_buf(0, &self.o_buf, 0)?;
+            enc.set_buf(1, w, l.o_w)?;
+            enc.set_buf(2, w, l.o_s)?;
+            enc.set_buf(3, w, l.o_b)?;
+            enc.set_buf(4, &self.x_b, 0)?;
+            enc.set_buf(5, &self.x_a, 0)?;
+            enc.set_bytes(6, &m)?;
+            enc.dispatch((tiles_m * (HIDDEN as u32 / 32), 1, 1), (128, 1, 1));
+        }
+
+        enc.set_pipeline(&self.pipes.rmsnorm_quant_i8);
+        enc.set_buf(0, &self.x_a, 0)?;
+        enc.set_buf(1, w, l.norm_conv_w)?;
+        enc.set_buf(2, &self.h_q, 0)?;
+        enc.set_buf(3, &self.h_s, 0)?;
+        enc.dispatch((t_len as u32, 1, 1), (160, 1, 1));
+
+        let p_pw1 = LinParams {
+            m,
+            k: HIDDEN as i32,
+            n: (2 * HIDDEN) as i32,
+            _pad: 0,
+        };
+        if t_len > 192 {
+            enc.set_pipeline(&self.pipes.w8a8_64x32_bi);
+            let tiles_m = (t_len as u32).div_ceil(64);
+            enc.set_buf(0, &self.h_q, 0)?;
+            enc.set_buf(1, w, l.pw1_w)?;
+            enc.set_buf(2, w, l.pw1_s)?;
+            enc.set_buf(3, &self.h_s, 0)?;
+            enc.set_buf(4, w, l.pw1_b)?;
+            enc.set_buf(5, &self.dummy, 0)?;
+            enc.set_buf(6, &self.gu_buf, 0)?;
+            enc.set_bytes(7, &p_pw1)?;
+            enc.dispatch((tiles_m * (2 * HIDDEN as u32 / 32), 1, 1), (128, 1, 1));
+        } else {
+            enc.set_pipeline(&self.pipes.w8a8_dksk_32x32_k4_bi);
+            let tiles_m = (t_len as u32).div_ceil(32);
+            enc.set_buf(0, &self.h_q, 0)?;
+            enc.set_buf(1, w, l.pw1_w)?;
+            enc.set_buf(2, w, l.pw1_s)?;
+            enc.set_buf(3, &self.h_s, 0)?;
+            enc.set_buf(4, w, l.pw1_b)?;
+            enc.set_buf(5, &self.dummy, 0)?;
+            enc.set_buf(6, &self.gu_buf, 0)?;
+            enc.set_bytes(7, &p_pw1)?;
+            enc.dispatch((tiles_m * (2 * HIDDEN as u32 / 32), 1, 1), (128, 1, 1));
+        }
+
+        enc.set_pipeline(&self.pipes.glu_dwconv);
+        enc.set_buf(0, &self.gu_buf, 0)?;
+        enc.set_buf(1, w, l.dw_w_kd)?;
+        enc.set_buf(2, w, l.bn_scale)?;
+        enc.set_buf(3, w, l.bn_bias)?;
+        enc.set_buf(4, &self.o_buf, 0)?;
+        enc.set_bytes(5, &m)?;
+        enc.dispatch(
+            ((HIDDEN as u32) / 32, (t_len as u32).div_ceil(32), 1),
+            (32, 4, 1),
+        );
+
+        let p_pw2 = LinParams {
+            m,
+            k: HIDDEN as i32,
+            n: HIDDEN as i32,
+            _pad: 0,
+        };
+        if t_len > 256 {
+            enc.set_pipeline(&self.pipes.w8a16_64x32_bi_r1);
+            let tiles_m = (t_len as u32).div_ceil(64);
+            enc.set_buf(0, &self.o_buf, 0)?;
+            enc.set_buf(1, w, l.pw2_w)?;
+            enc.set_buf(2, w, l.pw2_s)?;
+            enc.set_buf(3, &self.dummy, 0)?;
+            enc.set_buf(4, w, l.pw2_b)?;
+            enc.set_buf(5, &self.x_a, 0)?;
+            enc.set_buf(6, &self.x_b, 0)?;
+            enc.set_bytes(7, &p_pw2)?;
+            enc.dispatch((tiles_m * (HIDDEN as u32 / 32), 1, 1), (128, 1, 1));
+        } else {
+            enc.set_pipeline(&self.pipes.w8a16_dksk_32x32_k4_bi_r1);
+            let tiles_m = (t_len as u32).div_ceil(32);
+            enc.set_buf(0, &self.o_buf, 0)?;
+            enc.set_buf(1, w, l.pw2_w)?;
+            enc.set_buf(2, w, l.pw2_s)?;
+            enc.set_buf(3, &self.dummy, 0)?;
+            enc.set_buf(4, w, l.pw2_b)?;
+            enc.set_buf(5, &self.x_a, 0)?;
+            enc.set_buf(6, &self.x_b, 0)?;
+            enc.set_bytes(7, &p_pw2)?;
+            enc.dispatch((tiles_m * (HIDDEN as u32 / 32), 1, 1), (128, 1, 1));
+        }
+
+        self.encode_ffn(
+            enc,
+            t_len,
+            l.norm_ff2_w,
+            l.ff2_gu_w,
+            l.ff2_gu_s,
+            l.ff2_gu_b,
+            l.ff2_dn_w,
+            l.ff2_dn_s,
+            l.ff2_dn_b,
+            &self.x_b,
+            &self.x_a,
+        )?;
+        Ok(())
+    }
+
+    /// 1-pass parallel teacher-forced prefill/verification of `ids` from position 0.
+    fn decode_prefill_multi(&mut self, ids: &[u32], enc_t: usize) -> Result<Vec<u32>> {
+        self.decode_verify_suffix(ids, 0, enc_t)
+    }
+
+    /// 1-pass parallel teacher-forced verification of `ids` starting at KV cache `offset`.
+    fn decode_verify_suffix(
+        &mut self,
+        ids: &[u32],
+        offset: usize,
+        enc_t: usize,
+    ) -> Result<Vec<u32>> {
+        let m = ids.len();
+        self.dec_ids.as_mut_slice::<u32>(m).copy_from_slice(ids);
+        self.decode_prefill_multi_pingpong(m, offset, enc_t)
+    }
+
+    fn decode_prefill_multi_pingpong(
+        &self,
+        m: usize,
+        offset: usize,
+        enc_t: usize,
+    ) -> Result<Vec<u32>> {
+        let w = &self.weights.buf;
+        let m_i32 = m as i32;
+        let tiles_m = (m as u32).div_ceil(32);
+        let layer_ckv_bytes = (DEC_HEADS * enc_t * DEC_HEAD_DIM * 2) as u64;
+
+        let mut cb = self.gpu.begin_cb(false)?;
+
+        cb.set_pipeline(&self.pipes.dec_embed_i8);
+        cb.set_buf(0, &self.dec_ids, 0)?;
+        cb.set_buf(1, w, self.dec_embed_wq)?;
+        cb.set_buf(2, w, self.dec_embed_s)?;
+        cb.set_buf(3, &self.dec_x_a, 0)?;
+        cb.dispatch((m as u32, 1, 1), (128, 1, 1));
+
+        for l in 0..DEC_LAYERS {
+            let dl = &self.dec_layers[l];
+            let ckv_off = (l as u64) * layer_ckv_bytes;
+            let (xa, xb) = if l % 2 == 0 {
+                (&self.dec_x_a, &self.dec_x_b)
+            } else {
+                (&self.dec_x_b, &self.dec_x_a)
+            };
+
+            // Self-attn: xa -> xb
+            cb.set_pipeline(&self.pipes.dec_rmsnorm_1024);
+            cb.set_buf(0, xa, 0)?;
+            cb.set_buf(1, w, dl.in_norm_w)?;
+            cb.set_buf(2, &self.dec_h, 0)?;
+            cb.dispatch((m as u32, 1, 1), (128, 1, 1));
+
+            let p_qkv = LinParams {
+                m: m_i32,
+                k: 1024,
+                n: 2048,
+                _pad: 0,
+            };
+            cb.set_pipeline(&self.pipes.dec_nax_32x32);
+            cb.set_buf(0, &self.dec_h, 0)?;
+            cb.set_buf(1, w, dl.qkv_wq)?;
+            cb.set_buf(2, w, dl.qkv_s)?;
+            cb.set_buf(3, &self.dummy, 0)?;
+            cb.set_buf(4, &self.dec_qkv, 0)?;
+            cb.set_bytes(5, &p_qkv)?;
+            cb.dispatch((tiles_m * (2048 / 32), 1, 1), (128, 1, 1));
+
+            let pq = DecQkvParams {
+                m: m_i32,
+                offset: offset as i32,
+                max_kv: MAX_KV as i32,
+                _pad: 0,
+            };
+            cb.set_pipeline(&self.pipes.dec_qkv_norm_rope_cache);
+            cb.set_buf(0, &self.dec_qkv, 0)?;
+            cb.set_buf(1, w, dl.sq_norm_w)?;
+            cb.set_buf(2, w, dl.sk_norm_w)?;
+            cb.set_buf(3, w, self.dec_rope_inv_freq)?;
+            cb.set_buf(4, &self.dec_q, 0)?;
+            cb.set_buf(5, &self.sk_bufs[l], 0)?;
+            cb.set_buf(6, &self.sv_bufs[l], 0)?;
+            cb.set_bytes(7, &pq)?;
+            cb.dispatch((m as u32, 1, 1), (256, 1, 1));
+
+            let pa_self = DecAttnParams {
+                m: m_i32,
+                kv_len: (offset + m) as i32,
+                offset: offset as i32,
+                kv_stride: MAX_KV as i32,
+            };
+            cb.set_pipeline(&self.pipes.dec_attention_flat);
+            cb.set_buf(0, &self.dec_q, 0)?;
+            cb.set_buf(1, &self.sk_bufs[l], 0)?;
+            cb.set_buf(2, &self.sv_bufs[l], 0)?;
+            cb.set_buf(3, &self.dec_att, 0)?;
+            cb.set_bytes(4, &pa_self)?;
+            cb.dispatch((m as u32, DEC_HEADS as u32, 1), (32, 1, 1));
+
+            let p_1024 = LinParams {
+                m: m_i32,
+                k: 1024,
+                n: 1024,
+                _pad: 0,
+            };
+            cb.set_pipeline(&self.pipes.dec_nax_32x32_res);
+            cb.set_buf(0, &self.dec_att, 0)?;
+            cb.set_buf(1, w, dl.so_wq)?;
+            cb.set_buf(2, w, dl.so_s)?;
+            cb.set_buf(3, xa, 0)?;
+            cb.set_buf(4, xb, 0)?;
+            cb.set_bytes(5, &p_1024)?;
+            cb.dispatch((tiles_m * (1024 / 32), 1, 1), (128, 1, 1));
+
+            // Cross-attn: xb -> xa
+            cb.set_pipeline(&self.pipes.dec_rmsnorm_1024);
+            cb.set_buf(0, xb, 0)?;
+            cb.set_buf(1, w, dl.post_norm_w)?;
+            cb.set_buf(2, &self.dec_h, 0)?;
+            cb.dispatch((m as u32, 1, 1), (128, 1, 1));
+
+            cb.set_pipeline(&self.pipes.dec_nax_32x32);
+            cb.set_buf(0, &self.dec_h, 0)?;
+            cb.set_buf(1, w, dl.cq_wq)?;
+            cb.set_buf(2, w, dl.cq_s)?;
+            cb.set_buf(3, &self.dummy, 0)?;
+            cb.set_buf(4, &self.dec_qkv, 0)?;
+            cb.set_bytes(5, &p_1024)?;
+            cb.dispatch((tiles_m * (1024 / 32), 1, 1), (128, 1, 1));
+
+            cb.set_pipeline(&self.pipes.dec_cq_norm_transpose);
+            cb.set_buf(0, &self.dec_qkv, 0)?;
+            cb.set_buf(1, w, dl.cq_norm_w)?;
+            cb.set_buf(2, &self.dec_q, 0)?;
+            cb.set_bytes(3, &m_i32)?;
+            cb.dispatch((m as u32, 1, 1), (256, 1, 1));
+
+            let pa_cross = DecAttnParams {
+                m: m_i32,
+                kv_len: enc_t as i32,
+                offset: -1,
+                kv_stride: enc_t as i32,
+            };
+            cb.set_pipeline(&self.pipes.dec_attention_flat);
+            cb.set_buf(0, &self.dec_q, 0)?;
+            cb.set_buf(1, &self.ck_buf, ckv_off)?;
+            cb.set_buf(2, &self.cv_buf, ckv_off)?;
+            cb.set_buf(3, &self.dec_att, 0)?;
+            cb.set_bytes(4, &pa_cross)?;
+            cb.dispatch((m as u32, DEC_HEADS as u32, 1), (32, 1, 1));
+
+            cb.set_pipeline(&self.pipes.dec_nax_32x32_res);
+            cb.set_buf(0, &self.dec_att, 0)?;
+            cb.set_buf(1, w, dl.co_wq)?;
+            cb.set_buf(2, w, dl.co_s)?;
+            cb.set_buf(3, xb, 0)?;
+            cb.set_buf(4, xa, 0)?;
+            cb.set_bytes(5, &p_1024)?;
+            cb.dispatch((tiles_m * (1024 / 32), 1, 1), (128, 1, 1));
+
+            // MLP: xa -> xb
+            cb.set_pipeline(&self.pipes.dec_rmsnorm_1024);
+            cb.set_buf(0, xa, 0)?;
+            cb.set_buf(1, w, dl.fin_norm_w)?;
+            cb.set_buf(2, &self.dec_h, 0)?;
+            cb.dispatch((m as u32, 1, 1), (128, 1, 1));
+
+            let p_gu = LinParams {
+                m: m_i32,
+                k: 1024,
+                n: 6144,
+                _pad: 0,
+            };
+            cb.set_pipeline(&self.pipes.dec_nax_32x64);
+            cb.set_buf(0, &self.dec_h, 0)?;
+            cb.set_buf(1, w, dl.gu_wq)?;
+            cb.set_buf(2, w, dl.gu_s)?;
+            cb.set_buf(3, &self.dummy, 0)?;
+            cb.set_buf(4, &self.dec_gu, 0)?;
+            cb.set_bytes(5, &p_gu)?;
+            cb.dispatch((tiles_m * (6144 / 64), 1, 1), (128, 1, 1));
+
+            cb.set_pipeline(&self.pipes.dec_swiglu_3072);
+            cb.set_buf(0, &self.dec_gu, 0)?;
+            cb.set_buf(1, &self.dec_mid, 0)?;
+            cb.dispatch((768 / 64, m as u32, 1), (64, 1, 1));
+
+            let p_dn = LinParams {
+                m: m_i32,
+                k: 3072,
+                n: 1024,
+                _pad: 0,
+            };
+            cb.set_pipeline(&self.pipes.dec_nax_32x32_res);
+            cb.set_buf(0, &self.dec_mid, 0)?;
+            cb.set_buf(1, w, dl.dn_wq)?;
+            cb.set_buf(2, w, dl.dn_s)?;
+            cb.set_buf(3, xa, 0)?;
+            cb.set_buf(4, xb, 0)?;
+            cb.set_bytes(5, &p_dn)?;
+            cb.dispatch((tiles_m * (1024 / 32), 1, 1), (128, 1, 1));
+        }
+
+        // After 8 layers (even), final hidden state is in dec_x_a!
+        cb.set_pipeline(&self.pipes.dec_rmsnorm_1024);
+        cb.set_buf(0, &self.dec_x_a, 0)?;
+        cb.set_buf(1, w, self.dec_norm_w)?;
+        cb.set_buf(2, &self.dec_h, 0)?;
+        cb.dispatch((m as u32, 1, 1), (128, 1, 1));
+
+        let p_lm = LinParams {
+            m: m_i32,
+            k: 1024,
+            n: VOCAB_SIZE as i32,
+            _pad: 0,
+        };
+        cb.set_pipeline(&self.pipes.dec_nax_32x64);
+        cb.set_buf(0, &self.dec_h, 0)?;
+        cb.set_buf(1, w, self.dec_embed_wq)?;
+        cb.set_buf(2, w, self.dec_embed_s)?;
+        cb.set_buf(3, &self.dummy, 0)?;
+        cb.set_buf(4, &self.dec_logits, 0)?;
+        cb.set_bytes(5, &p_lm)?;
+        cb.dispatch((tiles_m * (VOCAB_SIZE as u32 / 64), 1, 1), (128, 1, 1));
+
+        cb.set_pipeline(&self.pipes.dec_argmax_16384);
+        cb.set_buf(0, &self.dec_logits, 0)?;
+        cb.set_buf(1, &self.dec_out_ids, 0)?;
+        cb.dispatch((m as u32, 1, 1), (256, 1, 1));
+
+        cb.commit()?.wait()?;
+        Ok(self.dec_out_ids.as_slice::<u32>(m).to_vec())
+    }
+
+    /// Ultra-fast M=1 single-token decode step (all 8 layers + LM head + argmax in ONE CB).
+    fn decode_step_m1(&mut self, tok_id: u32, offset: usize, enc_t: usize) -> Result<u32> {
+        self.dec_ids.as_mut_slice::<u32>(1)[0] = tok_id;
+        let w = &self.weights.buf;
+        let layer_ckv_bytes = (DEC_HEADS * enc_t * DEC_HEAD_DIM * 2) as u64;
+        let one_i32 = 1i32;
+
+        let mut cb = self.gpu.begin_cb(false)?;
+
+        cb.set_pipeline(&self.pipes.dec_embed_i8);
+        cb.set_buf(0, &self.dec_ids, 0)?;
+        cb.set_buf(1, w, self.dec_embed_wq)?;
+        cb.set_buf(2, w, self.dec_embed_s)?;
+        cb.set_buf(3, &self.dec_x_a, 0)?;
+        cb.dispatch((1, 1, 1), (128, 1, 1));
+
+        for l in 0..DEC_LAYERS {
+            let dl = &self.dec_layers[l];
+            let ckv_off = (l as u64) * layer_ckv_bytes;
+            let (xa, xb) = if l % 2 == 0 {
+                (&self.dec_x_a, &self.dec_x_b)
+            } else {
+                (&self.dec_x_b, &self.dec_x_a)
+            };
+
+            // Self-attn: fused rmsnorm + QKV GEMV (int4, 32 rows/TG) -> norm+rope+cache -> causal attn -> so GEMV+res (xa -> xb)
+            let n_2048 = 2048i32;
+            cb.set_pipeline(&self.pipes.dec_gemv_rmsnorm_v16);
+            cb.set_buf(0, xa, 0)?;
+            cb.set_buf(1, w, dl.in_norm_w)?;
+            cb.set_buf(2, w, dl.qkv_wq)?;
+            cb.set_buf(3, w, dl.qkv_s)?;
+            cb.set_buf(4, &self.dec_qkv, 0)?;
+            cb.set_bytes(5, &n_2048)?;
+            cb.dispatch((2048 / 32, 1, 1), (256, 1, 1));
+
+            let pq = DecQkvParams {
+                m: 1,
+                offset: offset as i32,
+                max_kv: MAX_KV as i32,
+                _pad: 0,
+            };
+            cb.set_pipeline(&self.pipes.dec_qkv_norm_rope_cache);
+            cb.set_buf(0, &self.dec_qkv, 0)?;
+            cb.set_buf(1, w, dl.sq_norm_w)?;
+            cb.set_buf(2, w, dl.sk_norm_w)?;
+            cb.set_buf(3, w, self.dec_rope_inv_freq)?;
+            cb.set_buf(4, &self.dec_q, 0)?;
+            cb.set_buf(5, &self.sk_bufs[l], 0)?;
+            cb.set_buf(6, &self.sv_bufs[l], 0)?;
+            cb.set_bytes(7, &pq)?;
+            cb.dispatch((1, 1, 1), (256, 1, 1));
+
+            let pa_self = DecAttnParams {
+                m: 1,
+                kv_len: (offset + 1) as i32,
+                offset: offset as i32,
+                kv_stride: MAX_KV as i32,
+            };
+            cb.set_pipeline(&self.pipes.dec_attention_flat);
+            cb.set_buf(0, &self.dec_q, 0)?;
+            cb.set_buf(1, &self.sk_bufs[l], 0)?;
+            cb.set_buf(2, &self.sv_bufs[l], 0)?;
+            cb.set_buf(3, &self.dec_att, 0)?;
+            cb.set_bytes(4, &pa_self)?;
+            cb.dispatch((1, DEC_HEADS as u32, 1), (32, 1, 1));
+
+            let k_1024 = 1024i32;
+            cb.set_pipeline(&self.pipes.dec_gemv_res_v16);
+            cb.set_buf(0, &self.dec_att, 0)?;
+            cb.set_buf(1, w, dl.so_wq)?;
+            cb.set_buf(2, w, dl.so_s)?;
+            cb.set_buf(3, xa, 0)?;
+            cb.set_buf(4, xb, 0)?;
+            cb.set_bytes(5, &k_1024)?;
+            cb.dispatch((1024 / 32, 1, 1), (256, 1, 1));
+
+            // Cross-attn: fused rmsnorm + CQ GEMV -> norm+transpose -> cross attn -> co GEMV+res (xb -> xa)
+            let n_1024 = 1024i32;
+            cb.set_pipeline(&self.pipes.dec_gemv_rmsnorm_v16);
+            cb.set_buf(0, xb, 0)?;
+            cb.set_buf(1, w, dl.post_norm_w)?;
+            cb.set_buf(2, w, dl.cq_wq)?;
+            cb.set_buf(3, w, dl.cq_s)?;
+            cb.set_buf(4, &self.dec_qkv, 0)?;
+            cb.set_bytes(5, &n_1024)?;
+            cb.dispatch((1024 / 32, 1, 1), (256, 1, 1));
+
+            cb.set_pipeline(&self.pipes.dec_cq_norm_transpose);
+            cb.set_buf(0, &self.dec_qkv, 0)?;
+            cb.set_buf(1, w, dl.cq_norm_w)?;
+            cb.set_buf(2, &self.dec_q, 0)?;
+            cb.set_bytes(3, &one_i32)?;
+            cb.dispatch((1, 1, 1), (256, 1, 1));
+
+            let pa_cross = DecAttnParams {
+                m: 1,
+                kv_len: enc_t as i32,
+                offset: -1,
+                kv_stride: enc_t as i32,
+            };
+            cb.set_pipeline(&self.pipes.dec_attention_flat);
+            cb.set_buf(0, &self.dec_q, 0)?;
+            cb.set_buf(1, &self.ck_buf, ckv_off)?;
+            cb.set_buf(2, &self.cv_buf, ckv_off)?;
+            cb.set_buf(3, &self.dec_att, 0)?;
+            cb.set_bytes(4, &pa_cross)?;
+            cb.dispatch((1, DEC_HEADS as u32, 1), (32, 1, 1));
+
+            cb.set_pipeline(&self.pipes.dec_gemv_res_v16);
+            cb.set_buf(0, &self.dec_att, 0)?;
+            cb.set_buf(1, w, dl.co_wq)?;
+            cb.set_buf(2, w, dl.co_s)?;
+            cb.set_buf(3, xb, 0)?;
+            cb.set_buf(4, xa, 0)?;
+            cb.set_bytes(5, &k_1024)?;
+            cb.dispatch((1024 / 32, 1, 1), (256, 1, 1));
+
+            // MLP: fused rmsnorm + SwiGLU GEMV (16 rows/TG) -> down GEMV+res (xa -> xb)
+            cb.set_pipeline(&self.pipes.dec_gemv_rmsnorm_swiglu_v16);
+            cb.set_buf(0, xa, 0)?;
+            cb.set_buf(1, w, dl.fin_norm_w)?;
+            cb.set_buf(2, w, dl.gu_wq)?;
+            cb.set_buf(3, w, dl.gu_s)?;
+            cb.set_buf(4, &self.dec_mid, 0)?;
+            cb.dispatch((3072 / 16, 1, 1), (256, 1, 1));
+
+            let k_3072 = 3072i32;
+            cb.set_pipeline(&self.pipes.dec_gemv_res_v16);
+            cb.set_buf(0, &self.dec_mid, 0)?;
+            cb.set_buf(1, w, dl.dn_wq)?;
+            cb.set_buf(2, w, dl.dn_s)?;
+            cb.set_buf(3, xa, 0)?;
+            cb.set_buf(4, xb, 0)?;
+            cb.set_bytes(5, &k_3072)?;
+            cb.dispatch((1024 / 32, 1, 1), (256, 1, 1));
+        }
+
+        // Final RMSNorm + LM Head GEMV + Argmax
+        let n_vocab = VOCAB_SIZE as i32;
+        cb.set_pipeline(&self.pipes.dec_gemv_rmsnorm_v16);
+        cb.set_buf(0, &self.dec_x_a, 0)?;
+        cb.set_buf(1, w, self.dec_norm_w)?;
+        cb.set_buf(2, w, self.dec_embed_wq)?;
+        cb.set_buf(3, w, self.dec_embed_s)?;
+        cb.set_buf(4, &self.dec_logits, 0)?;
+        cb.set_bytes(5, &n_vocab)?;
+        cb.dispatch((VOCAB_SIZE as u32 / 32, 1, 1), (256, 1, 1));
+
+        cb.set_pipeline(&self.pipes.dec_argmax_16384);
+        cb.set_buf(0, &self.dec_logits, 0)?;
+        cb.set_buf(1, &self.dec_out_ids, 0)?;
+        cb.dispatch((1, 1, 1), (256, 1, 1));
+
+        cb.commit()?.wait()?;
+        Ok(self.dec_out_ids.as_slice::<u32>(1)[0])
+    }
+}
+
+fn find_w8a8_cache() -> Result<PathBuf> {
+    if let Ok(p) = std::env::var("NEMO_METAL_W8A8_CACHE") {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Ok(pb);
+        }
+    }
+    let home = std::env::var("HOME").context("HOME unset")?;
+    let dir = PathBuf::from(home).join("Library/Caches/Nemo/cohere-v2-quant-cache");
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in std::fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
+        let entry = entry?;
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) == Some("safetensors") {
+            let mtime = entry.metadata()?.modified()?;
+            if best.as_ref().is_none_or(|(bt, _)| mtime > *bt) {
+                best = Some((mtime, p));
+            }
+        }
+    }
+    match best {
+        Some((_, p)) => Ok(p),
+        None => bail!(
+            "no pre-quantized w8a8 safetensors cache found in {}",
+            dir.display()
+        ),
+    }
+}
