@@ -165,6 +165,11 @@ struct AllPipes {
     oproj_coop_64x32: Pipe,
     glu_dwconv: Pipe,
 
+    // Metal 4 optional pipelines (None on M32 fallback)
+    w8a8_dksk_32x16_k4_bi: Option<Pipe>,
+    w8a16_dksk_32x16_k4_bi_r1: Option<Pipe>,
+    oproj_sk_32x16_k4: Option<Pipe>,
+
     // Subsampler + Bridge + Decoder
     sub_conv0_silu: Pipe,
     sub_dwconv2d: Pipe,
@@ -312,6 +317,9 @@ impl CohereMetalEngine {
             oproj_sk_32x32_k4: enc_lib.pipeline("nax_oproj_sk_32x32_k4", &[])?,
             oproj_coop_64x32: enc_lib.pipeline("nax_oproj_coop_64x32", &[])?,
             glu_dwconv: enc_lib.pipeline("glu_dwconv1d_k9_bn_silu", &[])?,
+            w8a8_dksk_32x16_k4_bi: enc_lib.pipeline("nax_w8a8_dksk_32x16_k4_bi", &[]).ok(),
+            w8a16_dksk_32x16_k4_bi_r1: enc_lib.pipeline("nax_w8a16_dksk_32x16_k4_bi_r1", &[]).ok(),
+            oproj_sk_32x16_k4: enc_lib.pipeline("nax_oproj_sk_32x16_k4", &[]).ok(),
 
             sub_conv0_silu: dec_lib.pipeline("sub_conv0_silu", &[])?,
             sub_dwconv2d: dec_lib.pipeline("sub_dwconv2d", &[])?,
@@ -1088,7 +1096,7 @@ impl CohereMetalEngine {
             n: (3 * HIDDEN) as i32,
             _pad: 0,
         };
-        if t_len >= 193 {
+        if t_len > 128 {
             enc.set_pipeline(&self.pipes.w8a8_64x64);
             let tiles_m = (t_len as u32).div_ceil(64);
             let tiles_n = (3 * HIDDEN as u32) / 64;
@@ -1147,28 +1155,41 @@ impl CohereMetalEngine {
             (n_sgs * 32, 1, 1),
         );
 
-        if t_len <= 96 {
-            enc.set_pipeline(&self.pipes.oproj_sk_16x32_k8);
-            let tiles_m = (t_len as u32).div_ceil(16);
-            enc.set_buf(0, &self.o_buf, 0)?;
-            enc.set_buf(1, w, l.o_w)?;
-            enc.set_buf(2, w, l.o_s)?;
-            enc.set_buf(3, w, l.o_b)?;
-            enc.set_buf(4, &self.x_b, 0)?;
-            enc.set_buf(5, &self.x_a, 0)?;
-            enc.set_bytes(6, &m)?;
-            enc.dispatch((tiles_m * (HIDDEN as u32 / 32), 1, 1), (256, 1, 1));
-        } else if t_len <= 256 {
-            enc.set_pipeline(&self.pipes.oproj_sk_32x32_k4);
-            let tiles_m = (t_len as u32).div_ceil(32);
-            enc.set_buf(0, &self.o_buf, 0)?;
-            enc.set_buf(1, w, l.o_w)?;
-            enc.set_buf(2, w, l.o_s)?;
-            enc.set_buf(3, w, l.o_b)?;
-            enc.set_buf(4, &self.x_b, 0)?;
-            enc.set_buf(5, &self.x_a, 0)?;
-            enc.set_bytes(6, &m)?;
-            enc.dispatch((tiles_m * (HIDDEN as u32 / 32), 1, 1), (128, 1, 1));
+        if t_len <= 256 {
+            if let Some(p32x16) = self.pipes.oproj_sk_32x16_k4.as_ref() {
+                enc.set_pipeline(p32x16);
+                let tiles_m = (t_len as u32).div_ceil(32);
+                enc.set_buf(0, &self.o_buf, 0)?;
+                enc.set_buf(1, w, l.o_w)?;
+                enc.set_buf(2, w, l.o_s)?;
+                enc.set_buf(3, w, l.o_b)?;
+                enc.set_buf(4, &self.x_b, 0)?;
+                enc.set_buf(5, &self.x_a, 0)?;
+                enc.set_bytes(6, &m)?;
+                enc.dispatch((tiles_m * (HIDDEN as u32 / 16), 1, 1), (128, 1, 1));
+            } else if t_len <= 96 {
+                enc.set_pipeline(&self.pipes.oproj_sk_16x32_k8);
+                let tiles_m = (t_len as u32).div_ceil(16);
+                enc.set_buf(0, &self.o_buf, 0)?;
+                enc.set_buf(1, w, l.o_w)?;
+                enc.set_buf(2, w, l.o_s)?;
+                enc.set_buf(3, w, l.o_b)?;
+                enc.set_buf(4, &self.x_b, 0)?;
+                enc.set_buf(5, &self.x_a, 0)?;
+                enc.set_bytes(6, &m)?;
+                enc.dispatch((tiles_m * (HIDDEN as u32 / 32), 1, 1), (256, 1, 1));
+            } else {
+                enc.set_pipeline(&self.pipes.oproj_sk_32x32_k4);
+                let tiles_m = (t_len as u32).div_ceil(32);
+                enc.set_buf(0, &self.o_buf, 0)?;
+                enc.set_buf(1, w, l.o_w)?;
+                enc.set_buf(2, w, l.o_s)?;
+                enc.set_buf(3, w, l.o_b)?;
+                enc.set_buf(4, &self.x_b, 0)?;
+                enc.set_buf(5, &self.x_a, 0)?;
+                enc.set_bytes(6, &m)?;
+                enc.dispatch((tiles_m * (HIDDEN as u32 / 32), 1, 1), (128, 1, 1));
+            }
         } else {
             enc.set_pipeline(&self.pipes.oproj_coop_64x32);
             let tiles_m = (t_len as u32).div_ceil(64);
@@ -1195,7 +1216,19 @@ impl CohereMetalEngine {
             n: (2 * HIDDEN) as i32,
             _pad: 0,
         };
-        if t_len > 192 {
+        if t_len > 256 {
+            enc.set_pipeline(&self.pipes.w8a8_64x64_bi);
+            let tiles_m = (t_len as u32).div_ceil(64);
+            enc.set_buf(0, &self.h_q, 0)?;
+            enc.set_buf(1, w, l.pw1_w)?;
+            enc.set_buf(2, w, l.pw1_s)?;
+            enc.set_buf(3, &self.h_s, 0)?;
+            enc.set_buf(4, w, l.pw1_b)?;
+            enc.set_buf(5, &self.dummy, 0)?;
+            enc.set_buf(6, &self.gu_buf, 0)?;
+            enc.set_bytes(7, &p_pw1)?;
+            enc.dispatch((tiles_m * (2 * HIDDEN as u32 / 64), 1, 1), (128, 1, 1));
+        } else if t_len > 160 {
             enc.set_pipeline(&self.pipes.w8a8_64x32_bi);
             let tiles_m = (t_len as u32).div_ceil(64);
             enc.set_buf(0, &self.h_q, 0)?;
@@ -1207,6 +1240,20 @@ impl CohereMetalEngine {
             enc.set_buf(6, &self.gu_buf, 0)?;
             enc.set_bytes(7, &p_pw1)?;
             enc.dispatch((tiles_m * (2 * HIDDEN as u32 / 32), 1, 1), (128, 1, 1));
+        } else if t_len <= 96
+            && let Some(p32x16) = self.pipes.w8a8_dksk_32x16_k4_bi.as_ref()
+        {
+            enc.set_pipeline(p32x16);
+            let tiles_m = (t_len as u32).div_ceil(32);
+            enc.set_buf(0, &self.h_q, 0)?;
+            enc.set_buf(1, w, l.pw1_w)?;
+            enc.set_buf(2, w, l.pw1_s)?;
+            enc.set_buf(3, &self.h_s, 0)?;
+            enc.set_buf(4, w, l.pw1_b)?;
+            enc.set_buf(5, &self.dummy, 0)?;
+            enc.set_buf(6, &self.gu_buf, 0)?;
+            enc.set_bytes(7, &p_pw1)?;
+            enc.dispatch((tiles_m * (2 * HIDDEN as u32 / 16), 1, 1), (128, 1, 1));
         } else {
             enc.set_pipeline(&self.pipes.w8a8_dksk_32x32_k4_bi);
             let tiles_m = (t_len as u32).div_ceil(32);
@@ -1251,6 +1298,20 @@ impl CohereMetalEngine {
             enc.set_buf(6, &self.x_b, 0)?;
             enc.set_bytes(7, &p_pw2)?;
             enc.dispatch((tiles_m * (HIDDEN as u32 / 32), 1, 1), (128, 1, 1));
+        } else if t_len <= 128
+            && let Some(p32x16) = self.pipes.w8a16_dksk_32x16_k4_bi_r1.as_ref()
+        {
+            enc.set_pipeline(p32x16);
+            let tiles_m = (t_len as u32).div_ceil(32);
+            enc.set_buf(0, &self.o_buf, 0)?;
+            enc.set_buf(1, w, l.pw2_w)?;
+            enc.set_buf(2, w, l.pw2_s)?;
+            enc.set_buf(3, &self.dummy, 0)?;
+            enc.set_buf(4, w, l.pw2_b)?;
+            enc.set_buf(5, &self.x_a, 0)?;
+            enc.set_buf(6, &self.x_b, 0)?;
+            enc.set_bytes(7, &p_pw2)?;
+            enc.dispatch((tiles_m * (HIDDEN as u32 / 16), 1, 1), (128, 1, 1));
         } else {
             enc.set_pipeline(&self.pipes.w8a16_dksk_32x32_k4_bi_r1);
             let tiles_m = (t_len as u32).div_ceil(32);

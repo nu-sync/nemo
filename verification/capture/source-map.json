@@ -7,7 +7,7 @@
   "crates/nemo-daemon/src/capture.rs": {
     "symbols": "rt_push_f32_mono; rt_push_interleaved; LiveStream::new/close; CoreAudioCapture::open/open_device_stream; ConfigTimings::probe; prepare_input; AudioWorker::start/freeze/stop_with_submit/cancel/shutdown; run_audio_worker; stopped_before_open; finalize_session",
     "mapping": "AudioStartCanceledBeforeOpen, AudioStoppedBeforeOpen and AudioOpenStream check cancellation and freeze. The default is CPAL. Optional idle registration has no producer, permit or active input. Native and CPAL activation require the same unique permit. Stop and auto-finalization close the gate before draining. LiveStream drops its guard before retiring the permit.",
-    "sha256": "3b618df3af1fe1431171b5e40614cec3667a1d603bcc70c1bb8923e2e7e85b23"
+    "sha256": "51418c9a8a102b79a6cc5b59f74a8cbb8259fe478000ae4a41db818481493b83"
   },
   "crates/nemo-daemon/src/main.rs": {
     "symbols": "HotkeyAction::Toggle/StartLatched/StartHold/Stop/Prewarm; MenuAction::Toggle; PreferencesAction::StartTest; ControlCommand::Start; DaemonEvent::Audio/Engine; should_quit",
@@ -25,9 +25,9 @@
     "sha256": "56d5bfb99e9c9246d3ea7a4e6c13dca8ec07c8b18b41ca002d7e3af12c26602e"
   },
   "crates/nemo-daemon/src/engine_worker.rs": {
-    "symbols": "EngineWorker::spawn/shutdown; build_engine_command; build_engine_command_with_python; resolve_direct_python_exec; spawn_engine; spawn_engine_attempt; reap_until; handle_stop_tail; EngineWorkerHandle::probe_sink",
-    "mapping": "NonCaptureProcessesHaveNoMic. Both initial and replacement engines run with ENGINE_LOCAL_ONLY_PROFILE. FullAudio uses existing samples without another microphone permit. The memory-pressure listener only unloads the idle engine and never starts one or opens a microphone. The optional diagnostic uses an in-process receiver without spawning an engine.",
-    "sha256": "871177e9cf11e0ce6d8c448a7e1e7dfb5f2fea5682eff65a8b3eebf160997350"
+    "symbols": "EngineWorker::spawn/shutdown; build_engine_command; build_engine_command_with_python; resolve_direct_python_exec; resolve_metal_engine_exec; spawn_engine; spawn_engine_attempt; reap_until; handle_stop_tail; EngineWorkerHandle::probe_sink",
+    "mapping": "NonCaptureProcessesHaveNoMic. Both initial and replacement engines (including native nemo-metal-engine) run with ENGINE_LOCAL_ONLY_PROFILE. FullAudio uses existing samples without another microphone permit. The memory-pressure listener only unloads the idle engine and never starts one or opens a microphone. The optional diagnostic uses an in-process receiver without spawning an engine.",
+    "sha256": "aa5ca439f2313bc2a6950b1a22bec0220014290cf92ac7e21133d5e19d83ed5e"
   },
   "crates/nemo-daemon/src/transcribe.rs": {
     "symbols": "build_transcribe_command; transcribe_wavs",
@@ -35,9 +35,9 @@
     "sha256": "7a0dbfefa89f3451309c30aa176c8bbbb836cde09b3b0552954de4c5dc60d265"
   },
   "crates/nemo-daemon/src/audio_devices.rs": {
-    "symbols": "Inputs::current/cached_or_current/capture_device; CaptureDevice::builtin_input_only/current_input_format; DeviceChangeListener::register",
+    "symbols": "Inputs::current/cached_or_current/capture_device; CaptureDevice::builtin_input_only/current_input_format/native_input_format; DeviceChangeListener::register",
     "mapping": "Device discovery and activity checks are metadata only. Native registration and activation are mapped separately.",
-    "sha256": "2f72c4529aff55b178b013396253d586f89a13f569e919b167ef86e282937ca8"
+    "sha256": "421eb27c8650b4ba7a621cef5a00ff3e21ce41d3835aeed34429f12e5925b0c4"
   },
   "crates/nemo-daemon/src/engine_launcher.rs": {
     "symbols": "EngineLauncher::spawn/start/send_spawn/send_spawn_with_args/send_spawn_with_shared_socket/reap_child_sync/reap_child_until/retire/wait_graceful_sync; retire_active; wait_for_parent_exit_kqueue; run_worker",
@@ -62,12 +62,12 @@
   "crates/nemo-daemon/src/capture/prepared.rs": {
     "symbols": "Native::prepare_idle/open; Pending::new; Target::allowed/push",
     "mapping": "Idle registration is inert. AudioOpenStream consumes a permit, checks the route and binds a one-use producer. AudioStartCanceledBeforeOpen and AudioStoppedBeforeOpen gate activation. A closed gate or cancellation suppresses writes. Each Start resolves the saved UID against fresh devices before checking native eligibility. Fallback leaves the preference intact. Setup failures can select CPAL only before binding the producer and while the gate remains open.",
-    "sha256": "6feab2ae460dda911f9bc71523e4798ba97c13b6fb6906d11ad5b0c203675123"
+    "sha256": "2c7c9448abaa54f5626fa13e1362c8c3ee62d4ac2b663b737450029b62bafc71"
   },
   "crates/nemo-daemon/src/audio_devices/native.rs": {
-    "symbols": "CaptureDevice::register_mono/register_timed; Registration::prepare_frames/start/drop; Restore::new/finish",
+    "symbols": "CaptureDevice::register_mono/register_timed/register_native/register_native_timed; Registration::prepare_frames/start/drop; Restore::new/finish",
     "mapping": "Registering a stopped IOProc does not activate the microphone. After device validation and the final gate check AudioDeviceStart activates input. Stop and destruction precede receipt. Buffer restoration is an implementation check outside the abstract model.",
-    "sha256": "28c324ceec9baf574aac4496310d05d70a168963dc2d01785ba08dafd20a3cb6"
+    "sha256": "807c1680763ccd074c67d5d9e7a64e970bd18485ffe5bee51ec10227c1ca8a11"
   },
   "crates/nemo-daemon/src/capture/probe.rs": {
     "symbols": "run",

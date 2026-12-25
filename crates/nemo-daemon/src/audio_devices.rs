@@ -23,6 +23,12 @@ use objc2_core_audio::{
     kAudioObjectPropertyScopeInput, kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject,
     kAudioObjectUnknown,
 };
+#[cfg(any(test, feature = "native-capture"))]
+use objc2_core_audio::{
+    kAudioDevicePropertyStreamConfiguration, kAudioStreamPropertyVirtualFormat,
+};
+#[cfg(any(test, feature = "native-capture"))]
+use objc2_core_audio_types::{AudioBuffer, AudioBufferList};
 use objc2_core_audio_types::{
     AudioStreamBasicDescription, AudioValueRange, kAudioFormatFlagIsNonInterleaved,
     kAudioFormatFlagIsPacked, kAudioFormatFlagIsSignedInteger, kAudioFormatFlagsNativeFloatPacked,
@@ -51,6 +57,35 @@ struct InputSnapshot {
 }
 
 static INPUTS_CACHE: Mutex<Option<Arc<InputSnapshot>>> = Mutex::new(None);
+
+/// Validated native PCM sample representation delivered by CoreAudio HAL IOProcs.
+#[cfg(any(test, feature = "native-capture"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeSampleFormat {
+    F32,
+    I16,
+    I32,
+}
+
+#[cfg(any(test, feature = "native-capture"))]
+impl NativeSampleFormat {
+    pub(crate) const fn byte_size(self) -> u32 {
+        match self {
+            Self::F32 | Self::I32 => 4,
+            Self::I16 => 2,
+        }
+    }
+}
+
+/// Validated direct CoreAudio HAL input layout across all input streams on a device.
+#[cfg(any(test, feature = "native-capture"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NativeInputFormat {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub sample_format: NativeSampleFormat,
+    pub expected_buffers: u32,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Microphone {
@@ -126,6 +161,32 @@ impl CaptureDevice {
         }
         input_format(format)
     }
+
+    /// Inspect all input streams directly via CoreAudio HAL metadata without
+    /// spawning a CPAL AudioUnit. Supports built-in, USB, combo, multi-channel,
+    /// interleaved, non-interleaved, and multi-stream PCM devices whose streams
+    /// share a supported sample rate and sample format.
+    #[cfg(any(test, feature = "native-capture"))]
+    pub(crate) fn native_input_format(&self) -> Option<NativeInputFormat> {
+        let rate_bytes = property_size(
+            self.hal_id,
+            &address(
+                kAudioDevicePropertyAvailableNominalSampleRates,
+                kAudioObjectPropertyScopeGlobal,
+            ),
+        )
+        .ok()?;
+        if !direct_hal_preflight(rate_bytes) {
+            return None;
+        }
+        let streams = input_stream_formats(self.hal_id)?;
+        let format = combine_stream_formats(&streams)?;
+        let (cfg_buffers, cfg_channels) = input_stream_configuration(self.hal_id)?;
+        if cfg_buffers != format.expected_buffers || cfg_channels != format.channels {
+            return None;
+        }
+        Some(format)
+    }
 }
 
 // capture_device already checked input streams, UID and taps. The current
@@ -133,8 +194,153 @@ impl CaptureDevice {
 fn input_only_preflight(transport: u32, output_bytes: u32, rate_bytes: u32) -> bool {
     transport == kAudioDeviceTransportTypeBuiltIn
         && output_bytes == 0
-        && rate_bytes != 0
-        && (rate_bytes as usize).is_multiple_of(size_of::<AudioValueRange>())
+        && direct_hal_preflight(rate_bytes)
+}
+
+fn direct_hal_preflight(rate_bytes: u32) -> bool {
+    rate_bytes != 0 && (rate_bytes as usize).is_multiple_of(size_of::<AudioValueRange>())
+}
+
+#[cfg(any(test, feature = "native-capture"))]
+fn input_stream_formats(hal_id: AudioObjectID) -> Option<Vec<AudioStreamBasicDescription>> {
+    let streams_addr = address(kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput);
+    let streams_bytes = property_size(hal_id, &streams_addr).ok()?;
+    if streams_bytes == 0 || !(streams_bytes as usize).is_multiple_of(size_of::<AudioObjectID>()) {
+        return None;
+    }
+    let mut stream_ids =
+        vec![0 as AudioObjectID; streams_bytes as usize / size_of::<AudioObjectID>()];
+    let read_bytes = read_property(hal_id, &streams_addr, &mut stream_ids).ok()?;
+    stream_ids.truncate(read_bytes as usize / size_of::<AudioObjectID>());
+    if stream_ids.is_empty() {
+        return None;
+    }
+
+    let virtual_addr = address(
+        kAudioStreamPropertyVirtualFormat,
+        kAudioObjectPropertyScopeGlobal,
+    );
+    let mut formats = Vec::with_capacity(stream_ids.len());
+    for &stream_id in &stream_ids {
+        // SAFETY: All fields of AudioStreamBasicDescription are numeric scalars.
+        let mut asbd: AudioStreamBasicDescription = unsafe { std::mem::zeroed() };
+        let ok = read_property(stream_id, &virtual_addr, std::slice::from_mut(&mut asbd))
+            .is_ok_and(|bytes| bytes as usize == size_of::<AudioStreamBasicDescription>());
+        if ok {
+            formats.push(asbd);
+        } else if stream_ids.len() == 1 {
+            let dev_addr = address(
+                kAudioDevicePropertyStreamFormat,
+                kAudioObjectPropertyScopeInput,
+            );
+            let bytes = read_property(hal_id, &dev_addr, std::slice::from_mut(&mut asbd)).ok()?;
+            if bytes as usize != size_of::<AudioStreamBasicDescription>() {
+                return None;
+            }
+            formats.push(asbd);
+        } else {
+            return None;
+        }
+    }
+    Some(formats)
+}
+
+#[cfg(any(test, feature = "native-capture"))]
+fn input_stream_configuration(hal_id: AudioObjectID) -> Option<(u32, u16)> {
+    let cfg_addr = address(
+        kAudioDevicePropertyStreamConfiguration,
+        kAudioObjectPropertyScopeInput,
+    );
+    let cfg_bytes = property_size(hal_id, &cfg_addr).ok()?;
+    if (cfg_bytes as usize) < size_of::<u32>() {
+        return None;
+    }
+    // u64 backing guarantees alignment for AudioBufferList (align 8 on 64-bit macOS).
+    let mut storage = vec![0u64; (cfg_bytes as usize).div_ceil(size_of::<u64>())];
+    let read_bytes = read_property(hal_id, &cfg_addr, &mut storage).ok()? as usize;
+    if read_bytes < size_of::<u32>() {
+        return None;
+    }
+    let list_ptr = storage.as_ptr().cast::<AudioBufferList>();
+    // SAFETY: storage is 8-byte aligned and holds at least size_of::<u32>() initialized bytes.
+    let num_buffers = unsafe { std::ptr::addr_of!((*list_ptr).mNumberBuffers).read() };
+    let header_offset = std::mem::offset_of!(AudioBufferList, mBuffers);
+    let needed_bytes =
+        header_offset.checked_add((num_buffers as usize).checked_mul(size_of::<AudioBuffer>())?)?;
+    if read_bytes < needed_bytes {
+        return None;
+    }
+    // SAFETY: storage holds at least num_buffers AudioBuffer elements starting at mBuffers.
+    let buffers = unsafe {
+        let first = std::ptr::addr_of!((*list_ptr).mBuffers).cast::<AudioBuffer>();
+        std::slice::from_raw_parts(first, num_buffers as usize)
+    };
+    let mut total_channels: u16 = 0;
+    for buf in buffers {
+        let ch = u16::try_from(buf.mNumberChannels).ok()?;
+        if ch == 0 {
+            return None;
+        }
+        total_channels = total_channels.checked_add(ch)?;
+    }
+    Some((num_buffers, total_channels))
+}
+
+#[cfg(any(test, feature = "native-capture"))]
+fn parse_native_stream_asbd(
+    format: AudioStreamBasicDescription,
+) -> Option<(u32, u16, NativeSampleFormat, u32)> {
+    let channels = u16::try_from(format.mChannelsPerFrame).ok()?;
+    let rate = format.mSampleRate as u32;
+    if format.mFormatID != kAudioFormatLinearPCM
+        || channels == 0
+        || !(8_000..=192_000).contains(&rate)
+        || f64::from(rate) != format.mSampleRate
+    {
+        return None;
+    }
+    let planar = format.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0;
+    let flags = format.mFormatFlags & !kAudioFormatFlagIsNonInterleaved;
+    let sample_format = match format.mBitsPerChannel {
+        32 if flags == kAudioFormatFlagsNativeFloatPacked => NativeSampleFormat::F32,
+        16 if flags == (kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked) => {
+            NativeSampleFormat::I16
+        }
+        32 if flags == (kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked) => {
+            NativeSampleFormat::I32
+        }
+        _ => return None,
+    };
+    let bytes_per_frame = sample_format.byte_size() * if planar { 1 } else { u32::from(channels) };
+    if format.mFramesPerPacket != 1
+        || format.mBytesPerFrame != bytes_per_frame
+        || format.mBytesPerPacket != bytes_per_frame
+    {
+        return None;
+    }
+    let buffers = if planar { u32::from(channels) } else { 1 };
+    Some((rate, channels, sample_format, buffers))
+}
+
+#[cfg(any(test, feature = "native-capture"))]
+fn combine_stream_formats(streams: &[AudioStreamBasicDescription]) -> Option<NativeInputFormat> {
+    let first = *streams.first()?;
+    let (sample_rate, mut total_channels, sample_format, mut expected_buffers) =
+        parse_native_stream_asbd(first)?;
+    for &stream in &streams[1..] {
+        let (rate, channels, fmt, buffers) = parse_native_stream_asbd(stream)?;
+        if rate != sample_rate || fmt != sample_format {
+            return None;
+        }
+        total_channels = total_channels.checked_add(channels)?;
+        expected_buffers = expected_buffers.checked_add(buffers)?;
+    }
+    Some(NativeInputFormat {
+        sample_rate,
+        channels: total_channels,
+        sample_format,
+        expected_buffers,
+    })
 }
 
 /// Only handle unambiguous native PCM here. CPAL chooses an interleaved
@@ -699,5 +905,150 @@ mod tests {
         Inputs::invalidate_cache();
         let reloaded = Inputs::cached_or_current().expect("reloaded CoreAudio HAL lookup");
         assert_eq!(reloaded.devices.len(), fresh.devices.len());
+    }
+
+    #[test]
+    fn direct_hal_preflight_requires_nonzero_aligned_sample_rate_ranges() {
+        let range = size_of::<AudioValueRange>() as u32;
+        assert!(direct_hal_preflight(range));
+        assert!(direct_hal_preflight(range * 4));
+        assert!(!direct_hal_preflight(0));
+        assert!(!direct_hal_preflight(range - 1));
+    }
+
+    #[test]
+    fn native_stream_format_supports_usb_multichannel_planar_i16_i32_and_rates() {
+        // Stereo interleaved 44.1 kHz i16 (typical USB mic)
+        let usb_i16 = AudioStreamBasicDescription {
+            mSampleRate: 44100.0,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 4,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 16,
+            ..MONO
+        };
+        assert_eq!(
+            combine_stream_formats(&[usb_i16]),
+            Some(NativeInputFormat {
+                sample_rate: 44100,
+                channels: 2,
+                sample_format: NativeSampleFormat::I16,
+                expected_buffers: 1,
+            })
+        );
+
+        // 4-channel non-interleaved 96 kHz i32 (USB audio interface)
+        let usb_i32_planar = AudioStreamBasicDescription {
+            mSampleRate: 96000.0,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger
+                | kAudioFormatFlagIsPacked
+                | kAudioFormatFlagIsNonInterleaved,
+            mBytesPerPacket: 4,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: 4,
+            mBitsPerChannel: 32,
+            ..MONO
+        };
+        assert_eq!(
+            combine_stream_formats(&[usb_i32_planar]),
+            Some(NativeInputFormat {
+                sample_rate: 96000,
+                channels: 4,
+                sample_format: NativeSampleFormat::I32,
+                expected_buffers: 4,
+            })
+        );
+
+        // Multi-stream device (two 2-channel interleaved 48 kHz f32 streams)
+        let stereo_f32 = AudioStreamBasicDescription {
+            mBytesPerPacket: 8,
+            mBytesPerFrame: 8,
+            mChannelsPerFrame: 2,
+            ..MONO
+        };
+        assert_eq!(
+            combine_stream_formats(&[stereo_f32, stereo_f32]),
+            Some(NativeInputFormat {
+                sample_rate: 48000,
+                channels: 4,
+                sample_format: NativeSampleFormat::F32,
+                expected_buffers: 2,
+            })
+        );
+
+        // 16 kHz mono (Bluetooth HFP / AirPods)
+        let bt_16k = AudioStreamBasicDescription {
+            mSampleRate: 16000.0,
+            ..MONO
+        };
+        assert_eq!(
+            combine_stream_formats(&[bt_16k]),
+            Some(NativeInputFormat {
+                sample_rate: 16000,
+                channels: 1,
+                sample_format: NativeSampleFormat::F32,
+                expected_buffers: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn native_stream_format_rejects_mismatched_or_unsupported_layouts() {
+        assert_eq!(combine_stream_formats(&[]), None);
+
+        // Out-of-range sample rates for live resampler (< 8k or > 192k)
+        assert_eq!(
+            combine_stream_formats(&[AudioStreamBasicDescription {
+                mSampleRate: 4000.0,
+                ..MONO
+            }]),
+            None
+        );
+        assert_eq!(
+            combine_stream_formats(&[AudioStreamBasicDescription {
+                mSampleRate: 384000.0,
+                ..MONO
+            }]),
+            None
+        );
+
+        // Mismatched sample rates across streams
+        let r44 = AudioStreamBasicDescription {
+            mSampleRate: 44100.0,
+            ..MONO
+        };
+        assert_eq!(combine_stream_formats(&[MONO, r44]), None);
+
+        // Mismatched sample formats across streams (f32 + i32)
+        let i32_mono = AudioStreamBasicDescription {
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            ..MONO
+        };
+        assert_eq!(combine_stream_formats(&[MONO, i32_mono]), None);
+
+        // 24-bit packed defers to CPAL
+        let i24_mono = AudioStreamBasicDescription {
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            mBitsPerChannel: 24,
+            mBytesPerFrame: 3,
+            mBytesPerPacket: 3,
+            ..MONO
+        };
+        assert_eq!(combine_stream_formats(&[i24_mono]), None);
+    }
+
+    #[test]
+    fn live_hal_devices_report_metadata_without_opening_streams() {
+        let inputs = Inputs::current().expect("CoreAudio HAL device query");
+        for mic in &inputs.devices {
+            if let Ok(dev) = Inputs::capture_device(Some(mic), false)
+                && let Some(fmt) = dev.native_input_format()
+            {
+                assert!((8_000..=192_000).contains(&fmt.sample_rate));
+                assert!(fmt.channels > 0);
+                assert!(fmt.expected_buffers > 0);
+            }
+        }
     }
 }

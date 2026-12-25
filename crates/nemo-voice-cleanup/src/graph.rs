@@ -4,8 +4,11 @@
 //! load time into a contiguous arena so `run_frame()` performs zero heap
 //! allocations per hop.
 
-use crate::accelerate::{sgemm, sgemv, vexpf, vexpf_inplace, vtanhf};
+use crate::accelerate::{mtrans, sgemm, sgemv, vexpf, vlogf, vtanhf};
 use crate::onnx::{DTYPE_FLOAT, DTYPE_INT64, OnnxModel, TensorData};
+#[cfg(target_arch = "aarch64")]
+use crate::simd::gru_step_lbr_neon_packed;
+use crate::simd::{pack_gru_r_tiles, sigmoid_slice, tanh_slice};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::HashMap;
 
@@ -57,6 +60,14 @@ enum BinaryMode {
     LastDimRhs {
         inner: usize,
     },
+    LastDimLhs {
+        inner: usize,
+    },
+    MidBroadcast {
+        outer: usize,
+        mid: usize,
+        inner: usize,
+    },
     General {
         dims: Vec<usize>,
         a_strides: Vec<usize>,
@@ -86,10 +97,11 @@ enum Op {
     },
     Slice {
         src: TensorLoc,
-        in_shape: Vec<usize>,
+        in_strides: Vec<usize>,
         starts: Vec<usize>,
         steps: Vec<usize>,
         out_shape: Vec<usize>,
+        contig_inner: usize,
         dst: OutSlot,
     },
     Split {
@@ -117,6 +129,7 @@ enum Op {
     PadReflect {
         src: TensorLoc,
         in_shape: Vec<usize>,
+        in_strides: Vec<usize>,
         pads_begin: Vec<usize>,
         out_shape: Vec<usize>,
         dst: OutSlot,
@@ -125,7 +138,7 @@ enum Op {
         src: TensorLoc,
         in_shape: Vec<usize>,
         reduce_axes: Vec<bool>,
-        out_shape: Vec<usize>,
+        in_to_out: Vec<Option<usize>>,
         dst: OutSlot,
     },
     LayerNorm {
@@ -185,6 +198,7 @@ enum Op {
         x: TensorLoc,
         w: TensorLoc,
         r: TensorLoc,
+        r_packed: Option<TensorLoc>,
         b: TensorLoc,
         init_h: TensorLoc,
         seq_len: usize,
@@ -225,10 +239,19 @@ impl CompiledGraph {
         let mut shapes: HashMap<String, Vec<usize>> = HashMap::new();
         let mut i64_consts: HashMap<String, &TensorData> = HashMap::new();
 
-        for (name, tensor) in &model.initializers {
+        let mut init_names: Vec<&String> = model.initializers.keys().collect();
+        init_names.sort_unstable();
+        for name in init_names {
+            let tensor = &model.initializers[name];
             shapes.insert(name.clone(), tensor.dims.clone());
             match tensor.dtype {
                 DTYPE_FLOAT => {
+                    // 16-float (64-byte) align each constant tensor for deterministic, cache-line-aligned
+                    // NEON/AMX loads across instances.
+                    let rem = consts.len() % 16;
+                    if rem != 0 {
+                        consts.resize(consts.len() + (16 - rem), 0.0);
+                    }
                     let off = consts.len();
                     consts.extend_from_slice(&tensor.f32_data);
                     locs.insert(
@@ -413,13 +436,20 @@ impl CompiledGraph {
                         None => (0..in_shape.len()).rev().collect(),
                     };
                     let out_shape: Vec<usize> = perm.iter().map(|&p| in_shape[p]).collect();
-                    let dst = ctx.alloc_dyn(node.outputs[0].clone(), out_shape);
-                    ops.push(Op::Transpose {
-                        src,
-                        in_shape,
-                        perm,
-                        dst,
-                    });
+                    let (simp_in, simp_perm) = simplify_transpose(&in_shape, &perm);
+                    if simp_perm.len() <= 1 || simp_perm.iter().enumerate().all(|(i, &p)| i == p) {
+                        // Zero-copy identity transpose (only reorders unit dims).
+                        ctx.locs.insert(node.outputs[0].clone(), src);
+                        ctx.shapes.insert(node.outputs[0].clone(), out_shape);
+                    } else {
+                        let dst = ctx.alloc_dyn(node.outputs[0].clone(), out_shape);
+                        ops.push(Op::Transpose {
+                            src,
+                            in_shape: simp_in,
+                            perm: simp_perm,
+                            dst,
+                        });
+                    }
                 }
                 "Slice" => {
                     let src = ctx.get_loc(node, 0)?;
@@ -468,15 +498,58 @@ impl CompiledGraph {
                         steps[ax] = step as usize;
                         out_shape[ax] = len;
                     }
-                    let dst = ctx.alloc_dyn(node.outputs[0].clone(), out_shape.clone());
-                    ops.push(Op::Slice {
-                        src,
-                        in_shape,
-                        starts,
-                        steps,
-                        out_shape,
-                        dst,
-                    });
+
+                    let in_strides = compute_strides(&in_shape);
+                    let out_len: usize = out_shape.iter().product();
+                    // Check if the slice is a single contiguous subslice of `src` -> zero-copy alias!
+                    let all_step_1 = (0..rank).all(|ax| steps[ax] == 1 || out_shape[ax] <= 1);
+                    let first_sliced = (0..rank).find(|&ax| out_shape[ax] != in_shape[ax]);
+                    let is_contiguous = all_step_1
+                        && match first_sliced {
+                            None => true,
+                            Some(k) => {
+                                (0..k).all(|ax| out_shape[ax] == 1)
+                                    && (k + 1..rank)
+                                        .all(|ax| starts[ax] == 0 && out_shape[ax] == in_shape[ax])
+                            }
+                        };
+                    if is_contiguous {
+                        let elem_off: usize = (0..rank).map(|ax| starts[ax] * in_strides[ax]).sum();
+                        let aliased = match src {
+                            TensorLoc::Const { off, .. } => TensorLoc::Const {
+                                off: off + elem_off,
+                                len: out_len,
+                            },
+                            TensorLoc::Dyn { off, .. } => TensorLoc::Dyn {
+                                off: off + elem_off,
+                                len: out_len,
+                            },
+                        };
+                        ctx.locs.insert(node.outputs[0].clone(), aliased);
+                        ctx.shapes.insert(node.outputs[0].clone(), out_shape);
+                    } else {
+                        // Collapse trailing full step-1 dims into a single contiguous chunk copy.
+                        let mut trim_rank = rank;
+                        let mut contig_inner = 1usize;
+                        while trim_rank > 1
+                            && starts[trim_rank - 1] == 0
+                            && steps[trim_rank - 1] == 1
+                            && out_shape[trim_rank - 1] == in_shape[trim_rank - 1]
+                        {
+                            contig_inner *= out_shape[trim_rank - 1];
+                            trim_rank -= 1;
+                        }
+                        let dst = ctx.alloc_dyn(node.outputs[0].clone(), out_shape.clone());
+                        ops.push(Op::Slice {
+                            src,
+                            in_strides: in_strides[..trim_rank].to_vec(),
+                            starts: starts[..trim_rank].to_vec(),
+                            steps: steps[..trim_rank].to_vec(),
+                            out_shape: out_shape[..trim_rank].to_vec(),
+                            contig_inner,
+                            dst,
+                        });
+                    }
                 }
                 "Split" => {
                     let src = ctx.get_loc(node, 0)?;
@@ -568,10 +641,12 @@ impl CompiledGraph {
                     let out_shape: Vec<usize> = (0..rank)
                         .map(|i| in_shape[i] + pads[i] as usize + pads[i + rank] as usize)
                         .collect();
+                    let in_strides = compute_strides(&in_shape);
                     let dst = ctx.alloc_dyn(node.outputs[0].clone(), out_shape.clone());
                     ops.push(Op::PadReflect {
                         src,
                         in_shape,
+                        in_strides,
                         pads_begin,
                         out_shape,
                         dst,
@@ -597,12 +672,21 @@ impl CompiledGraph {
                             out_shape.push(d);
                         }
                     }
-                    let dst = ctx.alloc_dyn(node.outputs[0].clone(), out_shape.clone());
+                    let out_strides = compute_strides(&out_shape);
+                    let mut in_to_out = vec![None; in_shape.len()];
+                    let mut o_ax = 0;
+                    for ax in 0..in_shape.len() {
+                        if !reduce_axes[ax] {
+                            in_to_out[ax] = Some(out_strides[o_ax]);
+                            o_ax += 1;
+                        }
+                    }
+                    let dst = ctx.alloc_dyn(node.outputs[0].clone(), out_shape);
                     ops.push(Op::ReduceSum {
                         src,
                         in_shape,
                         reduce_axes,
-                        out_shape,
+                        in_to_out,
                         dst,
                     });
                 }
@@ -769,8 +853,27 @@ impl CompiledGraph {
                     let dir = node.attr_string("direction", "forward");
                     ensure!(dir == "bidirectional", "Unsupported GRU direction {dir}");
                     let linear_before_reset = node.attr_int("linear_before_reset", 0) != 0;
-                    max_gru_xw = max_gru_xw.max(seq_len * batch * 3 * hidden_size);
+                    max_gru_xw = max_gru_xw.max(seq_len * batch * 2 * 3 * hidden_size);
                     max_gru_h = max_gru_h.max(hidden_size);
+                    let r_packed = if linear_before_reset
+                        && (3 * hidden_size).is_multiple_of(32)
+                        && let TensorLoc::Const { off, len } = r
+                    {
+                        let h3 = 3 * hidden_size;
+                        let dir_sz = h3 * hidden_size;
+                        let r_slice = &consts[off..off + len];
+                        let p0 = pack_gru_r_tiles(&r_slice[..dir_sz], hidden_size);
+                        let p1 = pack_gru_r_tiles(&r_slice[dir_sz..2 * dir_sz], hidden_size);
+                        let p_off = consts.len();
+                        consts.extend_from_slice(&p0);
+                        consts.extend_from_slice(&p1);
+                        Some(TensorLoc::Const {
+                            off: p_off,
+                            len: 2 * dir_sz,
+                        })
+                    } else {
+                        None
+                    };
                     let dst_y = ctx.alloc_dyn(
                         node.outputs[0].clone(),
                         vec![seq_len, 2, batch, hidden_size],
@@ -781,6 +884,7 @@ impl CompiledGraph {
                         x,
                         w,
                         r,
+                        r_packed,
                         b,
                         init_h,
                         seq_len,
@@ -913,16 +1017,10 @@ impl CompiledGraph {
                         }
                     }
                     UnaryKind::Sigmoid => {
-                        for (o, &x) in d.iter_mut().zip(s.iter()) {
-                            *o = -x;
-                        }
-                        vexpf_inplace(d);
-                        for o in d.iter_mut() {
-                            *o = 1.0 / (1.0 + *o);
-                        }
+                        sigmoid_slice(s, d);
                     }
                     UnaryKind::Tanh => {
-                        vtanhf(s, d);
+                        tanh_slice(s, d);
                     }
                     UnaryKind::Sqrt => {
                         for (o, &x) in d.iter_mut().zip(s.iter()) {
@@ -930,9 +1028,7 @@ impl CompiledGraph {
                         }
                     }
                     UnaryKind::Log => {
-                        for (o, &x) in d.iter_mut().zip(s.iter()) {
-                            *o = x.ln();
-                        }
+                        vlogf(s, d);
                     }
                 }
             }
@@ -965,19 +1061,21 @@ impl CompiledGraph {
             }
             Op::Slice {
                 src,
-                in_shape,
+                in_strides,
                 starts,
                 steps,
                 out_shape,
+                contig_inner,
                 dst,
             } => {
                 let (read, write) = ws.arena.split_at_mut(dst.off);
                 eval_slice(
                     src.slice(consts, read),
-                    in_shape,
+                    in_strides,
                     starts,
                     steps,
                     out_shape,
+                    *contig_inner,
                     &mut write[..dst.len],
                 );
             }
@@ -1049,6 +1147,7 @@ impl CompiledGraph {
             Op::PadReflect {
                 src,
                 in_shape,
+                in_strides,
                 pads_begin,
                 out_shape,
                 dst,
@@ -1057,6 +1156,7 @@ impl CompiledGraph {
                 eval_pad_reflect(
                     src.slice(consts, read),
                     in_shape,
+                    in_strides,
                     pads_begin,
                     out_shape,
                     &mut write[..dst.len],
@@ -1066,7 +1166,7 @@ impl CompiledGraph {
                 src,
                 in_shape,
                 reduce_axes,
-                out_shape,
+                in_to_out,
                 dst,
             } => {
                 let (read, write) = ws.arena.split_at_mut(dst.off);
@@ -1074,7 +1174,7 @@ impl CompiledGraph {
                     src.slice(consts, read),
                     in_shape,
                     reduce_axes,
-                    out_shape,
+                    in_to_out,
                     &mut write[..dst.len],
                 );
             }
@@ -1092,21 +1192,55 @@ impl CompiledGraph {
                 let sc = scale.slice(consts, read);
                 let sb = bias.slice(consts, read);
                 let d = &mut write[..dst.len];
-                let inv_n = 1.0 / (*inner as f32);
+                let inner = *inner;
+                let inv_n = 1.0 / (inner as f32);
                 for o in 0..*outer {
                     let row = &sx[o * inner..(o + 1) * inner];
                     let out_row = &mut d[o * inner..(o + 1) * inner];
-                    let mean: f32 = row.iter().sum::<f32>() * inv_n;
-                    let var: f32 = row
-                        .iter()
-                        .map(|&v| {
-                            let diff = v - mean;
-                            diff * diff
-                        })
-                        .sum::<f32>()
-                        * inv_n;
-                    let inv_std = 1.0 / (var + *eps).sqrt();
-                    for i in 0..*inner {
+                    // 4-way unrolled sum for NEON auto-vectorization.
+                    let mut s0 = 0.0f32;
+                    let mut s1 = 0.0f32;
+                    let mut s2 = 0.0f32;
+                    let mut s3 = 0.0f32;
+                    let mut i = 0;
+                    while i + 4 <= inner {
+                        s0 += row[i];
+                        s1 += row[i + 1];
+                        s2 += row[i + 2];
+                        s3 += row[i + 3];
+                        i += 4;
+                    }
+                    let mut sum = (s0 + s1) + (s2 + s3);
+                    while i < inner {
+                        sum += row[i];
+                        i += 1;
+                    }
+                    let mean = sum * inv_n;
+
+                    let mut v0 = 0.0f32;
+                    let mut v1 = 0.0f32;
+                    let mut v2 = 0.0f32;
+                    let mut v3 = 0.0f32;
+                    let mut i = 0;
+                    while i + 4 <= inner {
+                        let d0 = row[i] - mean;
+                        let d1 = row[i + 1] - mean;
+                        let d2 = row[i + 2] - mean;
+                        let d3 = row[i + 3] - mean;
+                        v0 += d0 * d0;
+                        v1 += d1 * d1;
+                        v2 += d2 * d2;
+                        v3 += d3 * d3;
+                        i += 4;
+                    }
+                    let mut vsum = (v0 + v1) + (v2 + v3);
+                    while i < inner {
+                        let df = row[i] - mean;
+                        vsum += df * df;
+                        i += 1;
+                    }
+                    let inv_std = 1.0 / (vsum * inv_n + *eps).sqrt();
+                    for i in 0..inner {
                         out_row[i] = (row[i] - mean) * inv_std * sc[i] + sb[i];
                     }
                 }
@@ -1242,6 +1376,7 @@ impl CompiledGraph {
                 x,
                 w,
                 r,
+                r_packed,
                 b,
                 init_h,
                 seq_len,
@@ -1257,6 +1392,7 @@ impl CompiledGraph {
                 let sx = x.slice(consts, read);
                 let sw = w.slice(consts, read);
                 let sr = r.slice(consts, read);
+                let sr_packed = r_packed.map(|loc| loc.slice(consts, read));
                 let sb = b.slice(consts, read);
                 let sh0 = init_h.slice(consts, read);
                 let (dy, rest) = write.split_at_mut(dst_y.len);
@@ -1265,6 +1401,7 @@ impl CompiledGraph {
                     sx,
                     sw,
                     sr,
+                    sr_packed,
                     sb,
                     sh0,
                     *seq_len,
@@ -1327,6 +1464,61 @@ fn compute_strides(shape: &[usize]) -> Vec<usize> {
     strides
 }
 
+/// Squeeze unit dimensions and merge adjacent dimensions that remain adjacent in `perm`.
+fn simplify_transpose(in_shape: &[usize], perm: &[usize]) -> (Vec<usize>, Vec<usize>) {
+    // 1. Remove unit dimensions.
+    let mut non_unit_in = Vec::with_capacity(in_shape.len());
+    let mut old_to_new = vec![usize::MAX; in_shape.len()];
+    for (ax, &d) in in_shape.iter().enumerate() {
+        if d > 1 {
+            old_to_new[ax] = non_unit_in.len();
+            non_unit_in.push(d);
+        }
+    }
+    let mut non_unit_perm = Vec::with_capacity(non_unit_in.len());
+    for &p in perm {
+        let mapped = old_to_new[p];
+        if mapped != usize::MAX {
+            non_unit_perm.push(mapped);
+        }
+    }
+    if non_unit_perm.len() <= 1 {
+        return (non_unit_in, non_unit_perm);
+    }
+
+    // 2. Merge runs of consecutive input axes that appear consecutively in `non_unit_perm`.
+    // Find which input axes can be merged with their immediate successor (ax + 1).
+    let n = non_unit_in.len();
+    let mut inv_perm = vec![0usize; n];
+    for (out_ax, &in_ax) in non_unit_perm.iter().enumerate() {
+        inv_perm[in_ax] = out_ax;
+    }
+    let mut merged_in = Vec::with_capacity(n);
+    let mut group_of = vec![0usize; n];
+    let mut g = 0usize;
+    let mut i = 0;
+    while i < n {
+        let mut size = non_unit_in[i];
+        group_of[i] = g;
+        while i + 1 < n && inv_perm[i + 1] == inv_perm[i] + 1 {
+            i += 1;
+            size *= non_unit_in[i];
+            group_of[i] = g;
+        }
+        merged_in.push(size);
+        g += 1;
+        i += 1;
+    }
+    let mut merged_perm = Vec::with_capacity(merged_in.len());
+    for &in_ax in &non_unit_perm {
+        let grp = group_of[in_ax];
+        if merged_perm.last().copied() != Some(grp) {
+            merged_perm.push(grp);
+        }
+    }
+    (merged_in, merged_perm)
+}
+
 fn plan_broadcast(sa: &[usize], sb: &[usize]) -> Result<(Vec<usize>, BinaryMode)> {
     let rank = sa.len().max(sb.len());
     let mut out = vec![1usize; rank];
@@ -1367,25 +1559,67 @@ fn plan_broadcast(sa: &[usize], sb: &[usize]) -> Result<(Vec<usize>, BinaryMode)
         BinaryMode::LastDimRhs {
             inner: *out.last().unwrap(),
         }
+    } else if len_b == len_out
+        && len_a > 1
+        && !out.is_empty()
+        && len_a == *out.last().unwrap()
+        && sa.last().copied() == out.last().copied()
+    {
+        BinaryMode::LastDimLhs {
+            inner: *out.last().unwrap(),
+        }
     } else {
-        let raw_a = compute_strides(sa);
-        let raw_b = compute_strides(sb);
-        let mut a_strides = vec![0usize; rank];
-        let mut b_strides = vec![0usize; rank];
-        for i in 0..rank {
-            if i >= rank - sa.len() {
-                let ai = i - (rank - sa.len());
-                a_strides[i] = if sa[ai] == 1 { 0 } else { raw_a[ai] };
+        // Check if `a` is full (`len_a == len_out`) and `b` has a single non-unit dim
+        // (e.g. `[1, C, 1, 1]` broadcast onto `[1, C, H, W]`).
+        let mut mid_broadcast = None;
+        if len_a == len_out {
+            let mut non_unit_ax = None;
+            let mut single = true;
+            for i in 0..rank {
+                let db = if i < rank - sb.len() {
+                    1
+                } else {
+                    sb[i - (rank - sb.len())]
+                };
+                if db > 1 {
+                    if non_unit_ax.is_some() {
+                        single = false;
+                        break;
+                    }
+                    non_unit_ax = Some(i);
+                }
             }
-            if i >= rank - sb.len() {
-                let bi = i - (rank - sb.len());
-                b_strides[i] = if sb[bi] == 1 { 0 } else { raw_b[bi] };
+            if single && let Some(ax) = non_unit_ax {
+                let outer: usize = out[..ax].iter().product();
+                let mid = out[ax];
+                let inner: usize = out[ax + 1..].iter().product();
+                if inner > 1 {
+                    mid_broadcast = Some(BinaryMode::MidBroadcast { outer, mid, inner });
+                }
             }
         }
-        BinaryMode::General {
-            dims: out.clone(),
-            a_strides,
-            b_strides,
+        if let Some(mb) = mid_broadcast {
+            mb
+        } else {
+            let raw_a = compute_strides(sa);
+            let raw_b = compute_strides(sb);
+            let mut a_strides = vec![0usize; rank];
+            let mut b_strides = vec![0usize; rank];
+            for i in 0..rank {
+                if i >= rank - sa.len() {
+                    let ai = i - (rank - sa.len());
+                    a_strides[i] = if sa[ai] == 1 { 0 } else { raw_a[ai] };
+                }
+                if i >= rank - sb.len() {
+                    let bi = i - (rank - sb.len());
+                    b_strides[i] = if sb[bi] == 1 { 0 } else { raw_b[bi] };
+                }
+            }
+            BinaryMode::General {
+                dims: out.clone(),
+                a_strides,
+                b_strides,
+            }
         }
     };
     Ok((out, mode))
@@ -1441,32 +1675,229 @@ fn apply_bin(kind: BinaryKind, a: f32, b: f32) -> f32 {
     }
 }
 
-fn eval_binary(kind: BinaryKind, a: &[f32], b: &[f32], mode: &BinaryMode, dst: &mut [f32]) {
-    match mode {
-        BinaryMode::SameShape => {
-            for ((o, &x), &y) in dst.iter_mut().zip(a.iter()).zip(b.iter()) {
-                *o = apply_bin(kind, x, y);
+#[inline]
+fn eval_binary_scalar_rhs(kind: BinaryKind, a: &[f32], y: f32, dst: &mut [f32]) {
+    match kind {
+        BinaryKind::Add => {
+            for (o, &x) in dst.iter_mut().zip(a.iter()) {
+                *o = x + y;
             }
         }
-        BinaryMode::ScalarRhs => {
-            let y = b[0];
+        BinaryKind::Sub => {
             for (o, &x) in dst.iter_mut().zip(a.iter()) {
-                *o = apply_bin(kind, x, y);
+                *o = x - y;
             }
+        }
+        BinaryKind::Mul => {
+            for (o, &x) in dst.iter_mut().zip(a.iter()) {
+                *o = x * y;
+            }
+        }
+        BinaryKind::Div => {
+            let inv = 1.0 / y;
+            for (o, &x) in dst.iter_mut().zip(a.iter()) {
+                *o = x * inv;
+            }
+        }
+        BinaryKind::Pow => {
+            if y == 2.0 {
+                for (o, &x) in dst.iter_mut().zip(a.iter()) {
+                    *o = x * x;
+                }
+            } else if y == 0.5 {
+                for (o, &x) in dst.iter_mut().zip(a.iter()) {
+                    *o = x.sqrt();
+                }
+            } else if y == -1.0 {
+                for (o, &x) in dst.iter_mut().zip(a.iter()) {
+                    *o = 1.0 / x;
+                }
+            } else if y == 1.0 {
+                dst.copy_from_slice(a);
+            } else {
+                for (o, &x) in dst.iter_mut().zip(a.iter()) {
+                    *o = x.powf(y);
+                }
+            }
+        }
+    }
+}
+
+fn eval_binary(kind: BinaryKind, a: &[f32], b: &[f32], mode: &BinaryMode, dst: &mut [f32]) {
+    match mode {
+        BinaryMode::SameShape => match kind {
+            BinaryKind::Add => {
+                for ((o, &x), &y) in dst.iter_mut().zip(a.iter()).zip(b.iter()) {
+                    *o = x + y;
+                }
+            }
+            BinaryKind::Sub => {
+                for ((o, &x), &y) in dst.iter_mut().zip(a.iter()).zip(b.iter()) {
+                    *o = x - y;
+                }
+            }
+            BinaryKind::Mul => {
+                for ((o, &x), &y) in dst.iter_mut().zip(a.iter()).zip(b.iter()) {
+                    *o = x * y;
+                }
+            }
+            BinaryKind::Div => {
+                for ((o, &x), &y) in dst.iter_mut().zip(a.iter()).zip(b.iter()) {
+                    *o = x / y;
+                }
+            }
+            BinaryKind::Pow => {
+                for ((o, &x), &y) in dst.iter_mut().zip(a.iter()).zip(b.iter()) {
+                    *o = x.powf(y);
+                }
+            }
+        },
+        BinaryMode::ScalarRhs => {
+            eval_binary_scalar_rhs(kind, a, b[0], dst);
         }
         BinaryMode::ScalarLhs => {
             let x = a[0];
-            for (o, &y) in dst.iter_mut().zip(b.iter()) {
-                *o = apply_bin(kind, x, y);
+            match kind {
+                BinaryKind::Add => {
+                    for (o, &y) in dst.iter_mut().zip(b.iter()) {
+                        *o = x + y;
+                    }
+                }
+                BinaryKind::Sub => {
+                    for (o, &y) in dst.iter_mut().zip(b.iter()) {
+                        *o = x - y;
+                    }
+                }
+                BinaryKind::Mul => {
+                    for (o, &y) in dst.iter_mut().zip(b.iter()) {
+                        *o = x * y;
+                    }
+                }
+                BinaryKind::Div => {
+                    for (o, &y) in dst.iter_mut().zip(b.iter()) {
+                        *o = x / y;
+                    }
+                }
+                BinaryKind::Pow => {
+                    for (o, &y) in dst.iter_mut().zip(b.iter()) {
+                        *o = x.powf(y);
+                    }
+                }
             }
         }
         BinaryMode::LastDimRhs { inner } => {
+            let inner = *inner;
             let outer = dst.len() / inner;
+            match kind {
+                BinaryKind::Add => {
+                    for o in 0..outer {
+                        let ra = &a[o * inner..(o + 1) * inner];
+                        let rd = &mut dst[o * inner..(o + 1) * inner];
+                        for ((d, &x), &y) in rd.iter_mut().zip(ra.iter()).zip(b.iter()) {
+                            *d = x + y;
+                        }
+                    }
+                }
+                BinaryKind::Sub => {
+                    for o in 0..outer {
+                        let ra = &a[o * inner..(o + 1) * inner];
+                        let rd = &mut dst[o * inner..(o + 1) * inner];
+                        for ((d, &x), &y) in rd.iter_mut().zip(ra.iter()).zip(b.iter()) {
+                            *d = x - y;
+                        }
+                    }
+                }
+                BinaryKind::Mul => {
+                    for o in 0..outer {
+                        let ra = &a[o * inner..(o + 1) * inner];
+                        let rd = &mut dst[o * inner..(o + 1) * inner];
+                        for ((d, &x), &y) in rd.iter_mut().zip(ra.iter()).zip(b.iter()) {
+                            *d = x * y;
+                        }
+                    }
+                }
+                BinaryKind::Div => {
+                    for o in 0..outer {
+                        let ra = &a[o * inner..(o + 1) * inner];
+                        let rd = &mut dst[o * inner..(o + 1) * inner];
+                        for ((d, &x), &y) in rd.iter_mut().zip(ra.iter()).zip(b.iter()) {
+                            *d = x / y;
+                        }
+                    }
+                }
+                BinaryKind::Pow => {
+                    for o in 0..outer {
+                        let ra = &a[o * inner..(o + 1) * inner];
+                        let rd = &mut dst[o * inner..(o + 1) * inner];
+                        for ((d, &x), &y) in rd.iter_mut().zip(ra.iter()).zip(b.iter()) {
+                            *d = x.powf(y);
+                        }
+                    }
+                }
+            }
+        }
+        BinaryMode::LastDimLhs { inner } => {
+            let inner = *inner;
+            let outer = dst.len() / inner;
+            match kind {
+                BinaryKind::Add => {
+                    for o in 0..outer {
+                        let rb = &b[o * inner..(o + 1) * inner];
+                        let rd = &mut dst[o * inner..(o + 1) * inner];
+                        for ((d, &x), &y) in rd.iter_mut().zip(a.iter()).zip(rb.iter()) {
+                            *d = x + y;
+                        }
+                    }
+                }
+                BinaryKind::Sub => {
+                    for o in 0..outer {
+                        let rb = &b[o * inner..(o + 1) * inner];
+                        let rd = &mut dst[o * inner..(o + 1) * inner];
+                        for ((d, &x), &y) in rd.iter_mut().zip(a.iter()).zip(rb.iter()) {
+                            *d = x - y;
+                        }
+                    }
+                }
+                BinaryKind::Mul => {
+                    for o in 0..outer {
+                        let rb = &b[o * inner..(o + 1) * inner];
+                        let rd = &mut dst[o * inner..(o + 1) * inner];
+                        for ((d, &x), &y) in rd.iter_mut().zip(a.iter()).zip(rb.iter()) {
+                            *d = x * y;
+                        }
+                    }
+                }
+                BinaryKind::Div => {
+                    for o in 0..outer {
+                        let rb = &b[o * inner..(o + 1) * inner];
+                        let rd = &mut dst[o * inner..(o + 1) * inner];
+                        for ((d, &x), &y) in rd.iter_mut().zip(a.iter()).zip(rb.iter()) {
+                            *d = x / y;
+                        }
+                    }
+                }
+                BinaryKind::Pow => {
+                    for o in 0..outer {
+                        let rb = &b[o * inner..(o + 1) * inner];
+                        let rd = &mut dst[o * inner..(o + 1) * inner];
+                        for ((d, &x), &y) in rd.iter_mut().zip(a.iter()).zip(rb.iter()) {
+                            *d = x.powf(y);
+                        }
+                    }
+                }
+            }
+        }
+        BinaryMode::MidBroadcast { outer, mid, inner } => {
+            let (outer, mid, inner) = (*outer, *mid, *inner);
             for o in 0..outer {
-                let row_a = &a[o * inner..(o + 1) * inner];
-                let row_d = &mut dst[o * inner..(o + 1) * inner];
-                for i in 0..*inner {
-                    row_d[i] = apply_bin(kind, row_a[i], b[i]);
+                for (m, &bm) in b.iter().enumerate().take(mid) {
+                    let off = (o * mid + m) * inner;
+                    eval_binary_scalar_rhs(
+                        kind,
+                        &a[off..off + inner],
+                        bm,
+                        &mut dst[off..off + inner],
+                    );
                 }
             }
         }
@@ -1504,8 +1935,70 @@ fn eval_binary(kind: BinaryKind, a: &[f32], b: &[f32], mode: &BinaryMode, dst: &
     }
 }
 
+#[inline]
+fn eval_transpose_2d(src: &[f32], rows: usize, cols: usize, dst: &mut [f32]) {
+    if rows == 2 {
+        let s0 = &src[..cols];
+        let s1 = &src[cols..2 * cols];
+        for i in 0..cols {
+            dst[2 * i] = s0[i];
+            dst[2 * i + 1] = s1[i];
+        }
+        return;
+    }
+    if rows == 3 {
+        let s0 = &src[..cols];
+        let s1 = &src[cols..2 * cols];
+        let s2 = &src[2 * cols..3 * cols];
+        for i in 0..cols {
+            let o = 3 * i;
+            dst[o] = s0[i];
+            dst[o + 1] = s1[i];
+            dst[o + 2] = s2[i];
+        }
+        return;
+    }
+    if cols == 2 {
+        let (d0, d1) = dst.split_at_mut(rows);
+        for i in 0..rows {
+            d0[i] = src[2 * i];
+            d1[i] = src[2 * i + 1];
+        }
+        return;
+    }
+    mtrans(src, dst, rows, cols);
+}
+
 fn eval_transpose(src: &[f32], in_shape: &[usize], perm: &[usize], dst: &mut [f32]) {
     let rank = in_shape.len();
+    // Fast paths for simplified 2D and 3D transposes (covers almost all DPDFNet2 transposes).
+    if rank == 2 && perm == [1, 0] {
+        eval_transpose_2d(src, in_shape[0], in_shape[1], dst);
+        return;
+    }
+    if rank == 3 {
+        let (d0, d1, d2) = (in_shape[0], in_shape[1], in_shape[2]);
+        if perm == [1, 0, 2] {
+            // Contiguous inner block copy of length `d2`.
+            for i1 in 0..d1 {
+                for i0 in 0..d0 {
+                    let s_off = (i0 * d1 + i1) * d2;
+                    let d_off = (i1 * d0 + i0) * d2;
+                    dst[d_off..d_off + d2].copy_from_slice(&src[s_off..s_off + d2]);
+                }
+            }
+            return;
+        }
+        if perm == [0, 2, 1] {
+            let mat = d1 * d2;
+            for i0 in 0..d0 {
+                let off = i0 * mat;
+                eval_transpose_2d(&src[off..off + mat], d1, d2, &mut dst[off..off + mat]);
+            }
+            return;
+        }
+    }
+
     let mut in_strides = [1usize; 6];
     for i in (0..rank.saturating_sub(1)).rev() {
         in_strides[i] = in_strides[i + 1] * in_shape[i + 1];
@@ -1613,22 +2106,21 @@ fn eval_transpose(src: &[f32], in_shape: &[usize], perm: &[usize], dst: &mut [f3
 
 fn eval_slice(
     src: &[f32],
-    in_shape: &[usize],
+    in_strides: &[usize],
     starts: &[usize],
     steps: &[usize],
     out_shape: &[usize],
+    contig_inner: usize,
     dst: &mut [f32],
 ) {
-    let rank = in_shape.len();
-    if rank == 1 && steps[0] == 1 {
-        let s = starts[0];
-        dst.copy_from_slice(&src[s..s + out_shape[0]]);
-        return;
-    }
-    let in_strides = compute_strides(in_shape);
+    let rank = out_shape.len();
     let last = rank - 1;
     let last_dim = out_shape[last];
-    let outer = dst.len() / last_dim.max(1);
+    let last_stride = in_strides[last];
+    let outer = dst.len() / (last_dim * contig_inner).max(1);
+    let step_last = steps[last];
+    let start_last = starts[last];
+
     for o in 0..outer {
         let mut rem = o;
         let mut src_base = 0;
@@ -1637,13 +2129,21 @@ fn eval_slice(
             rem /= out_shape[ax];
             src_base += (starts[ax] + c * steps[ax]) * in_strides[ax];
         }
-        let out_row = &mut dst[o * last_dim..(o + 1) * last_dim];
-        if steps[last] == 1 {
-            let s0 = src_base + starts[last];
-            out_row.copy_from_slice(&src[s0..s0 + last_dim]);
+        let dst_base = o * last_dim * contig_inner;
+        if step_last == 1 && last_stride == contig_inner {
+            let len = last_dim * contig_inner;
+            let s0 = src_base + start_last * contig_inner;
+            dst[dst_base..dst_base + len].copy_from_slice(&src[s0..s0 + len]);
+        } else if contig_inner == 1 {
+            let out_row = &mut dst[dst_base..dst_base + last_dim];
+            for i in 0..last_dim {
+                out_row[i] = src[src_base + (start_last + i * step_last) * last_stride];
+            }
         } else {
             for i in 0..last_dim {
-                out_row[i] = src[src_base + (starts[last] + i * steps[last])];
+                let s0 = src_base + (start_last + i * step_last) * last_stride;
+                let d0 = dst_base + i * contig_inner;
+                dst[d0..d0 + contig_inner].copy_from_slice(&src[s0..s0 + contig_inner]);
             }
         }
     }
@@ -1669,12 +2169,12 @@ fn reflect_index(idx: isize, dim: usize) -> usize {
 fn eval_pad_reflect(
     src: &[f32],
     in_shape: &[usize],
+    in_strides: &[usize],
     pads_begin: &[usize],
     out_shape: &[usize],
     dst: &mut [f32],
 ) {
     let rank = in_shape.len();
-    let in_strides = compute_strides(in_shape);
     for (idx, o) in dst.iter_mut().enumerate() {
         let mut rem = idx;
         let mut src_off = 0;
@@ -1692,7 +2192,7 @@ fn eval_reduce_sum(
     src: &[f32],
     in_shape: &[usize],
     reduce_axes: &[bool],
-    out_shape: &[usize],
+    in_to_out: &[Option<usize>],
     dst: &mut [f32],
 ) {
     dst.fill(0.0);
@@ -1705,15 +2205,6 @@ fn eval_reduce_sum(
             dst[o] = src[o * inner..(o + 1) * inner].iter().sum();
         }
         return;
-    }
-    let out_strides = compute_strides(out_shape);
-    let mut in_to_out = vec![None; rank];
-    let mut o_ax = 0;
-    for ax in 0..rank {
-        if !reduce_axes[ax] {
-            in_to_out[ax] = Some(out_strides[o_ax]);
-            o_ax += 1;
-        }
     }
     for (idx, &v) in src.iter().enumerate() {
         let mut rem = idx;
@@ -1756,10 +2247,56 @@ fn eval_conv2d(
 
     // Fast path 1: depthwise conv (group == c_in == c_out).
     if group == c_in && group == c_out {
+        // Fast path 1a: 1D depthwise k=1x3, h=1, pad_t=0, pad_l=1 (dominates DPDFNet2 Conv2d).
+        if h_in == 1 && h_out == 1 && kh == 1 && kw == 3 && pad_t == 0 && pad_l == 1 && w_out >= 2 {
+            for ni in 0..n {
+                for c in 0..c_out {
+                    let x_c = &x[(ni * c_in + c) * hw_in..(ni * c_in + c + 1) * hw_in];
+                    let w_c = &w[c * 3..c * 3 + 3];
+                    let y_c = &mut dst[(ni * c_out + c) * hw_out..(ni * c_out + c + 1) * hw_out];
+                    let b_val = bias.map_or(0.0, |b| b[c]);
+                    let (w0, w1, w2) = (w_c[0], w_c[1], w_c[2]);
+                    if sw == 1 && w_out == w_in {
+                        y_c[0] = b_val + w1 * x_c[0] + w2 * x_c[1];
+                        let xp = &x_c[..w_out - 2];
+                        let xc = &x_c[1..w_out - 1];
+                        let xn = &x_c[2..w_out];
+                        let ym = &mut y_c[1..w_out - 1];
+                        for i in 0..ym.len() {
+                            ym[i] = b_val + w0 * xp[i] + w1 * xc[i] + w2 * xn[i];
+                        }
+                        y_c[w_out - 1] = b_val + w0 * x_c[w_out - 2] + w1 * x_c[w_out - 1];
+                    } else {
+                        y_c[0] = b_val + w1 * x_c[0] + w2 * x_c[1];
+                        let safe_end = (w_in.saturating_sub(2) / sw).min(w_out - 1);
+                        for (ow, yv) in y_c.iter_mut().enumerate().take(safe_end + 1).skip(1) {
+                            let iw = ow * sw;
+                            *yv = b_val + w0 * x_c[iw - 1] + w1 * x_c[iw] + w2 * x_c[iw + 1];
+                        }
+                        for (ow, yv) in y_c.iter_mut().enumerate().skip(safe_end + 1) {
+                            let iw = ow * sw;
+                            let mut acc = b_val;
+                            if iw >= 1 && iw - 1 < w_in {
+                                acc += w0 * x_c[iw - 1];
+                            }
+                            if iw < w_in {
+                                acc += w1 * x_c[iw];
+                            }
+                            if iw + 1 < w_in {
+                                acc += w2 * x_c[iw + 1];
+                            }
+                            *yv = acc;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
         for ni in 0..n {
             for c in 0..c_out {
-                let x_c = &x[(ni * c_in + c) * hw_in..];
-                let w_c = &w[c * kh * kw..];
+                let x_c = &x[(ni * c_in + c) * hw_in..(ni * c_in + c + 1) * hw_in];
+                let w_c = &w[c * kh * kw..(c + 1) * kh * kw];
                 let y_c = &mut dst[(ni * c_out + c) * hw_out..(ni * c_out + c + 1) * hw_out];
                 let b_val = bias.map_or(0.0, |b| b[c]);
                 if kh == 1 && kw == 1 && sh == 1 && sw == 1 && pad_t == 0 && pad_l == 0 {
@@ -1769,26 +2306,77 @@ fn eval_conv2d(
                     }
                     continue;
                 }
+                y_c.fill(b_val);
                 for oh in 0..h_out {
-                    for ow in 0..w_out {
-                        let mut acc = b_val;
-                        for khi in 0..kh {
-                            let ih = (oh * sh + khi) as isize - pad_t as isize;
-                            if ih < 0 || ih >= h_in as isize {
-                                continue;
-                            }
-                            let row_off = (ih as usize) * w_in;
-                            for kwi in 0..kw {
-                                let iw = (ow * sw + kwi) as isize - pad_l as isize;
-                                if iw < 0 || iw >= w_in as isize {
-                                    continue;
+                    let y_row = &mut y_c[oh * w_out..(oh + 1) * w_out];
+                    for khi in 0..kh {
+                        let ih = (oh * sh + khi) as isize - pad_t as isize;
+                        if ih < 0 || ih >= h_in as isize {
+                            continue;
+                        }
+                        let x_row = &x_c[(ih as usize) * w_in..(ih as usize + 1) * w_in];
+                        for kwi in 0..kw {
+                            let wv = w_c[khi * kw + kwi];
+                            if sw == 1 {
+                                let shift = kwi as isize - pad_l as isize;
+                                let ow_start = (-shift).max(0) as usize;
+                                let ow_end =
+                                    ((w_in as isize - shift).min(w_out as isize)).max(0) as usize;
+                                if ow_end > ow_start {
+                                    let iw_start = (ow_start as isize + shift) as usize;
+                                    let cnt = ow_end - ow_start;
+                                    let xs = &x_row[iw_start..iw_start + cnt];
+                                    let ys = &mut y_row[ow_start..ow_end];
+                                    for i in 0..cnt {
+                                        ys[i] += xs[i] * wv;
+                                    }
                                 }
-                                acc += x_c[row_off + iw as usize] * w_c[khi * kw + kwi];
+                            } else {
+                                for (ow, yv) in y_row.iter_mut().enumerate() {
+                                    let iw = (ow * sw + kwi) as isize - pad_l as isize;
+                                    if iw >= 0 && iw < w_in as isize {
+                                        *yv += x_row[iw as usize] * wv;
+                                    }
+                                }
                             }
                         }
-                        y_c[oh * w_out + ow] = acc;
                     }
                 }
+            }
+        }
+        return;
+    }
+
+    // Fast path 1c: 1D pointwise-reduction k=1x3, c_out=1, h=1, pad_l=1, sw=1 (avoids im2col).
+    if group == 1
+        && c_out == 1
+        && h_in == 1
+        && h_out == 1
+        && kh == 1
+        && kw == 3
+        && sw == 1
+        && pad_t == 0
+        && pad_l == 1
+        && w_out == w_in
+        && w_out >= 2
+    {
+        let b_val = bias.map_or(0.0, |b| b[0]);
+        for ni in 0..n {
+            let y_c = &mut dst[ni * hw_out..(ni + 1) * hw_out];
+            y_c.fill(b_val);
+            for ci in 0..c_in {
+                let x_c = &x[(ni * c_in + ci) * hw_in..(ni * c_in + ci + 1) * hw_in];
+                let w_c = &w[ci * 3..ci * 3 + 3];
+                let (w0, w1, w2) = (w_c[0], w_c[1], w_c[2]);
+                y_c[0] += w1 * x_c[0] + w2 * x_c[1];
+                let xp = &x_c[..w_out - 2];
+                let xc = &x_c[1..w_out - 1];
+                let xn = &x_c[2..w_out];
+                let ym = &mut y_c[1..w_out - 1];
+                for i in 0..ym.len() {
+                    ym[i] += w0 * xp[i] + w1 * xc[i] + w2 * xn[i];
+                }
+                y_c[w_out - 1] += w0 * x_c[w_out - 2] + w1 * x_c[w_out - 1];
             }
         }
         return;
@@ -1806,6 +2394,36 @@ fn eval_conv2d(
                 for c in 0..c_out {
                     let bv = b[c];
                     for v in &mut y_n[c * hw_out..(c + 1) * hw_out] {
+                        *v += bv;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // Fast path 2b: full-height kx1 unpadded unit-stride conv (group == 1, h_out == 1, kh == h_in, kw == 1)
+    // -> `x` already has exact `[c_in * kh, w_out]` layout, zero im2col copy!
+    if group == 1
+        && h_out == 1
+        && kh == h_in
+        && kw == 1
+        && sw == 1
+        && pad_t == 0
+        && pad_l == 0
+        && w_out == w_in
+    {
+        let k_dim = c_in * kh;
+        for ni in 0..n {
+            let x_n = &x[ni * k_dim * w_out..];
+            let y_n = &mut dst[ni * c_out * w_out..(ni + 1) * c_out * w_out];
+            sgemm(
+                false, false, c_out, w_out, k_dim, 1.0, w, k_dim, x_n, w_out, 0.0, y_n, w_out,
+            );
+            if let Some(b) = bias {
+                for c in 0..c_out {
+                    let bv = b[c];
+                    for v in &mut y_n[c * w_out..(c + 1) * w_out] {
                         *v += bv;
                     }
                 }
@@ -1846,10 +2464,28 @@ fn eval_conv2d(
                                     let y_row = &mut y_c[oh * w_out..(oh + 1) * w_out];
                                     for kwi in 0..kw {
                                         let wv = w_co_ci[khi * kw + kwi];
-                                        for (ow, yv) in y_row.iter_mut().enumerate() {
-                                            let iw = (ow * sw + kwi) as isize - pad_l as isize;
-                                            if iw >= 0 && iw < w_in as isize {
-                                                *yv += x_row[iw as usize] * wv;
+                                        if sw == 1 {
+                                            let shift = kwi as isize - pad_l as isize;
+                                            let ow_start = (-shift).max(0) as usize;
+                                            let ow_end = ((w_in as isize - shift)
+                                                .min(w_out as isize))
+                                            .max(0)
+                                                as usize;
+                                            if ow_end > ow_start {
+                                                let iw_start = (ow_start as isize + shift) as usize;
+                                                let cnt = ow_end - ow_start;
+                                                let xs = &x_row[iw_start..iw_start + cnt];
+                                                let ys = &mut y_row[ow_start..ow_end];
+                                                for i in 0..cnt {
+                                                    ys[i] += xs[i] * wv;
+                                                }
+                                            }
+                                        } else {
+                                            for (ow, yv) in y_row.iter_mut().enumerate() {
+                                                let iw = (ow * sw + kwi) as isize - pad_l as isize;
+                                                if iw >= 0 && iw < w_in as isize {
+                                                    *yv += x_row[iw as usize] * wv;
+                                                }
                                             }
                                         }
                                     }
@@ -1942,6 +2578,7 @@ fn eval_gru_bidirectional(
     x: &[f32],
     w: &[f32],
     r: &[f32],
+    r_packed: Option<&[f32]>,
     b: &[f32],
     init_h: &[f32],
     seq_len: usize,
@@ -1957,40 +2594,64 @@ fn eval_gru_bidirectional(
 ) {
     let h = hidden_size;
     let h3 = 3 * h;
+    let h6 = 6 * h;
     let tb = seq_len * batch;
-    let xw = &mut xw_buf[..tb * h3];
+    let xw_all = &mut xw_buf[..tb * h6];
     let hr = &mut hr_buf[..h3];
     let h_prev = &mut h_buf[..h];
 
+    // Precompute XW = X @ W^T for BOTH directions in a single GEMM call!
+    // `w` has shape `[2, 3H, input_size]` = `[6H, input_size]`, so row `t*batch+bi`
+    // of `xw_all` holds `[dir0_gates(3H) | dir1_gates(3H)]`.
+    sgemm(
+        false, true, tb, h6, input_size, 1.0, x, input_size, w, input_size, 0.0, xw_all, h6,
+    );
+
     for dir in 0..2 {
-        let w_d = &w[dir * h3 * input_size..(dir + 1) * h3 * input_size];
         let r_d = &r[dir * h3 * h..(dir + 1) * h3 * h];
-        let b_d = &b[dir * 6 * h..(dir + 1) * 6 * h];
+        let rp_d = r_packed.map(|rp| &rp[dir * h3 * h..(dir + 1) * h3 * h]);
+        let b_d = &b[dir * h6..(dir + 1) * h6];
         let wb = &b_d[..h3];
         let rb = &b_d[h3..];
 
-        // Precompute XW = X @ W_d^T for all timesteps & batches in one GEMM.
-        sgemm(
-            false, true, tb, h3, input_size, 1.0, x, input_size, w_d, input_size, 0.0, xw, h3,
-        );
+        let mut b_zr = [0.0f32; 512];
+        debug_assert!(2 * h <= 512);
+        for i in 0..2 * h {
+            b_zr[i] = wb[i] + rb[i];
+        }
 
+        let dir_gate_off = dir * h3;
         for bi in 0..batch {
             let h0_off = (dir * batch + bi) * h;
             h_prev.copy_from_slice(&init_h[h0_off..h0_off + h]);
 
             for step in 0..seq_len {
                 let t = if dir == 0 { step } else { seq_len - 1 - step };
-                let xw_t = &xw[(t * batch + bi) * h3..];
+                let xw_t = &xw_all[(t * batch + bi) * h6 + dir_gate_off..];
 
                 if linear_before_reset {
-                    // HR = R_d @ h_prev (all 3 gates at once via Accelerate AMX).
+                    #[cfg(target_arch = "aarch64")]
+                    if let Some(rp) = rp_d {
+                        gru_step_lbr_neon_packed(
+                            h,
+                            rp,
+                            xw_t,
+                            &b_zr[..2 * h],
+                            &wb[2 * h..3 * h],
+                            &rb[2 * h..3 * h],
+                            hr,
+                            h_prev,
+                        );
+                        let y_off = ((t * 2 + dir) * batch + bi) * h;
+                        dst_y[y_off..y_off + h].copy_from_slice(h_prev);
+                        continue;
+                    }
+                    // Fallback: HR = R_d @ h_prev via Accelerate.
                     sgemv(h3, h, 1.0, r_d, h_prev, 0.0, hr);
-                    // Vectorized sigmoid for z and r gates via Accelerate vvexpf.
                     for i in 0..2 * h {
-                        hr[i] = -(xw_t[i] + hr[i] + wb[i] + rb[i]);
+                        hr[i] = -(xw_t[i] + hr[i] + b_zr[i]);
                     }
                     let mut exp_zr = [0.0f32; 512];
-                    debug_assert!(2 * h <= 512);
                     vexpf(&hr[..2 * h], &mut exp_zr[..2 * h]);
                     let mut h_pre = [0.0f32; 256];
                     let mut h_tilde = [0.0f32; 256];

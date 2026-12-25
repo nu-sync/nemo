@@ -62,8 +62,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// 10 ms SPSC drain cadence while recording (aligns 5 ticks = exact 50 ms stride, matching `nemo-replay`; wakes immediately on Stop/Cancel).
-const DRAIN_INTERVAL: Duration = Duration::from_millis(10);
+/// 5 ms monotonic SPSC drain cadence while recording so each 10 ms denoiser hop runs
+/// promptly as soon as 480 samples arrive, leaving `< 1 hop` unconsumed at Stop
+/// (wakes immediately on Stop/Cancel).
+const DRAIN_INTERVAL: Duration = Duration::from_millis(5);
 // Only the worker looks at the clock. The RT callback still performs just the
 // gate checks and SPSC writes. Observe readiness promptly, then resume 10 ms ticks.
 const FIRST_INPUT_INTERVAL: Duration = Duration::from_millis(2);
@@ -805,6 +807,7 @@ fn run_audio_worker(
     let mut recycled_ring: Option<(Producer<f32>, Consumer<f32>)> = None;
     let mut active: Option<ActiveSession> = None;
     let mut just_opened = false;
+    let mut next_drain: Option<Instant> = None;
 
     loop {
         let next_cmd = if let Some(session) = &active {
@@ -825,14 +828,32 @@ fn run_audio_worker(
                 let interval = FIRST_INPUT_INTERVAL;
                 interval
             } else {
-                DRAIN_INTERVAL
+                let now = Instant::now();
+                let deadline = next_drain.unwrap_or_else(|| now + DRAIN_INTERVAL);
+                next_drain = Some(deadline);
+                deadline.saturating_duration_since(now)
             };
             match rx.recv_timeout(delay) {
                 Ok(cmd) => Some(cmd),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if session.total_input_samples > 0 {
+                        let now = Instant::now();
+                        let next = next_drain.map_or(now + DRAIN_INTERVAL, |d| {
+                            let advanced = d + DRAIN_INTERVAL;
+                            if advanced <= now {
+                                now + DRAIN_INTERVAL
+                            } else {
+                                advanced
+                            }
+                        });
+                        next_drain = Some(next);
+                    }
+                    None
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         } else {
+            next_drain = None;
             #[cfg(feature = "native-capture")]
             backend.prepare_idle();
             match rx.recv() {
@@ -1099,6 +1120,7 @@ fn run_audio_worker(
                                     stream,
                                 });
                                 just_opened = true;
+                                next_drain = None;
                                 on_event(AudioEvent::Started {
                                     session_id,
                                     microphone: mic,

@@ -156,9 +156,10 @@ impl Processor {
         let real = self.pending.len();
         let unconsumed = real - self.fed;
         let count = if end {
-            // Flush alone leaves delayed speech in the network. Supply two
-            // extra context hops, then discard all padding before filtering.
-            unconsumed.next_multiple_of(HOP) + DELAY + 2 * HOP
+            // DPDFNet2 is strictly causal with a 4-hop (`DELAY`) output lag, and
+            // `StreamingStft` supplies its own final OLA zero-pad hop on `end = true`.
+            // Padding by `DELAY` flushes every delayed sample with bit-for-bit parity.
+            unconsumed.next_multiple_of(HOP) + DELAY
         } else {
             unconsumed / HOP * HOP
         };
@@ -311,11 +312,15 @@ mod tests {
             let mut whole = Processor::fixture(rate)?.unwrap();
             let reference = whole.push(&x, true)?;
             assert_eq!(split.len(), x.len());
+            let max_diff = split
+                .iter()
+                .zip(reference)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
             assert!(
-                split
-                    .iter()
-                    .zip(reference)
-                    .all(|(a, b)| (a - b).abs() < 1e-5)
+                split.iter().all(|v| v.is_finite()) && max_diff < 1e-5,
+                "rate={rate} max_diff={max_diff:.6e} (len={})",
+                split.len()
             );
             assert!(split.iter().zip(&x).any(|(a, b)| (a - b).abs() > 0.005));
         }

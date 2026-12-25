@@ -8,6 +8,7 @@
 mod accelerate;
 mod graph;
 mod onnx;
+mod simd;
 mod stft;
 
 use anyhow::{Context, Result, ensure};

@@ -72,7 +72,7 @@ fn device_start() -> Result<()> {
                     "expected idle default 512"
                 );
                 let change = ticks();
-                let mut restore = Restore::new(&input, frames)?;
+                let mut restore = Restore::new(&input, 512, frames)?;
                 let change_ms = (ticks() - change) as f64 * scale;
                 let result = run(&mut state, &input, scale, pair, true, Some(frames));
                 restore.finish()?;

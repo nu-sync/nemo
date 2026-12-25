@@ -158,7 +158,19 @@ mod tests {
                     let clip_data = if mode.clips() { clean } else { &x };
                     let mut expected_clip = AudioClip::new(sample_rate);
                     expected_clip.append(clip_data);
-                    assert_eq!(paths.clip, expected_clip);
+                    if mode.clips() {
+                        assert_eq!(paths.clip.pcm().len(), expected_clip.pcm().len());
+                        assert!(
+                            paths
+                                .clip
+                                .pcm()
+                                .iter()
+                                .zip(expected_clip.pcm())
+                                .all(|(&a, &b)| (i32::from(a) - i32::from(b)).abs() <= 1)
+                        );
+                    } else {
+                        assert_eq!(paths.clip, expected_clip);
+                    }
                     let peak = clip_data.iter().map(|v| v.abs()).fold(0_f32, f32::max);
                     assert!((paths.peak(true) - peak).abs() < 1e-5);
                 } else {

@@ -61,6 +61,32 @@ unsafe extern "C" {
 
     fn vvexpf(out: *mut f32, inp: *const f32, n: *const i32);
     fn vvtanhf(out: *mut f32, inp: *const f32, n: *const i32);
+    fn vvlogf(out: *mut f32, inp: *const f32, n: *const i32);
+    fn vDSP_mtrans(a: *const f32, ia: isize, c: *mut f32, ic: isize, m: usize, n: usize);
+}
+
+#[inline]
+pub fn vlogf(inp: &[f32], out: &mut [f32]) {
+    let n = inp.len().min(out.len()) as i32;
+    if n <= 0 {
+        return;
+    }
+    // SAFETY: slice lengths verified >= n.
+    unsafe { vvlogf(out.as_mut_ptr(), inp.as_ptr(), &n) };
+}
+
+/// 2D matrix transpose: `src` is `rows x cols`, `dst` is `cols x rows`.
+#[inline]
+pub fn mtrans(src: &[f32], dst: &mut [f32], rows: usize, cols: usize) {
+    if rows == 0 || cols == 0 {
+        return;
+    }
+    debug_assert!(src.len() >= rows * cols);
+    debug_assert!(dst.len() >= rows * cols);
+    // vDSP_mtrans(A, 1, C, 1, M=cols, N=rows) transposes N x M (rows x cols) into M x N (cols x rows).
+    unsafe {
+        vDSP_mtrans(src.as_ptr(), 1, dst.as_mut_ptr(), 1, cols, rows);
+    }
 }
 
 #[inline]
@@ -71,16 +97,6 @@ pub fn vexpf(inp: &[f32], out: &mut [f32]) {
     }
     // SAFETY: slice lengths verified >= n.
     unsafe { vvexpf(out.as_mut_ptr(), inp.as_ptr(), &n) };
-}
-
-#[inline]
-pub fn vexpf_inplace(buf: &mut [f32]) {
-    let n = buf.len() as i32;
-    if n <= 0 {
-        return;
-    }
-    // SAFETY: Accelerate vvexpf supports in-place operation (out == inp).
-    unsafe { vvexpf(buf.as_mut_ptr(), buf.as_ptr(), &n) };
 }
 
 #[inline]

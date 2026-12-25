@@ -1,7 +1,10 @@
 //! One-shot HAL registration. Idle holds no producer, audio or permit.
 //! Take the registration once, validate the device again, then bind a new gate.
 use super::*;
-use crate::audio_devices::native::{Registration, size};
+use crate::audio_devices::{
+    NativeInputFormat,
+    native::{Registration, size},
+};
 use std::sync::OnceLock;
 
 // A 32-frame packet spans 667 us. Bound the quicker wait to the first
@@ -49,32 +52,28 @@ impl Target {
 
 struct Pending {
     device: CaptureDevice,
+    format: NativeInputFormat,
     registration: Registration,
     target: Arc<OnceLock<Target>>,
     error: Arc<AtomicBool>,
 }
 
-fn eligible(input: &CaptureDevice) -> bool {
-    input.builtin_input_only().unwrap_or(false)
-        && input.current_input_format().is_some_and(|f| {
-            f.channels() == 1
-                && f.sample_rate() == 48000
-                && f.sample_format() == cpal::SampleFormat::F32
-        })
-        && matches!(size(input), Ok(512))
+fn eligible(input: &CaptureDevice) -> Option<NativeInputFormat> {
+    let format = input.native_input_format()?;
+    size(input).ok()?;
+    Some(format)
 }
 
 impl Pending {
-    fn new(device: CaptureDevice) -> Result<Self> {
-        ensure!(
-            eligible(&device) && !device.running_somewhere()?,
-            "ineligible or active input"
-        );
+    fn new(device: CaptureDevice, format: NativeInputFormat, allow_running: bool) -> Result<Self> {
+        if !allow_running {
+            ensure!(!device.running_somewhere()?, "active input");
+        }
         let target = Arc::new(OnceLock::<Target>::new());
         let error = Arc::new(AtomicBool::new(false));
         let slot = target.clone();
         let fault = error.clone();
-        let registration = device.register_mono(48000, error.clone(), move |samples| {
+        let registration = device.register_native(format, error.clone(), move |samples| {
             if let Some(sink) = slot.get() {
                 sink.push(samples);
             } else {
@@ -83,6 +82,7 @@ impl Pending {
         })?;
         Ok(Self {
             device,
+            format,
             registration,
             target,
             error,
@@ -131,9 +131,10 @@ impl CaptureBackend for Native {
         };
         if slot.is_none() && crate::permissions::PermissionsSnapshot::current().recording_allowed()
         {
-            *slot = Inputs::capture_device(None, true)
-                .and_then(Pending::new)
-                .ok();
+            *slot = Inputs::capture_device(None, true).ok().and_then(|device| {
+                let format = eligible(&device)?;
+                Pending::new(device, format, false).ok()
+            });
         }
     }
 
@@ -158,14 +159,19 @@ impl CaptureBackend for Native {
         let setup = (|| -> Result<_> {
             // Resolve the saved UID afresh on each Start, including reconnection.
             let input = resolved?;
-            ensure!(allowed() && eligible(&input), "ineligible native input");
+            ensure!(allowed(), "capture canceled before native input check");
+            let format = eligible(&input).context("ineligible native input")?;
             let config_ms = config_begin.elapsed().as_secs_f64() * 1000.;
             let build = Instant::now();
-            let cached = pending.take().filter(|p| p.device.same_device(&input));
+            let cached = pending.take().filter(|p| {
+                p.device.same_device(&input)
+                    && p.format == format
+                    && !p.error.load(Ordering::Acquire)
+            });
             let reused = cached.is_some();
             let mut prepared = match cached {
                 Some(p) => p,
-                None => Pending::new(input)?,
+                None => Pending::new(input, format, true)?,
             };
             ensure!(
                 !prepared.error.load(Ordering::Acquire),
@@ -173,12 +179,12 @@ impl CaptureBackend for Native {
             );
             let play = Instant::now();
             ensure!(allowed(), "capture canceled before buffer setup");
-            prepared
+            let effective_frames = prepared
                 .registration
                 .prepare_frames(&prepared.device, self.frames)?;
-            Ok((prepared, config_ms, build, reused, play))
+            Ok((prepared, effective_frames, config_ms, build, reused, play))
         })();
-        let (mut prepared, config_ms, build, reused, play) = match setup {
+        let (mut prepared, effective_frames, config_ms, build, reused, play) = match setup {
             Ok(setup) => setup,
             Err(error) if self.strict || !allowed() => return Err((error, permit)),
             Err(_) => {
@@ -206,7 +212,7 @@ impl CaptureBackend for Native {
             prepared.registration.start()?;
             let timings = OpenTimings {
                 native: true,
-                native_frames: Some(self.frames),
+                native_frames: Some(effective_frames),
                 discovery_ms,
                 config: ConfigTimings {
                     capability_ms: config_ms,
@@ -222,8 +228,12 @@ impl CaptureBackend for Native {
         })();
         match result {
             Ok((p, timings)) => {
-                let mut live =
-                    LiveStream::new(permit, 48000, p.device.microphone, Box::new(p.registration));
+                let mut live = LiveStream::new(
+                    permit,
+                    p.format.sample_rate,
+                    p.device.microphone,
+                    Box::new(p.registration),
+                );
                 live.native_error = Some(p.error);
                 live.timings = Some(timings);
                 Ok(live)
@@ -250,4 +260,22 @@ fn canceled_or_frozen_target_never_writes() {
     let mut out = vec![];
     consumer.drain_into(&mut out);
     assert_eq!(out, [2.]);
+    assert_eq!(slot.dropped.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn active_target_counts_dropped_samples_when_spsc_is_full() {
+    let (producer, consumer) = spsc::channel(4);
+    let dropped = Arc::new(AtomicU64::new(0));
+    let slot = Target {
+        producer,
+        active: Arc::new(AtomicBool::new(true)),
+        canceled: Arc::new(AtomicBool::new(false)),
+        dropped: Arc::clone(&dropped),
+    };
+    slot.push(&[0.1, 0.2, 0.3, 0.4, 0.5, 0.6]);
+    let mut out = vec![];
+    consumer.drain_into(&mut out);
+    assert_eq!(out.len() + dropped.load(Ordering::Acquire) as usize, 6);
+    assert!(dropped.load(Ordering::Acquire) > 0);
 }
