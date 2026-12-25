@@ -1538,6 +1538,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nemo-metal"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "cc",
+ "clap",
+ "libc",
+ "nemo-protocol",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nemo-packager"
 version = "0.2.0"
 dependencies = [

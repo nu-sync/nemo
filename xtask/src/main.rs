@@ -288,6 +288,10 @@ fn build_daemon(root: &Path) -> Result<PathBuf> {
     build_workspace_binary(root, "nemo-daemon", "nemo-daemon")
 }
 
+fn build_metal_engine(root: &Path) -> Result<PathBuf> {
+    build_workspace_binary(root, "nemo-metal", "nemo-metal-engine")
+}
+
 fn build_packager(root: &Path) -> Result<PathBuf> {
     build_workspace_binary(root, "nemo-packager", "nemo-packager")
 }
@@ -318,11 +322,14 @@ fn sync_engine_env_with(uv_bin: &Path, script: &Path) -> Result<()> {
 
 fn package_nemo(root: &Path, output_app: &Path, sign_identity: Option<&str>) -> Result<PathBuf> {
     let daemon_bin = build_daemon(root)?;
+    let metal_bin = build_metal_engine(root)?;
     let packager_bin = build_packager(root)?;
     let version = package_version()?;
     let mut cmd = Command::new(packager_bin);
     cmd.arg("--binary")
         .arg(&daemon_bin)
+        .arg("--metal-engine")
+        .arg(&metal_bin)
         .arg("--output")
         .arg(output_app)
         .arg("--repo-root")

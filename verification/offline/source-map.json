@@ -10,9 +10,9 @@
     "mapping": "HelperReady, CancelPublishedResult, DropDownloadHelper, ReapDownloadHelper, ParentWatchdog, HelperKilled; fixed pipe has no audio parameter"
   },
   "crates/nemo-daemon/src/engine_worker.rs": {
-    "sha256": "871177e9cf11e0ce6d8c448a7e1e7dfb5f2fea5682eff65a8b3eebf160997350",
-    "symbols": "EngineWorker::spawn/shutdown; build_engine_command; build_engine_command_with_python; resolve_direct_python_exec; spawn_engine; spawn_engine_attempt; reap_until; handle_stop_tail; EngineWorkerHandle::probe_sink",
-    "mapping": "Infer, InferenceExits. One confined inference owner. A final disconnect may start one replacement through the same confined launch path after confirmed exit. The optional diagnostic uses an in-process receiver without spawning an engine. The macOS memory-pressure listener (engine_worker/memory_pressure.rs) is an in-process dispatch source that only unloads the same owner through the existing graceful unload and reap; it starts no process, opens no socket and reads no audio."
+    "sha256": "9498cdf2d7d47f8e0137060ed28c3d0249203c0859507dc9980b1ac696d74a75",
+    "symbols": "EngineWorker::spawn/shutdown; build_engine_command; build_engine_command_with_python; resolve_direct_python_exec; resolve_metal_engine_exec; spawn_engine; spawn_engine_attempt; reap_until; handle_stop_tail; EngineWorkerHandle::probe_sink",
+    "mapping": "Infer, InferenceExits. One confined inference owner. On M5+ NAX hosts with a local w8a8 cache and no custom vocabulary, resolve_metal_engine_exec selects the bundled nemo-metal-engine binary and spawns it through the same confined EngineLauncher / ENGINE_LOCAL_ONLY_PROFILE path. A final disconnect may start one replacement through the same confined launch path after confirmed exit. The optional diagnostic uses an in-process receiver without spawning an engine. The macOS memory-pressure listener (engine_worker/memory_pressure.rs) is an in-process dispatch source that only unloads the same owner through the existing graceful unload and reap; it starts no process, opens no socket and reads no audio."
   },
   "crates/nemo-daemon/src/sandbox.rs": {
     "sha256": "66655217eb1dfb5277514643a11541e2f7a7f5deb45906674bf2e85f9f4bb98d",

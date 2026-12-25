@@ -1006,6 +1006,136 @@ pub struct DirectPythonExec {
     pub prefix_args: Vec<String>,
 }
 
+/// Return true when the host CPU is Apple M5 or newer (Metal 4 NAX hardware).
+fn host_supports_m5_nax() -> bool {
+    let mut buf = [0u8; 128];
+    let mut len = buf.len();
+    let name = b"machdep.cpu.brand_string\0";
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr().cast(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || len == 0 {
+        return false;
+    }
+    let brand = String::from_utf8_lossy(&buf[..len.saturating_sub(1)]);
+    brand.contains("Apple M5") || brand.contains("Apple M6") || brand.contains("Apple M7")
+}
+
+fn has_w8a8_cache_in(cache_dir: &Path) -> bool {
+    fs::read_dir(cache_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            let p = e.path();
+            p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("safetensors")
+        })
+}
+
+fn has_nonempty_vocabulary_file(extra_env: &[(String, String)]) -> bool {
+    let vocab_env = crate::paths::engine_vocabulary_env(extra_env);
+    let path = vocab_env
+        .into_iter()
+        .find(|(k, _)| k == "NEMO_VOCABULARY_PATH")
+        .map(|(_, v)| PathBuf::from(v))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|h| PathBuf::from(h).join("Library/Application Support/Nemo/vocabulary.txt"))
+        });
+    let Some(p) = path else {
+        return false;
+    };
+    fs::read_to_string(p).is_ok_and(|content| {
+        content.lines().any(|line| {
+            let t = line.trim();
+            !t.is_empty() && !t.starts_with('#')
+        })
+    })
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+}
+
+fn sibling_metal_engine_bin(engine_cmd: &Path) -> Option<PathBuf> {
+    // Inside `Nemo.app/Contents/Resources/engine/run-engine.sh` -> `../../MacOS/nemo-metal-engine`
+    let bundled = engine_cmd
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .map(|contents| contents.join("MacOS/nemo-metal-engine"));
+    if let Some(p) = bundled
+        && is_executable_file(&p)
+    {
+        return Some(p);
+    }
+    let next_to_exe = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.join("nemo-metal-engine")));
+    if let Some(p) = next_to_exe
+        && is_executable_file(&p)
+    {
+        return Some(p);
+    }
+    None
+}
+
+/// Resolve the native Rust + Metal 4 NAX engine binary (`nemo-metal-engine`) when
+/// running on Apple M5+, the pre-quantized `w8a8` cache exists, no custom
+/// `vocabulary.txt` entries are configured, and `NEMO_ENGINE_BACKEND` is not `"python"`.
+pub fn resolve_metal_engine_exec(
+    engine_cmd: &Path,
+    extra_env: &[(String, String)],
+) -> Option<PathBuf> {
+    let backend_override = extra_env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "NEMO_ENGINE_BACKEND")
+        .map(|(_, v)| v.clone())
+        .or_else(|| std::env::var("NEMO_ENGINE_BACKEND").ok());
+    let cache_dir = std::env::var_os("NEMO_COHERE_W8A8_CACHE_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|h| PathBuf::from(h).join("Library/Caches/Nemo/cohere-v2-quant-cache"))
+        })?;
+    resolve_metal_engine_exec_with(
+        engine_cmd,
+        backend_override.as_deref(),
+        host_supports_m5_nax(),
+        &cache_dir,
+        has_nonempty_vocabulary_file(extra_env),
+        sibling_metal_engine_bin(engine_cmd),
+    )
+}
+
+fn resolve_metal_engine_exec_with(
+    engine_cmd: &Path,
+    backend_override: Option<&str>,
+    m5_nax: bool,
+    cache_dir: &Path,
+    has_vocab: bool,
+    metal_bin: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if engine_cmd.file_name().and_then(|s| s.to_str()) != Some("run-engine.sh") {
+        return None;
+    }
+    if backend_override.is_some_and(|v| v.eq_ignore_ascii_case("python")) {
+        return None;
+    }
+    if !m5_nax || has_vocab || !has_w8a8_cache_in(cache_dir) {
+        return None;
+    }
+    metal_bin.filter(|p| is_executable_file(p))
+}
+
 /// Resolve direct `python3 -B <nemo-engine.py>` invocation when `engine_cmd` is
 /// `run-engine.sh` alongside `nemo-engine.py` and a validated Python executable is known.
 pub fn resolve_direct_python_exec(
@@ -1099,16 +1229,25 @@ pub fn build_engine_command_with_python(
     sock_path: &Path,
     resolved_python: Option<&Path>,
 ) -> Command {
-    let direct = resolve_direct_python_exec(&cfg.engine_cmd, resolved_python);
+    let metal_bin = resolve_metal_engine_exec(&cfg.engine_cmd, &cfg.extra_env);
+    let direct = if metal_bin.is_none() {
+        resolve_direct_python_exec(&cfg.engine_cmd, resolved_python)
+    } else {
+        None
+    };
     let mut cmd = if cfg.sandbox {
         let mut c = Command::new("/usr/bin/sandbox-exec");
         c.arg("-p").arg(ENGINE_LOCAL_ONLY_PROFILE);
-        if let Some(ref exec) = direct {
+        if let Some(ref bin) = metal_bin {
+            c.arg(bin);
+        } else if let Some(ref exec) = direct {
             c.arg(&exec.program).args(&exec.prefix_args);
         } else {
             c.arg(&cfg.engine_cmd);
         }
         c
+    } else if let Some(ref bin) = metal_bin {
+        Command::new(bin)
     } else if let Some(ref exec) = direct {
         let mut c = Command::new(&exec.program);
         c.args(&exec.prefix_args);
@@ -1288,9 +1427,23 @@ impl EngineSupervisor {
                 .context("finalization deadline expired before restart");
         }
         let child_handle = if let Some(launcher) = self.launcher.as_mut() {
-            let direct = resolve_direct_python_exec(&self.cfg.engine_cmd, resolved.path.as_deref());
+            let metal_bin = resolve_metal_engine_exec(&self.cfg.engine_cmd, &self.cfg.extra_env);
+            let direct = if metal_bin.is_none() {
+                resolve_direct_python_exec(&self.cfg.engine_cmd, resolved.path.as_deref())
+            } else {
+                None
+            };
             let env = build_engine_env(&self.cfg, resolved.path.as_deref(), direct.is_some());
-            if let Some(ref exec) = direct {
+            if let Some(ref bin) = metal_bin {
+                launcher.send_spawn_with_shared_socket(
+                    bin,
+                    &[],
+                    &self.cfg.model_dir,
+                    &sock_path,
+                    self.cfg.shared_socket_path.as_deref(),
+                    &env,
+                )?;
+            } else if let Some(ref exec) = direct {
                 launcher.send_spawn_with_shared_socket(
                     &exec.program,
                     &exec.prefix_args,
@@ -4046,5 +4199,97 @@ main()
         let rc = unsafe { libc::poll(&mut hup_pfd, 1, 1_000) };
         assert_eq!(rc, 1);
         assert_ne!(hup_pfd.revents & libc::POLLHUP, 0);
+    }
+
+    #[test]
+    fn metal_engine_auto_select_and_fallbacks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine_cmd = tmp.path().join("run-engine.sh");
+        let custom_cmd = tmp.path().join("custom-engine");
+        let metal_bin = tmp.path().join("nemo-metal-engine");
+        fs::write(&metal_bin, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&metal_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cache_dir = tmp.path().join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        // Missing w8a8 cache -> fallback to Python.
+        assert_eq!(
+            resolve_metal_engine_exec_with(
+                &engine_cmd,
+                None,
+                true,
+                &cache_dir,
+                false,
+                Some(metal_bin.clone()),
+            ),
+            None
+        );
+
+        // Create w8a8 cache -> selects native Metal binary on M5+.
+        fs::write(cache_dir.join("test.safetensors"), b"ok").unwrap();
+        assert_eq!(
+            resolve_metal_engine_exec_with(
+                &engine_cmd,
+                None,
+                true,
+                &cache_dir,
+                false,
+                Some(metal_bin.clone()),
+            ),
+            Some(metal_bin.clone())
+        );
+
+        // Escape hatch `NEMO_ENGINE_BACKEND=python` -> fallback.
+        assert_eq!(
+            resolve_metal_engine_exec_with(
+                &engine_cmd,
+                Some("python"),
+                true,
+                &cache_dir,
+                false,
+                Some(metal_bin.clone()),
+            ),
+            None
+        );
+
+        // Non-NAX Mac -> fallback.
+        assert_eq!(
+            resolve_metal_engine_exec_with(
+                &engine_cmd,
+                None,
+                false,
+                &cache_dir,
+                false,
+                Some(metal_bin.clone()),
+            ),
+            None
+        );
+
+        // Non-empty personal vocabulary -> fallback to Python trie bias.
+        assert_eq!(
+            resolve_metal_engine_exec_with(
+                &engine_cmd,
+                None,
+                true,
+                &cache_dir,
+                true,
+                Some(metal_bin.clone()),
+            ),
+            None
+        );
+
+        // Custom non-default engine command -> never hijacked.
+        assert_eq!(
+            resolve_metal_engine_exec_with(
+                &custom_cmd,
+                None,
+                true,
+                &cache_dir,
+                false,
+                Some(metal_bin),
+            ),
+            None
+        );
     }
 }
