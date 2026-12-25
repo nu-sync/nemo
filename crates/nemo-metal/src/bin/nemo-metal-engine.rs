@@ -10,6 +10,7 @@
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use nemo_metal::engine::CohereMetalEngine;
+use nemo_metal::metal::Gpu;
 use nemo_metal::room::Room;
 use nemo_protocol::{
     Decision, FLAG_CLEAN_MODE, FLAG_WANT_DRAFT, FinalMetrics, Op, read_frame, write_frame,
@@ -18,10 +19,10 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const FIRST_DRAFT_SAMPLES: usize = 5_600; // 350 ms
 const DRAFT_CADENCE_SAMPLES: usize = 3_200; // 200 ms
@@ -31,6 +32,193 @@ const FREEZE_PAUSE_SAMPLES: usize = 5_600; // 350 ms
 const FREEZE_MARGIN_SAMPLES: usize = 2_400; // 150 ms
 const SPEAKER_PAUSE_MS: f32 = 120.0;
 const SPEAKER_TOTAL_PAUSE_MS: f32 = 140.0;
+
+const DEFAULT_CLOCK_HOLD_MS: u64 = 15;
+const CLOCK_HOLD_BUF_BYTES: u64 = 4 * 1024;
+const CLOCK_HOLD_ITERS: u32 = 500;
+
+const CLOCK_HOLD_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void clock_hold_pulse(
+    device uint* buf [[buffer(0)]],
+    constant uint& iters [[buffer(1)]],
+    uint tid [[thread_position_in_grid]])
+{
+    uint v = buf[tid];
+    for (uint i = 0; i < iters; ++i) {
+        v = v * 1664525u + 1013904223u;
+    }
+    buf[tid] = v;
+}
+"#;
+
+fn clock_hold_ms_from_env() -> u64 {
+    std::env::var("NEMO_METAL_CLOCK_HOLD_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_CLOCK_HOLD_MS)
+}
+
+struct ClockHoldShared {
+    epoch: Instant,
+    recording_active: AtomicBool,
+    gpu_busy: AtomicBool,
+    last_gpu_done_ns: AtomicU64,
+    shutdown: AtomicBool,
+    wake: (Mutex<()>, Condvar),
+}
+
+impl ClockHoldShared {
+    #[inline]
+    fn now_ns(&self) -> u64 {
+        self.epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64
+    }
+}
+
+/// Lock-free, separate-`MTLCommandQueue` GPU clock-hold controller.
+///
+/// Active ONLY between first `Audio16k` and `StopTail`/`Cancel`. Once the main
+/// inference engine has been idle for `onset_ms` (default 15 ms, `0` disables),
+/// submits tiny 4 KB compute command buffers on its own `MTLCommandQueue` to
+/// hold Apple Silicon GPU P-states above idle downclocking without ever touching
+/// `engine.lock()` or queuing ahead of `StopTail`.
+struct ClockHold {
+    shared: Arc<ClockHoldShared>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+struct GpuWorkGuard<'a> {
+    shared: &'a ClockHoldShared,
+}
+
+impl Drop for GpuWorkGuard<'_> {
+    fn drop(&mut self) {
+        self.shared
+            .last_gpu_done_ns
+            .store(self.shared.now_ns(), Ordering::Release);
+        self.shared.gpu_busy.store(false, Ordering::Release);
+    }
+}
+
+impl ClockHold {
+    fn start(onset_ms: u64) -> Result<Self> {
+        let shared = Arc::new(ClockHoldShared {
+            epoch: Instant::now(),
+            recording_active: AtomicBool::new(false),
+            gpu_busy: AtomicBool::new(false),
+            last_gpu_done_ns: AtomicU64::new(0),
+            shutdown: AtomicBool::new(false),
+            wake: (Mutex::new(()), Condvar::new()),
+        });
+
+        if onset_ms == 0 {
+            return Ok(Self {
+                shared,
+                handle: None,
+            });
+        }
+
+        // Dedicated MTLCommandQueue + tiny pre-allocated 4 KB buffer (zero contention with inference).
+        let gpu = Gpu::open()?;
+        let lib = gpu.compile_library(CLOCK_HOLD_MSL, false)?;
+        let pipe = lib.pipeline("clock_hold_pulse", &[])?;
+        let n_u32 = (CLOCK_HOLD_BUF_BYTES / 4) as usize;
+        let grid_x = (n_u32 / 256).max(1) as u32;
+        let buf = gpu.buffer((grid_x as u64) * 256 * 4)?;
+
+        let s = Arc::clone(&shared);
+        let onset_ns = onset_ms.saturating_mul(1_000_000);
+        let iters = CLOCK_HOLD_ITERS;
+
+        let handle = thread::Builder::new()
+            .name("nemo-clock-hold".to_string())
+            .spawn(move || {
+                let busy_poll = Duration::from_millis(2);
+                loop {
+                    if s.shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if !s.recording_active.load(Ordering::Acquire) {
+                        let (lock, cv) = &s.wake;
+                        let mut g = lock.lock().unwrap();
+                        while !s.shutdown.load(Ordering::Acquire)
+                            && !s.recording_active.load(Ordering::Acquire)
+                        {
+                            g = cv.wait(g).unwrap();
+                        }
+                        continue;
+                    }
+                    if s.gpu_busy.load(Ordering::Acquire) {
+                        thread::sleep(busy_poll);
+                        continue;
+                    }
+                    let now = s.now_ns();
+                    let last = s.last_gpu_done_ns.load(Ordering::Acquire);
+                    let idle_ns = now.saturating_sub(last);
+                    if idle_ns < onset_ns {
+                        let rem = Duration::from_nanos(onset_ns - idle_ns);
+                        thread::sleep(rem);
+                        continue;
+                    }
+                    // Final lock-free guard right before submit.
+                    if !s.recording_active.load(Ordering::Acquire)
+                        || s.gpu_busy.load(Ordering::Acquire)
+                    {
+                        continue;
+                    }
+                    if let Ok(mut enc) = gpu.begin_cb(false) {
+                        enc.set_pipeline(&pipe);
+                        if enc.set_buf(0, &buf, 0).is_ok() && enc.set_bytes(1, &iters).is_ok() {
+                            enc.dispatch((grid_x, 1, 1), (256, 1, 1));
+                            if let Ok(cb) = enc.commit() {
+                                let _ = cb.wait();
+                            }
+                        }
+                    }
+                }
+            })
+            .context("spawn nemo-clock-hold thread")?;
+
+        Ok(Self {
+            shared,
+            handle: Some(handle),
+        })
+    }
+
+    #[inline]
+    fn set_recording_active(&self, active: bool) {
+        let prev = self.shared.recording_active.swap(active, Ordering::AcqRel);
+        if active && !prev {
+            let (lock, cv) = &self.shared.wake;
+            let _g = lock.lock().unwrap();
+            cv.notify_one();
+        }
+    }
+
+    #[inline]
+    fn begin_gpu_work(&self) -> GpuWorkGuard<'_> {
+        self.shared.gpu_busy.store(true, Ordering::Release);
+        GpuWorkGuard {
+            shared: &self.shared,
+        }
+    }
+}
+
+impl Drop for ClockHold {
+    fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::Release);
+        self.shared.recording_active.store(false, Ordering::Release);
+        {
+            let (lock, cv) = &self.shared.wake;
+            let _g = lock.lock().unwrap();
+            cv.notify_all();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
 
 #[derive(Parser)]
 struct Args {
@@ -314,6 +502,7 @@ impl SessionState {
 fn handle_client(
     stream: UnixStream,
     engine: Arc<Mutex<CohereMetalEngine>>,
+    clock_hold: Arc<ClockHold>,
     language: String,
 ) -> Result<bool> {
     let mut read_stream = stream.try_clone()?;
@@ -324,6 +513,7 @@ fn handle_client(
     // Background preview worker thread (4-layer interruptible CBs, never blocks StopTail)
     let w_state = Arc::clone(&state);
     let w_engine = Arc::clone(&engine);
+    let w_clock = Arc::clone(&clock_hold);
     let w_cancel = Arc::clone(&cancel);
     let w_write = Arc::clone(&write_stream);
     let w_lang = language.clone();
@@ -372,6 +562,7 @@ fn handle_client(
 
             let res = {
                 let mut eng = w_engine.lock().unwrap();
+                let _busy = w_clock.begin_gpu_work();
                 eng.transcribe(
                     &audio_tail,
                     &w_lang,
@@ -470,6 +661,7 @@ fn handle_client(
                 break;
             }
             Op::Cancel => {
+                clock_hold.set_recording_active(false);
                 cancel.store(true, Ordering::Relaxed);
                 let (lock, cv) = &*state;
                 let mut st = lock.lock().unwrap();
@@ -483,6 +675,7 @@ fn handle_client(
                 write_frame(&mut *ws, Op::Ack, 0, frame.session_id, &[])?;
             }
             Op::Audio16k => {
+                clock_hold.set_recording_active(true);
                 if frame.payload.len() >= 8 {
                     let offset =
                         u64::from_le_bytes(frame.payload[0..8].try_into().unwrap()) as usize;
@@ -519,6 +712,7 @@ fn handle_client(
                 }
             }
             Op::StopTail => {
+                clock_hold.set_recording_active(false);
                 let t0 = Instant::now();
                 let clean_mode = (frame.flags & FLAG_CLEAN_MODE) != 0;
 
@@ -590,6 +784,7 @@ fn handle_client(
                             None
                         };
                     let mut eng = engine.lock().unwrap();
+                    let _busy = clock_hold.begin_gpu_work();
                     let res = eng.transcribe(
                         &st.audio[st.freeze_sample..],
                         &language,
@@ -630,6 +825,7 @@ fn handle_client(
                     Vec::new()
                 };
                 let mut eng = engine.lock().unwrap();
+                let _busy = clock_hold.begin_gpu_work();
                 let res = eng.transcribe(&samples, &language, clean_mode, None, 0, None)?;
                 let metrics = FinalMetrics {
                     encode_ms: res.encode_ms,
@@ -653,6 +849,7 @@ fn handle_client(
         }
     }
 
+    clock_hold.set_recording_active(false);
     {
         cancel.store(true, Ordering::Relaxed);
         let (lock, cv) = &*state;
@@ -700,6 +897,8 @@ fn main() -> Result<()> {
     let warm_pcm = vec![0.0f32; 8000];
     let _ = engine.transcribe(&warm_pcm, &args.language, clean_mode, None, 0, None);
 
+    let clock_hold = Arc::new(ClockHold::start(clock_hold_ms_from_env())?);
+
     println!("READY");
     let _ = std::io::stdout().flush();
 
@@ -707,7 +906,12 @@ fn main() -> Result<()> {
     for conn in listener.incoming() {
         match conn {
             Ok(stream) => {
-                if handle_client(stream, Arc::clone(&engine), args.language.clone())? {
+                if handle_client(
+                    stream,
+                    Arc::clone(&engine),
+                    Arc::clone(&clock_hold),
+                    args.language.clone(),
+                )? {
                     break;
                 }
             }
@@ -925,5 +1129,37 @@ mod tests {
             !st.can_fast_accept(true),
             "Decision.SPEAKER MUST reject when any speech arrived after draft_sample_len"
         );
+    }
+
+    #[test]
+    fn clock_hold_disabled_spawns_no_thread() {
+        let ch = ClockHold::start(0).expect("disabled clock hold should succeed");
+        assert!(ch.handle.is_none());
+        ch.set_recording_active(true);
+        assert!(ch.shared.recording_active.load(Ordering::Acquire));
+        {
+            let _g = ch.begin_gpu_work();
+            assert!(ch.shared.gpu_busy.load(Ordering::Acquire));
+        }
+        assert!(!ch.shared.gpu_busy.load(Ordering::Acquire));
+        assert!(ch.shared.last_gpu_done_ns.load(Ordering::Acquire) > 0);
+        ch.set_recording_active(false);
+        assert!(!ch.shared.recording_active.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn clock_hold_enabled_runs_and_stops_cleanly() {
+        let ch = ClockHold::start(DEFAULT_CLOCK_HOLD_MS).expect("enabled clock hold should start");
+        assert!(ch.handle.is_some());
+        ch.set_recording_active(true);
+        thread::sleep(Duration::from_millis(30));
+        {
+            let _g = ch.begin_gpu_work();
+            assert!(ch.shared.gpu_busy.load(Ordering::Acquire));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!ch.shared.gpu_busy.load(Ordering::Acquire));
+        ch.set_recording_active(false);
+        drop(ch);
     }
 }
