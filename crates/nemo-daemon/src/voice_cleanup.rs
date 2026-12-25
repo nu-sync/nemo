@@ -223,6 +223,18 @@ impl Processor {
         );
         Ok(&self.output)
     }
+
+    /// Flush any remaining buffered native-rate samples without running the
+    /// denoiser flush hops. Preserves the exact native sample count in O(N) memcpy.
+    pub(crate) fn drain_raw_tail(&mut self, input: &[f32]) -> &[f32] {
+        self.output.clear();
+        self.output.extend_from_slice(&self.original);
+        self.output.extend_from_slice(input);
+        self.original.clear();
+        self.pending.clear();
+        self.fed = 0;
+        &self.output
+    }
 }
 
 #[cfg(test)]
