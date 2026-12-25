@@ -1006,60 +1006,6 @@ pub struct DirectPythonExec {
     pub prefix_args: Vec<String>,
 }
 
-/// Return true when the host CPU is Apple M5 or newer (Metal 4 NAX hardware).
-fn host_supports_m5_nax() -> bool {
-    let mut buf = [0u8; 128];
-    let mut len = buf.len();
-    let name = b"machdep.cpu.brand_string\0";
-    let rc = unsafe {
-        libc::sysctlbyname(
-            name.as_ptr().cast(),
-            buf.as_mut_ptr().cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc != 0 || len == 0 {
-        return false;
-    }
-    let brand = String::from_utf8_lossy(&buf[..len.saturating_sub(1)]);
-    brand.contains("Apple M5") || brand.contains("Apple M6") || brand.contains("Apple M7")
-}
-
-fn has_w8a8_cache_in(cache_dir: &Path) -> bool {
-    fs::read_dir(cache_dir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|e| {
-            let p = e.path();
-            p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("safetensors")
-        })
-}
-
-fn has_nonempty_vocabulary_file(extra_env: &[(String, String)]) -> bool {
-    let vocab_env = crate::paths::engine_vocabulary_env(extra_env);
-    let path = vocab_env
-        .into_iter()
-        .find(|(k, _)| k == "NEMO_VOCABULARY_PATH")
-        .map(|(_, v)| PathBuf::from(v))
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(|h| PathBuf::from(h).join("Library/Application Support/Nemo/vocabulary.txt"))
-        });
-    let Some(p) = path else {
-        return false;
-    };
-    fs::read_to_string(p).is_ok_and(|content| {
-        content.lines().any(|line| {
-            let t = line.trim();
-            !t.is_empty() && !t.starts_with('#')
-        })
-    })
-}
-
 fn is_executable_file(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
 }
@@ -1087,9 +1033,10 @@ fn sibling_metal_engine_bin(engine_cmd: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Resolve the native Rust + Metal 4 NAX engine binary (`nemo-metal-engine`) when
-/// running on Apple M5+, the pre-quantized `w8a8` cache exists, no custom
-/// `vocabulary.txt` entries are configured, and `NEMO_ENGINE_BACKEND` is not `"python"`.
+/// Resolve the native Rust + Metal engine binary (`nemo-metal-engine`) on all
+/// Apple Silicon Macs (Metal 4 NAX on M5+, automatic Metal 3.2 fallback on M1-M4,
+/// native `model.safetensors` packer, and built-in `vocabulary.txt` trie biasing)
+/// unless `NEMO_ENGINE_BACKEND=python` is explicitly set.
 pub fn resolve_metal_engine_exec(
     engine_cmd: &Path,
     extra_env: &[(String, String)],
@@ -1100,18 +1047,9 @@ pub fn resolve_metal_engine_exec(
         .find(|(k, _)| k == "NEMO_ENGINE_BACKEND")
         .map(|(_, v)| v.clone())
         .or_else(|| std::env::var("NEMO_ENGINE_BACKEND").ok());
-    let cache_dir = std::env::var_os("NEMO_COHERE_W8A8_CACHE_DIR")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(|h| PathBuf::from(h).join("Library/Caches/Nemo/cohere-v2-quant-cache"))
-        })?;
     resolve_metal_engine_exec_with(
         engine_cmd,
         backend_override.as_deref(),
-        host_supports_m5_nax(),
-        &cache_dir,
-        has_nonempty_vocabulary_file(extra_env),
         sibling_metal_engine_bin(engine_cmd),
     )
 }
@@ -1119,18 +1057,12 @@ pub fn resolve_metal_engine_exec(
 fn resolve_metal_engine_exec_with(
     engine_cmd: &Path,
     backend_override: Option<&str>,
-    m5_nax: bool,
-    cache_dir: &Path,
-    has_vocab: bool,
     metal_bin: Option<PathBuf>,
 ) -> Option<PathBuf> {
     if engine_cmd.file_name().and_then(|s| s.to_str()) != Some("run-engine.sh") {
         return None;
     }
     if backend_override.is_some_and(|v| v.eq_ignore_ascii_case("python")) {
-        return None;
-    }
-    if !m5_nax || has_vocab || !has_w8a8_cache_in(cache_dir) {
         return None;
     }
     metal_bin.filter(|p| is_executable_file(p))
@@ -4210,85 +4142,27 @@ main()
         fs::write(&metal_bin, b"#!/bin/sh\n").unwrap();
         fs::set_permissions(&metal_bin, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let cache_dir = tmp.path().join("cache");
-        fs::create_dir_all(&cache_dir).unwrap();
-
-        // Missing w8a8 cache -> fallback to Python.
+        // Selects native Metal binary unconditionally across Apple Silicon Macs.
         assert_eq!(
-            resolve_metal_engine_exec_with(
-                &engine_cmd,
-                None,
-                true,
-                &cache_dir,
-                false,
-                Some(metal_bin.clone()),
-            ),
-            None
-        );
-
-        // Create w8a8 cache -> selects native Metal binary on M5+.
-        fs::write(cache_dir.join("test.safetensors"), b"ok").unwrap();
-        assert_eq!(
-            resolve_metal_engine_exec_with(
-                &engine_cmd,
-                None,
-                true,
-                &cache_dir,
-                false,
-                Some(metal_bin.clone()),
-            ),
+            resolve_metal_engine_exec_with(&engine_cmd, None, Some(metal_bin.clone())),
             Some(metal_bin.clone())
         );
 
         // Escape hatch `NEMO_ENGINE_BACKEND=python` -> fallback.
         assert_eq!(
-            resolve_metal_engine_exec_with(
-                &engine_cmd,
-                Some("python"),
-                true,
-                &cache_dir,
-                false,
-                Some(metal_bin.clone()),
-            ),
+            resolve_metal_engine_exec_with(&engine_cmd, Some("python"), Some(metal_bin.clone())),
             None
         );
 
-        // Non-NAX Mac -> fallback.
+        // Missing native binary -> fallback.
         assert_eq!(
-            resolve_metal_engine_exec_with(
-                &engine_cmd,
-                None,
-                false,
-                &cache_dir,
-                false,
-                Some(metal_bin.clone()),
-            ),
-            None
-        );
-
-        // Non-empty personal vocabulary -> fallback to Python trie bias.
-        assert_eq!(
-            resolve_metal_engine_exec_with(
-                &engine_cmd,
-                None,
-                true,
-                &cache_dir,
-                true,
-                Some(metal_bin.clone()),
-            ),
+            resolve_metal_engine_exec_with(&engine_cmd, None, None),
             None
         );
 
         // Custom non-default engine command -> never hijacked.
         assert_eq!(
-            resolve_metal_engine_exec_with(
-                &custom_cmd,
-                None,
-                true,
-                &cache_dir,
-                false,
-                Some(metal_bin),
-            ),
+            resolve_metal_engine_exec_with(&custom_cmd, None, Some(metal_bin)),
             None
         );
     }

@@ -216,9 +216,9 @@ pub fn check_model_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Locate the `nemo-engine` launcher (`run-engine.sh`), checking the enclosing `.app`
-/// bundle's `Contents/Resources/engine/run-engine.sh` first so packaged apps are
-/// 100% self-contained.
+/// Locate the speech engine executable, preferring the bundled native Rust + Metal
+/// binary (`Contents/MacOS/nemo-metal-engine`) inside `Nemo.app` so packaged apps
+/// have zero Python/`uv`/MLX dependency.
 pub fn default_engine_cmd() -> Result<PathBuf> {
     if let Ok(explicit) = env::var("NEMO_ENGINE")
         && !explicit.trim().is_empty()
@@ -228,6 +228,10 @@ pub fn default_engine_cmd() -> Result<PathBuf> {
     if let Ok(exe) = env::current_exe()
         && let Some(app) = app_bundle_path(&exe)
     {
+        let metal_bin = app.join("Contents/MacOS/nemo-metal-engine");
+        if metal_bin.is_file() {
+            return Ok(metal_bin.canonicalize()?);
+        }
         let bundled = app.join("Contents/Resources/engine/run-engine.sh");
         if bundled.is_file() {
             return Ok(bundled.canonicalize()?);
@@ -244,7 +248,9 @@ pub fn default_engine_cmd() -> Result<PathBuf> {
             return Ok(c.canonicalize()?);
         }
     }
-    bail!("could not locate engine/run-engine.sh (pass --engine-cmd or set NEMO_ENGINE)")
+    bail!(
+        "could not locate nemo-metal-engine or engine/run-engine.sh (pass --engine-cmd or set NEMO_ENGINE)"
+    )
 }
 
 #[cfg(test)]

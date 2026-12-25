@@ -35,6 +35,9 @@ struct Args {
     /// Skip final out_norm (useful when num_layers < 48).
     #[arg(long, default_value_t = false)]
     no_out_norm: bool,
+    /// Print pipeline occupancy stats and cold-SLC per-stage GPU breakdown.
+    #[arg(long, default_value_t = false)]
+    profile: bool,
 }
 
 #[derive(Serialize)]
@@ -128,6 +131,11 @@ fn main() -> Result<()> {
         out_bytes.extend_from_slice(&v.to_le_bytes());
     }
     fs::write(&args.output, out_bytes)?;
+
+    if args.profile {
+        enc.load_input_f32(&input_f32, args.t_len)?;
+        enc.profile_stages(args.t_len)?;
+    }
 
     let report = BenchReport {
         t_len: args.t_len,
