@@ -74,7 +74,23 @@ impl Filter {
             let phase = (self.next % self.rate) * self.kernels.len() / self.rate;
             let data = &self.history[start..start + TAPS];
             let taps = &self.kernels[phase];
-            output.push(data.iter().zip(taps).map(|(v, t)| v * t).sum());
+            // Fixed-order 4-way unrolled dot product: auto-vectorizes to NEON `fmla.4s`
+            // while remaining bit-for-bit identical regardless of slice alignment.
+            let mut acc = [0.0f32; 4];
+            let mut i = 0;
+            while i + 4 <= TAPS {
+                acc[0] += data[i] * taps[i];
+                acc[1] += data[i + 1] * taps[i + 1];
+                acc[2] += data[i + 2] * taps[i + 2];
+                acc[3] += data[i + 3] * taps[i + 3];
+                i += 4;
+            }
+            let mut sum = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+            while i < TAPS {
+                sum += data[i] * taps[i];
+                i += 1;
+            }
+            output.push(sum);
             self.next += self.step;
         }
         let used = self.next / self.rate;

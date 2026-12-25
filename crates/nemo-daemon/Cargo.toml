@@ -29,7 +29,7 @@ ctrlc = { version = "3.5.2", features = ["termination"] }
 dispatch2 = "0.3"
 hound = "3.5"
 libc = "0.2"
-libloading = "0.7.4"
+nemo-voice-cleanup = { path = "../nemo-voice-cleanup" }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSAccessibility",

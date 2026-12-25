@@ -50,7 +50,10 @@ def prepare(root, source=None):
         staging = Path(temp) / "files"
         staging.mkdir()
         wheel = Path(temp) / "core.whl"
-        if source is None:
+        need_wheel = source is None and any(
+            "url" not in pin for pin in spec["files"].values()
+        )
+        if need_wheel:
             fetch(spec["wheel"], wheel)
         for name, pin in spec["files"].items():
             path = staging / Path(name).name

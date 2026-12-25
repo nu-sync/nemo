@@ -1513,9 +1513,9 @@ dependencies = [
  "dispatch2",
  "hound",
  "libc",
- "libloading",
  "nemo-audio",
  "nemo-protocol",
+ "nemo-voice-cleanup",
  "objc2",
  "objc2-app-kit",
  "objc2-audio-toolbox",
@@ -1585,6 +1585,14 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+]
+
+[[package]]
+name = "nemo-voice-cleanup"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "libloading",
 ]
 
 [[package]]
