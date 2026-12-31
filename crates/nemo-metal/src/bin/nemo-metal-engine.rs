@@ -5,10 +5,12 @@
 //!   rolling drafts never block `StopTail` (`pending_ms < 1.5 ms`).
 //! - 8-band `room.rs` pause detector with `<1 ms` `Decision.SPEAKER` fast-accept.
 //! - Sentence-prefix freezing (reuses completed sentences after 3.5 s + 350 ms quiet
-//!   pause so long recordings only re-encode the trailing active sentence).
+//!   pause so long recordings only re-encode the trailing active sentence). Speech with
+//!   no such pause is frozen at a quiet point before it outgrows one 35 s encoder chunk.
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use nemo_metal::chunks::{first_chunk_end, join_text};
 use nemo_metal::engine::CohereMetalEngine;
 use nemo_metal::metal::Gpu;
 use nemo_metal::room::Room;
@@ -354,14 +356,6 @@ fn encode_draft_payload(rev: u32, text: &str) -> Vec<u8> {
     out
 }
 
-fn join_prefix(prefix: &str, tail: &str) -> String {
-    match (prefix.is_empty(), tail.is_empty()) {
-        (true, _) => tail.to_owned(),
-        (false, true) => prefix.to_owned(),
-        (false, false) => format!("{prefix} {tail}"),
-    }
-}
-
 fn ends_sentence(text: &str) -> bool {
     matches!(text.trim_end().chars().last(), Some('.' | '?' | '!'))
 }
@@ -383,11 +377,13 @@ struct SessionState {
     draft_rev: u32,
     preview_work_ms: f32,
 
-    // Sentence-prefix freezing state
+    // Finished text for `audio[..freeze_sample]`
     freeze_sample: usize,
     frozen_prefix: String,
+    frozen_tokens: usize,
     freeze_cand_sample: Option<usize>,
     freeze_cand_text: String,
+    freeze_cand_tokens: usize,
 
     // Worker coordination
     preview_requested: bool,
@@ -413,8 +409,10 @@ impl SessionState {
             preview_work_ms: 0.0,
             freeze_sample: 0,
             frozen_prefix: String::new(),
+            frozen_tokens: 0,
             freeze_cand_sample: None,
             freeze_cand_text: String::new(),
+            freeze_cand_tokens: 0,
             preview_requested: false,
             preview_running: false,
             shutdown: false,
@@ -435,9 +433,40 @@ impl SessionState {
         self.preview_work_ms = 0.0;
         self.freeze_sample = 0;
         self.frozen_prefix.clear();
+        self.frozen_tokens = 0;
         self.freeze_cand_sample = None;
         self.freeze_cand_text.clear();
+        self.freeze_cand_tokens = 0;
         self.preview_requested = false;
+    }
+
+    /// Audio the next preview transcribes, and whether it is a full chunk to freeze
+    /// because the unfrozen audio no longer fits in one.
+    fn preview_span(&self) -> (std::ops::Range<usize>, bool) {
+        let start = self.freeze_sample;
+        match first_chunk_end(&self.audio[start..]) {
+            Some(end) => (start..start + end, true),
+            None => (start..self.audio.len(), false),
+        }
+    }
+
+    /// Whether `span` is silence after frozen text. The model can invent words for it.
+    fn is_leftover_silence(&self, span: std::ops::Range<usize>) -> bool {
+        self.freeze_sample > 0 && self.room.is_quiet(&self.audio, span)
+    }
+
+    /// Keep `text` as the finished transcript up to `sample` and start a new draft there.
+    fn freeze(&mut self, sample: usize, text: &str, tokens: usize) {
+        self.frozen_prefix = join_text(&self.frozen_prefix, text);
+        self.frozen_tokens += tokens;
+        self.freeze_sample = sample;
+        self.freeze_cand_sample = None;
+        self.freeze_cand_text.clear();
+        self.freeze_cand_tokens = 0;
+        self.draft_tokens.clear();
+        self.draft_text.clear();
+        self.draft_sample_len = sample;
+        self.draft_quiet_ms = 0.0;
     }
 
     fn find_freeze_cut(&self) -> Option<usize> {
@@ -524,6 +553,7 @@ fn handle_client(
                 sid,
                 audio_tail,
                 total_len,
+                chunk_full,
                 clean_mode,
                 prev_tokens,
                 frozen_prefix,
@@ -542,6 +572,13 @@ fn handle_client(
                 if st.audio.len() < st.freeze_sample + FIRST_DRAFT_SAMPLES {
                     continue;
                 }
+                let (span, chunk_full) = st.preview_span();
+                if st.is_leftover_silence(span.clone()) {
+                    if chunk_full {
+                        st.freeze(span.end, "", 0);
+                    }
+                    continue;
+                }
                 st.preview_running = true;
                 let prev = if st.draft_clean_mode == st.clean_mode && !st.draft_tokens.is_empty() {
                     Some(st.draft_tokens.clone())
@@ -550,8 +587,9 @@ fn handle_client(
                 };
                 (
                     st.session_id,
-                    st.audio[st.freeze_sample..].to_vec(),
-                    st.audio.len(),
+                    st.audio[span.clone()].to_vec(),
+                    span.end,
+                    chunk_full,
                     st.clean_mode,
                     prev,
                     st.frozen_prefix.clone(),
@@ -581,40 +619,21 @@ fn handle_client(
                 match res {
                     Ok(r) if !r.cancelled && st.session_id == sid => {
                         st.preview_work_ms += r.total_ms;
-                        // Check sentence-prefix freeze eligibility
-                        if let Some(cand_sample) = st.freeze_cand_sample {
-                            if total_len > cand_sample
-                                && st.room.has_sound_after(&st.audio, cand_sample, false)
+                        let sentence_end = st.freeze_cand_sample.filter(|&cand| {
+                            total_len > cand
+                                && st.room.has_sound_after(&st.audio, cand, false)
                                 && r.text.len() > st.freeze_cand_text.len() + 2
-                            {
-                                // Lock in the frozen sentence!
-                                let new_prefix =
-                                    join_prefix(&st.frozen_prefix, &st.freeze_cand_text);
-                                st.frozen_prefix = new_prefix;
-                                st.freeze_sample = cand_sample;
-                                st.freeze_cand_sample = None;
-                                st.freeze_cand_text.clear();
-                                st.draft_tokens.clear();
-                                st.draft_text.clear();
-                                st.draft_sample_len = cand_sample;
-                                st.draft_quiet_ms = 0.0;
-                                None
-                            } else {
-                                st.draft_tokens = r.tokens;
-                                st.draft_text = r.text;
-                                st.draft_clean_mode = clean_mode;
-                                st.draft_sample_len = total_len;
-                                st.draft_quiet_ms = quiet_ms;
-                                st.draft_rev += 1;
-                                if want_draft {
-                                    Some((
-                                        st.draft_rev,
-                                        join_prefix(&frozen_prefix, &st.draft_text),
-                                    ))
-                                } else {
-                                    None
-                                }
-                            }
+                        });
+                        if chunk_full {
+                            st.freeze(total_len, &r.text, r.tokens.len());
+                            // The audio after the cut is waiting. Draft it now.
+                            st.preview_requested = true;
+                            None
+                        } else if let Some(cand) = sentence_end {
+                            let text = std::mem::take(&mut st.freeze_cand_text);
+                            let tokens = st.freeze_cand_tokens;
+                            st.freeze(cand, &text, tokens);
+                            None
                         } else {
                             st.draft_tokens = r.tokens;
                             st.draft_text = r.text;
@@ -622,11 +641,8 @@ fn handle_client(
                             st.draft_sample_len = total_len;
                             st.draft_quiet_ms = quiet_ms;
                             st.draft_rev += 1;
-                            if want_draft {
-                                Some((st.draft_rev, join_prefix(&frozen_prefix, &st.draft_text)))
-                            } else {
-                                None
-                            }
+                            want_draft
+                                .then(|| (st.draft_rev, join_text(&frozen_prefix, &st.draft_text)))
                         }
                     }
                     _ => None,
@@ -704,6 +720,7 @@ fn handle_client(
                     if let Some(cut) = st.find_freeze_cut() {
                         st.freeze_cand_sample = Some(cut);
                         st.freeze_cand_text = st.draft_text.clone();
+                        st.freeze_cand_tokens = st.draft_tokens.len();
                     }
                     if st.should_request_preview() {
                         st.preview_requested = true;
@@ -762,8 +779,10 @@ fn handle_client(
                 // Check Decision.SPEAKER fast-accept (<1 ms!)
                 let can_fast_accept = st.can_fast_accept(clean_mode);
 
-                let (final_text, metrics) = if can_fast_accept {
-                    let text = join_prefix(&st.frozen_prefix, &st.draft_text);
+                let only_silence_left = st.is_leftover_silence(st.freeze_sample..st.audio.len());
+
+                let (final_text, metrics) = if can_fast_accept || only_silence_left {
+                    let text = join_text(&st.frozen_prefix, &st.draft_text);
                     let m = FinalMetrics {
                         pending_ms,
                         total_engine_ms: t0.elapsed().as_secs_f32() * 1000.0,
@@ -771,7 +790,7 @@ fn handle_client(
                         phys_footprint_mb: phys_footprint_mb(),
                         decision_code: Decision::Speaker as u8,
                         streamed: 1,
-                        output_tokens: st.draft_tokens.len() as u32,
+                        output_tokens: (st.frozen_tokens + st.draft_tokens.len()) as u32,
                         total_samples_16k: st.audio.len() as u32,
                         ..Default::default()
                     };
@@ -793,7 +812,7 @@ fn handle_client(
                         0, // single CB on Stop
                         None,
                     )?;
-                    let text = join_prefix(&st.frozen_prefix, &res.text);
+                    let text = join_text(&st.frozen_prefix, &res.text);
                     let m = FinalMetrics {
                         encode_ms: res.encode_ms,
                         score_ms: res.decode_ms,
@@ -803,7 +822,7 @@ fn handle_client(
                         phys_footprint_mb: phys_footprint_mb(),
                         decision_code: Decision::Score as u8,
                         streamed: 1,
-                        output_tokens: res.tokens.len() as u32,
+                        output_tokens: (st.frozen_tokens + res.tokens.len()) as u32,
                         total_samples_16k: st.audio.len() as u32,
                         ..Default::default()
                     };
@@ -928,6 +947,7 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nemo_metal::chunks::MAX_CHUNK_SAMPLES;
 
     /// Deterministic low-amplitude broadband room floor (~-60 dBFS) so `Room::known()`
     /// calibrates after 200 ms without depending on external files or randomness.
@@ -1044,6 +1064,60 @@ mod tests {
             st.find_freeze_cut().is_none(),
             "must not freeze mid-sentence"
         );
+    }
+
+    #[test]
+    fn speech_without_a_pause_freezes_in_full_chunks_and_loses_nothing() {
+        let mut st = SessionState::new();
+        let mut audio = Vec::new();
+        push_room_noise(&mut audio, 4_800);
+        push_speech(&mut audio, 100 * 16_000);
+        feed_state(&mut st, audio);
+
+        let (mut covered, mut chunks) = (0, 0);
+        loop {
+            let (span, full) = st.preview_span();
+            assert_eq!(span.start, covered, "a gap would drop spoken words");
+            assert!(span.len() <= MAX_CHUNK_SAMPLES);
+            covered = span.end;
+            if !full {
+                break;
+            }
+            chunks += 1;
+            // A pending sentence cut must not survive into the next chunk.
+            st.freeze_cand_sample = Some(span.start + 1);
+            st.freeze(span.end, &format!("part {chunks}"), 2);
+            assert!(st.freeze_cand_sample.is_none());
+            assert!(
+                !st.can_fast_accept(true),
+                "audio after the cut has no draft yet"
+            );
+        }
+        assert_eq!(covered, st.audio.len());
+        assert_eq!(st.frozen_prefix, "part 1 part 2");
+        assert_eq!(st.frozen_tokens, 4);
+    }
+
+    #[test]
+    fn silence_left_after_a_full_chunk_is_not_transcribed_but_speech_is() {
+        let mut quiet = Vec::new();
+        push_room_noise(&mut quiet, 4_800);
+        push_speech(&mut quiet, 33 * 16_000);
+        let spoken = quiet.len();
+        push_room_noise(&mut quiet, 4 * 16_000);
+        let mut speech = quiet[..spoken + 2 * 16_000].to_vec();
+        push_speech(&mut speech, 16_000);
+
+        for (audio, leftover_silence) in [(quiet, true), (speech, false)] {
+            let mut st = SessionState::new();
+            feed_state(&mut st, audio);
+            let (span, full) = st.preview_span();
+            assert!(full && span.end >= spoken);
+            assert!(!st.is_leftover_silence(span.clone()));
+            st.freeze(span.end, "All of it.", 3);
+            let rest = st.freeze_sample..st.audio.len();
+            assert_eq!(st.is_leftover_silence(rest), leftover_silence);
+        }
     }
 
     #[test]

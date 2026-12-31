@@ -371,6 +371,16 @@ impl Room {
         None
     }
 
+    /// Whether `span` of `audio` certainly has no speech. `false` until the room is known.
+    pub fn is_quiet(&self, audio: &[f32], span: std::ops::Range<usize>) -> bool {
+        self.known()
+            && match self.first_sound(span.start, true) {
+                Some(sound) => sound >= span.end,
+                // The last few samples can be newer than the last measured hop.
+                None => span.end < audio.len() || !self.has_sound_after(audio, span.start, true),
+            }
+    }
+
     pub fn has_sound_after(&self, audio: &[f32], sample: usize, for_stop: bool) -> bool {
         if !self.known() {
             return true;

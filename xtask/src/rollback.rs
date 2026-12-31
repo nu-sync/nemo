@@ -14,8 +14,10 @@ use std::{
 const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(20);
 const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const DAEMON_LOG_TAIL_BYTES: u64 = 512 * 1024;
-const CORPUS_AUDIO_REL: &str = "benchmarks/speech/audio/001s-confirmation.flac";
-const CORPUS_TEXT_REL: &str = "benchmarks/speech/text/001s-confirmation.txt";
+// The engine transcribes at most 35 s at once. A longer recording also proves that it
+// joins several chunks without losing words, which a short fixture cannot show.
+const CORPUS_AUDIO_REL: &str = "benchmarks/speech/audio/100s-incident-handoff.flac";
+const CORPUS_TEXT_REL: &str = "benchmarks/speech/text/100s-incident-handoff.txt";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RollbackSnapshot {
