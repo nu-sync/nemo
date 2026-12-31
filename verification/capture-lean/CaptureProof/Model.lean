@@ -248,7 +248,7 @@ inductive Step : State → Action → State → Prop where
           activeGate := false
           audioState := if s.audioState = .openStream then .finalizing else s.audioState }
 
-  /-- `AudioWorker` hits 120s `MAX_RECORDING_SECONDS` cap and auto-finalizes. -/
+  /-- `AudioWorker` hits the `MAX_RECORDING_SECONDS` cap and auto-finalizes. -/
   | audioAutoFinalize {s : State} :
       s.audioState = .openStream →
       s.phase = .recording →

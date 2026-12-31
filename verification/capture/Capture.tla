@@ -194,7 +194,7 @@ UserStop ==
                    permitCount, streamOpen, startedPending, receiptPending,
                    enginePending, micCapable, sampleOutsideWindow>>
 
-\* AudioWorker hits `MAX_RECORDING_SECONDS` (120 s cap) and auto-finalizes cleanly.
+\* AudioWorker hits the `MAX_RECORDING_SECONDS` cap and auto-finalizes cleanly.
 AudioAutoFinalize ==
     /\ audioState = "open"
     /\ phase = "recording"

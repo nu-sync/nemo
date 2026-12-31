@@ -76,8 +76,8 @@ pub const STREAM_STRIDE_16K: usize = 800;
 const SPSC_CAPACITY: usize = 131_072;
 /// Fixed stack scratch size inside the real-time CoreAudio callback (zero heap allocs).
 const RT_STACK_CHUNK: usize = 512;
-/// Maximum single recording length (prevents unbounded memory growth if left open).
-pub(crate) const MAX_RECORDING_SECONDS: usize = 120;
+/// Longest single recording. Stops one that was left running, with a ten-second countdown.
+pub(crate) const MAX_RECORDING_SECONDS: usize = 10 * 60;
 
 /// Real-time safe zero-copy push for mono `f32` CoreAudio buffers directly into `Producer<f32>`.
 ///

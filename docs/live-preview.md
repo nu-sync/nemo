@@ -9,7 +9,7 @@ Escape cancels pending work.
 | Three progress dots | Wait for the red recording indicator and timer. Stop works here too. |
 | Red recording indicator and timer | Speak now. The audio worker has accepted input. The model may still be loading. |
 | Words appearing as you speak | Keep speaking naturally. The draft can change, including earlier names and numbers. |
-| Time remaining | The last ten seconds count down to automatic completion at two minutes. |
+| Time remaining | The last ten seconds count down to automatic completion at ten minutes. |
 | Stop | Provisional text disappears immediately, including its accessibility value. Short waits leave the controls still. Longer waits show three progress dots. |
 | Recovery hint | Read the action in the panel. Use ⌘V for a copy-only fallback or Copy Last Dictation from the menu after a delivery error. |
 

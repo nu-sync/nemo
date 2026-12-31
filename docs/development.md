@@ -49,7 +49,7 @@ The preparation script verifies the [pinned files](../models/voice-cleanup.json)
 
 ### Compare a take locally
 
-Run the signed app on an explicitly selected mono PCM16 WAV (16 or 48 kHz, up to 120 seconds). Choose a new directory on each invocation.
+Run the signed app on an explicitly selected mono PCM16 WAV (16 or 48 kHz, up to 10 minutes). Choose a new directory on each invocation.
 
 ```sh
 private=$(mktemp -d /tmp/nemo-listen.XXXXXX)

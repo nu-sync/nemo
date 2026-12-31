@@ -5,7 +5,7 @@ and Rust compile-time linear capability tokens (`RecordingPermit` -> `StreamClos
 
 1. **Finite-state concurrency model checking (`Capture.tla`, TLC 1.7.4):**
    Exhaustively explores all interleavings of user Start/Stop/Cancel, queued Stop
-   during microphone startup, 120-second auto-finalize, deferred CoreAudio teardown,
+   during microphone startup, auto-finalize at the recording limit, deferred CoreAudio teardown,
    silence/hardware errors, real-time CoreAudio callbacks (`rt_push_interleaved`),
    and daemon shutdown across **43 reachable states** (plus deadlock freedom across
    **42 reachable non-shutdown states**).
