@@ -7,7 +7,7 @@
   "crates/nemo-daemon/src/capture.rs": {
     "symbols": "rt_push_f32_mono; rt_push_interleaved; LiveStream::new/close; CoreAudioCapture::open/open_device_stream; ConfigTimings::probe; prepare_input; AudioWorker::start/freeze/stop_with_submit/cancel/shutdown; run_audio_worker; stopped_before_open; finalize_session",
     "mapping": "AudioStartCanceledBeforeOpen, AudioStoppedBeforeOpen and AudioOpenStream check cancellation and freeze. The default is CPAL. Optional idle registration has no producer, permit or active input. Native and CPAL activation require the same unique permit. Stop and auto-finalization close the gate before draining. LiveStream drops its guard before retiring the permit.",
-    "sha256": "51418c9a8a102b79a6cc5b59f74a8cbb8259fe478000ae4a41db818481493b83"
+    "sha256": "fd6de039b5f979f86406a8caf352edb3530885c9936ce05a713923282b0b1f4a"
   },
   "crates/nemo-daemon/src/main.rs": {
     "symbols": "HotkeyAction::Toggle/StartLatched/StartHold/Stop/Prewarm; MenuAction::Toggle; PreferencesAction::StartTest; ControlCommand::Start; DaemonEvent::Audio/Engine; should_quit",

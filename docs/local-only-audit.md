@@ -59,7 +59,7 @@ have their own retention policies.
 
 Ordinary recording also keeps a session-local mono PCM16 buffer at the input
 rate, before speech resampling. At 48 kHz this uses 96 KB of samples per second.
-The existing two-minute recording limit applies. Text Stop, silence and
+The ten-minute recording limit applies. Text Stop, silence and
 cancellation discard the buffer without exporting a recording.
 
 With **Voice cleanup** enabled, a local CPU model processes samples on the

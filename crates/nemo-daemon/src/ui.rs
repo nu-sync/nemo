@@ -906,6 +906,11 @@ fn countdown(elapsed: Duration) -> Option<u64> {
     (remaining <= 10).then_some(remaining)
 }
 
+/// The elapsed time with `seconds` of recording left.
+fn before_limit(seconds: u64) -> Duration {
+    Duration::from_secs(crate::capture::MAX_RECORDING_SECONDS as u64 - seconds)
+}
+
 /// Format elapsed recording time compactly with steady tabular cadence.
 pub fn format_elapsed(elapsed: Duration) -> String {
     let seconds = elapsed.as_secs();
@@ -2037,8 +2042,8 @@ impl OverlayController {
             width = (shape.dock_width() + 64. * steps).min(self.available.width);
             layout = measure(width);
         }
-        // Normally even a two-minute recording fits here. Very narrow
-        // desktops and forced line breaks may still require smaller type.
+        // Several minutes of speech, a very narrow desktop or forced line
+        // breaks can still require smaller type.
         let mut scale = 1.;
         while layout.total_height > limit && scale > 0.01 {
             scale *= (room / layout.text_height).sqrt().min(0.92);
@@ -2368,7 +2373,7 @@ pub fn render_overlay_preview_suite(
     overlay.snapshot_png(&p4)?;
     outputs.push(p4);
 
-    feed_wave(&mut overlay, Duration::from_secs(112), 1, 3);
+    feed_wave(&mut overlay, before_limit(8), 1, 3);
     let countdown_path = output_dir.join("05a-countdown.png");
     overlay.snapshot_png(&countdown_path)?;
     outputs.push(countdown_path);
@@ -2482,7 +2487,7 @@ pub fn render_overlay_preview_suite(
                     "{appearance:?} moved a control: {before:?} -> {after:?}"
                 );
             }
-            feed_wave(&mut sample, Duration::from_secs(115), 4, 1);
+            feed_wave(&mut sample, before_limit(5), 4, 1);
             anyhow::ensure!(
                 at_tail(&sample)
                     && !sample.draft_scroll.hasVerticalScroller()
@@ -2531,7 +2536,7 @@ pub fn render_overlay_preview_suite(
             // A small desktop forces expansion and finally smaller type.
             sample.available = NSSize::new(640., 375.);
             update(&mut sample, Activity::Recording, true, &revised);
-            feed_wave(&mut sample, Duration::from_secs(115), 4, 28);
+            feed_wave(&mut sample, before_limit(5), 4, 28);
             anyhow::ensure!(
                 sample.draft_text.stringValue().to_string() == revised.trim() && at_tail(&sample),
                 "{appearance:?} lost a correction or stopped following the newest words"
@@ -2552,7 +2557,7 @@ pub fn render_overlay_preview_suite(
                 "Draft leaked after hiding"
             );
             update(&mut sample, Activity::Recording, true, &extended);
-            feed_wave(&mut sample, Duration::from_secs(116), 0, 28);
+            feed_wave(&mut sample, before_limit(4), 0, 28);
             anyhow::ensure!(
                 !sample.draft_scroll.isHidden() && at_tail(&sample),
                 "{appearance:?} retained a stale scroll position after Meter only"
@@ -2591,7 +2596,7 @@ fn verify_restyling(panel: &mut OverlayController) -> Result<()> {
     for tick in 0..30 {
         // Syllables with gaps. One unbroken level would be taken for a fan.
         let rms = if tick % 10 < 6 { 0.08 } else { 0.004 };
-        panel.tick_with_dt(0.025, Duration::from_secs(115), rms);
+        panel.tick_with_dt(0.025, before_limit(5), rms);
     }
     let anchor = panel.anchor;
     let level = panel.canvas.ivars().borrow().meter.at(0.2);
@@ -2622,7 +2627,7 @@ fn verify_restyling(panel: &mut OverlayController) -> Result<()> {
                 && !panel.panel.ignoresMouseEvents()
                 && panel.stop_button.isEnabled()
                 && !panel.draft_scroll.isHidden()
-                && panel.timer_label.stringValue().to_string() == "01:55"
+                && panel.timer_label.stringValue().to_string() == format_elapsed(before_limit(5))
                 && panel.countdown_label.stringValue().to_string() == "−0:05"
                 && panel.draft_text.stringValue().to_string() == text
                 && panel.stop_button.frame().origin.y
@@ -3141,9 +3146,10 @@ mod tests {
 
     #[test]
     fn elapsed_formatting_and_rms_normalization_are_well_behaved() {
-        assert_eq!(countdown(Duration::from_millis(109999)), None);
-        assert_eq!(countdown(Duration::from_secs(110)), Some(10));
-        assert_eq!(countdown(Duration::from_millis(119999)), Some(1));
+        let millisecond = Duration::from_millis(1);
+        assert_eq!(countdown(before_limit(10) - millisecond), None);
+        assert_eq!(countdown(before_limit(10)), Some(10));
+        assert_eq!(countdown(before_limit(0) - millisecond), Some(1));
         assert_eq!(format_elapsed(Duration::from_millis(0)), "00:00");
         assert_eq!(format_elapsed(Duration::from_millis(7840)), "00:07");
         assert_eq!(format_elapsed(Duration::from_secs(64)), "01:04");

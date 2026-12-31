@@ -79,7 +79,8 @@ pub fn preview_voice_cleanup(wav: &Path, output: &Path, mode: VoiceCleanup) -> R
     let (pcm, rate) = read_mono_pcm16(wav)?;
     ensure!(
         !pcm.is_empty() && pcm.len() <= super::MAX_RECORDING_SECONDS * rate as usize,
-        "Use a take up to two minutes long"
+        "Use a take up to {} minutes long",
+        super::MAX_RECORDING_SECONDS / 60
     );
     ensure!(!output.try_exists()?, "Choose a new private output folder");
     let Replay {

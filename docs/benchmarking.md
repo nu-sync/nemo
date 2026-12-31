@@ -565,7 +565,7 @@ and build flags with the experiment as well.
 
 Use `--durations 5 20 30` to narrow an experiment, `--suite stress` for 90–300
 seconds, or `--suite all` for every fixture. Stress cases measure the file-based
-runtime, not the live app's current 120-second capture limit.
+runtime, not the live app's current 10-minute capture limit.
 
 The runner uses a fresh server for each candidate visit, alternating forward and
 reverse candidate order across rounds. After measuring load-to-health separately,
