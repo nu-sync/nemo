@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fix long dictations losing their ending. When you spoke for more than about 36 seconds without pausing at the end of a sentence, the native engine ignored everything after that point, so the live preview froze and the rest never reached your text. Nemo now transcribes long speech in chunks of up to 35 seconds, split at quiet points, and an install fails its health check if a 100-second recording loses words.
 - Keep the recording waveform calm while you are silent. It now ignores low hum, tracks the room over five seconds, settles under a loud or accelerating fan and has a **Sensitivity** setting (Low, Medium or High) in **Settings → Customization**. Medium is the recommended default. Recordings and transcripts are unchanged.
 - Add `cargo xtask setup-signing` to create and trust a local self-signed `"Nemo Local Signing"` certificate (100% offline signing, no Apple Developer account required) so macOS permissions survive rebuilds; automatically clear stale Accessibility TCC entries on identity-changing `--allow-permission-reset` upgrades, and streamline **Setup & Repair** with 1-click **Reset & Open Accessibility…** and automatic paste-activation relaunch.
 - Unify the Cargo workspace at the repository root (`crates/nemo-*`, `xtask/`), move the Python engine to `engine/` and Seatbelt profiles to `sandbox/`, and remove the transitional `twin/` directory and dual-identity flags.

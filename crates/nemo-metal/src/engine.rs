@@ -4,9 +4,11 @@
 //! 48L FastConformer `w8a8` Encoder (Metal 4 NAX) -> Encoder Bridge + Cross-KV Mega ->
 //! 8L GQA `nax_i8` Decoder (1-pass `verify_and_continue` + single-CB `M=1` GEMV) -> Text.
 
+use crate::chunks::{first_chunk_end, join_text};
 use crate::encoder::{HEAD_DIM, HEADS, HIDDEN, INTER, NUM_LAYERS};
 use crate::frontend::{MelFrontend, N_MELS};
 use crate::metal::{Buf, CmdEncoder, Gpu, Library, Pipe, ResidencySet};
+use crate::room::Room;
 use crate::safetensors::PackedWeights;
 use crate::tokenizer::{CohereTokenizer, EOS_TOKEN_ID};
 use crate::vocabulary::{VocabularyBias, VocabularyLoader};
@@ -579,9 +581,73 @@ impl CohereMetalEngine {
         })
     }
 
-    /// Transcribe 16 kHz mono audio, optionally verifying/continuing from `draft_tokens`.
+    /// Transcribe 16 kHz mono audio of any length, optionally verifying/continuing from
+    /// `draft_tokens`. Audio longer than one encoder chunk is split at quiet points.
     /// When `chunk_layers > 0` and `cancel` is set, aborts between 4-layer CB chunks.
     pub fn transcribe(
+        &mut self,
+        audio_16k: &[f32],
+        language: &str,
+        clean_mode: bool,
+        draft_tokens: Option<&[u32]>,
+        chunk_layers: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<TranscribeResult> {
+        let mut start = 0;
+        let mut draft = draft_tokens;
+        let mut whole: Option<TranscribeResult> = None;
+        let mut room: Option<Room> = None; // only long audio needs it
+        loop {
+            let split = first_chunk_end(&audio_16k[start..]);
+            let end = split.map_or(audio_16k.len(), |len| start + len);
+            if start == 0 && split.is_some() {
+                room.insert(Room::new()).push(audio_16k);
+            }
+            // The model can invent words for a leftover stretch of silence.
+            if start > 0
+                && room
+                    .as_ref()
+                    .is_some_and(|room| room.is_quiet(audio_16k, start..end))
+            {
+                if split.is_none() {
+                    return whole.context("a later chunk follows the first");
+                }
+                start = end;
+                continue;
+            }
+            let chunk = &audio_16k[start..end];
+            let part = self.transcribe_chunk(
+                chunk,
+                language,
+                clean_mode,
+                draft.take(), // a draft starts where the audio does, so it fits only the first chunk
+                chunk_layers,
+                cancel,
+            )?;
+            if part.cancelled {
+                return Ok(part);
+            }
+            let joined = match whole.take() {
+                None => part,
+                Some(mut sum) => {
+                    sum.text = join_text(&sum.text, &part.text);
+                    sum.tokens.extend(part.tokens);
+                    sum.encode_ms += part.encode_ms;
+                    sum.decode_ms += part.decode_ms;
+                    sum.total_ms += part.total_ms;
+                    sum
+                }
+            };
+            if split.is_none() {
+                return Ok(joined);
+            }
+            whole = Some(joined);
+            start = end;
+        }
+    }
+
+    /// Transcribe audio that fits in the encoder's buffers. Longer audio is an error.
+    fn transcribe_chunk(
         &mut self,
         audio_16k: &[f32],
         language: &str,
@@ -614,7 +680,11 @@ impl CohereMetalEngine {
                 cancelled: false,
             });
         }
-        let mel_t = mel_t.min(MAX_MEL_T);
+        // Never shorten the audio to fit: that would silently lose the person's words.
+        anyhow::ensure!(
+            mel_t <= MAX_MEL_T,
+            "audio chunk too long: {mel_t} mel frames > {MAX_MEL_T}"
+        );
         let mel_count = mel_t * N_MELS;
         self.mel_f32
             .as_mut_slice::<f32>(mel_count)
