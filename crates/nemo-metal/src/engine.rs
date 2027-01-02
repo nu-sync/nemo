@@ -69,6 +69,37 @@ struct DecAttnParams {
     kv_stride: i32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DecAttnSplitParams {
+    kv_len: i32,
+    offset: i32,
+    kv_stride: i32,
+    splits: i32,
+}
+
+const DEC_ATTN_MAX_SPLITS: usize = 8;
+const DEC_ATTN_PARTIAL_STRIDE: usize = 132;
+
+/// Number of split-K partitions for an M=1 attention call. Small KV windows use
+/// the single-pass flat kernel; from 32 tokens up, spread work across 4–8 splits.
+fn dec_attention_split_count(max_k: usize) -> usize {
+    if max_k < 32 {
+        1
+    } else {
+        max_k.div_ceil(16).clamp(4, DEC_ATTN_MAX_SPLITS)
+    }
+}
+
+/// First LM-head row needed for a prefill of `m` tokens whose fixed prompt has
+/// `prompt_len` tokens: only predictions from the last prompt token onward are used.
+fn lm_head_start_pos(m: usize, prompt_len: usize) -> usize {
+    if m == 0 || prompt_len == 0 {
+        return 0;
+    }
+    prompt_len.saturating_sub(1).min(m - 1)
+}
+
 struct EncLayerOff {
     norm_ff1_w: u64,
     ff1_gu_w: u64,
@@ -169,6 +200,7 @@ struct AllPipes {
 
     // Metal 4 optional pipelines (None on M32 fallback)
     w8a8_dksk_32x16_k4_bi: Option<Pipe>,
+    w8a8_dksk_32x16_k4_bi_rh: Option<Pipe>,
     w8a16_dksk_32x16_k4_bi_r1: Option<Pipe>,
     oproj_sk_32x16_k4: Option<Pipe>,
 
@@ -194,6 +226,13 @@ struct AllPipes {
     dec_gemv_rmsnorm_swiglu_v16: Pipe,
     dec_gemv_res_v16: Pipe,
     dec_argmax_16384: Pipe,
+    dec_attention_splitk_partial: Option<Pipe>,
+    dec_attention_splitk_combine: Option<Pipe>,
+    dec_gemv_1024_r1_v16: Option<Pipe>,
+    dec_gemv_1024_r4_v16: Option<Pipe>,
+    dec_gemv_1024_res_r1_v16: Option<Pipe>,
+    dec_gemv_3072_res_r1_v16: Option<Pipe>,
+    dec_gemv_1024_swiglu_r1_v16: Option<Pipe>,
 }
 
 pub struct TranscribeResult {
@@ -247,23 +286,24 @@ pub struct CohereMetalEngine {
     dummy: Buf,
 
     // Decoder static buffers
-    mem_buf: Buf,      // [MAX_ENC_T, 1024] bf16
-    ckv_raw: Buf,      // [MAX_ENC_T, 16384] bf16
-    ck_buf: Buf,       // [8, 8, MAX_ENC_T, 128] bf16
-    cv_buf: Buf,       // [8, 8, MAX_ENC_T, 128] bf16
-    sk_bufs: Vec<Buf>, // 8 x [4, MAX_KV, 128] bf16
-    sv_bufs: Vec<Buf>, // 8 x [4, MAX_KV, 128] bf16
-    dec_ids: Buf,      // [MAX_KV] u32
-    dec_x_a: Buf,      // [MAX_KV, 1024] bf16
-    dec_x_b: Buf,      // [MAX_KV, 1024] bf16
-    dec_h: Buf,        // [MAX_KV, 1024] bf16
-    dec_qkv: Buf,      // [MAX_KV, 2048] bf16
-    dec_q: Buf,        // [8, MAX_KV, 128] bf16
-    dec_att: Buf,      // [MAX_KV, 1024] bf16
-    dec_gu: Buf,       // [MAX_KV, 6144] bf16
-    dec_mid: Buf,      // [MAX_KV, 3072] bf16
-    dec_logits: Buf,   // [MAX_KV, 16384] bf16
-    dec_out_ids: Buf,  // [MAX_KV] u32
+    mem_buf: Buf,           // [MAX_ENC_T, 1024] bf16
+    ckv_raw: Buf,           // [MAX_ENC_T, 16384] bf16
+    ck_buf: Buf,            // [8, 8, MAX_ENC_T, 128] bf16
+    cv_buf: Buf,            // [8, 8, MAX_ENC_T, 128] bf16
+    sk_bufs: Vec<Buf>,      // 8 x [4, MAX_KV, 128] bf16
+    sv_bufs: Vec<Buf>,      // 8 x [4, MAX_KV, 128] bf16
+    dec_ids: Buf,           // [MAX_KV] u32
+    dec_x_a: Buf,           // [MAX_KV, 1024] bf16
+    dec_x_b: Buf,           // [MAX_KV, 1024] bf16
+    dec_h: Buf,             // [MAX_KV, 1024] bf16
+    dec_qkv: Buf,           // [MAX_KV, 2048] bf16
+    dec_q: Buf,             // [8, MAX_KV, 128] bf16
+    dec_att: Buf,           // [MAX_KV, 1024] bf16
+    dec_gu: Buf,            // [MAX_KV, 6144] bf16
+    dec_mid: Buf,           // [MAX_KV, 3072] bf16
+    dec_logits: Buf,        // [MAX_KV, 16384] bf16
+    dec_out_ids: Buf,       // [MAX_KV] u32
+    dec_attn_partials: Buf, // [DEC_HEADS, splits, 132] f32
 }
 
 impl CohereMetalEngine {
@@ -320,6 +360,7 @@ impl CohereMetalEngine {
             oproj_coop_64x32: enc_lib.pipeline("nax_oproj_coop_64x32", &[])?,
             glu_dwconv: enc_lib.pipeline("glu_dwconv1d_k9_bn_silu", &[])?,
             w8a8_dksk_32x16_k4_bi: enc_lib.pipeline("nax_w8a8_dksk_32x16_k4_bi", &[]).ok(),
+            w8a8_dksk_32x16_k4_bi_rh: enc_lib.pipeline("nax_w8a8_dksk_32x16_k4_bi_rh", &[]).ok(),
             w8a16_dksk_32x16_k4_bi_r1: enc_lib.pipeline("nax_w8a16_dksk_32x16_k4_bi_r1", &[]).ok(),
             oproj_sk_32x16_k4: enc_lib.pipeline("nax_oproj_sk_32x16_k4", &[]).ok(),
 
@@ -344,6 +385,17 @@ impl CohereMetalEngine {
             dec_gemv_rmsnorm_swiglu_v16: dec_lib.pipeline("dec_gemv_rmsnorm_swiglu_v16", &[])?,
             dec_gemv_res_v16: dec_lib.pipeline("dec_gemv_res_v16", &[])?,
             dec_argmax_16384: dec_lib.pipeline("dec_argmax_16384", &[])?,
+            dec_attention_splitk_partial: dec_lib
+                .pipeline("dec_attention_splitk_partial", &[])
+                .ok(),
+            dec_attention_splitk_combine: dec_lib
+                .pipeline("dec_attention_splitk_combine", &[])
+                .ok(),
+            dec_gemv_1024_r1_v16: dec_lib.pipeline("dec_gemv_1024_r1_v16", &[]).ok(),
+            dec_gemv_1024_r4_v16: dec_lib.pipeline("dec_gemv_1024_r4_v16", &[]).ok(),
+            dec_gemv_1024_res_r1_v16: dec_lib.pipeline("dec_gemv_1024_res_r1_v16", &[]).ok(),
+            dec_gemv_3072_res_r1_v16: dec_lib.pipeline("dec_gemv_3072_res_r1_v16", &[]).ok(),
+            dec_gemv_1024_swiglu_r1_v16: dec_lib.pipeline("dec_gemv_1024_swiglu_r1_v16", &[]).ok(),
         };
 
         let sub_off = SubOff {
@@ -481,6 +533,8 @@ impl CohereMetalEngine {
         let dec_mid = gpu.buffer((MAX_KV * DEC_INTER * 2) as u64)?;
         let dec_logits = gpu.buffer((MAX_KV * VOCAB_SIZE * 2) as u64)?;
         let dec_out_ids = gpu.buffer((MAX_KV * 4) as u64)?;
+        let dec_attn_partials =
+            gpu.buffer((DEC_HEADS * DEC_ATTN_MAX_SPLITS * DEC_ATTN_PARTIAL_STRIDE * 4) as u64)?;
 
         let mut res_bufs: Vec<&Buf> = vec![
             &weights.buf,
@@ -513,6 +567,7 @@ impl CohereMetalEngine {
             &dec_mid,
             &dec_logits,
             &dec_out_ids,
+            &dec_attn_partials,
         ];
         for b in &sk_bufs {
             res_bufs.push(b);
@@ -578,6 +633,7 @@ impl CohereMetalEngine {
             dec_mid,
             dec_logits,
             dec_out_ids,
+            dec_attn_partials,
         })
     }
 
@@ -668,6 +724,19 @@ impl CohereMetalEngine {
             });
         }
 
+        if let Some(flag) = cancel
+            && flag.load(Ordering::Relaxed)
+        {
+            return Ok(TranscribeResult {
+                text: String::new(),
+                tokens: Vec::new(),
+                encode_ms: 0.0,
+                decode_ms: 0.0,
+                total_ms: t_total0.elapsed().as_secs_f32() * 1000.0,
+                cancelled: true,
+            });
+        }
+
         // 1) Log-Mel Frontend on CPU (<0.2 ms)
         let (mel, mel_t) = self.frontend.extract(audio_16k);
         if mel_t == 0 {
@@ -736,6 +805,19 @@ impl CohereMetalEngine {
         }
         let encode_ms = t_enc0.elapsed().as_secs_f32() * 1000.0;
 
+        if let Some(flag) = cancel
+            && flag.load(Ordering::Relaxed)
+        {
+            return Ok(TranscribeResult {
+                text: String::new(),
+                tokens: Vec::new(),
+                encode_ms,
+                decode_ms: 0.0,
+                total_ms: t_total0.elapsed().as_secs_f32() * 1000.0,
+                cancelled: true,
+            });
+        }
+
         // 3) 8L GQA Decoder (1-pass verify_and_continue or prompt prefill + M=1 greedy loop)
         let t_dec0 = Instant::now();
         let vocab_bias = self.vocab_loader.get(&self.tokenizer);
@@ -757,6 +839,7 @@ impl CohereMetalEngine {
         });
         let preds = self.decode_prefill_multi(
             &init_ids,
+            lm_head_start_pos(init_ids.len(), p_len),
             enc_t,
             vocab_bias.as_deref(),
             init_bias_states.as_deref(),
@@ -1144,6 +1227,21 @@ impl CohereMetalEngine {
             enc.set_buf(6, x_out, 0)?;
             enc.set_bytes(7, &p_dn)?;
             enc.dispatch((tiles_m * tiles_n, 1, 1), (128, 1, 1));
+        } else if t_len <= 160
+            && let Some(p32x16) = self.pipes.w8a8_dksk_32x16_k4_bi_rh.as_ref()
+        {
+            enc.set_pipeline(p32x16);
+            let tiles_m = (t_len as u32).div_ceil(32);
+            let tiles_n = (HIDDEN as u32) / 16;
+            enc.set_buf(0, &self.h_q, 0)?;
+            enc.set_buf(1, w, dn_w)?;
+            enc.set_buf(2, w, dn_s)?;
+            enc.set_buf(3, &self.h_s, 0)?;
+            enc.set_buf(4, w, dn_b)?;
+            enc.set_buf(5, x_in, 0)?;
+            enc.set_buf(6, x_out, 0)?;
+            enc.set_bytes(7, &p_dn)?;
+            enc.dispatch((tiles_m * tiles_n, 1, 1), (128, 1, 1));
         } else {
             enc.set_pipeline(&self.pipes.w8a8_dksk_32x32_k4_bi_rh);
             let tiles_m = (t_len as u32).div_ceil(32);
@@ -1251,41 +1349,41 @@ impl CohereMetalEngine {
             (n_sgs * 32, 1, 1),
         );
 
-        if t_len <= 256 {
-            if let Some(p32x16) = self.pipes.oproj_sk_32x16_k4.as_ref() {
-                enc.set_pipeline(p32x16);
-                let tiles_m = (t_len as u32).div_ceil(32);
-                enc.set_buf(0, &self.o_buf, 0)?;
-                enc.set_buf(1, w, l.o_w)?;
-                enc.set_buf(2, w, l.o_s)?;
-                enc.set_buf(3, w, l.o_b)?;
-                enc.set_buf(4, &self.x_b, 0)?;
-                enc.set_buf(5, &self.x_a, 0)?;
-                enc.set_bytes(6, &m)?;
-                enc.dispatch((tiles_m * (HIDDEN as u32 / 16), 1, 1), (128, 1, 1));
-            } else if t_len <= 96 {
-                enc.set_pipeline(&self.pipes.oproj_sk_16x32_k8);
-                let tiles_m = (t_len as u32).div_ceil(16);
-                enc.set_buf(0, &self.o_buf, 0)?;
-                enc.set_buf(1, w, l.o_w)?;
-                enc.set_buf(2, w, l.o_s)?;
-                enc.set_buf(3, w, l.o_b)?;
-                enc.set_buf(4, &self.x_b, 0)?;
-                enc.set_buf(5, &self.x_a, 0)?;
-                enc.set_bytes(6, &m)?;
-                enc.dispatch((tiles_m * (HIDDEN as u32 / 32), 1, 1), (256, 1, 1));
-            } else {
-                enc.set_pipeline(&self.pipes.oproj_sk_32x32_k4);
-                let tiles_m = (t_len as u32).div_ceil(32);
-                enc.set_buf(0, &self.o_buf, 0)?;
-                enc.set_buf(1, w, l.o_w)?;
-                enc.set_buf(2, w, l.o_s)?;
-                enc.set_buf(3, w, l.o_b)?;
-                enc.set_buf(4, &self.x_b, 0)?;
-                enc.set_buf(5, &self.x_a, 0)?;
-                enc.set_bytes(6, &m)?;
-                enc.dispatch((tiles_m * (HIDDEN as u32 / 32), 1, 1), (128, 1, 1));
-            }
+        if t_len <= 256
+            && let Some(p32x16) = self.pipes.oproj_sk_32x16_k4.as_ref()
+        {
+            enc.set_pipeline(p32x16);
+            let tiles_m = (t_len as u32).div_ceil(32);
+            enc.set_buf(0, &self.o_buf, 0)?;
+            enc.set_buf(1, w, l.o_w)?;
+            enc.set_buf(2, w, l.o_s)?;
+            enc.set_buf(3, w, l.o_b)?;
+            enc.set_buf(4, &self.x_b, 0)?;
+            enc.set_buf(5, &self.x_a, 0)?;
+            enc.set_bytes(6, &m)?;
+            enc.dispatch((tiles_m * (HIDDEN as u32 / 16), 1, 1), (128, 1, 1));
+        } else if t_len <= 96 {
+            enc.set_pipeline(&self.pipes.oproj_sk_16x32_k8);
+            let tiles_m = (t_len as u32).div_ceil(16);
+            enc.set_buf(0, &self.o_buf, 0)?;
+            enc.set_buf(1, w, l.o_w)?;
+            enc.set_buf(2, w, l.o_s)?;
+            enc.set_buf(3, w, l.o_b)?;
+            enc.set_buf(4, &self.x_b, 0)?;
+            enc.set_buf(5, &self.x_a, 0)?;
+            enc.set_bytes(6, &m)?;
+            enc.dispatch((tiles_m * (HIDDEN as u32 / 32), 1, 1), (256, 1, 1));
+        } else if t_len <= 256 {
+            enc.set_pipeline(&self.pipes.oproj_sk_32x32_k4);
+            let tiles_m = (t_len as u32).div_ceil(32);
+            enc.set_buf(0, &self.o_buf, 0)?;
+            enc.set_buf(1, w, l.o_w)?;
+            enc.set_buf(2, w, l.o_s)?;
+            enc.set_buf(3, w, l.o_b)?;
+            enc.set_buf(4, &self.x_b, 0)?;
+            enc.set_buf(5, &self.x_a, 0)?;
+            enc.set_bytes(6, &m)?;
+            enc.dispatch((tiles_m * (HIDDEN as u32 / 32), 1, 1), (128, 1, 1));
         } else {
             enc.set_pipeline(&self.pipes.oproj_coop_64x32);
             let tiles_m = (t_len as u32).div_ceil(64);
@@ -1336,7 +1434,7 @@ impl CohereMetalEngine {
             enc.set_buf(6, &self.gu_buf, 0)?;
             enc.set_bytes(7, &p_pw1)?;
             enc.dispatch((tiles_m * (2 * HIDDEN as u32 / 32), 1, 1), (128, 1, 1));
-        } else if t_len <= 96
+        } else if t_len <= 160
             && let Some(p32x16) = self.pipes.w8a8_dksk_32x16_k4_bi.as_ref()
         {
             enc.set_pipeline(p32x16);
@@ -1394,7 +1492,7 @@ impl CohereMetalEngine {
             enc.set_buf(6, &self.x_b, 0)?;
             enc.set_bytes(7, &p_pw2)?;
             enc.dispatch((tiles_m * (HIDDEN as u32 / 32), 1, 1), (128, 1, 1));
-        } else if t_len <= 128
+        } else if t_len <= 160
             && let Some(p32x16) = self.pipes.w8a16_dksk_32x16_k4_bi_r1.as_ref()
         {
             enc.set_pipeline(p32x16);
@@ -1442,14 +1540,18 @@ impl CohereMetalEngine {
     fn decode_prefill_multi(
         &mut self,
         ids: &[u32],
+        logits_from: usize,
         enc_t: usize,
         vocab_bias: Option<&VocabularyBias>,
         bias_states: Option<&[usize]>,
     ) -> Result<Vec<u32>> {
-        self.decode_verify_suffix(ids, 0, enc_t, vocab_bias, bias_states)
+        let m = ids.len();
+        self.dec_ids.as_mut_slice::<u32>(m).copy_from_slice(ids);
+        self.decode_prefill_multi_pingpong(m, 0, logits_from, enc_t, vocab_bias, bias_states)
     }
 
     /// 1-pass parallel teacher-forced verification of `ids` starting at KV cache `offset`.
+    /// All `m` rows need LM-head predictions; `logits_from` is 0.
     fn decode_verify_suffix(
         &mut self,
         ids: &[u32],
@@ -1460,13 +1562,14 @@ impl CohereMetalEngine {
     ) -> Result<Vec<u32>> {
         let m = ids.len();
         self.dec_ids.as_mut_slice::<u32>(m).copy_from_slice(ids);
-        self.decode_prefill_multi_pingpong(m, offset, enc_t, vocab_bias, bias_states)
+        self.decode_prefill_multi_pingpong(m, offset, 0, enc_t, vocab_bias, bias_states)
     }
 
     fn decode_prefill_multi_pingpong(
         &self,
         m: usize,
         offset: usize,
+        logits_from: usize,
         enc_t: usize,
         vocab_bias: Option<&VocabularyBias>,
         bias_states: Option<&[usize]>,
@@ -1652,18 +1755,23 @@ impl CohereMetalEngine {
         }
 
         // After 8 layers (even), final hidden state is in dec_x_a!
+        // Only rows `logits_from..m` need LM-head predictions (verify passes use 0).
+        let start_pos = logits_from.min(m.saturating_sub(1));
+        let local_m = m - start_pos;
+        let hidden_off = (start_pos as u64) * (DEC_HIDDEN as u64) * 2;
         cb.set_pipeline(&self.pipes.dec_rmsnorm_1024);
-        cb.set_buf(0, &self.dec_x_a, 0)?;
+        cb.set_buf(0, &self.dec_x_a, hidden_off)?;
         cb.set_buf(1, w, self.dec_norm_w)?;
         cb.set_buf(2, &self.dec_h, 0)?;
-        cb.dispatch((m as u32, 1, 1), (128, 1, 1));
+        cb.dispatch((local_m as u32, 1, 1), (128, 1, 1));
 
         let p_lm = LinParams {
-            m: m_i32,
+            m: local_m as i32,
             k: 1024,
             n: VOCAB_SIZE as i32,
             _pad: 0,
         };
+        let local_tiles_m = (local_m as u32).div_ceil(32);
         cb.set_pipeline(&self.pipes.dec_nax_32x64);
         cb.set_buf(0, &self.dec_h, 0)?;
         cb.set_buf(1, w, self.dec_embed_wq)?;
@@ -1671,49 +1779,131 @@ impl CohereMetalEngine {
         cb.set_buf(3, &self.dummy, 0)?;
         cb.set_buf(4, &self.dec_logits, 0)?;
         cb.set_bytes(5, &p_lm)?;
-        cb.dispatch((tiles_m * (VOCAB_SIZE as u32 / 64), 1, 1), (128, 1, 1));
+        cb.dispatch(
+            (local_tiles_m * (VOCAB_SIZE as u32 / 64), 1, 1),
+            (128, 1, 1),
+        );
 
         cb.set_pipeline(&self.pipes.dec_argmax_16384);
         cb.set_buf(0, &self.dec_logits, 0)?;
         cb.set_buf(1, &self.dec_out_ids, 0)?;
-        cb.dispatch((m as u32, 1, 1), (256, 1, 1));
+        cb.dispatch((local_m as u32, 1, 1), (256, 1, 1));
 
         cb.commit()?.wait()?;
+        let gpu_ids = self.dec_out_ids.as_slice::<u32>(local_m);
         if let (Some(bias), Some(states)) = (vocab_bias, bias_states) {
-            let logits = self.dec_logits.as_slice::<u16>(m * VOCAB_SIZE);
-            let mut out = Vec::with_capacity(m);
-            for (row_idx, &st) in states.iter().take(m).enumerate() {
-                let row = &logits[row_idx * VOCAB_SIZE..(row_idx + 1) * VOCAB_SIZE];
-                out.push(biased_argmax_bf16(row, bias, st));
+            let logits = self.dec_logits.as_slice::<u16>(local_m * VOCAB_SIZE);
+            let mut out = vec![0u32; m];
+            for local in 0..local_m {
+                let st = states[start_pos + local];
+                let row = &logits[local * VOCAB_SIZE..(local + 1) * VOCAB_SIZE];
+                out[start_pos + local] = biased_argmax_bf16(row, bias, st, gpu_ids[local]);
             }
             Ok(out)
+        } else if start_pos == 0 {
+            Ok(gpu_ids.to_vec())
         } else {
-            Ok(self.dec_out_ids.as_slice::<u32>(m).to_vec())
+            let mut out = vec![0u32; m];
+            out[start_pos..].copy_from_slice(gpu_ids);
+            Ok(out)
         }
     }
 
-    /// Ultra-fast M=1 single-token decode step (all 8 layers + LM head + argmax in ONE CB).
-    fn decode_step_m1(
-        &mut self,
-        tok_id: u32,
+    /// Enqueue M=1 causal or cross attention, using split-K FlashDecoding when
+    /// available and the KV window is long enough to fill the GPU.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_dec_attention_m1(
+        &self,
+        cb: &mut CmdEncoder,
+        q: &Buf,
+        k: &Buf,
+        k_off: u64,
+        v: &Buf,
+        v_off: u64,
+        out: &Buf,
+        p: DecAttnParams,
+    ) -> Result<()> {
+        let is_causal = p.offset >= 0;
+        let max_k = if is_causal {
+            (p.offset + 1) as usize
+        } else {
+            p.kv_len as usize
+        };
+        if let (true, Some(partial), Some(combine)) = (
+            max_k >= 32,
+            self.pipes.dec_attention_splitk_partial.as_ref(),
+            self.pipes.dec_attention_splitk_combine.as_ref(),
+        ) {
+            let splits = dec_attention_split_count(max_k) as i32;
+            let sp = DecAttnSplitParams {
+                kv_len: p.kv_len,
+                offset: p.offset,
+                kv_stride: p.kv_stride,
+                splits,
+            };
+            cb.set_pipeline(partial);
+            cb.set_buf(0, q, 0)?;
+            cb.set_buf(1, k, k_off)?;
+            cb.set_buf(2, v, v_off)?;
+            cb.set_buf(3, &self.dec_attn_partials, 0)?;
+            cb.set_bytes(4, &sp)?;
+            cb.dispatch((DEC_HEADS as u32, splits as u32, 1), (32, 1, 1));
+
+            cb.set_pipeline(combine);
+            cb.set_buf(0, &self.dec_attn_partials, 0)?;
+            cb.set_buf(1, out, 0)?;
+            cb.set_bytes(2, &splits)?;
+            cb.dispatch((DEC_HEADS as u32, 1, 1), (32, 1, 1));
+        } else {
+            cb.set_pipeline(&self.pipes.dec_attention_flat);
+            cb.set_buf(0, q, 0)?;
+            cb.set_buf(1, k, k_off)?;
+            cb.set_buf(2, v, v_off)?;
+            cb.set_buf(3, out, 0)?;
+            cb.set_bytes(4, &p)?;
+            cb.dispatch((1, DEC_HEADS as u32, 1), (32, 1, 1));
+        }
+        Ok(())
+    }
+
+    fn m1_fast_available(&self) -> bool {
+        self.pipes.dec_gemv_1024_r1_v16.is_some()
+            && self.pipes.dec_gemv_1024_r4_v16.is_some()
+            && self.pipes.dec_gemv_1024_res_r1_v16.is_some()
+            && self.pipes.dec_gemv_3072_res_r1_v16.is_some()
+            && self.pipes.dec_gemv_1024_swiglu_r1_v16.is_some()
+    }
+
+    /// M=1 decode with standalone RMSNorm plus barrier-free, high-occupancy pure GEMVs.
+    fn encode_decode_step_m1_fast(
+        &self,
+        cb: &mut CmdEncoder,
         offset: usize,
         enc_t: usize,
-        vocab_bias: Option<&VocabularyBias>,
-        vocab_state: usize,
-    ) -> Result<u32> {
-        self.dec_ids.as_mut_slice::<u32>(1)[0] = tok_id;
+    ) -> Result<()> {
         let w = &self.weights.buf;
         let layer_ckv_bytes = (DEC_HEADS * enc_t * DEC_HEAD_DIM * 2) as u64;
         let one_i32 = 1i32;
-
-        let mut cb = self.gpu.begin_cb(false)?;
-
-        cb.set_pipeline(&self.pipes.dec_embed_i8);
-        cb.set_buf(0, &self.dec_ids, 0)?;
-        cb.set_buf(1, w, self.dec_embed_wq)?;
-        cb.set_buf(2, w, self.dec_embed_s)?;
-        cb.set_buf(3, &self.dec_x_a, 0)?;
-        cb.dispatch((1, 1, 1), (128, 1, 1));
+        let n_2048 = 2048i32;
+        let n_1024 = 1024i32;
+        let n_vocab = VOCAB_SIZE as i32;
+        let r1 = self.pipes.dec_gemv_1024_r1_v16.as_ref().expect("checked");
+        let r4 = self.pipes.dec_gemv_1024_r4_v16.as_ref().expect("checked");
+        let res1 = self
+            .pipes
+            .dec_gemv_1024_res_r1_v16
+            .as_ref()
+            .expect("checked");
+        let res3k = self
+            .pipes
+            .dec_gemv_3072_res_r1_v16
+            .as_ref()
+            .expect("checked");
+        let swiglu = self
+            .pipes
+            .dec_gemv_1024_swiglu_r1_v16
+            .as_ref()
+            .expect("checked");
 
         for l in 0..DEC_LAYERS {
             let dl = &self.dec_layers[l];
@@ -1724,7 +1914,175 @@ impl CohereMetalEngine {
                 (&self.dec_x_b, &self.dec_x_a)
             };
 
-            // Self-attn: fused rmsnorm + QKV GEMV (int4, 32 rows/TG) -> norm+rope+cache -> causal attn -> so GEMV+res (xa -> xb)
+            // Self-attn: RMSNorm -> QKV -> norm+rope+cache -> causal attn -> SO+res (xa -> xb)
+            cb.set_pipeline(&self.pipes.dec_rmsnorm_1024);
+            cb.set_buf(0, xa, 0)?;
+            cb.set_buf(1, w, dl.in_norm_w)?;
+            cb.set_buf(2, &self.dec_h, 0)?;
+            cb.dispatch((1, 1, 1), (128, 1, 1));
+
+            cb.set_pipeline(r1);
+            cb.set_buf(0, &self.dec_h, 0)?;
+            cb.set_buf(1, w, dl.qkv_wq)?;
+            cb.set_buf(2, w, dl.qkv_s)?;
+            cb.set_buf(3, &self.dummy, 0)?;
+            cb.set_buf(4, &self.dec_qkv, 0)?;
+            cb.set_bytes(5, &n_2048)?;
+            cb.dispatch((2048 / 8, 1, 1), (256, 1, 1));
+
+            let pq = DecQkvParams {
+                m: 1,
+                offset: offset as i32,
+                max_kv: MAX_KV as i32,
+                _pad: 0,
+            };
+            cb.set_pipeline(&self.pipes.dec_qkv_norm_rope_cache);
+            cb.set_buf(0, &self.dec_qkv, 0)?;
+            cb.set_buf(1, w, dl.sq_norm_w)?;
+            cb.set_buf(2, w, dl.sk_norm_w)?;
+            cb.set_buf(3, w, self.dec_rope_inv_freq)?;
+            cb.set_buf(4, &self.dec_q, 0)?;
+            cb.set_buf(5, &self.sk_bufs[l], 0)?;
+            cb.set_buf(6, &self.sv_bufs[l], 0)?;
+            cb.set_bytes(7, &pq)?;
+            cb.dispatch((1, 1, 1), (256, 1, 1));
+
+            let pa_self = DecAttnParams {
+                m: 1,
+                kv_len: (offset + 1) as i32,
+                offset: offset as i32,
+                kv_stride: MAX_KV as i32,
+            };
+            self.encode_dec_attention_m1(
+                cb,
+                &self.dec_q,
+                &self.sk_bufs[l],
+                0,
+                &self.sv_bufs[l],
+                0,
+                &self.dec_att,
+                pa_self,
+            )?;
+
+            cb.set_pipeline(res1);
+            cb.set_buf(0, &self.dec_att, 0)?;
+            cb.set_buf(1, w, dl.so_wq)?;
+            cb.set_buf(2, w, dl.so_s)?;
+            cb.set_buf(3, xa, 0)?;
+            cb.set_buf(4, xb, 0)?;
+            cb.set_bytes(5, &n_1024)?;
+            cb.dispatch((1024 / 8, 1, 1), (256, 1, 1));
+
+            // Cross-attn: RMSNorm -> CQ -> norm+transpose -> cross attn -> CO+res (xb -> xa)
+            cb.set_pipeline(&self.pipes.dec_rmsnorm_1024);
+            cb.set_buf(0, xb, 0)?;
+            cb.set_buf(1, w, dl.post_norm_w)?;
+            cb.set_buf(2, &self.dec_h, 0)?;
+            cb.dispatch((1, 1, 1), (128, 1, 1));
+
+            cb.set_pipeline(r1);
+            cb.set_buf(0, &self.dec_h, 0)?;
+            cb.set_buf(1, w, dl.cq_wq)?;
+            cb.set_buf(2, w, dl.cq_s)?;
+            cb.set_buf(3, &self.dummy, 0)?;
+            cb.set_buf(4, &self.dec_qkv, 0)?;
+            cb.set_bytes(5, &n_1024)?;
+            cb.dispatch((1024 / 8, 1, 1), (256, 1, 1));
+
+            cb.set_pipeline(&self.pipes.dec_cq_norm_transpose);
+            cb.set_buf(0, &self.dec_qkv, 0)?;
+            cb.set_buf(1, w, dl.cq_norm_w)?;
+            cb.set_buf(2, &self.dec_q, 0)?;
+            cb.set_bytes(3, &one_i32)?;
+            cb.dispatch((1, 1, 1), (256, 1, 1));
+
+            let pa_cross = DecAttnParams {
+                m: 1,
+                kv_len: enc_t as i32,
+                offset: -1,
+                kv_stride: enc_t as i32,
+            };
+            self.encode_dec_attention_m1(
+                cb,
+                &self.dec_q,
+                &self.ck_buf,
+                ckv_off,
+                &self.cv_buf,
+                ckv_off,
+                &self.dec_att,
+                pa_cross,
+            )?;
+
+            cb.set_pipeline(res1);
+            cb.set_buf(0, &self.dec_att, 0)?;
+            cb.set_buf(1, w, dl.co_wq)?;
+            cb.set_buf(2, w, dl.co_s)?;
+            cb.set_buf(3, xb, 0)?;
+            cb.set_buf(4, xa, 0)?;
+            cb.set_bytes(5, &n_1024)?;
+            cb.dispatch((1024 / 8, 1, 1), (256, 1, 1));
+
+            // MLP: RMSNorm -> SwiGLU gate/up -> down+res (xa -> xb)
+            cb.set_pipeline(&self.pipes.dec_rmsnorm_1024);
+            cb.set_buf(0, xa, 0)?;
+            cb.set_buf(1, w, dl.fin_norm_w)?;
+            cb.set_buf(2, &self.dec_h, 0)?;
+            cb.dispatch((1, 1, 1), (128, 1, 1));
+
+            cb.set_pipeline(swiglu);
+            cb.set_buf(0, &self.dec_h, 0)?;
+            cb.set_buf(1, w, dl.gu_wq)?;
+            cb.set_buf(2, w, dl.gu_s)?;
+            cb.set_buf(3, &self.dec_mid, 0)?;
+            cb.dispatch((3072 / 8, 1, 1), (256, 1, 1));
+
+            cb.set_pipeline(res3k);
+            cb.set_buf(0, &self.dec_mid, 0)?;
+            cb.set_buf(1, w, dl.dn_wq)?;
+            cb.set_buf(2, w, dl.dn_s)?;
+            cb.set_buf(3, xa, 0)?;
+            cb.set_buf(4, xb, 0)?;
+            cb.set_bytes(5, &n_1024)?;
+            cb.dispatch((1024 / 8, 1, 1), (256, 1, 1));
+        }
+
+        // Final RMSNorm + LM Head GEMV
+        cb.set_pipeline(&self.pipes.dec_rmsnorm_1024);
+        cb.set_buf(0, &self.dec_x_a, 0)?;
+        cb.set_buf(1, w, self.dec_norm_w)?;
+        cb.set_buf(2, &self.dec_h, 0)?;
+        cb.dispatch((1, 1, 1), (128, 1, 1));
+
+        cb.set_pipeline(r4);
+        cb.set_buf(0, &self.dec_h, 0)?;
+        cb.set_buf(1, w, self.dec_embed_wq)?;
+        cb.set_buf(2, w, self.dec_embed_s)?;
+        cb.set_buf(3, &self.dummy, 0)?;
+        cb.set_buf(4, &self.dec_logits, 0)?;
+        cb.set_bytes(5, &n_vocab)?;
+        cb.dispatch((VOCAB_SIZE as u32 / 32, 1, 1), (256, 1, 1));
+        Ok(())
+    }
+
+    /// Fallback M=1 decode for Metal 3.2 where the pure GEMV pipelines are absent.
+    fn encode_decode_step_m1_fallback(
+        &self,
+        cb: &mut CmdEncoder,
+        offset: usize,
+        enc_t: usize,
+    ) -> Result<()> {
+        let w = &self.weights.buf;
+        let layer_ckv_bytes = (DEC_HEADS * enc_t * DEC_HEAD_DIM * 2) as u64;
+        let one_i32 = 1i32;
+        for l in 0..DEC_LAYERS {
+            let dl = &self.dec_layers[l];
+            let ckv_off = (l as u64) * layer_ckv_bytes;
+            let (xa, xb) = if l % 2 == 0 {
+                (&self.dec_x_a, &self.dec_x_b)
+            } else {
+                (&self.dec_x_b, &self.dec_x_a)
+            };
+
             let n_2048 = 2048i32;
             cb.set_pipeline(&self.pipes.dec_gemv_rmsnorm_v16);
             cb.set_buf(0, xa, 0)?;
@@ -1758,13 +2116,16 @@ impl CohereMetalEngine {
                 offset: offset as i32,
                 kv_stride: MAX_KV as i32,
             };
-            cb.set_pipeline(&self.pipes.dec_attention_flat);
-            cb.set_buf(0, &self.dec_q, 0)?;
-            cb.set_buf(1, &self.sk_bufs[l], 0)?;
-            cb.set_buf(2, &self.sv_bufs[l], 0)?;
-            cb.set_buf(3, &self.dec_att, 0)?;
-            cb.set_bytes(4, &pa_self)?;
-            cb.dispatch((1, DEC_HEADS as u32, 1), (32, 1, 1));
+            self.encode_dec_attention_m1(
+                cb,
+                &self.dec_q,
+                &self.sk_bufs[l],
+                0,
+                &self.sv_bufs[l],
+                0,
+                &self.dec_att,
+                pa_self,
+            )?;
 
             let k_1024 = 1024i32;
             cb.set_pipeline(&self.pipes.dec_gemv_res_v16);
@@ -1776,7 +2137,6 @@ impl CohereMetalEngine {
             cb.set_bytes(5, &k_1024)?;
             cb.dispatch((1024 / 32, 1, 1), (256, 1, 1));
 
-            // Cross-attn: fused rmsnorm + CQ GEMV -> norm+transpose -> cross attn -> co GEMV+res (xb -> xa)
             let n_1024 = 1024i32;
             cb.set_pipeline(&self.pipes.dec_gemv_rmsnorm_v16);
             cb.set_buf(0, xb, 0)?;
@@ -1800,13 +2160,16 @@ impl CohereMetalEngine {
                 offset: -1,
                 kv_stride: enc_t as i32,
             };
-            cb.set_pipeline(&self.pipes.dec_attention_flat);
-            cb.set_buf(0, &self.dec_q, 0)?;
-            cb.set_buf(1, &self.ck_buf, ckv_off)?;
-            cb.set_buf(2, &self.cv_buf, ckv_off)?;
-            cb.set_buf(3, &self.dec_att, 0)?;
-            cb.set_bytes(4, &pa_cross)?;
-            cb.dispatch((1, DEC_HEADS as u32, 1), (32, 1, 1));
+            self.encode_dec_attention_m1(
+                cb,
+                &self.dec_q,
+                &self.ck_buf,
+                ckv_off,
+                &self.cv_buf,
+                ckv_off,
+                &self.dec_att,
+                pa_cross,
+            )?;
 
             cb.set_pipeline(&self.pipes.dec_gemv_res_v16);
             cb.set_buf(0, &self.dec_att, 0)?;
@@ -1817,7 +2180,6 @@ impl CohereMetalEngine {
             cb.set_bytes(5, &k_1024)?;
             cb.dispatch((1024 / 32, 1, 1), (256, 1, 1));
 
-            // MLP: fused rmsnorm + SwiGLU GEMV (16 rows/TG) -> down GEMV+res (xa -> xb)
             cb.set_pipeline(&self.pipes.dec_gemv_rmsnorm_swiglu_v16);
             cb.set_buf(0, xa, 0)?;
             cb.set_buf(1, w, dl.fin_norm_w)?;
@@ -1837,7 +2199,6 @@ impl CohereMetalEngine {
             cb.dispatch((1024 / 32, 1, 1), (256, 1, 1));
         }
 
-        // Final RMSNorm + LM Head GEMV + Argmax
         let n_vocab = VOCAB_SIZE as i32;
         cb.set_pipeline(&self.pipes.dec_gemv_rmsnorm_v16);
         cb.set_buf(0, &self.dec_x_a, 0)?;
@@ -1847,6 +2208,35 @@ impl CohereMetalEngine {
         cb.set_buf(4, &self.dec_logits, 0)?;
         cb.set_bytes(5, &n_vocab)?;
         cb.dispatch((VOCAB_SIZE as u32 / 32, 1, 1), (256, 1, 1));
+        Ok(())
+    }
+
+    /// Ultra-fast M=1 single-token decode step (all 8 layers + LM head + argmax in ONE CB).
+    fn decode_step_m1(
+        &mut self,
+        tok_id: u32,
+        offset: usize,
+        enc_t: usize,
+        vocab_bias: Option<&VocabularyBias>,
+        vocab_state: usize,
+    ) -> Result<u32> {
+        self.dec_ids.as_mut_slice::<u32>(1)[0] = tok_id;
+        let w = &self.weights.buf;
+
+        let mut cb = self.gpu.begin_cb(false)?;
+
+        cb.set_pipeline(&self.pipes.dec_embed_i8);
+        cb.set_buf(0, &self.dec_ids, 0)?;
+        cb.set_buf(1, w, self.dec_embed_wq)?;
+        cb.set_buf(2, w, self.dec_embed_s)?;
+        cb.set_buf(3, &self.dec_x_a, 0)?;
+        cb.dispatch((1, 1, 1), (128, 1, 1));
+
+        if self.m1_fast_available() {
+            self.encode_decode_step_m1_fast(&mut cb, offset, enc_t)?;
+        } else {
+            self.encode_decode_step_m1_fallback(&mut cb, offset, enc_t)?;
+        }
 
         cb.set_pipeline(&self.pipes.dec_argmax_16384);
         cb.set_buf(0, &self.dec_logits, 0)?;
@@ -1856,7 +2246,8 @@ impl CohereMetalEngine {
         cb.commit()?.wait()?;
         if let Some(bias) = vocab_bias {
             let row = self.dec_logits.as_slice::<u16>(VOCAB_SIZE);
-            Ok(biased_argmax_bf16(row, bias, vocab_state))
+            let base_id = self.dec_out_ids.as_slice::<u32>(1)[0];
+            Ok(biased_argmax_bf16(row, bias, vocab_state, base_id))
         } else {
             Ok(self.dec_out_ids.as_slice::<u32>(1)[0])
         }
@@ -1870,17 +2261,15 @@ fn bf16_bits_to_f32(bits: u16) -> f32 {
 
 /// Fast CPU argmax over a single BF16 logit row with additive Aho-Corasick vocabulary bonus.
 /// Only invoked when `vocabulary.txt` is non-empty (`vocab_bias.is_some()`).
-fn biased_argmax_bf16(row: &[u16], bias: &VocabularyBias, state: usize) -> u32 {
-    // Find base argmax first (single linear scan, ~10 µs for 16384 u16s)
-    let mut best_id = 0u32;
-    let mut best_val = f32::NEG_INFINITY;
-    for (i, &b) in row.iter().enumerate() {
-        let v = bf16_bits_to_f32(b);
-        if v > best_val {
-            best_val = v;
-            best_id = i as u32;
-        }
-    }
+fn biased_argmax_bf16(row: &[u16], bias: &VocabularyBias, state: usize, base_id: u32) -> u32 {
+    // `base_id` already comes from the GPU argmax with lowest-ID tie-breaking.
+    let base_idx = base_id as usize;
+    let mut best_id = base_id;
+    let mut best_val = if base_idx < row.len() {
+        bf16_bits_to_f32(row[base_idx])
+    } else {
+        f32::NEG_INFINITY
+    };
     let w = bias.weight();
     for &tid in bias.reward_ids(state) {
         let idx = tid as usize;
@@ -1921,5 +2310,295 @@ fn find_w8a8_cache() -> Result<PathBuf> {
             "no pre-quantized w8a8 safetensors cache found in {}",
             dir.display()
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn f32_to_bf16_bits(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let lsb = (bits >> 16) & 1;
+        (bits.wrapping_add(0x7fff + lsb) >> 16) as u16
+    }
+
+    fn bf16_vec_to_f32(v: &[u16]) -> Vec<f32> {
+        v.iter().map(|&b| bf16_bits_to_f32(b)).collect()
+    }
+
+    fn deterministic_bf16(n: usize, seed: u32) -> Vec<u16> {
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                let x = ((s >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0;
+                f32_to_bf16_bits(x)
+            })
+            .collect()
+    }
+
+    fn deterministic_i8(n: usize, seed: u32) -> Vec<i8> {
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((s >> 24) as i8).wrapping_rem(4).clamp(-3, 3)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn attention_split_count_fills_gpu_for_long_windows() {
+        assert_eq!(dec_attention_split_count(1), 1);
+        assert_eq!(dec_attention_split_count(31), 1);
+        assert_eq!(dec_attention_split_count(32), 4);
+        assert_eq!(dec_attention_split_count(64), 4);
+        assert_eq!(dec_attention_split_count(80), 5);
+        assert_eq!(dec_attention_split_count(112), 7);
+        assert_eq!(dec_attention_split_count(125), 8);
+        assert_eq!(dec_attention_split_count(1024), 8);
+    }
+
+    #[test]
+    fn lm_head_slice_skips_unused_prefix_but_keeps_prompt_tail() {
+        assert_eq!(lm_head_start_pos(6, 6), 5);
+        assert_eq!(lm_head_start_pos(12, 6), 5);
+        assert_eq!(lm_head_start_pos(40, 6), 5);
+        assert_eq!(lm_head_start_pos(1, 6), 0);
+        assert_eq!(lm_head_start_pos(0, 6), 0);
+        assert_eq!(lm_head_start_pos(6, 0), 0);
+        assert_eq!(lm_head_start_pos(5, 6), 4);
+    }
+
+    #[test]
+    fn biased_argmax_uses_gpu_base_id_with_exact_tie_breaking() {
+        let bias = VocabularyBias::new(&[vec![10], vec![20]], 0.5, 2);
+        let mut row = vec![f32_to_bf16_bits(1.0); 64];
+        row[4] = f32_to_bf16_bits(2.0);
+        assert_eq!(biased_argmax_bf16(&row, &bias, 0, 4), 4);
+        row[10] = f32_to_bf16_bits(1.6);
+        assert_eq!(biased_argmax_bf16(&row, &bias, 0, 4), 10);
+
+        let zero = VocabularyBias::new(&[vec![10], vec![20]], 0.0, 2);
+        row[10] = f32_to_bf16_bits(2.0);
+        row[20] = f32_to_bf16_bits(2.0);
+        // Ties with the base argmax pick the lowest token ID.
+        assert_eq!(biased_argmax_bf16(&row, &zero, 0, 4), 4);
+        assert_eq!(biased_argmax_bf16(&row, &zero, 0, 20), 10);
+        assert_eq!(biased_argmax_bf16(&row, &zero, 0, 10), 10);
+    }
+
+    #[test]
+    fn attention_splitk_matches_flat_reference_gpu() {
+        let Ok(gpu) = Gpu::open() else {
+            return;
+        };
+        let lib = gpu
+            .compile_library(DECODER_MSL, true)
+            .expect("compile decoder library");
+        let partial_pipe = lib
+            .pipeline("dec_attention_splitk_partial", &[])
+            .expect("splitk partial pipeline");
+        let combine_pipe = lib
+            .pipeline("dec_attention_splitk_combine", &[])
+            .expect("splitk combine pipeline");
+
+        let kv_stride = 64usize;
+        let q_bits = deterministic_bf16(DEC_HEADS * 128, 0x1111);
+        let k_bits = deterministic_bf16(8 * kv_stride * 128, 0x2222);
+        let v_bits = deterministic_bf16(8 * kv_stride * 128, 0x3333);
+        let q_f = bf16_vec_to_f32(&q_bits);
+        let k_f = bf16_vec_to_f32(&k_bits);
+        let v_f = bf16_vec_to_f32(&v_bits);
+
+        let mut q_buf = gpu.buffer((q_bits.len() * 2) as u64).unwrap();
+        q_buf
+            .as_mut_slice::<u16>(q_bits.len())
+            .copy_from_slice(&q_bits);
+        let mut k_buf = gpu.buffer((k_bits.len() * 2) as u64).unwrap();
+        k_buf
+            .as_mut_slice::<u16>(k_bits.len())
+            .copy_from_slice(&k_bits);
+        let mut v_buf = gpu.buffer((v_bits.len() * 2) as u64).unwrap();
+        v_buf
+            .as_mut_slice::<u16>(v_bits.len())
+            .copy_from_slice(&v_bits);
+
+        for &(kv_len, offset, splits) in &[(3usize, -1i32, 4usize), (40, -1, 4), (40, 39, 4)] {
+            let partial_buf = gpu
+                .buffer((DEC_HEADS * splits * DEC_ATTN_PARTIAL_STRIDE * 4) as u64)
+                .unwrap();
+            let out_buf = gpu.buffer((DEC_HEADS * 128 * 2) as u64).unwrap();
+            let mut cb = gpu.begin_cb(false).unwrap();
+            let sp = DecAttnSplitParams {
+                kv_len: kv_len as i32,
+                offset,
+                kv_stride: kv_stride as i32,
+                splits: splits as i32,
+            };
+            cb.set_pipeline(&partial_pipe);
+            cb.set_buf(0, &q_buf, 0).unwrap();
+            cb.set_buf(1, &k_buf, 0).unwrap();
+            cb.set_buf(2, &v_buf, 0).unwrap();
+            cb.set_buf(3, &partial_buf, 0).unwrap();
+            cb.set_bytes(4, &sp).unwrap();
+            cb.dispatch((DEC_HEADS as u32, splits as u32, 1), (32, 1, 1));
+            cb.set_pipeline(&combine_pipe);
+            cb.set_buf(0, &partial_buf, 0).unwrap();
+            cb.set_buf(1, &out_buf, 0).unwrap();
+            cb.set_bytes(2, &(splits as i32)).unwrap();
+            cb.dispatch((DEC_HEADS as u32, 1, 1), (32, 1, 1));
+            cb.commit().unwrap().wait().unwrap();
+
+            let out_bits = out_buf.as_slice::<u16>(DEC_HEADS * 128).to_vec();
+            let out_f = bf16_vec_to_f32(&out_bits);
+            let scale = 1.0f32 / (128f32).sqrt();
+            for h in 0..DEC_HEADS {
+                let kvh = if offset >= 0 { h >> 1 } else { h };
+                let max_k = if offset >= 0 {
+                    (offset + 1) as usize
+                } else {
+                    kv_len
+                };
+                let mut scores = Vec::with_capacity(max_k);
+                for k in 0..max_k {
+                    let mut dot = 0.0f32;
+                    let kb = (kvh * kv_stride + k) * 128;
+                    for d in 0..128 {
+                        dot += q_f[h * 128 + d] * k_f[kb + d];
+                    }
+                    scores.push(dot * scale);
+                }
+                let m = scores.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+                let exps: Vec<f32> = scores.iter().map(|&s| (s - m).exp()).collect();
+                let l: f32 = exps.iter().sum();
+                for (d, &got) in out_f[h * 128..(h + 1) * 128].iter().enumerate() {
+                    let mut acc = 0.0f32;
+                    for (k, &w) in exps.iter().enumerate() {
+                        let vb = (kvh * kv_stride + k) * 128 + d;
+                        acc += (w / l) * v_f[vb];
+                    }
+                    assert!(
+                        (got - acc).abs() < 0.03,
+                        "h={h} d={d} kv_len={kv_len} offset={offset}: got {got}, want {acc}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pure_gemv_kernels_match_reference_gpu() {
+        let Ok(gpu) = Gpu::open() else {
+            return;
+        };
+        let lib = gpu
+            .compile_library(DECODER_MSL, true)
+            .expect("compile decoder library");
+        let r1 = lib.pipeline("dec_gemv_1024_r1_v16", &[]).expect("r1");
+        let res1 = lib.pipeline("dec_gemv_1024_res_r1_v16", &[]).expect("res1");
+        let res3k = lib
+            .pipeline("dec_gemv_3072_res_r1_v16", &[])
+            .expect("res3k");
+        let swiglu = lib
+            .pipeline("dec_gemv_1024_swiglu_r1_v16", &[])
+            .expect("swiglu");
+
+        for (k, n, pipeline, has_res) in [
+            (1024usize, 16usize, &r1, false),
+            (1024, 16, &res1, true),
+            (3072, 16, &res3k, true),
+        ] {
+            let x_bits = deterministic_bf16(k, 0x4444);
+            let w_i8 = deterministic_i8(n * k, 0x5555);
+            let sw: Vec<f32> = (0..n).map(|i| 0.01 * (i as f32 + 1.0)).collect();
+            let res_bits = deterministic_bf16(n, 0x6666);
+            let x_f = bf16_vec_to_f32(&x_bits);
+            let res_f = bf16_vec_to_f32(&res_bits);
+
+            let mut x_buf = gpu.buffer((k * 2) as u64).unwrap();
+            x_buf.as_mut_slice::<u16>(k).copy_from_slice(&x_bits);
+            let mut w_buf = gpu.buffer((n * k) as u64).unwrap();
+            w_buf.as_mut_slice::<i8>(n * k).copy_from_slice(&w_i8);
+            let mut sw_buf = gpu.buffer((n * 4) as u64).unwrap();
+            sw_buf.as_mut_slice::<f32>(n).copy_from_slice(&sw);
+            let mut res_buf = gpu.buffer((n * 2) as u64).unwrap();
+            res_buf.as_mut_slice::<u16>(n).copy_from_slice(&res_bits);
+            let y_buf = gpu.buffer((n * 2) as u64).unwrap();
+
+            let mut cb = gpu.begin_cb(false).unwrap();
+            cb.set_pipeline(pipeline);
+            cb.set_buf(0, &x_buf, 0).unwrap();
+            cb.set_buf(1, &w_buf, 0).unwrap();
+            cb.set_buf(2, &sw_buf, 0).unwrap();
+            cb.set_buf(3, &res_buf, 0).unwrap();
+            cb.set_buf(4, &y_buf, 0).unwrap();
+            cb.set_bytes(5, &(n as i32)).unwrap();
+            cb.dispatch(((n / 8) as u32, 1, 1), (256, 1, 1));
+            cb.commit().unwrap().wait().unwrap();
+
+            let y_f = bf16_vec_to_f32(y_buf.as_slice::<u16>(n));
+            for row in 0..n {
+                let mut acc = 0.0f32;
+                for i in 0..k {
+                    acc += x_f[i] * w_i8[row * k + i] as f32;
+                }
+                let q = float_to_bf16_roundtrip(acc * sw[row]);
+                let want = if has_res {
+                    float_to_bf16_roundtrip(res_f[row] + q)
+                } else {
+                    q
+                };
+                assert!(
+                    (y_f[row] - want).abs() <= 2e-2 * want.abs().max(1.0),
+                    "k={k} row={row}: got {}, want {want}",
+                    y_f[row]
+                );
+            }
+        }
+
+        // SwiGLU: 3072 output rows from gate [0..3072] and up [3072..6144].
+        let k = 1024usize;
+        let x_bits = deterministic_bf16(k, 0x7777);
+        let w_i8 = deterministic_i8(6144 * k, 0x8888);
+        let sw: Vec<f32> = (0..6144).map(|i| 0.001 * ((i % 17) as f32 + 1.0)).collect();
+        let x_f = bf16_vec_to_f32(&x_bits);
+        let mut x_buf = gpu.buffer((k * 2) as u64).unwrap();
+        x_buf.as_mut_slice::<u16>(k).copy_from_slice(&x_bits);
+        let mut w_buf = gpu.buffer((6144 * k) as u64).unwrap();
+        w_buf.as_mut_slice::<i8>(6144 * k).copy_from_slice(&w_i8);
+        let mut sw_buf = gpu.buffer((6144 * 4) as u64).unwrap();
+        sw_buf.as_mut_slice::<f32>(6144).copy_from_slice(&sw);
+        let y_buf = gpu.buffer((3072 * 2) as u64).unwrap();
+        let mut cb = gpu.begin_cb(false).unwrap();
+        cb.set_pipeline(&swiglu);
+        cb.set_buf(0, &x_buf, 0).unwrap();
+        cb.set_buf(1, &w_buf, 0).unwrap();
+        cb.set_buf(2, &sw_buf, 0).unwrap();
+        cb.set_buf(3, &y_buf, 0).unwrap();
+        cb.dispatch((3072 / 8, 1, 1), (256, 1, 1));
+        cb.commit().unwrap().wait().unwrap();
+        let y_f = bf16_vec_to_f32(y_buf.as_slice::<u16>(3072));
+        for row in [0usize, 7, 1000, 3071] {
+            let mut g = 0.0f32;
+            let mut u = 0.0f32;
+            for i in 0..k {
+                g += x_f[i] * w_i8[row * k + i] as f32;
+                u += x_f[i] * w_i8[(row + 3072) * k + i] as f32;
+            }
+            let g = float_to_bf16_roundtrip(g * sw[row]);
+            let u = float_to_bf16_roundtrip(u * sw[row + 3072]);
+            let want = float_to_bf16_roundtrip((g / (1.0 + (-g).exp())) * u);
+            assert!(
+                (y_f[row] - want).abs() <= 2e-2 * want.abs().max(1.0),
+                "swiglu row={row}: got {}, want {want}",
+                y_f[row]
+            );
+        }
+    }
+
+    fn float_to_bf16_roundtrip(v: f32) -> f32 {
+        bf16_bits_to_f32(f32_to_bf16_bits(v))
     }
 }

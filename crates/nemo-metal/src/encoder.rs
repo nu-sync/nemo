@@ -97,6 +97,7 @@ struct EncoderPipes {
 
     // Metal 4 optional pipelines (None on M32 fallback)
     w8a8_dksk_32x16_k4_bi: Option<Pipe>,
+    w8a8_dksk_32x16_k4_bi_rh: Option<Pipe>,
     w8a16_dksk_32x16_k4_bi_r1: Option<Pipe>,
     oproj_sk_32x16_k4: Option<Pipe>,
 }
@@ -133,6 +134,7 @@ impl EncoderPipes {
             glu_dwconv: lib.pipeline("glu_dwconv1d_k9_bn_silu", &[])?,
 
             w8a8_dksk_32x16_k4_bi: lib.pipeline("nax_w8a8_dksk_32x16_k4_bi", &[]).ok(),
+            w8a8_dksk_32x16_k4_bi_rh: lib.pipeline("nax_w8a8_dksk_32x16_k4_bi_rh", &[]).ok(),
             w8a16_dksk_32x16_k4_bi_r1: lib.pipeline("nax_w8a16_dksk_32x16_k4_bi_r1", &[]).ok(),
             oproj_sk_32x16_k4: lib.pipeline("nax_oproj_sk_32x16_k4", &[]).ok(),
         })
@@ -471,6 +473,21 @@ impl MetalEncoder {
             enc.set_buf(6, x_out, 0)?;
             enc.set_bytes(7, &p_dn)?;
             enc.dispatch((tiles_m * tiles_n, 1, 1), (128, 1, 1));
+        } else if t_len <= 160
+            && let Some(p32x16) = self.pipes.w8a8_dksk_32x16_k4_bi_rh.as_ref()
+        {
+            enc.set_pipeline(p32x16);
+            let tiles_m = (t_len as u32).div_ceil(32);
+            let tiles_n = (HIDDEN as u32) / 16;
+            enc.set_buf(0, &self.h_q, 0)?;
+            enc.set_buf(1, w, dn_w)?;
+            enc.set_buf(2, w, dn_s)?;
+            enc.set_buf(3, &self.h_s, 0)?;
+            enc.set_buf(4, w, dn_b)?;
+            enc.set_buf(5, x_in, 0)?;
+            enc.set_buf(6, x_out, 0)?;
+            enc.set_bytes(7, &p_dn)?;
+            enc.dispatch((tiles_m * tiles_n, 1, 1), (128, 1, 1));
         } else {
             enc.set_pipeline(&self.pipes.w8a8_dksk_32x32_k4_bi_rh);
             let tiles_m = (t_len as u32).div_ceil(32);
@@ -585,44 +602,44 @@ impl MetalEncoder {
         );
 
         // 2e) Direct-from-heads NAX O-proj + residual: o_buf + x_b -> x_a
-        if t_len <= 256 {
-            if let Some(p32x16) = self.pipes.oproj_sk_32x16_k4.as_ref() {
-                enc.set_pipeline(p32x16);
-                let tiles_m = (t_len as u32).div_ceil(32);
-                let tiles_n = (HIDDEN as u32) / 16;
-                enc.set_buf(0, &self.o_buf, 0)?;
-                enc.set_buf(1, w, l.o_w)?;
-                enc.set_buf(2, w, l.o_s)?;
-                enc.set_buf(3, w, l.o_b)?;
-                enc.set_buf(4, &self.x_b, 0)?;
-                enc.set_buf(5, &self.x_a, 0)?;
-                enc.set_bytes(6, &m)?;
-                enc.dispatch((tiles_m * tiles_n, 1, 1), (128, 1, 1));
-            } else if t_len <= 96 {
-                enc.set_pipeline(&self.pipes.oproj_sk_16x32_k8);
-                let tiles_m = (t_len as u32).div_ceil(16);
-                let tiles_n = (HIDDEN as u32) / 32;
-                enc.set_buf(0, &self.o_buf, 0)?;
-                enc.set_buf(1, w, l.o_w)?;
-                enc.set_buf(2, w, l.o_s)?;
-                enc.set_buf(3, w, l.o_b)?;
-                enc.set_buf(4, &self.x_b, 0)?;
-                enc.set_buf(5, &self.x_a, 0)?;
-                enc.set_bytes(6, &m)?;
-                enc.dispatch((tiles_m * tiles_n, 1, 1), (256, 1, 1));
-            } else {
-                enc.set_pipeline(&self.pipes.oproj_sk_32x32_k4);
-                let tiles_m = (t_len as u32).div_ceil(32);
-                let tiles_n = (HIDDEN as u32) / 32;
-                enc.set_buf(0, &self.o_buf, 0)?;
-                enc.set_buf(1, w, l.o_w)?;
-                enc.set_buf(2, w, l.o_s)?;
-                enc.set_buf(3, w, l.o_b)?;
-                enc.set_buf(4, &self.x_b, 0)?;
-                enc.set_buf(5, &self.x_a, 0)?;
-                enc.set_bytes(6, &m)?;
-                enc.dispatch((tiles_m * tiles_n, 1, 1), (128, 1, 1));
-            }
+        if t_len <= 256
+            && let Some(p32x16) = self.pipes.oproj_sk_32x16_k4.as_ref()
+        {
+            enc.set_pipeline(p32x16);
+            let tiles_m = (t_len as u32).div_ceil(32);
+            let tiles_n = (HIDDEN as u32) / 16;
+            enc.set_buf(0, &self.o_buf, 0)?;
+            enc.set_buf(1, w, l.o_w)?;
+            enc.set_buf(2, w, l.o_s)?;
+            enc.set_buf(3, w, l.o_b)?;
+            enc.set_buf(4, &self.x_b, 0)?;
+            enc.set_buf(5, &self.x_a, 0)?;
+            enc.set_bytes(6, &m)?;
+            enc.dispatch((tiles_m * tiles_n, 1, 1), (128, 1, 1));
+        } else if t_len <= 96 {
+            enc.set_pipeline(&self.pipes.oproj_sk_16x32_k8);
+            let tiles_m = (t_len as u32).div_ceil(16);
+            let tiles_n = (HIDDEN as u32) / 32;
+            enc.set_buf(0, &self.o_buf, 0)?;
+            enc.set_buf(1, w, l.o_w)?;
+            enc.set_buf(2, w, l.o_s)?;
+            enc.set_buf(3, w, l.o_b)?;
+            enc.set_buf(4, &self.x_b, 0)?;
+            enc.set_buf(5, &self.x_a, 0)?;
+            enc.set_bytes(6, &m)?;
+            enc.dispatch((tiles_m * tiles_n, 1, 1), (256, 1, 1));
+        } else if t_len <= 256 {
+            enc.set_pipeline(&self.pipes.oproj_sk_32x32_k4);
+            let tiles_m = (t_len as u32).div_ceil(32);
+            let tiles_n = (HIDDEN as u32) / 32;
+            enc.set_buf(0, &self.o_buf, 0)?;
+            enc.set_buf(1, w, l.o_w)?;
+            enc.set_buf(2, w, l.o_s)?;
+            enc.set_buf(3, w, l.o_b)?;
+            enc.set_buf(4, &self.x_b, 0)?;
+            enc.set_buf(5, &self.x_a, 0)?;
+            enc.set_bytes(6, &m)?;
+            enc.dispatch((tiles_m * tiles_n, 1, 1), (128, 1, 1));
         } else {
             enc.set_pipeline(&self.pipes.oproj_coop_64x32);
             let tiles_m = (t_len as u32).div_ceil(64);
@@ -679,7 +696,7 @@ impl MetalEncoder {
             enc.set_buf(6, &self.gu_buf, 0)?;
             enc.set_bytes(7, &p_pw1)?;
             enc.dispatch((tiles_m * tiles_n, 1, 1), (128, 1, 1));
-        } else if t_len <= 96
+        } else if t_len <= 160
             && let Some(p32x16) = self.pipes.w8a8_dksk_32x16_k4_bi.as_ref()
         {
             enc.set_pipeline(p32x16);
@@ -742,7 +759,7 @@ impl MetalEncoder {
             enc.set_buf(6, &self.x_b, 0)?;
             enc.set_bytes(7, &p_pw2)?;
             enc.dispatch((tiles_m * tiles_n, 1, 1), (128, 1, 1));
-        } else if t_len <= 128
+        } else if t_len <= 160
             && let Some(p32x16) = self.pipes.w8a16_dksk_32x16_k4_bi_r1.as_ref()
         {
             enc.set_pipeline(p32x16);
@@ -821,6 +838,18 @@ impl MetalEncoder {
             ("oproj_coop_64x32", &self.pipes.oproj_coop_64x32),
             ("glu_dwconv", &self.pipes.glu_dwconv),
         ];
+        let opt_pipes: &[(&str, &Option<Pipe>)] = &[
+            ("w8a8_dksk_32x16_k4_bi", &self.pipes.w8a8_dksk_32x16_k4_bi),
+            (
+                "w8a8_dksk_32x16_k4_bi_rh",
+                &self.pipes.w8a8_dksk_32x16_k4_bi_rh,
+            ),
+            (
+                "w8a16_dksk_32x16_k4_bi_r1",
+                &self.pipes.w8a16_dksk_32x16_k4_bi_r1,
+            ),
+            ("oproj_sk_32x16_k4", &self.pipes.oproj_sk_32x16_k4),
+        ];
         eprintln!("=== Pipeline Occupancy Stats ===");
         for (name, p) in pipes_info {
             eprintln!(
@@ -828,6 +857,15 @@ impl MetalEncoder {
                 p.max_threads_per_tg(),
                 p.static_tg_mem()
             );
+        }
+        for (name, p) in opt_pipes {
+            if let Some(p) = p {
+                eprintln!(
+                    "  {name:<26} max_tg_threads={:<4} static_tg_mem={}B",
+                    p.max_threads_per_tg(),
+                    p.static_tg_mem()
+                );
+            }
         }
 
         let m = t_len as i32;
@@ -912,7 +950,26 @@ impl MetalEncoder {
                 n: HIDDEN as i32,
                 _pad: 0,
             };
-            enc.set_pipeline(&self.pipes.w8a8_dksk_32x32_k4_bi_rh);
+            let (pipe, tiles_m, tiles_n, threads) = if t_len > 256 {
+                (
+                    &self.pipes.w8a8_64x32_bi_rh,
+                    (t_len as u32).div_ceil(64),
+                    (HIDDEN as u32) / 32,
+                    128,
+                )
+            } else if t_len <= 160
+                && let Some(p) = self.pipes.w8a8_dksk_32x16_k4_bi_rh.as_ref()
+            {
+                (p, (t_len as u32).div_ceil(32), (HIDDEN as u32) / 16, 128)
+            } else {
+                (
+                    &self.pipes.w8a8_dksk_32x32_k4_bi_rh,
+                    (t_len as u32).div_ceil(32),
+                    (HIDDEN as u32) / 32,
+                    128,
+                )
+            };
+            enc.set_pipeline(pipe);
             enc.set_buf(0, &self.h_q, 0)?;
             enc.set_buf(1, w, l.ff1_dn_w)?;
             enc.set_buf(2, w, l.ff1_dn_s)?;
@@ -921,10 +978,7 @@ impl MetalEncoder {
             enc.set_buf(5, &self.x_a, 0)?;
             enc.set_buf(6, &self.x_b, 0)?;
             enc.set_bytes(7, &p_dn)?;
-            enc.dispatch(
-                ((t_len as u32).div_ceil(32) * (HIDDEN as u32) / 32, 1, 1),
-                (128, 1, 1),
-            );
+            enc.dispatch((tiles_m * tiles_n, 1, 1), (threads, 1, 1));
             Ok(())
         })?;
         let qkv = time_stage(&|enc, l| {
@@ -934,19 +988,35 @@ impl MetalEncoder {
                 n: (3 * HIDDEN) as i32,
                 _pad: 0,
             };
-            enc.set_pipeline(&self.pipes.w8a8_dksk_32x32_k2);
-            enc.set_buf(0, &self.h_q, 0)?;
-            enc.set_buf(1, w, l.qkv_w)?;
-            enc.set_buf(2, w, l.qkv_s)?;
-            enc.set_buf(3, &self.h_s, 0)?;
-            enc.set_buf(4, &self.dummy, 0)?;
-            enc.set_buf(5, &self.dummy, 0)?;
-            enc.set_buf(6, &self.gu_buf, 0)?;
-            enc.set_bytes(7, &p_qkv)?;
-            enc.dispatch(
-                ((t_len as u32).div_ceil(32) * (3 * HIDDEN as u32) / 32, 1, 1),
-                (64, 1, 1),
-            );
+            if t_len > 128 {
+                enc.set_pipeline(&self.pipes.w8a8_64x64);
+                enc.set_buf(0, &self.h_q, 0)?;
+                enc.set_buf(1, w, l.qkv_w)?;
+                enc.set_buf(2, w, l.qkv_s)?;
+                enc.set_buf(3, &self.h_s, 0)?;
+                enc.set_buf(4, &self.dummy, 0)?;
+                enc.set_buf(5, &self.dummy, 0)?;
+                enc.set_buf(6, &self.gu_buf, 0)?;
+                enc.set_bytes(7, &p_qkv)?;
+                enc.dispatch(
+                    ((t_len as u32).div_ceil(64) * (3 * HIDDEN as u32) / 64, 1, 1),
+                    (128, 1, 1),
+                );
+            } else {
+                enc.set_pipeline(&self.pipes.w8a8_dksk_32x32_k2);
+                enc.set_buf(0, &self.h_q, 0)?;
+                enc.set_buf(1, w, l.qkv_w)?;
+                enc.set_buf(2, w, l.qkv_s)?;
+                enc.set_buf(3, &self.h_s, 0)?;
+                enc.set_buf(4, &self.dummy, 0)?;
+                enc.set_buf(5, &self.dummy, 0)?;
+                enc.set_buf(6, &self.gu_buf, 0)?;
+                enc.set_bytes(7, &p_qkv)?;
+                enc.dispatch(
+                    ((t_len as u32).div_ceil(32) * (3 * HIDDEN as u32) / 32, 1, 1),
+                    (64, 1, 1),
+                );
+            }
             Ok(())
         })?;
         let rope = time_stage(&|enc, l| {
@@ -985,7 +1055,33 @@ impl MetalEncoder {
             Ok(())
         })?;
         let oproj = time_stage(&|enc, l| {
-            enc.set_pipeline(&self.pipes.oproj_sk_32x32_k4);
+            let (pipe, tiles_m, tiles_n, threads) = if t_len <= 256
+                && let Some(p) = self.pipes.oproj_sk_32x16_k4.as_ref()
+            {
+                (p, (t_len as u32).div_ceil(32), (HIDDEN as u32) / 16, 128)
+            } else if t_len <= 96 {
+                (
+                    &self.pipes.oproj_sk_16x32_k8,
+                    (t_len as u32).div_ceil(16),
+                    (HIDDEN as u32) / 32,
+                    256,
+                )
+            } else if t_len <= 256 {
+                (
+                    &self.pipes.oproj_sk_32x32_k4,
+                    (t_len as u32).div_ceil(32),
+                    (HIDDEN as u32) / 32,
+                    128,
+                )
+            } else {
+                (
+                    &self.pipes.oproj_coop_64x32,
+                    (t_len as u32).div_ceil(64),
+                    (HIDDEN as u32) / 32,
+                    128,
+                )
+            };
+            enc.set_pipeline(pipe);
             enc.set_buf(0, &self.o_buf, 0)?;
             enc.set_buf(1, w, l.o_w)?;
             enc.set_buf(2, w, l.o_s)?;
@@ -993,10 +1089,7 @@ impl MetalEncoder {
             enc.set_buf(4, &self.x_b, 0)?;
             enc.set_buf(5, &self.x_a, 0)?;
             enc.set_bytes(6, &m)?;
-            enc.dispatch(
-                ((t_len as u32).div_ceil(32) * (HIDDEN as u32) / 32, 1, 1),
-                (128, 1, 1),
-            );
+            enc.dispatch((tiles_m * tiles_n, 1, 1), (threads, 1, 1));
             Ok(())
         })?;
         let pw1 = time_stage(&|enc, l| {
@@ -1006,7 +1099,28 @@ impl MetalEncoder {
                 n: (2 * HIDDEN) as i32,
                 _pad: 0,
             };
-            enc.set_pipeline(&self.pipes.w8a8_dksk_32x32_k4_bi);
+            let (pipe, tiles_m, tiles_n) = if t_len > 256 {
+                (
+                    &self.pipes.w8a8_64x64_bi,
+                    (t_len as u32).div_ceil(64),
+                    (2 * HIDDEN as u32) / 64,
+                )
+            } else if t_len > 160 {
+                (
+                    &self.pipes.w8a8_64x32_bi,
+                    (t_len as u32).div_ceil(64),
+                    (2 * HIDDEN as u32) / 32,
+                )
+            } else if let Some(p) = self.pipes.w8a8_dksk_32x16_k4_bi.as_ref() {
+                (p, (t_len as u32).div_ceil(32), (2 * HIDDEN as u32) / 16)
+            } else {
+                (
+                    &self.pipes.w8a8_dksk_32x32_k4_bi,
+                    (t_len as u32).div_ceil(32),
+                    (2 * HIDDEN as u32) / 32,
+                )
+            };
+            enc.set_pipeline(pipe);
             enc.set_buf(0, &self.h_q, 0)?;
             enc.set_buf(1, w, l.pw1_w)?;
             enc.set_buf(2, w, l.pw1_s)?;
@@ -1015,10 +1129,7 @@ impl MetalEncoder {
             enc.set_buf(5, &self.dummy, 0)?;
             enc.set_buf(6, &self.gu_buf, 0)?;
             enc.set_bytes(7, &p_pw1)?;
-            enc.dispatch(
-                ((t_len as u32).div_ceil(32) * (2 * HIDDEN as u32) / 32, 1, 1),
-                (128, 1, 1),
-            );
+            enc.dispatch((tiles_m * tiles_n, 1, 1), (128, 1, 1));
             Ok(())
         })?;
         let dwconv = time_stage(&|enc, l| {
@@ -1042,7 +1153,24 @@ impl MetalEncoder {
                 n: HIDDEN as i32,
                 _pad: 0,
             };
-            enc.set_pipeline(&self.pipes.w8a16_dksk_32x32_k4_bi_r1);
+            let (pipe, tiles_m, tiles_n) = if t_len > 256 {
+                (
+                    &self.pipes.w8a16_64x32_bi_r1,
+                    (t_len as u32).div_ceil(64),
+                    (HIDDEN as u32) / 32,
+                )
+            } else if t_len <= 160
+                && let Some(p) = self.pipes.w8a16_dksk_32x16_k4_bi_r1.as_ref()
+            {
+                (p, (t_len as u32).div_ceil(32), (HIDDEN as u32) / 16)
+            } else {
+                (
+                    &self.pipes.w8a16_dksk_32x32_k4_bi_r1,
+                    (t_len as u32).div_ceil(32),
+                    (HIDDEN as u32) / 32,
+                )
+            };
+            enc.set_pipeline(pipe);
             enc.set_buf(0, &self.o_buf, 0)?;
             enc.set_buf(1, w, l.pw2_w)?;
             enc.set_buf(2, w, l.pw2_s)?;
@@ -1051,10 +1179,7 @@ impl MetalEncoder {
             enc.set_buf(5, &self.x_a, 0)?;
             enc.set_buf(6, &self.x_b, 0)?;
             enc.set_bytes(7, &p_pw2)?;
-            enc.dispatch(
-                ((t_len as u32).div_ceil(32) * (HIDDEN as u32) / 32, 1, 1),
-                (128, 1, 1),
-            );
+            enc.dispatch((tiles_m * tiles_n, 1, 1), (128, 1, 1));
             Ok(())
         })?;
 

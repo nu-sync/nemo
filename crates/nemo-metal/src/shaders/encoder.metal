@@ -247,7 +247,6 @@ kernel void nax_lin_dynk_impl(
 
     int m_off = tile_m * TSM;
     if (m_off >= M) return;
-    if (m_off + TSM > M && M >= TSM) m_off = M - TSM;
     const int rows = min(TSM, M - m_off);
     const int n_off = tile_n * TSN;
 
@@ -333,7 +332,6 @@ kernel void nax_lin_splitk_impl(
     int m_off = tile_m * TSM;
     const bool sg_active = (m_off < M);
     if (!sg_active) m_off = 0;
-    if (sg_active && m_off + TSM > M && M >= TSM) m_off = M - TSM;
     const int rows = sg_active ? min(TSM, M - m_off) : 0;
     const int n_off = tile_n * TSN;
 
@@ -521,7 +519,6 @@ kernel void nax_lin_dynk_splitk_impl(
     int m_off = tile_m * TSM;
     const bool sg_active = (m_off < M);
     if (!sg_active) m_off = 0;
-    if (sg_active && m_off + TSM > M && M >= TSM) m_off = M - TSM;
     const int rows = sg_active ? min(TSM, M - m_off) : 0;
     const int n_off = tile_n * TSN;
 
@@ -636,6 +633,11 @@ kernel void nax_lin_dynk_splitk_impl(
 // Split-K dynk instantiations for all projections (zero manual K-loop)
 template [[host_name("nax_w8a8_dksk_32x32_k4_bi_rh")]]
 kernel void nax_lin_dynk_splitk_impl<int8_t, int32_t, 32, 32, 4, true, true, true, true>(
+    const device int8_t*, const device int8_t*, const device float*, const device float*,
+    const device bfloat*, const device bfloat*, device bfloat*, constant LinParams&, uint, uint);
+
+template [[host_name("nax_w8a8_dksk_32x16_k4_bi_rh")]]
+kernel void nax_lin_dynk_splitk_impl<int8_t, int32_t, 32, 16, 4, true, true, true, true>(
     const device int8_t*, const device int8_t*, const device float*, const device float*,
     const device bfloat*, const device bfloat*, device bfloat*, constant LinParams&, uint, uint);
 
@@ -1069,7 +1071,7 @@ kernel void nax_oproj_sk_impl(
     const int tile_n = int(tgp) / tiles_m;
 
     int m_off = tile_m * TSM;
-    if (m_off + TSM > M && M >= TSM) m_off = M - TSM;
+    if (m_off >= M) return;
     const int rows = min(TSM, M - m_off);
     const int n_off = tile_n * TSN;
 
@@ -1245,7 +1247,7 @@ kernel void nax_oproj_coop_64x32(
     const int tile_n = int(tgp) / tiles_m;
 
     int m_off = tile_m * TSM;
-    if (m_off + TSM > M && M >= TSM) m_off = M - TSM;
+    if (m_off >= M) return;
     const int rows = min(TSM, M - m_off);
     const int n_off = tile_n * TSN;
 

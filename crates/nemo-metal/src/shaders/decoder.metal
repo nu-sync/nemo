@@ -7,6 +7,7 @@ using namespace metal;
 
 constant constexpr float DEC_EPS = 2.44140625e-10f;
 constant constexpr float DEC_ATTN_SCALE = 0.08838834764831845f; // 1 / sqrt(128)
+constant constexpr float DEC_LOG2E = 1.4426950408889634f;
 
 // ===========================================================================
 // PART A: Subsampler Conv2D + Linear + Encoder Bridge Projection
@@ -135,9 +136,8 @@ kernel void sub_linear_nax(
     const int tile_m = int(tgp) % tiles_m;
     const int tile_n = int(tgp) / tiles_m;
 
-    int m_off = tile_m * TSM;
+    const int m_off = tile_m * TSM;
     if (m_off >= M) return;
-    if (m_off + TSM > M && M >= TSM) m_off = M - TSM;
     const int rows = min(TSM, M - m_off);
     const int n_off = tile_n * TSN;
 
@@ -181,9 +181,8 @@ kernel void enc_bridge_bf16(
     const int tile_m = int(tgp) % tiles_m;
     const int tile_n = int(tgp) / tiles_m;
 
-    int m_off = tile_m * TSM;
+    const int m_off = tile_m * TSM;
     if (m_off >= M) return;
-    if (m_off + TSM > M && M >= TSM) m_off = M - TSM;
     const int rows = min(TSM, M - m_off);
     const int n_off = tile_n * TSN;
 
@@ -237,9 +236,8 @@ kernel void dec_nax_i8_impl(
     const int tile_m = int(tgp) % tiles_m;
     const int tile_n = int(tgp) / tiles_m;
 
-    int m_off = tile_m * TSM;
+    const int m_off = tile_m * TSM;
     if (m_off >= M) return;
-    if (m_off + TSM > M && M >= TSM) m_off = M - TSM;
     const int rows = min(TSM, M - m_off);
     const int n_off = tile_n * TSN;
 
@@ -533,8 +531,8 @@ kernel void dec_attention_flat(
         const device bfloat4* v4 = reinterpret_cast<const device bfloat4*>(V + kv_head_base + int64_t(k) * 128);
         float score = simd_sum(dot(qv, float4(k4[lane])));
         float m_new = max(m_max, score);
-        float alpha = (k == 0) ? 0.0f : metal::exp(m_max - m_new);
-        float prob = metal::exp(score - m_new);
+        float alpha = (k == 0) ? 0.0f : metal::exp2((m_max - m_new) * DEC_LOG2E);
+        float prob = metal::exp2((score - m_new) * DEC_LOG2E);
         l_sum = l_sum * alpha + prob;
         acc = acc * alpha + prob * float4(v4[lane]);
         m_max = m_new;
@@ -542,6 +540,97 @@ kernel void dec_attention_flat(
 
     device bfloat4* out4 = reinterpret_cast<device bfloat4*>(OUT + int64_t(m) * 1024 + h * 128);
     out4[lane] = static_cast<bfloat4>(acc * (1.0f / l_sum));
+}
+
+// Split-K FlashDecoding for M=1 attention.
+// Partial: one simdgroup per (head, split). Grid: (DEC_HEADS, splits, 1), TG: (32,1,1).
+// Each partial writes [128 float acc, max, sum_exp] at stride 132 floats.
+struct DecAttnSplitParams {
+    int32_t kv_len;
+    int32_t offset;    // causal offset for self-attn, -1 for cross-attn
+    int32_t kv_stride; // max_kv (self) or S (cross)
+    int32_t splits;
+};
+
+kernel void dec_attention_splitk_partial(
+    const device bfloat* Q [[buffer(0)]],       // [8, 1, 128]
+    const device bfloat* K [[buffer(1)]],       // [nKV, kv_stride, 128]
+    const device bfloat* V [[buffer(2)]],       // [nKV, kv_stride, 128]
+    device float* PARTIALS [[buffer(3)]],       // [8, splits, 132]
+    constant DecAttnSplitParams& p [[buffer(4)]],
+    uint2 tgp [[threadgroup_position_in_grid]], // x = head, y = split
+    uint lane [[thread_index_in_simdgroup]])
+{
+    int h = int(tgp.x);
+    int split = int(tgp.y);
+    int splits = p.splits;
+    bool is_causal = (p.offset >= 0);
+    int kvh = is_causal ? (h >> 1) : h;
+    int max_k = is_causal ? (p.offset + 1) : p.kv_len;
+
+    const device bfloat4* q4 = reinterpret_cast<const device bfloat4*>(Q + int64_t(h) * 128);
+    float4 qv = float4(q4[lane]) * DEC_ATTN_SCALE;
+
+    int64_t kv_head_base = int64_t(kvh) * p.kv_stride * 128;
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+    float4 acc = 0.0f;
+    bool has = false;
+
+    for (int k = split; k < max_k; k += splits) {
+        const device bfloat4* k4 = reinterpret_cast<const device bfloat4*>(K + kv_head_base + int64_t(k) * 128);
+        const device bfloat4* v4 = reinterpret_cast<const device bfloat4*>(V + kv_head_base + int64_t(k) * 128);
+        float score = simd_sum(dot(qv, float4(k4[lane])));
+        float4 vv = float4(v4[lane]);
+        if (!has) {
+            m_max = score;
+            l_sum = 1.0f;
+            acc = vv;
+            has = true;
+        } else {
+            float m_new = max(m_max, score);
+            float alpha = metal::exp2((m_max - m_new) * DEC_LOG2E);
+            float prob = metal::exp2((score - m_new) * DEC_LOG2E);
+            l_sum = l_sum * alpha + prob;
+            acc = acc * alpha + prob * vv;
+            m_max = m_new;
+        }
+    }
+
+    int rec = (h * splits + split) * 132;
+    reinterpret_cast<device float4*>(PARTIALS + rec)[lane] = acc;
+    if (lane == 0) {
+        PARTIALS[rec + 128] = m_max;
+        PARTIALS[rec + 129] = l_sum;
+    }
+}
+
+// Combine split-K partials for one head. Grid: (DEC_HEADS, 1, 1), TG: (32,1,1).
+kernel void dec_attention_splitk_combine(
+    const device float* PARTIALS [[buffer(0)]],
+    device bfloat* OUT [[buffer(1)]],           // [1, 1024]
+    constant int32_t& splits [[buffer(2)]],
+    uint h [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    float m_global = -INFINITY;
+    for (int s = 0; s < splits; ++s) {
+        float ms = PARTIALS[(int(h) * splits + s) * 132 + 128];
+        m_global = max(m_global, ms);
+    }
+    float l_tot = 0.0f;
+    float4 acc = 0.0f;
+    for (int s = 0; s < splits; ++s) {
+        int rec = (int(h) * splits + s) * 132;
+        float ms = PARTIALS[rec + 128];
+        float ls = PARTIALS[rec + 129];
+        float w = (ms == -INFINITY) ? 0.0f : metal::exp2((ms - m_global) * DEC_LOG2E);
+        l_tot += ls * w;
+        float4 a = reinterpret_cast<const device float4*>(PARTIALS + rec)[lane];
+        acc = fma(a, float4(w), acc);
+    }
+    device bfloat4* out4 = reinterpret_cast<device bfloat4*>(OUT + int(h) * 128);
+    out4[lane] = static_cast<bfloat4>(acc * (1.0f / l_tot));
 }
 
 // ===========================================================================
@@ -751,6 +840,157 @@ kernel void dec_gemv_res_v16(
         }
     }
 }
+
+// Pure bandwidth-oriented INT8 GEMV (no RMSNorm inside): [1, K] -> [1, N].
+// One warp (simdgroup) computes RPS rows; 8 warps per threadgroup stage X once in SRAM.
+template<int K, int RPS, bool HAS_RES>
+kernel void dec_gemv_v16_impl(
+    const device bfloat* X [[buffer(0)]],
+    const device int8_t* WQ [[buffer(1)]],
+    const device float* SW [[buffer(2)]],
+    const device bfloat* RES [[buffer(3)]],
+    device bfloat* Y [[buffer(4)]],
+    constant int32_t& N [[buffer(5)]],
+    uint tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    constexpr int NSG = 8;
+    constexpr int K4 = K / 4;
+    constexpr int K16 = K / 16;
+    threadgroup float4 x_tg[K4];
+
+    const device bfloat4* x4 = reinterpret_cast<const device bfloat4*>(X);
+    for (int i = int(tid); i < K4; i += NSG * 32) {
+        x_tg[i] = float4(x4[i]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int base_n = (int(tgp) * NSG + int(sg)) * RPS;
+    if (base_n >= N) return;
+
+    float4 acc[RPS];
+    const device int4* wp[RPS];
+    #pragma unroll
+    for (int r = 0; r < RPS; ++r) {
+        acc[r] = 0.0f;
+        int rn = min(base_n + r, N - 1);
+        wp[r] = reinterpret_cast<const device int4*>(WQ + int64_t(rn) * K);
+    }
+
+    #pragma unroll
+    for (int k = int(lane); k < K16; k += 32) {
+        int k4 = k << 2;
+        float4 x0 = x_tg[k4];
+        float4 x1 = x_tg[k4 + 1];
+        float4 x2 = x_tg[k4 + 2];
+        float4 x3 = x_tg[k4 + 3];
+        #pragma unroll
+        for (int r = 0; r < RPS; ++r) {
+            int4 w16 = wp[r][k];
+            acc[r] = fma(x0, float4(as_type<char4>(w16.x)), acc[r]);
+            acc[r] = fma(x1, float4(as_type<char4>(w16.y)), acc[r]);
+            acc[r] = fma(x2, float4(as_type<char4>(w16.z)), acc[r]);
+            acc[r] = fma(x3, float4(as_type<char4>(w16.w)), acc[r]);
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < RPS; ++r) {
+        int rn = base_n + r;
+        if (rn < N) {
+            float tot = simd_sum(acc[r].x + acc[r].y + acc[r].z + acc[r].w) * SW[rn];
+            if (lane == 0) {
+                float out = float(static_cast<bfloat>(tot));
+                if constexpr (HAS_RES) out = float(RES[rn]) + out;
+                Y[rn] = static_cast<bfloat>(out);
+            }
+        }
+    }
+}
+
+template [[host_name("dec_gemv_1024_r1_v16")]]
+kernel void dec_gemv_v16_impl<1024, 1, false>(
+    const device bfloat*, const device int8_t*, const device float*,
+    const device bfloat*, device bfloat*, constant int32_t&, uint, uint, uint, uint);
+
+template [[host_name("dec_gemv_1024_r4_v16")]]
+kernel void dec_gemv_v16_impl<1024, 4, false>(
+    const device bfloat*, const device int8_t*, const device float*,
+    const device bfloat*, device bfloat*, constant int32_t&, uint, uint, uint, uint);
+
+template [[host_name("dec_gemv_1024_res_r1_v16")]]
+kernel void dec_gemv_v16_impl<1024, 1, true>(
+    const device bfloat*, const device int8_t*, const device float*,
+    const device bfloat*, device bfloat*, constant int32_t&, uint, uint, uint, uint);
+
+template [[host_name("dec_gemv_3072_res_r1_v16")]]
+kernel void dec_gemv_v16_impl<3072, 1, true>(
+    const device bfloat*, const device int8_t*, const device float*,
+    const device bfloat*, device bfloat*, constant int32_t&, uint, uint, uint, uint);
+
+// Pure SwiGLU GEMV: [1, 1024] -> gate+up [6144] -> SwiGLU [3072].
+// One warp per output row, 8 warps per threadgroup, X staged once in SRAM.
+template<int K>
+kernel void dec_gemv_swiglu_v16_impl(
+    const device bfloat* X [[buffer(0)]],
+    const device int8_t* WQ [[buffer(1)]],
+    const device float* SW [[buffer(2)]],
+    device bfloat* Y [[buffer(3)]],
+    uint tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    constexpr int NSG = 8;
+    constexpr int K4 = K / 4;
+    constexpr int K16 = K / 16;
+    threadgroup float4 x_tg[K4];
+
+    const device bfloat4* x4 = reinterpret_cast<const device bfloat4*>(X);
+    for (int i = int(tid); i < K4; i += NSG * 32) {
+        x_tg[i] = float4(x4[i]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int rn = int(tgp) * NSG + int(sg);
+    if (rn >= 3072) return;
+    const device int4* wg = reinterpret_cast<const device int4*>(WQ + int64_t(rn) * K);
+    const device int4* wu = reinterpret_cast<const device int4*>(WQ + int64_t(rn + 3072) * K);
+
+    float4 ag = 0.0f;
+    float4 au = 0.0f;
+    #pragma unroll
+    for (int k = int(lane); k < K16; k += 32) {
+        int k4 = k << 2;
+        float4 x0 = x_tg[k4];
+        float4 x1 = x_tg[k4 + 1];
+        float4 x2 = x_tg[k4 + 2];
+        float4 x3 = x_tg[k4 + 3];
+        int4 g16 = wg[k];
+        int4 u16 = wu[k];
+        ag = fma(x0, float4(as_type<char4>(g16.x)), ag);
+        ag = fma(x1, float4(as_type<char4>(g16.y)), ag);
+        ag = fma(x2, float4(as_type<char4>(g16.z)), ag);
+        ag = fma(x3, float4(as_type<char4>(g16.w)), ag);
+        au = fma(x0, float4(as_type<char4>(u16.x)), au);
+        au = fma(x1, float4(as_type<char4>(u16.y)), au);
+        au = fma(x2, float4(as_type<char4>(u16.z)), au);
+        au = fma(x3, float4(as_type<char4>(u16.w)), au);
+    }
+
+    float g = float(static_cast<bfloat>(simd_sum(ag.x + ag.y + ag.z + ag.w) * SW[rn]));
+    float u = float(static_cast<bfloat>(simd_sum(au.x + au.y + au.z + au.w) * SW[rn + 3072]));
+    if (lane == 0) {
+        Y[rn] = static_cast<bfloat>((g / (1.0f + metal::exp(-g))) * u);
+    }
+}
+
+template [[host_name("dec_gemv_1024_swiglu_r1_v16")]]
+kernel void dec_gemv_swiglu_v16_impl<1024>(
+    const device bfloat*, const device int8_t*, const device float*,
+    device bfloat*, uint, uint, uint, uint);
 
 // GPU argmax over vocab_size = 16384 for each row m in [0..M)
 // Grid: (M, 1, 1), TG: (256, 1, 1) — 8 simdgroups
